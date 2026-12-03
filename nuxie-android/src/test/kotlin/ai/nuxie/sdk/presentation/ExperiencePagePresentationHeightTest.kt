@@ -696,8 +696,9 @@ class ExperiencePagePresentationHeightTest {
         suspend fun pop(pages: Int = 1) {
             // Exercise the real close/reveal path without scheduling a native slide animator.
             set(mounted, "reduceMotionEnabled", true)
-            assertTrue(activityCall { (current as PresentationScreenHandle).dismissPagesFromJourney(pages) })
-            assertFalse(activity.isFinishing)
+            assertTrue("The Activity accepts the Journey's close of $pages page(s)",
+                activityCall { (current as PresentationScreenHandle).dismissPagesFromJourney(pages) })
+            assertFalse("A close of pages leaves the Activity open", activity.isFinishing)
         }
 
         /** A close's caller is cancelled after the close started (S1c): the close still lands. */
@@ -925,7 +926,7 @@ class ExperiencePagePresentationHeightTest {
             detached.cancel()
             org.robolectric.shadows.ShadowChoreographer.setPaused(false)
             screenClass.getDeclaredMethod("close", Boolean::class.javaPrimitiveType).apply { isAccessible = true }.invoke(current, forRetry)
-            assertTrue(lane.awaitQuiescence(5_000))
+            assertTrue("The page's lane went quiet within 5 s of its close", lane.awaitQuiescence(5_000))
             texture.release()
             (field(layer, "sheet") as? ExperienceNativeLayerWindow)?.retire()
             if (lower == null && !destroyed) controller.destroy()
