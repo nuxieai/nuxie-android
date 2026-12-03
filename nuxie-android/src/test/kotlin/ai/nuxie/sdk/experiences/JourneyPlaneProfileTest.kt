@@ -110,6 +110,40 @@ class JourneyPlaneProfileTest {
         }
     }
 
+    @Test fun `a profile listing Nux Experiences decodes its Journeys as before`() {
+        val root = fixture()
+        val without = JourneyPlaneProfile.decode(root.toString().encodeToByteArray())
+        val entry = buildJsonObject {
+            put("schema", "nuxie.nux-publication.v1"); put("experienceId", "exp_stillwater_1")
+            put("experienceVersionId", "ver_stillwater_1"); put("versionNumber", 7)
+            put("environment", "live"); put("appPlatformId", "app_platform_android"); put("buildId", "build_1")
+        }
+        for (value in listOf(
+            JsonArray(listOf(entry)),
+            JsonArray(emptyList()),
+            JsonNull,
+            JsonPrimitive("not a list"),
+            buildJsonObject { put("entry", entry) },
+        )) {
+            val profile = JourneyPlaneProfile.decode(
+                JsonObject(root + ("nuxExperiences" to value)).toString().encodeToByteArray())
+            assertEquals(without.delivery, profile.delivery)
+            assertEquals(without.features, profile.features)
+            assertEquals(without.facts, profile.facts)
+            assertEquals(without.armedLegs, profile.armedLegs)
+            assertEquals(without.releases, profile.releases)
+        }
+    }
+
+    @Test fun `every other unknown root key is still refused`() {
+        val root = fixture()
+        for (key in listOf("nuxExperience", "NuxExperiences", "nuxKept", "plans")) {
+            assertThrows(key, JourneyReleaseAuthenticationException::class.java) {
+                JourneyPlaneProfile.decode(JsonObject(root + (key to JsonArray(emptyList()))).toString().encodeToByteArray())
+            }
+        }
+    }
+
     @Test fun `rejects boolean generations and distinguishes absent properties from unfetched facts`() {
         val original = fixture().toString()
         for (bad in listOf(

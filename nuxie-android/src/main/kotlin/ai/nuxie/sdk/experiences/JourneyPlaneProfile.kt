@@ -32,7 +32,15 @@ internal class JourneyPlaneProfile private constructor(
 
         fun decode(bytes: ByteArray): JourneyPlaneProfile {
             if (bytes.size > PROFILE_BYTES) fail("profile size")
-            val root = exact(JourneyReleaseEnvelope.parseObject(bytes), setOf("schemaVersion", "status", "delivery", "features", "facts", "armedLegs", "releases"))
+            // `nuxExperiences` lists an App's Experiences written in Nux. This
+            // SDK does not run them yet (UNIV-7521), so it takes the key and
+            // reads nothing of it, whatever its value; every other key stays
+            // exact.
+            val root = exact(
+                JourneyReleaseEnvelope.parseObject(bytes),
+                setOf("schemaVersion", "status", "delivery", "features", "facts", "armedLegs", "releases"),
+                optional = setOf("nuxExperiences"),
+            )
             if (text(root["schemaVersion"]) != "nuxie.journey-plane-profile.v2" || text(root["status"]) != "ok") fail("profile version")
             val delivery = exact(root["delivery"], setOf("renderBaseUrl", "assetBaseUrl"))
             val origins = listOf("renderBaseUrl", "assetBaseUrl").map { key ->
