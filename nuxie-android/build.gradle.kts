@@ -349,6 +349,12 @@ tasks.withType<Test>().matching {
   // Host runtime selection is process-wide. Keep ordinary unit tests isolated
   // from a developer shell that happens to configure the live host harness.
   environment("NUXIE_HOST_CAPI_LIB", "")
+  // A failed test prints its assertion's message, not only its class and line,
+  // since the repository check keeps no test reports.
+  testLogging {
+    events(org.gradle.api.tasks.testing.logging.TestLogEvent.FAILED)
+    exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+  }
 }
 
 tasks.register<Test>("hostRenderSmoke") {
