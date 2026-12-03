@@ -2791,16 +2791,21 @@ class JourneyServiceTest {
         val main = Thread.currentThread()
         var dispatchThread: Thread? = null
         var watchdog: Thread? = null
+        var listener: NuxieListener? = null
         try {
             val core = requireNotNull(Nuxie.core)
             Nuxie.identify("customer")
             val originalSession = core.sessions.getSessionId(readOnly = true)
-            Nuxie.listener = NuxieListener { sdk, action ->
+            // The SDK holds its listener weakly: the test holds this one until
+            // the handler has run, or a collection before Main takes the
+            // posted Runnable would clear it and nothing would be called.
+            listener = NuxieListener { sdk, action ->
                 assertEquals("switch_customer", action.name)
                 assertEquals(main, Thread.currentThread())
                 calls.incrementAndGet()
                 if (reset) sdk.reset() else sdk.identify("replacement")
             }
+            Nuxie.listener = listener
             val request = dispatchRequest(core.identity, buildJsonObject {
                 put("type", "app_action")
                 put("name", "switch_customer")
@@ -2869,6 +2874,8 @@ class JourneyServiceTest {
             watchdog?.join(5_000)
             Thread.interrupted()
             Nuxie.listener = null
+            // Read last, so the handler stays reachable through the case.
+            listener?.hashCode()
             Nuxie.resetForTesting()
             Nuxie.overridesForTesting = null
         }
