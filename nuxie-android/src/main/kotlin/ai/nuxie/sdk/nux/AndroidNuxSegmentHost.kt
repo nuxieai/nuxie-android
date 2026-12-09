@@ -2,6 +2,7 @@ package ai.nuxie.sdk.nux
 
 import ai.nuxie.sdk.presentation.ExperienceLoadingView
 import ai.nuxie.sdk.presentation.loadingHighlight
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Application
 import android.app.Dialog
@@ -15,10 +16,11 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
-import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowInsets
@@ -28,6 +30,9 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /** Reasons a native sheet presentation currently holds interactive dismissal. */
@@ -48,6 +53,7 @@ internal interface AndroidNuxSegmentCallbacks {
     fun onRefreshTapped()
     fun onExitTapped()
     fun onEnvironmentChanged()
+    fun onHostDestroyed() {}
 }
 
 /**
@@ -96,6 +102,7 @@ internal class AndroidNuxPageView(
     private var recoveryView: View? = null
     private val handler = Handler(Looper.getMainLooper())
     private var recoveryRunnable: Runnable? = null
+    private var waitingStartedUptimeMillis: Long? = null
     private val pageBackgroundColor = backgroundColor
 
     val isLoadingVisible: Boolean
@@ -123,6 +130,7 @@ internal class AndroidNuxPageView(
         cancelRecoveryDelay()
         when (next) {
             NuxMachineAssets.Ready -> {
+                waitingStartedUptimeMillis = null
                 loadingView.setActive(false)
                 loadingView.visibility = View.GONE
                 removeRecovery()
@@ -131,24 +139,36 @@ internal class AndroidNuxPageView(
                 removeRecovery()
                 loadingView.visibility = View.VISIBLE
                 loadingView.setActive(true)
-                if (recoveryAffordanceDelayMillis <= 0L) {
-                    showRecovery(failed = false)
-                } else {
-                    val runnable = Runnable {
-                        recoveryRunnable = null
-                        if (assets is NuxMachineAssets.Waiting) {
-                            showRecovery(failed = false)
-                        }
-                    }
-                    recoveryRunnable = runnable
-                    handler.postDelayed(runnable, recoveryAffordanceDelayMillis)
-                }
+                waitingStartedUptimeMillis = SystemClock.uptimeMillis()
+                scheduleRecoveryIfNeeded()
             }
             is NuxMachineAssets.Failed -> {
+                waitingStartedUptimeMillis = null
                 loadingView.setActive(false)
                 loadingView.visibility = View.GONE
                 showRecovery(failed = true)
             }
+        }
+    }
+
+    private fun scheduleRecoveryIfNeeded() {
+        if (assets !is NuxMachineAssets.Waiting || isRecoveryVisible || recoveryRunnable != null) return
+        val started = waitingStartedUptimeMillis ?: SystemClock.uptimeMillis().also {
+            waitingStartedUptimeMillis = it
+        }
+        val elapsed = (SystemClock.uptimeMillis() - started).coerceAtLeast(0L)
+        val remaining = (recoveryAffordanceDelayMillis - elapsed).coerceAtLeast(0L)
+        if (remaining <= 0L) {
+            showRecovery(failed = false)
+        } else {
+            val runnable = Runnable {
+                recoveryRunnable = null
+                if (assets is NuxMachineAssets.Waiting) {
+                    showRecovery(failed = false)
+                }
+            }
+            recoveryRunnable = runnable
+            handler.postDelayed(runnable, remaining)
         }
     }
 
@@ -168,6 +188,7 @@ internal class AndroidNuxPageView(
     }
 
     fun dispose() {
+        waitingStartedUptimeMillis = null
         cancelRecoveryDelay()
         islandsView.focusedField?.blur()
         loadingView.close()
@@ -205,6 +226,11 @@ internal class AndroidNuxPageView(
     private fun cancelRecoveryDelay() {
         recoveryRunnable?.let { handler.removeCallbacks(it) }
         recoveryRunnable = null
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        scheduleRecoveryIfNeeded()
     }
 
     override fun onDetachedFromWindow() {
@@ -321,7 +347,120 @@ internal class AndroidNuxSegmentDialog(
 
     val modalReasons: MutableSet<NuxMachineModalReason> = LinkedHashSet()
 
-    private val pageContainer = FrameLayout(hostActivity)
+    private inner class SheetDragContainer(context: Context) : FrameLayout(context) {
+        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+        private var downRawX = 0f
+        private var downRawY = 0f
+        private var dragging = false
+        private var currentDy = 0f
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            if (!isSheet || NuxMachineModalReason.LOADING in modalReasons) return false
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = ev.rawX
+                    downRawY = ev.rawY
+                    dragging = false
+                    currentDy = 0f
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.rawX - downRawX
+                    val dy = ev.rawY - downRawY
+                    if (!dragging && dy > touchSlop && dy > abs(dx)) {
+                        beginDrag(dy)
+                        return true
+                    }
+                }
+            }
+            return super.onInterceptTouchEvent(ev)
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (!isSheet || NuxMachineModalReason.LOADING in modalReasons) return false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    dragging = false
+                    currentDy = 0f
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (!dragging && dy > touchSlop && dy > abs(dx)) {
+                        beginDrag(dy)
+                    }
+                    if (dragging) {
+                        updateDrag(dy)
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) {
+                        val completed = event.actionMasked == MotionEvent.ACTION_UP
+                        finishDrag(allowDismiss = completed)
+                        return true
+                    }
+                }
+            }
+            return super.onTouchEvent(event)
+        }
+
+        private fun beginDrag(dy: Float) {
+            dragging = true
+            if (this@AndroidNuxSegmentDialog.bottom.swipeDown == NuxMachineSwipeWould.CLOSES) {
+                callbacks.onSwipeBegan(segmentId)
+            }
+            updateDrag(dy)
+        }
+
+        private fun updateDrag(dy: Float) {
+            currentDy = dy.coerceAtLeast(0f)
+            translationY = when (this@AndroidNuxSegmentDialog.bottom.swipeDown) {
+                NuxMachineSwipeWould.CLOSES -> currentDy
+                NuxMachineSwipeWould.STAYS, NuxMachineSwipeWould.PRESSES -> currentDy * 0.15f
+                null -> 0f
+            }
+        }
+
+        private fun finishDrag(allowDismiss: Boolean) {
+            val finalDy = currentDy
+            dragging = false
+            currentDy = 0f
+            translationY = 0f
+            val density = resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+            val threshold = minOf(
+                (height * 0.25f).takeIf { it > 0f } ?: (120f * density),
+                120f * density,
+            ).coerceAtLeast(touchSlop + 1f)
+            val pastThreshold = allowDismiss && finalDy >= threshold
+            when (this@AndroidNuxSegmentDialog.bottom.swipeDown) {
+                NuxMachineSwipeWould.CLOSES -> {
+                    if (pastThreshold) {
+                        onUserDismissed(segmentId)
+                        dismissProgrammatically()
+                        callbacks.onSwipeEnded(segmentId, completed = true)
+                    } else {
+                        callbacks.onSwipeEnded(segmentId, completed = false)
+                    }
+                }
+                NuxMachineSwipeWould.STAYS, NuxMachineSwipeWould.PRESSES -> {
+                    if (pastThreshold) {
+                        callbacks.onSwipeRefused(segmentId)
+                    }
+                }
+                null -> Unit
+            }
+        }
+    }
+
+    private val pageContainer = SheetDragContainer(hostActivity)
+    private var backInvokedCallback: Any? = null
+
+    internal val sheetContentContainer: ViewGroup
+        get() = pageContainer
 
     val isModalInPresentation: Boolean
         get() = modalReasons.isNotEmpty()
@@ -332,21 +471,18 @@ internal class AndroidNuxSegmentDialog(
             pageContainer,
             ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
         )
-        // Always route dismissal attempts explicitly through handleSheetDismissAttempt / handleBackPress.
+        // Always route dismissal attempts explicitly through onBackPressed / OnBackInvokedCallback /
+        // drag-to-dismiss / scrim tap rather than Dialog's built-in cancel path.
         setCancelable(false)
         setCanceledOnTouchOutside(false)
 
         syncPageContainer()
         recomputeModalReasons()
+    }
 
-        setOnKeyListener { _, keyCode, event ->
-            if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
-                handleBackPress()
-                true
-            } else {
-                false
-            }
-        }
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        handleBackPress()
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -365,6 +501,45 @@ internal class AndroidNuxSegmentDialog(
     override fun onStart() {
         super.onStart()
         applyWindowLayout()
+        registerBackInvokedCallback()
+    }
+
+    override fun onStop() {
+        unregisterBackInvokedCallback()
+        super.onStop()
+    }
+
+    private fun registerBackInvokedCallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || backInvokedCallback != null) return
+        backInvokedCallback = Api33BackRegistration.register(this) { handleBackPress() }
+    }
+
+    private fun unregisterBackInvokedCallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val callback = backInvokedCallback ?: return
+        backInvokedCallback = null
+        Api33BackRegistration.unregister(this, callback)
+    }
+
+    @SuppressLint("NewApi")
+    private object Api33BackRegistration {
+        fun register(dialog: Dialog, onBack: () -> Unit): Any? {
+            val callback = OnBackInvokedCallback { onBack() }
+            return runCatching {
+                dialog.onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    callback,
+                )
+                callback
+            }.getOrNull()
+        }
+
+        fun unregister(dialog: Dialog, callback: Any) {
+            val typed = callback as? OnBackInvokedCallback ?: return
+            runCatching {
+                dialog.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(typed)
+            }
+        }
     }
 
     fun follow(presented: NuxMachinePresented) {
@@ -436,6 +611,7 @@ internal class AndroidNuxSegmentDialog(
     }
 
     fun dismissProgrammatically() {
+        unregisterBackInvokedCallback()
         if (isShowing) {
             runCatching { dismiss() }
         }
@@ -561,12 +737,15 @@ internal class AndroidNuxSegmentHost(
         override fun onActivitySaveInstanceState(a: Activity, outState: Bundle) = Unit
         override fun onActivityDestroyed(a: Activity) {
             if (a === activity) {
-                dismissAllDialogs()
+                handleHostActivityDestroyed()
             }
         }
     }
 
     private var observersRegistered = false
+
+    internal val hasRegisteredObservers: Boolean
+        get() = observersRegistered
 
     init {
         registerObservers()
@@ -586,6 +765,7 @@ internal class AndroidNuxSegmentHost(
             override fun onRefreshTapped() = presenter.onRefreshTapped()
             override fun onExitTapped() = presenter.onExitTapped()
             override fun onEnvironmentChanged() = presenter.onEnvironmentChanged()
+            override fun onHostDestroyed() = presenter.end()
         }
     }
 
@@ -738,6 +918,14 @@ internal class AndroidNuxSegmentHost(
 
     override fun requestFrame() {
         onRequestFrame()
+    }
+
+    private fun handleHostActivityDestroyed() {
+        val wasReleased = released
+        onReleased()
+        if (!wasReleased) {
+            callbacks.onHostDestroyed()
+        }
     }
 
     override fun onReleased() {

@@ -3,9 +3,12 @@ package ai.nuxie.sdk.nux
 import android.app.Activity
 import android.content.res.Configuration
 import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -262,5 +265,141 @@ class AndroidNuxSegmentHostTest {
 
         presenter.closeScope()
         controller.destroy()
+    }
+
+    @Test
+    fun dialogOnBackPressedDragToDismissActivityDestroyAndPageReattachRecoveryWorkCleanly() = runTest {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+
+        // 1. P2 #4: Detach & reattach page while Waiting re-arms pending recovery timer.
+        val waitingPage = AndroidNuxPageView(
+            context = activity,
+            presented = page(1, 1, "wait", NuxMachinePresentation.COVER),
+            initialAssets = NuxMachineAssets.Waiting(listOf("assets/hero.png")),
+            recoveryAffordanceDelayMillis = 200L,
+        )
+        val rootContainer = activity.findViewById<ViewGroup>(android.R.id.content)
+        rootContainer.addView(waitingPage)
+        assertFalse(waitingPage.isRecoveryVisible)
+        // Detach before delay expires, then reattach -> timer must re-arm and show recovery!
+        rootContainer.removeView(waitingPage)
+        rootContainer.addView(waitingPage)
+        shadowOf(Looper.getMainLooper()).idleFor(250L, TimeUnit.MILLISECONDS)
+        assertTrue("Reattached Waiting page must re-arm recovery timer", waitingPage.isRecoveryVisible)
+        rootContainer.removeView(waitingPage)
+        waitingPage.dispose()
+
+        // 2. P1 #1 (onBackPressed) + P2 #3 (vertical sheet drag-to-dismiss) + P1 #2 (onActivityDestroyed).
+        val segmentHost = AndroidNuxSegmentHost(
+            activity = activity,
+            recoveryAffordanceDelayMillis = 0L,
+        )
+        val gestureEvents = mutableListOf<String>()
+        segmentHost.setCallbacks(object : AndroidNuxSegmentCallbacks {
+            override fun onSwipeBegan(segmentId: NuxMachineShown) { gestureEvents.add("swipeBegan:${segmentId.instance}") }
+            override fun onSwipeEnded(segmentId: NuxMachineShown, completed: Boolean) {
+                gestureEvents.add("swipeEnded:${segmentId.instance}:$completed")
+            }
+            override fun onSwipeRefused(segmentId: NuxMachineShown) { gestureEvents.add("swipeRefused:${segmentId.instance}") }
+            override fun onEdgeSwipeBegan(page: NuxMachineShown) { gestureEvents.add("edgeBegan:${page.instance}") }
+            override fun onEdgeSwipeEnded(page: NuxMachineShown, completed: Boolean) {
+                gestureEvents.add("edgeEnded:${page.instance}:$completed")
+            }
+            override fun onEdgeSwipeRefused(page: NuxMachineShown) { gestureEvents.add("edgeRefused:${page.instance}") }
+            override fun onRefreshTapped() = Unit
+            override fun onExitTapped() = Unit
+            override fun onEnvironmentChanged() = Unit
+        })
+
+        val sheet1 = page(1, 10, "sheet", NuxMachinePresentation.SHEET, swipeDown = NuxMachineSwipeWould.CLOSES)
+        val pushed = page(1, 11, "pushed", NuxMachinePresentation.PUSH, swipeBack = NuxMachineSwipeWould.CLOSES)
+        segmentHost.present(listOf(sheet1, pushed), over = null) {}
+        val dialog = segmentHost.segmentDialog(sheet1.shown)!!
+        dialog.sheetContentContainer.measure(
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY),
+        )
+        dialog.sheetContentContainer.layout(0, 0, 400, 600)
+
+        // Dialog.onBackPressed() pops pushed page cleanly without double-firing.
+        @Suppress("DEPRECATION")
+        dialog.onBackPressed()
+        assertEquals(listOf("edgeBegan:11", "edgeEnded:11:true"), gestureEvents)
+        assertEquals(1, dialog.pages.size)
+
+        // Short vertical drag below threshold cancels cleanly (swipeEnded:false).
+        val now = SystemClock.uptimeMillis()
+        val down1 = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, 200f, 50f, 0)
+        val move1 = MotionEvent.obtain(now, now + 10, MotionEvent.ACTION_MOVE, 200f, 80f, 0)
+        val up1 = MotionEvent.obtain(now, now + 20, MotionEvent.ACTION_UP, 200f, 80f, 0)
+        dialog.sheetContentContainer.dispatchTouchEvent(down1)
+        dialog.sheetContentContainer.dispatchTouchEvent(move1)
+        dialog.sheetContentContainer.dispatchTouchEvent(up1)
+        down1.recycle(); move1.recycle(); up1.recycle()
+        assertTrue(dialog.isShowing)
+        assertEquals(listOf("swipeBegan:10", "swipeEnded:10:false"), gestureEvents.takeLast(2))
+
+        // Full downward drag past threshold dismisses sheet cleanly (swipeEnded:true)!
+        val down2 = MotionEvent.obtain(now + 30, now + 30, MotionEvent.ACTION_DOWN, 200f, 50f, 0)
+        val move2 = MotionEvent.obtain(now + 30, now + 40, MotionEvent.ACTION_MOVE, 200f, 260f, 0)
+        val up2 = MotionEvent.obtain(now + 30, now + 50, MotionEvent.ACTION_UP, 200f, 260f, 0)
+        dialog.sheetContentContainer.dispatchTouchEvent(down2)
+        dialog.sheetContentContainer.dispatchTouchEvent(move2)
+        dialog.sheetContentContainer.dispatchTouchEvent(up2)
+        down2.recycle(); move2.recycle(); up2.recycle()
+        assertFalse(dialog.isShowing)
+        assertEquals(listOf("swipeBegan:10", "swipeEnded:10:true"), gestureEvents.takeLast(2))
+        segmentHost.onReleased()
+
+        // 3. P1 #2: Host activity destruction unregisters observers AND clears presenter's showing screenClaim!
+        val liveHost = AndroidNuxSegmentHost(activity = activity, recoveryAffordanceDelayMillis = 0L)
+        val session = FakeNuxMachineSession()
+        val cover = page(2, 1, "cover", NuxMachinePresentation.COVER)
+        var edgeClosed = 0
+        val presenter = NuxMachineSheetPresenter(
+            segmentHost = liveHost,
+            edgeBuilder = { s, onReport ->
+                object : NuxMachinePresenterEdge {
+                    override suspend fun start(event: String, values: Map<String, NuxEventValue>, nowMillis: Long) {
+                        onReport(NuxMachineEdgeReport.Delivered(listOf(cover), emptyList()))
+                    }
+                    override suspend fun copy(bytes: ByteArray, nowMillis: Long) = Unit
+                    override suspend fun wake(nowMillis: Long) = Unit
+                    override suspend fun presence(here: Boolean, nowMillis: Long) = Unit
+                    override suspend fun world(word: NuxMachineWorldWord, nowMillis: Long) = Unit
+                    override suspend fun environment(environment: NuxMachineEnvironment, nowMillis: Long) = Unit
+                    override suspend fun place(place: NuxMachineScreenPlace, shown: NuxMachineShown, nowMillis: Long) = Unit
+                    override suspend fun swipe(gesture: NuxMachineSwipeGesture, shown: NuxMachineShown, nowMillis: Long) =
+                        NuxMachineSwipeDid.Dropped
+                    override suspend fun navigate(address: String, nowMillis: Long) = false
+                    override suspend fun refreshAssets() = Unit
+                    override suspend fun hostFault(fault: NuxMachineHostFault, nowMillis: Long) = Unit
+                    override suspend fun <T> server(
+                        nowMillis: Long,
+                        admitted: () -> Boolean,
+                        block: (NuxMachineSession) -> T,
+                    ): NuxEdgeDelivery<T> = NuxEdgeDelivery.Delivered(block(s))
+                    override suspend fun close() { edgeClosed += 1 }
+                }
+            },
+            mainDispatcher = dispatcher,
+            clockMillis = { 1_000L },
+        )
+        liveHost.attach(presenter)
+        presenter.start(NuxRecordStart.Event("go", emptyMap())) { makeEdge -> makeEdge(session) }
+        advanceUntilIdle()
+        assertTrue(liveHost.hasRegisteredObservers)
+        assertEquals(NuxScreenClaim(wants = true, showing = true), presenter.screenClaim)
+
+        // Destroy activity -> observers unregistered, dialogs dismissed, presenter screenClaim cleared, edge closed!
+        controller.destroy()
+        advanceUntilIdle()
+        assertFalse("Observers must be unregistered on onActivityDestroyed", liveHost.hasRegisteredObservers)
+        assertTrue(liveHost.activeSegmentIds.isEmpty())
+        assertEquals(NuxScreenClaim(wants = false, showing = false), presenter.screenClaim)
+        assertEquals(1, edgeClosed)
+        presenter.closeScope()
     }
 }

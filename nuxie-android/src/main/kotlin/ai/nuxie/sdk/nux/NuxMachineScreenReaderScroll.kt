@@ -618,6 +618,9 @@ internal class AndroidNuxScreenReaderScrollBridge(
         capture: NuxMachineSemanticCapture,
     ): Boolean {
         val direction = resolveDirection(action, node, capture.scrollRegions) ?: return false
+        if (NuxMachineScreenReaderScroll.page(direction, node, capture.scrollRegions) == null) {
+            return false
+        }
         scrolling.page(direction, node.id)
         requestFrame()
         return true

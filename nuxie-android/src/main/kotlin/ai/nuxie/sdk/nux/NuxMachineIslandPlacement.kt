@@ -1,19 +1,25 @@
 package ai.nuxie.sdk.nux
 
 import ai.nuxie.sdk.logging.NuxieLog
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Path
 import android.graphics.RectF
+import android.os.Build
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * 2D affine transform matching CSS / CoreGraphics convention:
@@ -70,6 +76,57 @@ internal data class NuxMachineAffine2D(
         )
     }
 
+    /**
+     * Exact SVD decomposition `A = R(outer) * diag(scaleX, scaleY) * R(inner)`
+     * matching `ExperienceAffinePlacement`: handles arbitrary rotations,
+     * non-uniform scales, reflections (negative [NuxMachineAffineSvd.scaleY]),
+     * and skew on all Android API levels (23+).
+     */
+    fun decomposeSvd(width: Float, height: Float): NuxMachineAffineSvd? {
+        if (!isInvertible) return null
+        val ad = a.toDouble()
+        val bd = b.toDouble()
+        val cd = c.toDouble()
+        val dd = d.toDouble()
+        val det = ad * dd - bd * cd
+        if (!det.isFinite() || det == 0.0) return null
+        val theta = 0.5 * atan2(2.0 * (ad * cd + bd * dd), ad * ad + bd * bd - cd * cd - dd * dd)
+        val co = cos(theta)
+        val si = sin(theta)
+        val ux = ad * co + cd * si
+        val uy = bd * co + dd * si
+        val firstScale = hypot(ux, uy)
+        if (!firstScale.isFinite() || firstScale == 0.0) return null
+        val secondScale = det / firstScale
+        val outerAngle = atan2(uy, ux)
+        val w = width.coerceAtLeast(0f).toDouble()
+        val h = height.coerceAtLeast(0f).toDouble()
+        val xs = doubleArrayOf(0.0, co * w, co * w + si * h, si * h)
+        val ys = doubleArrayOf(0.0, -si * w, -si * w + co * h, co * h)
+        val minX = xs.min()
+        val minY = ys.min()
+        val extentX = ceil(xs.max() - minX).toInt().coerceAtLeast(1)
+        val extentY = ceil(ys.max() - minY).toInt().coerceAtLeast(1)
+        val outerCos = cos(outerAngle)
+        val outerSin = sin(outerAngle)
+        val outerTx = tx + outerCos * firstScale * minX - outerSin * secondScale * minY
+        val outerTy = ty + outerSin * firstScale * minX + outerCos * secondScale * minY
+        val hasSkew = abs(ad * cd + bd * dd) > 1e-4 * maxOf(1.0, abs(det))
+        return NuxMachineAffineSvd(
+            outerTx = outerTx.toFloat(),
+            outerTy = outerTy.toFloat(),
+            outerRotationDeg = Math.toDegrees(outerAngle).toFloat(),
+            scaleX = firstScale.toFloat(),
+            scaleY = secondScale.toFloat(),
+            innerRotationDeg = Math.toDegrees(-theta).toFloat(),
+            innerTx = (-minX).toFloat(),
+            innerTy = (-minY).toFloat(),
+            wrapperWidthPx = extentX,
+            wrapperHeightPx = extentY,
+            hasSkew = hasSkew,
+        )
+    }
+
     companion object {
         val IDENTITY = NuxMachineAffine2D(1f, 0f, 0f, 1f, 0f, 0f)
 
@@ -77,6 +134,21 @@ internal data class NuxMachineAffine2D(
             NuxMachineAffine2D(1f, 0f, 0f, 1f, dx, dy)
     }
 }
+
+/** Exact two-view SVD decomposition of a [NuxMachineAffine2D] (`R(outer) * diag(scaleX, scaleY) * R(inner)`). */
+internal data class NuxMachineAffineSvd(
+    val outerTx: Float,
+    val outerTy: Float,
+    val outerRotationDeg: Float,
+    val scaleX: Float,
+    val scaleY: Float,
+    val innerRotationDeg: Float,
+    val innerTx: Float,
+    val innerTy: Float,
+    val wrapperWidthPx: Int,
+    val wrapperHeightPx: Int,
+    val hasSkew: Boolean,
+)
 
 /** One ancestor clip applied to an `input` island in the clip's own coordinate space. */
 internal class NuxMachineIslandClip(
@@ -168,13 +240,16 @@ internal class NuxMachineIslandHolder(context: Context) : FrameLayout(context) {
     }
 
     /**
-     * Positions this holder for [clip] relative to [outerTransform] over a surface
-     * spanning [surfaceExtent].
+     * Positions this holder for [clip] relative to [outerTransform] (and parent
+     * holder offset `(parentOffsetX, parentOffsetY)`) over a surface spanning
+     * [surfaceExtent].
      */
     fun take(
         clip: NuxMachineIslandClip,
         outerTransform: NuxMachineAffine2D,
         surfaceExtent: RectF,
+        parentOffsetX: Float = 0f,
+        parentOffsetY: Float = 0f,
     ) {
         val invOuter = outerTransform.inverted() ?: NuxMachineAffine2D.IDENTITY
         val relative = clip.transform.concat(invOuter)
@@ -218,8 +293,8 @@ internal class NuxMachineIslandHolder(context: Context) : FrameLayout(context) {
             view = this,
             widthPx = rect.width().coerceAtLeast(0f).roundToInt(),
             heightPx = rect.height().coerceAtLeast(0f).roundToInt(),
-            tx = posX,
-            ty = posY,
+            tx = posX - parentOffsetX,
+            ty = posY - parentOffsetY,
             linear = relative,
         )
         invalidate()
@@ -300,6 +375,7 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
         val islandId: NuxMachineIslandId,
         val field: NuxMachineIslandField,
         val holders: MutableList<NuxMachineIslandHolder> = mutableListOf(),
+        var skewWrapper: FrameLayout? = null,
         var worldToField: NuxMachineAffine2D? = null,
         var holderTransforms: List<Pair<NuxMachineIslandHolder, NuxMachineAffine2D>> = emptyList(),
         var boxWidth: Float = 0f,
@@ -325,6 +401,7 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
     private val reportedUnplaced = HashSet<NuxMachineIslandId>()
     private var heldTap: HeldTap? = null
     private val takenPointers = HashSet<Int>()
+    private var touchCapturedField: NuxMachineIslandField? = null
 
     init {
         clipChildren = true
@@ -340,13 +417,34 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
 
     /**
      * Direct touches hit ONLY the currently focused field while [reach] is true.
-     * Any touch on an unfocused field or empty surface passes through (`false`).
+     * Once `ACTION_DOWN` targets the focused field, subsequent `MOVE`/`UP`/`CANCEL`
+     * events continue to dispatch to it even if the pointer drags outside its box
+     * (supporting text selection drags). Any other touch passes through (`false`).
      */
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        if (!reach()) return false
-        val focused = focusedField ?: return false
-        val target = focusTarget(ev.x, ev.y)
-        if (target !== focused) return false
+        val action = ev.actionMasked
+        if (action == MotionEvent.ACTION_DOWN) {
+            touchCapturedField = null
+            if (!reach()) return false
+            val focused = focusedField ?: return false
+            val target = focusTarget(ev.x, ev.y)
+            if (target !== focused) return false
+            touchCapturedField = focused
+            val handled = super.dispatchTouchEvent(ev)
+            if (!handled) {
+                touchCapturedField = null
+            }
+            return handled
+        }
+        val captured = touchCapturedField ?: return false
+        val isTerminal = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
+        if (isTerminal) {
+            touchCapturedField = null
+        }
+        if (!reach() || captured.parent == null || captured.visibility != View.VISIBLE) {
+            touchCapturedField = null
+            return false
+        }
         return super.dispatchTouchEvent(ev)
     }
 
@@ -410,7 +508,14 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
                     ) {
                         val target = focusTarget(hold.x, hold.y)
                         if (target != null) {
-                            target.focusAt()
+                            val entry = this.placed.values.firstOrNull { it.field === target }
+                            val invWorld = entry?.worldToField
+                            if (invWorld != null) {
+                                val (localX, localY) = invWorld.mapPoint(hold.x, hold.y)
+                                target.focusAtPoint(localX, localY)
+                            } else {
+                                target.focusAt()
+                            }
                         } else {
                             focusedField?.blur()
                         }
@@ -428,8 +533,10 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
         while (iterator.hasNext()) {
             val (id, gone) = iterator.next()
             if (id !in incomingIds) {
+                if (touchCapturedField === gone.field) touchCapturedField = null
                 if (gone.field.isFocused) gone.field.blur()
                 (gone.field.parent as? ViewGroup)?.removeView(gone.field)
+                gone.skewWrapper?.let { (it.parent as? ViewGroup)?.removeView(it) }
                 for (holder in gone.holders.asReversed()) {
                     (holder.parent as? ViewGroup)?.removeView(holder)
                 }
@@ -442,6 +549,11 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
         for (island in islands) {
             zOrder.add(island.islandId)
             placeOne(island, extent)
+            val entry = placed[island.islandId]
+            val outermost: View? = entry?.holders?.firstOrNull() ?: entry?.skewWrapper ?: entry?.field
+            if (outermost != null && outermost.parent === this) {
+                outermost.bringToFront()
+            }
         }
     }
 
@@ -479,6 +591,8 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
 
         var parent: ViewGroup = this
         var outer = NuxMachineAffine2D.IDENTITY
+        var parentOffsetX = 0f
+        var parentOffsetY = 0f
         val holderInvList = ArrayList<Pair<NuxMachineIslandHolder, NuxMachineAffine2D>>(clips.size)
         for (index in clips.indices) {
             val clip = clips[index]
@@ -487,7 +601,13 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
                 (holder.parent as? ViewGroup)?.removeView(holder)
                 parent.addView(holder)
             }
-            holder.take(clip = clip, outerTransform = outer, surfaceExtent = surfaceExtent)
+            holder.take(
+                clip = clip,
+                outerTransform = outer,
+                surfaceExtent = surfaceExtent,
+                parentOffsetX = parentOffsetX,
+                parentOffsetY = parentOffsetY,
+            )
             val clipInv = clip.transform.inverted()
             if (clipInv != null) {
                 val toHolderLocal = clipInv.concat(
@@ -497,12 +617,10 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
             }
             parent = holder
             outer = clip.transform
+            parentOffsetX = holder.clipOffsetX
+            parentOffsetY = holder.clipOffsetY
         }
 
-        if (field.parent !== parent) {
-            (field.parent as? ViewGroup)?.removeView(field)
-            parent.addView(field)
-        }
         val box = frame.frame
         val content = frame.content
         field.setContentInsets(
@@ -523,14 +641,58 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
             )
         }
 
-        applyViewPlacement(
-            view = field,
-            widthPx = box.width().coerceAtLeast(0f).roundToInt(),
-            heightPx = box.height().coerceAtLeast(0f).roundToInt(),
-            tx = localInParent.tx,
-            ty = localInParent.ty,
-            linear = localInParent,
-        )
+        val boxWidthPx = box.width().coerceAtLeast(0f).roundToInt()
+        val boxHeightPx = box.height().coerceAtLeast(0f).roundToInt()
+        val svd = localInParent.decomposeSvd(box.width().coerceAtLeast(0f), box.height().coerceAtLeast(0f))
+        if (svd != null && svd.hasSkew) {
+            val wrapper = entry.skewWrapper ?: FrameLayout(context).apply {
+                clipChildren = false
+                clipToPadding = false
+            }.also { entry.skewWrapper = it }
+            if (wrapper.parent !== parent) {
+                (wrapper.parent as? ViewGroup)?.removeView(wrapper)
+                parent.addView(wrapper)
+            }
+            if (field.parent !== wrapper) {
+                (field.parent as? ViewGroup)?.removeView(field)
+                wrapper.addView(field)
+            }
+            applyPhysicalLayoutParams(wrapper, svd.wrapperWidthPx, svd.wrapperHeightPx)
+            wrapper.pivotX = 0f
+            wrapper.pivotY = 0f
+            wrapper.translationX = svd.outerTx
+            wrapper.translationY = svd.outerTy
+            wrapper.rotation = svd.outerRotationDeg
+            wrapper.scaleX = svd.scaleX
+            wrapper.scaleY = svd.scaleY
+
+            applyPhysicalLayoutParams(field, boxWidthPx, boxHeightPx)
+            field.pivotX = 0f
+            field.pivotY = 0f
+            field.translationX = svd.innerTx
+            field.translationY = svd.innerTy
+            field.rotation = svd.innerRotationDeg
+            field.scaleX = 1f
+            field.scaleY = 1f
+        } else {
+            entry.skewWrapper?.let { oldWrapper ->
+                (field.parent as? ViewGroup)?.removeView(field)
+                (oldWrapper.parent as? ViewGroup)?.removeView(oldWrapper)
+                entry.skewWrapper = null
+            }
+            if (field.parent !== parent) {
+                (field.parent as? ViewGroup)?.removeView(field)
+                parent.addView(field)
+            }
+            applyViewPlacement(
+                view = field,
+                widthPx = boxWidthPx,
+                heightPx = boxHeightPx,
+                tx = localInParent.tx,
+                ty = localInParent.ty,
+                linear = localInParent,
+            )
+        }
         field.alpha = frame.opacity.coerceIn(0f, 1f)
         field.visibility = View.VISIBLE
 
@@ -554,6 +716,21 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
     }
 }
 
+@SuppressLint("RtlHardcoded")
+internal fun applyPhysicalLayoutParams(view: View, widthPx: Int, heightPx: Int) {
+    val physicalGravity = Gravity.LEFT or Gravity.TOP
+    val params = (view.layoutParams as? FrameLayout.LayoutParams)
+        ?: FrameLayout.LayoutParams(widthPx, heightPx, physicalGravity)
+    if (params.width != widthPx || params.height != heightPx || params.gravity != physicalGravity) {
+        params.width = widthPx
+        params.height = heightPx
+        params.gravity = physicalGravity
+        view.layoutParams = params
+    } else if (view.layoutParams == null) {
+        view.layoutParams = params
+    }
+}
+
 internal fun applyViewPlacement(
     view: View,
     widthPx: Int,
@@ -562,23 +739,41 @@ internal fun applyViewPlacement(
     ty: Float,
     linear: NuxMachineAffine2D,
 ) {
-    val params = (view.layoutParams as? FrameLayout.LayoutParams)
-        ?: FrameLayout.LayoutParams(widthPx, heightPx)
-    if (params.width != widthPx || params.height != heightPx) {
-        params.width = widthPx
-        params.height = heightPx
-        view.layoutParams = params
-    } else if (view.layoutParams == null) {
-        view.layoutParams = params
-    }
+    applyPhysicalLayoutParams(view, widthPx, heightPx)
     view.pivotX = 0f
     view.pivotY = 0f
+
+    val det = linear.determinant
+    val skewDot = linear.a * linear.c + linear.b * linear.d
+    val hasSkew = abs(skewDot) > 1e-4f * maxOf(1f, abs(det))
+    if (hasSkew && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        view.translationX = 0f
+        view.translationY = 0f
+        view.scaleX = 1f
+        view.scaleY = 1f
+        view.rotation = 0f
+        val fullMatrix = NuxMachineAffine2D(
+            a = linear.a,
+            b = linear.b,
+            c = linear.c,
+            d = linear.d,
+            tx = tx,
+            ty = ty,
+        ).toAndroidMatrix()
+        view.animationMatrix = fullMatrix
+        return
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        view.animationMatrix = null
+    }
+
     view.translationX = tx
     view.translationY = ty
     val scaleX = hypot(linear.a.toDouble(), linear.b.toDouble()).toFloat()
-    val scaleY = hypot(linear.c.toDouble(), linear.d.toDouble()).toFloat()
+    val rawScaleY = hypot(linear.c.toDouble(), linear.d.toDouble()).toFloat()
+    val signedScaleY = if (det < 0f) -rawScaleY else rawScaleY
     val rotationDeg = Math.toDegrees(atan2(linear.b.toDouble(), linear.a.toDouble())).toFloat()
     view.scaleX = if (scaleX.isFinite() && scaleX > 0f) scaleX else 1f
-    view.scaleY = if (scaleY.isFinite() && scaleY > 0f) scaleY else 1f
+    view.scaleY = if (signedScaleY.isFinite() && signedScaleY != 0f) signedScaleY else 1f
     view.rotation = if (rotationDeg.isFinite()) rotationDeg else 0f
 }

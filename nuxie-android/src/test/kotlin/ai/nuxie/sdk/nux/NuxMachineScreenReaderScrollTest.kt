@@ -188,6 +188,14 @@ class NuxMachineScreenReaderScrollTest {
         assertTrue(bridge.performActivate(visible, capture))
         assertEquals(listOf(NuxMachineSemanticTap(capture.id, 7L)), immediateTaps)
 
+        // P3 #14: Directional scroll action when no region can scroll that way returns false without requesting a frame.
+        val requestsBefore = frameRequests
+        assertFalse(
+            bridge.performScrollAction(android.R.id.accessibilityActionScrollUp, visible, capture),
+        )
+        assertEquals(requestsBefore, frameRequests)
+        assertNull(bridge.state().askedPage)
+
         // ACTION_SCROLL_FORWARD pages down and announces after moved drawn frame.
         assertTrue(bridge.performScrollAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, visible, capture))
         val req = bridge.state().take(capture).scrolls.single()
