@@ -1,0 +1,1040 @@
+package ai.nuxie.sdk.nux
+
+import ai.nuxie.sdk.logging.NuxieLog
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** Result of delivering a swipe gesture to a [NuxMachinePresenterEdge]. */
+internal sealed class NuxMachineSwipeDid {
+    data class Delivered(val would: NuxMachineSwipeWould) : NuxMachineSwipeDid()
+    data object Dropped : NuxMachineSwipeDid()
+    data object Stopped : NuxMachineSwipeDid()
+}
+
+/** Which native text-field control event was sent to the edge (never carrying text). */
+internal enum class NuxMachineControlEvent {
+    CHANGE,
+    SUBMIT,
+}
+
+/** Result of delivering a native control edit to a [NuxMachinePresenterEdge]. */
+internal enum class NuxMachineControlDid {
+    DELIVERED,
+    DROPPED,
+    STOPPED,
+}
+
+/** Result reported by [NuxMachineSegmentHost.present] once presentation finishes or fails. */
+internal sealed class NuxMachineSegmentPresentResult {
+    data object Presented : NuxMachineSegmentPresentResult()
+    data class Failed(val fault: NuxMachineEdgeFault) : NuxMachineSegmentPresentResult()
+}
+
+/**
+ * Presenter-facing edge contract extending [NuxRecordEdge].
+ * Implemented by the native JNI-backed `NuxMachineEdge` once the C-ABI library
+ * is linked, and by test doubles on JVM/Robolectric.
+ */
+internal interface NuxMachinePresenterEdge : NuxRecordEdge {
+    suspend fun start(event: String, values: Map<String, NuxEventValue>, nowMillis: Long)
+    suspend fun copy(bytes: ByteArray, nowMillis: Long)
+    suspend fun wake(nowMillis: Long)
+    suspend fun presence(here: Boolean, nowMillis: Long)
+    suspend fun world(word: NuxMachineWorldWord, nowMillis: Long)
+    suspend fun environment(environment: NuxMachineEnvironment, nowMillis: Long)
+    suspend fun place(place: NuxMachineScreenPlace, shown: NuxMachineShown, nowMillis: Long)
+    suspend fun swipe(
+        gesture: NuxMachineSwipeGesture,
+        shown: NuxMachineShown,
+        nowMillis: Long,
+    ): NuxMachineSwipeDid
+
+    suspend fun navigate(address: String, nowMillis: Long): Boolean
+    suspend fun refreshAssets()
+    suspend fun hostFault(fault: NuxMachineHostFault, nowMillis: Long)
+    suspend fun readPlan(): String? = null
+    fun navigateWould(address: String): Boolean = false
+}
+
+/**
+ * Native UI host seam driven by [NuxMachineSheetPresenter]'s [NuxMachineSheetState]
+ * effects, decoupling presenter orchestration from Android Activity/Dialog details.
+ */
+internal interface NuxMachineSegmentHost {
+    fun present(
+        pages: List<NuxMachinePresented>,
+        over: NuxMachineShown?,
+        onResult: (NuxMachineSegmentPresentResult) -> Unit,
+    )
+
+    fun setPages(
+        segmentId: NuxMachineShown,
+        pages: List<NuxMachinePresented>,
+        onComplete: () -> Unit,
+    )
+
+    fun dismiss(
+        segmentId: NuxMachineShown,
+        animated: Boolean,
+        onComplete: () -> Unit,
+    )
+
+    fun updatePresented(presented: List<NuxMachinePresented>) {}
+    fun updateReachable(reachable: NuxMachineShown?) {}
+    fun updateAssets(assets: NuxMachineAssets) {}
+    fun currentPlaces(shown: List<NuxMachineShown>): List<Pair<NuxMachineShown, NuxMachineScreenPlace?>> =
+        emptyList()
+
+    fun currentEnvironment(): NuxMachineEnvironment = NuxMachineEnvironment.default()
+    fun requestFrame() {}
+    fun onReleased() {}
+}
+
+/** Receives deep-link / in-app addresses while a Nux Experience is on screen. */
+internal interface NuxMachineAddressTaker {
+    fun navigate(address: String): Boolean
+}
+
+/**
+ * Tracks the currently on-screen [NuxMachineAddressTaker], mirroring iOS
+ * `ExperienceAddresses.onScreen`.
+ */
+internal class NuxMachineAddressRouter {
+    private val lock = Any()
+    private var current: NuxMachineAddressTaker? = null
+
+    val onScreen: NuxMachineAddressTaker?
+        get() = synchronized(lock) { current }
+
+    fun claim(taker: NuxMachineAddressTaker) {
+        synchronized(lock) { current = taker }
+    }
+
+    fun release(taker: NuxMachineAddressTaker) {
+        synchronized(lock) {
+            if (current === taker) current = null
+        }
+    }
+
+    fun navigate(address: String): Boolean {
+        val target = synchronized(lock) { current } ?: return false
+        return target.navigate(address)
+    }
+}
+
+/** Host-visible record status snapshot mirroring iOS `NuxieMachineSheetStatus`. */
+internal data class NuxMachineSheetStatus(
+    val plan: String?,
+    val record: Record,
+) {
+    sealed class Record {
+        data object NotStarted : Record()
+        data class Open(val wakeAtMillis: Long?) : Record()
+        data object Ended : Record()
+        data class Fault(val code: String) : Record()
+        data object DidNotStart : Record()
+    }
+}
+
+/**
+ * Concrete [NuxRecordPresenter] driving [NuxMachineSheetState] over a serialized
+ * delivery lane, mirroring iOS `NuxieMachineSheetPresenter`:
+ * - Serializes start, wakes, presence notices, world updates, environment/place
+ *   sync, swipes, deep-link navigations, asset refreshes, host faults, server
+ *   deliveries, and final edge closure in strict FIFO order.
+ * - Coordinates native segment presentations, page stacks, blocking, screen
+ *   claims, wake timers, and single-shot resource release via [NuxMachineSegmentHost].
+ */
+internal class NuxMachineSheetPresenter(
+    private val segmentHost: NuxMachineSegmentHost,
+    private val edgeBuilder: (
+        session: NuxMachineSession,
+        onReport: (NuxMachineEdgeReport) -> Unit,
+    ) -> NuxMachinePresenterEdge,
+    private val addressRouter: NuxMachineAddressRouter? = null,
+    private val onSheetStatus: ((NuxMachineSheetStatus) -> Unit)? = null,
+    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val clockMillis: () -> Long = { System.currentTimeMillis() },
+) : NuxRecordPresenter, NuxMachineAddressTaker {
+
+    private class ReportInbox {
+        private val lock = Any()
+        private val items = ArrayList<NuxMachineEdgeReport>()
+
+        fun post(report: NuxMachineEdgeReport) {
+            synchronized(lock) { items.add(report) }
+        }
+
+        fun take(): List<NuxMachineEdgeReport> = synchronized(lock) {
+            if (items.isEmpty()) return emptyList()
+            val snapshot = items.toList()
+            items.clear()
+            snapshot
+        }
+    }
+
+    private class LaneItem(
+        val run: suspend () -> Unit,
+        val onCancelled: (Throwable) -> Unit = {},
+    )
+
+    private val lock = Any()
+    private val reports = ReportInbox()
+    private val received = NuxPresenceQueue()
+    private val toldWorld = mutableListOf<NuxMachineWorldWord>()
+
+    private val state = NuxMachineSheetState()
+    private var toldPlaces = NuxMachineToldPlaces()
+    private val pendingEvents = ArrayDeque<NuxMachineSheetState.Event>()
+    private var sendingEvents = false
+
+    private var started = false
+    private var opening = false
+    private var ended = false
+    private var edgeClosePosted = false
+    private var laneStopped = false
+    private var edge: NuxMachinePresenterEdge? = null
+
+    private var desiredBlocked = false
+    private var claimed = NuxScreenClaim(wants = false, showing = false)
+    private var statusSnapshot = NuxRecordStatus.NOT_STARTED
+    private var plan: String? = null
+    private var toldSheetStatus = NuxMachineSheetStatus(
+        plan = null,
+        record = NuxMachineSheetStatus.Record.NotStarted,
+    )
+    private var fillsAddressSlot = false
+    private var canTakeAddresses = false
+    private var pagesGoing = 0
+
+    private val scope = CoroutineScope(SupervisorJob() + mainDispatcher)
+    private val laneChannel = Channel<LaneItem>(Channel.UNLIMITED)
+    private var laneWorker: Job? = null
+    private var wakeJob: Job? = null
+
+    @Volatile
+    private var clockAheadValue: Long = 0L
+
+    /** Test seam: offsets the presenter's machine clock forward in milliseconds. */
+    var clockAheadMillis: Long
+        get() = clockAheadValue
+        set(value) {
+            if (clockAheadValue == value) return
+            clockAheadValue = value
+            scope.launch {
+                val wakeMoment = (state.record as? NuxMachineSheetState.Record.Open)?.wakeAtMillis
+                if (wakeMoment != null && !isEnded()) {
+                    scheduleWake(wakeMoment)
+                }
+            }
+        }
+
+    /** Last environment told to the edge, for inspection/tests. */
+    var environment: NuxMachineEnvironment? = null
+        private set
+
+    /** Whether the session was last told the person is in the app. */
+    var here: Boolean = true
+        private set
+
+    /** Last told screen places per shown page, for inspection/tests. */
+    val places: Map<NuxMachineShown, NuxMachineScreenPlace>
+        get() = toldPlaces.places
+
+    /** Host-visible sheet status snapshot (plan + record state). */
+    val sheetStatus: NuxMachineSheetStatus
+        get() = NuxMachineSheetStatus(plan = plan, record = toSheetRecord(state.record))
+
+    /** Recorded wake moments delivered directly by this presenter, oldest first. */
+    val wakesDelivered: List<Long>
+        get() = _wakesDelivered.toList()
+    private val _wakesDelivered = CopyOnWriteArrayList<Long>()
+
+    /** Recorded presence notices told to the edge, oldest first. */
+    val presencesTold: List<NuxPresenceNotice>
+        get() = _presencesTold.toList()
+    private val _presencesTold = CopyOnWriteArrayList<NuxPresenceNotice>()
+
+    /** Recorded address navigation results delivered to the edge, oldest first. */
+    val navigationsDelivered: List<Boolean>
+        get() = _navigationsDelivered.toList()
+    private val _navigationsDelivered = CopyOnWriteArrayList<Boolean>()
+
+    /** Pending presence notices not yet told, oldest first. */
+    val presencesWaiting: List<NuxPresenceNotice>
+        get() = synchronized(lock) { received.waiting }
+
+    override val status: NuxRecordStatus
+        get() = synchronized(lock) { statusSnapshot }
+
+    override val screenClaim: NuxScreenClaim
+        get() = synchronized(lock) { claimed }
+
+    override var blocked: Boolean
+        get() = synchronized(lock) { desiredBlocked }
+        set(value) {
+            val changed = synchronized(lock) {
+                if (desiredBlocked == value) return@synchronized false
+                desiredBlocked = value
+                true
+            }
+            if (!changed) return
+            scope.launch {
+                val latest = synchronized(lock) { desiredBlocked }
+                send(NuxMachineSheetState.Event.Blocked(latest))
+            }
+        }
+
+    override val hearsPresence: Boolean
+        get() = synchronized(lock) { !ended && (!started || opening || edge != null) }
+
+    override val lastWaitingPresenceHere: Boolean?
+        get() = synchronized(lock) { received.waiting.lastOrNull()?.here }
+
+    @Volatile
+    override var admitsWakes: () -> Boolean = { true }
+
+    @Volatile
+    override var onStatusChanged: (() -> Unit)? = null
+
+    @Volatile
+    override var onScreenClaimChanged: (() -> Unit)? = null
+
+    override fun receivePresence(here: Boolean, atMillis: Long): Long? = synchronized(lock) {
+        if (ended || (started && !opening && edge == null)) return null
+        received.receive(here = here, atMillis = atMillis)
+    }
+
+    override suspend fun tellPresences(receivedAtMillis: Long) {
+        if (activeEdge() == null || isLaneStopped()) return
+        runInLane(fallback = {}) {
+            runDelivery(atLeastMillis = receivedAtMillis) { _, _ -> Unit }
+        }
+    }
+
+    override fun world(word: NuxMachineWorldWord) {
+        val shouldPost = synchronized(lock) {
+            if (ended || edge == null || laneStopped) return@synchronized false
+            when (word) {
+                is NuxMachineWorldWord.Online, is NuxMachineWorldWord.Clear -> {
+                    if (toldWorld.contains(word)) return@synchronized false
+                    toldWorld.removeAll { sameWorldKind(it, word) }
+                    toldWorld.add(word)
+                }
+                is NuxMachineWorldWord.Clock -> Unit
+            }
+            true
+        }
+        if (!shouldPost) return
+        postToLane {
+            runDelivery { currentEdge, now ->
+                currentEdge.world(word, now)
+            }
+        }
+    }
+
+    override suspend fun <T> server(
+        admitted: () -> Boolean,
+        block: (NuxMachineSession, Long) -> T,
+    ): NuxPresenterDelivery<T> {
+        if (activeEdge() == null || isLaneStopped()) return NuxPresenterDelivery.Unavailable
+        return runInLane(
+            fallback = { NuxPresenterDelivery.Unavailable },
+        ) {
+            val deliveryResult = runDelivery { currentEdge, now ->
+                if (!admitted()) {
+                    NuxPresenterDelivery.Dropped
+                } else {
+                    when (val edgeResult = currentEdge.server(now, admitted) { s -> block(s, now) }) {
+                        is NuxEdgeDelivery.Delivered -> NuxPresenterDelivery.Delivered(edgeResult.value)
+                        NuxEdgeDelivery.Dropped -> NuxPresenterDelivery.Dropped
+                    }
+                }
+            }
+            deliveryResult ?: NuxPresenterDelivery.Unavailable
+        }
+    }
+
+    override suspend fun start(
+        beginning: NuxRecordStart,
+        lend: ((NuxMachineSession) -> NuxRecordEdge) -> NuxRecordEdge,
+    ) {
+        val canStart = synchronized(lock) {
+            if (started || ended) return@synchronized false
+            started = true
+            opening = true
+            true
+        }
+        if (!canStart) return
+
+        val openedEdge: NuxMachinePresenterEdge = try {
+            val lent = lend { session -> edgeBuilder(session, reports::post) }
+            lent as? NuxMachinePresenterEdge
+                ?: throw NuxMachineEdgeFault(
+                    code = "edge.open",
+                    detail = "NuxMachineSheetPresenter requires a NuxMachinePresenterEdge",
+                )
+        } catch (cancelled: CancellationException) {
+            synchronized(lock) { opening = false }
+            throw cancelled
+        } catch (error: Throwable) {
+            synchronized(lock) { opening = false }
+            val fault = error as? NuxMachineEdgeFault
+                ?: NuxMachineEdgeFault(code = "edge.open", detail = error.message ?: error.toString())
+            withContext(mainDispatcher) {
+                send(NuxMachineSheetState.Event.HostFault(fault))
+            }
+            return
+        }
+
+        val endedDuringOpen = synchronized(lock) {
+            opening = false
+            if (ended) {
+                true
+            } else {
+                edge = openedEdge
+                false
+            }
+        }
+        if (endedDuringOpen) {
+            runCatching { openedEdge.close() }
+            return
+        }
+
+        ensureLaneWorkerStarted()
+
+        runInLane(fallback = {}) {
+            if (isEnded() || activeEdge() == null) return@runInLane
+            val initialBlocked = synchronized(lock) { desiredBlocked }
+            if (state.blocked != initialBlocked) {
+                send(NuxMachineSheetState.Event.Blocked(initialBlocked))
+            }
+            val waitingLast = synchronized(lock) { received.waiting.lastOrNull()?.atMillis }
+            val now = maxOf(machineNow(), waitingLast ?: Long.MIN_VALUE)
+            tellEnvironment(now)
+            tellPresencesBy(now)
+            if (isEnded() || activeEdge() == null) return@runInLane
+            when (beginning) {
+                is NuxRecordStart.Event -> openedEdge.start(beginning.name, beginning.values, now)
+                is NuxRecordStart.Copy -> openedEdge.copy(beginning.bytes, now)
+            }
+            takeStartReports()
+            readPlan()
+        }
+    }
+
+    override fun end() {
+        val firstEnd = synchronized(lock) {
+            if (ended) return@synchronized false
+            ended = true
+            started = true
+            true
+        }
+        if (!firstEnd) return
+        cancelWakeJob()
+        scope.launch {
+            pendingEvents.clear()
+            val lowest = state.segments.firstOrNull()
+            pagesGoing = if (lowest != null) 1 else 0
+            claim(NuxScreenClaim(wants = false, showing = lowest != null))
+            if (lowest != null) {
+                segmentHost.dismiss(lowest.id, animated = false) {
+                    scope.launch { pageDown() }
+                }
+            }
+            stopAndCloseEdge(fault = null)
+            releaseResources()
+            clearAddressSlot()
+            NuxieLog.i(LOG_TAG, "Ended Nux machine sheet presenter")
+        }
+    }
+
+    /** Delivers a deep-link address if this presenter is open, unblocked, and showing a page. */
+    override fun navigate(address: String): Boolean {
+        if (!takesAddresses()) return false
+        val currentEdge = activeEdge() ?: return false
+        val would = try {
+            currentEdge.navigateWould(address)
+        } catch (error: Throwable) {
+            val code = when (error) {
+                is NuxMachineError.Ended -> "ended"
+                is NuxMachineError.UnknownCall -> "unknown-call"
+                is NuxMachineError.NoRecord -> "no-record"
+                is NuxMachineError.BytesRefused -> "bytes-refused"
+                is NuxMachineError.Fault -> "fault"
+                else -> "unknown"
+            }
+            val fault = NuxMachineEdgeFault(
+                code = "machine.$code",
+                detail = error.message ?: error.toString(),
+            )
+            scope.launch { send(NuxMachineSheetState.Event.HostFault(fault)) }
+            return false
+        }
+        NuxieLog.i(
+            LOG_TAG,
+            "Evaluating Nux address navigation",
+            null,
+            NuxieLog.sensitive("wouldTake", would),
+        )
+        postToLane {
+            val taken = runDelivery { edgeInLane, now ->
+                edgeInLane.navigate(address, now)
+            }
+            if (taken != null) {
+                _navigationsDelivered.add(taken)
+                if (taken != would) {
+                    NuxieLog.i(
+                        LOG_TAG,
+                        "Nux address navigation outcome differed from pre-check",
+                        null,
+                        NuxieLog.sensitive("taken", taken),
+                    )
+                }
+            }
+        }
+        return would
+    }
+
+    /** Notifies the presenter that the person began swiping a sheet down. */
+    fun onSwipeBegan(segmentId: NuxMachineShown) {
+        dispatchEvent(NuxMachineSheetState.Event.SwipeBegan(segmentId))
+    }
+
+    /** Notifies the presenter that a sheet swipe ended (completed or cancelled). */
+    fun onSwipeEnded(segmentId: NuxMachineShown, completed: Boolean) {
+        dispatchEvent(NuxMachineSheetState.Event.SwipeEnded(segmentId, completed))
+    }
+
+    /** Notifies the presenter that a held sheet swipe was attempted. */
+    fun onSwipeRefused(segmentId: NuxMachineShown) {
+        dispatchEvent(NuxMachineSheetState.Event.SwipeRefused(segmentId))
+    }
+
+    /** Notifies the presenter that an interactive edge-back swipe began on [page]. */
+    fun onEdgeSwipeBegan(page: NuxMachineShown) {
+        dispatchEvent(NuxMachineSheetState.Event.EdgeSwipeBegan(page))
+    }
+
+    /** Notifies the presenter that an interactive edge-back swipe ended on [page]. */
+    fun onEdgeSwipeEnded(page: NuxMachineShown, completed: Boolean) {
+        dispatchEvent(NuxMachineSheetState.Event.EdgeSwipeEnded(page, completed))
+    }
+
+    /** Notifies the presenter that a held edge-back swipe was attempted on [page]. */
+    fun onEdgeSwipeRefused(page: NuxMachineShown) {
+        dispatchEvent(NuxMachineSheetState.Event.EdgeSwipeRefused(page))
+    }
+
+    /** Notifies the presenter that the person tapped Try Again on an asset recovery screen. */
+    fun onRefreshTapped() {
+        dispatchEvent(NuxMachineSheetState.Event.RefreshTapped)
+    }
+
+    /** Notifies the presenter that the person closed a loading/recovery screen. */
+    fun onExitTapped() {
+        dispatchEvent(NuxMachineSheetState.Event.ExitTapped)
+    }
+
+    /** Notifies the presenter that host configuration / accessibility traits may have changed. */
+    fun onEnvironmentChanged() {
+        scope.launch {
+            if (!isEnded() && activeEdge() != null) {
+                segmentHost.requestFrame()
+            }
+        }
+    }
+
+    /**
+     * Runs one frame-boundary catch-up turn in the delivery lane (draining due
+     * wakes, presence notices, environment updates, and screen place changes).
+     */
+    suspend fun onFrameTick() {
+        if (activeEdge() == null || isLaneStopped()) return
+        runInLane(fallback = {}) {
+            runDelivery { _, _ -> Unit }
+        }
+    }
+
+    /** Test/diagnostic helper: waits until all currently queued lane items finish. */
+    suspend fun awaitLaneIdle() {
+        if (synchronized(lock) { laneWorker == null || laneStopped }) return
+        runInLane(fallback = {}) {}
+    }
+
+    private fun dispatchEvent(event: NuxMachineSheetState.Event) {
+        scope.launch { send(event) }
+    }
+
+    private fun send(event: NuxMachineSheetState.Event) {
+        if (isEnded()) return
+        pendingEvents.addLast(event)
+        if (sendingEvents) return
+        sendingEvents = true
+        try {
+            while (pendingEvents.isNotEmpty() && !isEnded()) {
+                val next = pendingEvents.removeFirst()
+                val effects = state.handle(next)
+                segmentHost.updateReachable(state.reachable)
+                for (effect in effects) {
+                    perform(effect)
+                    if (isEnded()) break
+                }
+            }
+        } finally {
+            sendingEvents = false
+        }
+        if (isEnded()) return
+        val held = state.segments.flatMap { segment -> segment.pages.map { it.shown } }
+        toldPlaces.keep(held)
+        segmentHost.updatePresented(state.wanted)
+        segmentHost.updateReachable(state.reachable)
+        claim(NuxScreenClaim(wants = state.wantsPage, showing = state.segments.isNotEmpty()))
+        syncAddressSlot()
+        publishStatus()
+    }
+
+    private fun perform(effect: NuxMachineSheetState.Effect) {
+        when (effect) {
+            is NuxMachineSheetState.Effect.Present -> {
+                val id = effect.pages.first().shown
+                segmentHost.present(effect.pages, effect.over) { result ->
+                    scope.launch {
+                        when (result) {
+                            NuxMachineSegmentPresentResult.Presented ->
+                                send(NuxMachineSheetState.Event.Presented(id))
+                            is NuxMachineSegmentPresentResult.Failed ->
+                                send(NuxMachineSheetState.Event.PresentFailed(id, result.fault))
+                        }
+                    }
+                }
+                segmentHost.requestFrame()
+            }
+            is NuxMachineSheetState.Effect.Dismiss -> {
+                segmentHost.dismiss(effect.id, animated = true) {
+                    scope.launch { send(NuxMachineSheetState.Event.Dismissed(effect.id)) }
+                }
+            }
+            is NuxMachineSheetState.Effect.SetPages -> {
+                segmentHost.setPages(effect.id, effect.pages) {
+                    scope.launch { send(NuxMachineSheetState.Event.PagesChanged(effect.id)) }
+                }
+                segmentHost.requestFrame()
+            }
+            is NuxMachineSheetState.Effect.Swipe -> {
+                val nativeDismissed = effect.shown in state.closing
+                postToLane {
+                    val did = runDelivery { currentEdge, now ->
+                        currentEdge.swipe(effect.gesture, effect.shown, now)
+                    }
+                    if (did != null) {
+                        if (nativeDismissed && did is NuxMachineSwipeDid.Delivered && did.would != NuxMachineSwipeWould.CLOSES) {
+                            NuxieLog.i(
+                                LOG_TAG,
+                                "Nux swipe outcome differed from pre-gesture check",
+                                null,
+                                NuxieLog.sensitive("would", did.would.name),
+                            )
+                        }
+                        send(NuxMachineSheetState.Event.SwipeDelivered(effect.shown))
+                    }
+                }
+            }
+            is NuxMachineSheetState.Effect.Schedule -> {
+                scheduleWake(effect.momentMillis)
+            }
+            is NuxMachineSheetState.Effect.Stop -> {
+                if (effect.fault != null) {
+                    NuxieLog.e(
+                        LOG_TAG,
+                        "Nux machine edge stopped on fault",
+                        effect.fault,
+                        NuxieLog.sensitive("code", effect.fault.code),
+                    )
+                }
+                stopAndCloseEdge(effect.fault)
+            }
+            is NuxMachineSheetState.Effect.Assets -> {
+                segmentHost.updateAssets(effect.assets)
+                if (effect.assets is NuxMachineAssets.Failed) {
+                    for (failure in effect.assets.failures) {
+                        NuxieLog.e(
+                            LOG_TAG,
+                            "Nux machine asset failed to load",
+                            null,
+                            NuxieLog.sensitive("path", failure.path),
+                            NuxieLog.sensitive("reason", failure.reason.name),
+                        )
+                    }
+                }
+            }
+            NuxMachineSheetState.Effect.Refresh -> {
+                postToLane {
+                    runDelivery { currentEdge, _ ->
+                        currentEdge.refreshAssets()
+                    }
+                }
+            }
+            is NuxMachineSheetState.Effect.HostFault -> {
+                postToLane {
+                    runDelivery { currentEdge, now ->
+                        currentEdge.hostFault(effect.fault, now)
+                    }
+                }
+            }
+            NuxMachineSheetState.Effect.Release -> {
+                NuxieLog.i(LOG_TAG, "Releasing Nux machine sheet presenter resources")
+                releaseResources()
+                clearAddressSlot()
+            }
+        }
+    }
+
+    private fun takeReports() {
+        handReports(reports.take())
+    }
+
+    private fun takeStartReports() {
+        val taken = reports.take()
+        if (taken.firstOrNull() !is NuxMachineEdgeReport.NotStarted) {
+            send(NuxMachineSheetState.Event.Started)
+        }
+        handReports(taken)
+    }
+
+    private fun handReports(taken: List<NuxMachineEdgeReport>) {
+        for (report in taken) {
+            send(NuxMachineSheetState.Event.Report(report))
+        }
+    }
+
+    private suspend fun readPlan() {
+        if (state.record !is NuxMachineSheetState.Record.Open) return
+        val currentEdge = activeEdge() ?: return
+        val read = runCatching { currentEdge.readPlan() }.getOrNull() ?: return
+        plan = read
+        publishStatus()
+    }
+
+    private suspend fun <T> runDelivery(
+        atLeastMillis: Long? = null,
+        block: suspend (NuxMachinePresenterEdge, Long) -> T,
+    ): T? {
+        if (isEnded() || isLaneStopped()) return null
+        if (activeEdge() == null) return null
+        val now = maxOf(machineNow(), atLeastMillis ?: Long.MIN_VALUE)
+        catchUp(now)
+        val currentEdge = activeEdge()
+        if (isEnded() || isLaneStopped() || currentEdge == null) return null
+        val result = try {
+            block(currentEdge, now)
+        } finally {
+            if (!isEnded()) {
+                takeReports()
+            }
+        }
+        readPlan()
+        return result
+    }
+
+    private suspend fun catchUp(nowMillis: Long) {
+        tellPresencesBy(nowMillis)
+        if (admitsWakes()) {
+            deliverWakes(dueByMillis = nowMillis)
+        }
+        tellEnvironment(nowMillis)
+        tellPlaces(nowMillis)
+    }
+
+    private suspend fun deliverWakes(dueByMillis: Long) {
+        while (!isEnded() && !isLaneStopped()) {
+            val due = state.dueWake(dueByMillis) ?: break
+            val currentEdge = activeEdge() ?: break
+            send(NuxMachineSheetState.Event.WakeTaken(due))
+            _wakesDelivered.add(due)
+            currentEdge.wake(due)
+            takeReports()
+        }
+    }
+
+    private suspend fun tellPresencesBy(nowMillis: Long) {
+        while (!isEnded() && !isLaneStopped()) {
+            val next = synchronized(lock) { received.nextBy(nowMillis) } ?: break
+            val moment = next.atMillis
+            if (!next.here) {
+                deliverWakes(dueByMillis = moment)
+            }
+            if (next.here == here) continue
+            val currentEdge = activeEdge() ?: break
+            here = next.here
+            if (next.here) {
+                state.dueWake(moment)?.let { send(NuxMachineSheetState.Event.WakeTaken(it)) }
+            }
+            _presencesTold.add(NuxPresenceNotice(here = next.here, atMillis = moment))
+            currentEdge.presence(here = next.here, nowMillis = moment)
+            takeReports()
+        }
+    }
+
+    private suspend fun tellEnvironment(nowMillis: Long) {
+        val currentEdge = activeEdge() ?: return
+        if (isEnded() || isLaneStopped()) return
+        val current = segmentHost.currentEnvironment()
+        if (current == environment) return
+        environment = current
+        currentEdge.environment(current, nowMillis)
+        takeReports()
+    }
+
+    private suspend fun tellPlaces(nowMillis: Long) {
+        val currentEdge = activeEdge() ?: return
+        if (isEnded() || isLaneStopped()) return
+        val held = state.segments.flatMap { segment -> segment.pages.map { it.shown } }
+        if (held.isEmpty()) return
+        val changed = toldPlaces.changes(segmentHost.currentPlaces(held))
+        for ((shown, place) in changed) {
+            if (isEnded() || isLaneStopped() || activeEdge() == null) break
+            currentEdge.place(place, shown, nowMillis)
+            takeReports()
+        }
+    }
+
+    private fun scheduleWake(momentMillis: Long?) {
+        cancelWakeJob()
+        if (momentMillis == null || isEnded() || isLaneStopped()) return
+        val delayMillis = (momentMillis - machineNow()).coerceAtLeast(0L)
+        val job = scope.launch {
+            if (delayMillis > 0L) {
+                delay(delayMillis)
+            }
+            if (!isEnded() && !isLaneStopped()) {
+                postToLane {
+                    runDelivery { _, _ -> Unit }
+                }
+            }
+        }
+        val cancelImmediately = synchronized(lock) {
+            if (ended || laneStopped) {
+                true
+            } else {
+                wakeJob?.cancel()
+                wakeJob = job
+                false
+            }
+        }
+        if (cancelImmediately) {
+            job.cancel()
+        }
+    }
+
+    private fun cancelWakeJob() {
+        val previous = synchronized(lock) {
+            wakeJob.also { wakeJob = null }
+        }
+        previous?.cancel()
+    }
+
+    private fun stopAndCloseEdge(fault: NuxMachineEdgeFault?) {
+        cancelWakeJob()
+        val closingEdge = synchronized(lock) {
+            if (edgeClosePosted) return@synchronized null
+            edgeClosePosted = true
+            edge
+        } ?: return
+        val posted = postToLane {
+            synchronized(lock) { laneStopped = true }
+            runCatching { closingEdge.close() }
+        }
+        if (!posted) {
+            synchronized(lock) { laneStopped = true }
+            scope.launch { runCatching { closingEdge.close() } }
+        }
+        if (fault != null) {
+            clearAddressSlot()
+        }
+    }
+
+    private fun releaseResources() {
+        cancelWakeJob()
+        synchronized(lock) {
+            edge = null
+        }
+        toldPlaces = NuxMachineToldPlaces()
+        segmentHost.onReleased()
+    }
+
+    private fun pageDown() {
+        if (pagesGoing <= 0) return
+        pagesGoing -= 1
+        if (pagesGoing == 0) {
+            claim(NuxScreenClaim(wants = false, showing = false))
+        }
+    }
+
+    private fun claim(next: NuxScreenClaim) {
+        val changed = synchronized(lock) {
+            if (claimed == next) return@synchronized false
+            claimed = next
+            true
+        }
+        if (changed) {
+            onScreenClaimChanged?.invoke()
+        }
+    }
+
+    private fun publishStatus() {
+        val recordStatus = toRecordStatus(state.record)
+        val recordChanged = synchronized(lock) {
+            if (statusSnapshot == recordStatus) return@synchronized false
+            statusSnapshot = recordStatus
+            true
+        }
+        if (recordChanged) {
+            onStatusChanged?.invoke()
+        }
+        val nextSheet = sheetStatus
+        if (nextSheet != toldSheetStatus) {
+            toldSheetStatus = nextSheet
+            onSheetStatus?.invoke(nextSheet)
+        }
+    }
+
+    private fun takesAddresses(): Boolean = synchronized(lock) { !ended && canTakeAddresses }
+
+    private fun syncAddressSlot() {
+        val takes = !isEnded() &&
+            state.record is NuxMachineSheetState.Record.Open &&
+            !state.blocked &&
+            state.wanted.isNotEmpty()
+        synchronized(lock) { canTakeAddresses = takes }
+        if (takes == fillsAddressSlot) return
+        fillsAddressSlot = takes
+        if (takes) {
+            addressRouter?.claim(this)
+        } else {
+            addressRouter?.release(this)
+        }
+    }
+
+    private fun clearAddressSlot() {
+        synchronized(lock) { canTakeAddresses = false }
+        fillsAddressSlot = false
+        addressRouter?.release(this)
+    }
+
+    private fun ensureLaneWorkerStarted() {
+        synchronized(lock) {
+            if (laneWorker != null) return
+            laneWorker = scope.launch {
+                try {
+                    for (item in laneChannel) {
+                        try {
+                            item.run()
+                        } catch (cancelled: CancellationException) {
+                            if (!currentCoroutineContext().isActive) throw cancelled
+                        } catch (error: Throwable) {
+                            NuxieLog.e(LOG_TAG, "Nux machine presenter lane item failed", error)
+                        }
+                        if (isLaneStopped()) break
+                    }
+                } finally {
+                    val failure = CancellationException("NuxMachineSheetPresenter lane closed")
+                    laneChannel.close()
+                    while (true) {
+                        val remaining = laneChannel.tryReceive().getOrNull() ?: break
+                        remaining.onCancelled(failure)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun postToLane(block: suspend () -> Unit): Boolean {
+        ensureLaneWorkerStarted()
+        return laneChannel.trySend(LaneItem(run = block)).isSuccess
+    }
+
+    private suspend fun <T> runInLane(
+        fallback: (() -> T)? = null,
+        block: suspend () -> T,
+    ): T {
+        ensureLaneWorkerStarted()
+        val deferred = CompletableDeferred<T>()
+        val item = LaneItem(
+            run = {
+                try {
+                    deferred.complete(block())
+                } catch (cancelled: CancellationException) {
+                    deferred.completeExceptionally(cancelled)
+                    if (!currentCoroutineContext().isActive) throw cancelled
+                } catch (error: Throwable) {
+                    deferred.completeExceptionally(error)
+                }
+            },
+            onCancelled = { cause ->
+                if (fallback != null) {
+                    deferred.complete(fallback())
+                } else {
+                    deferred.completeExceptionally(cause)
+                }
+            },
+        )
+        if (!laneChannel.trySend(item).isSuccess) {
+            if (fallback != null) return fallback()
+            throw CancellationException("NuxMachineSheetPresenter lane closed")
+        }
+        return deferred.await()
+    }
+
+    private fun machineNow(): Long = clockMillis() + clockAheadValue
+
+    private fun activeEdge(): NuxMachinePresenterEdge? = synchronized(lock) { edge }
+
+    private fun isEnded(): Boolean = synchronized(lock) { ended }
+
+    private fun isLaneStopped(): Boolean = synchronized(lock) { laneStopped }
+
+    /** Cancels background coroutines owned by this presenter after it is done. */
+    fun closeScope() {
+        cancelWakeJob()
+        scope.cancel()
+    }
+
+    private companion object {
+        private const val LOG_TAG = "NuxMachine"
+
+        private fun sameWorldKind(a: NuxMachineWorldWord, b: NuxMachineWorldWord): Boolean =
+            (a is NuxMachineWorldWord.Clear && b is NuxMachineWorldWord.Clear) ||
+                (a is NuxMachineWorldWord.Online && b is NuxMachineWorldWord.Online) ||
+                (a is NuxMachineWorldWord.Clock && b is NuxMachineWorldWord.Clock)
+
+        private fun toRecordStatus(record: NuxMachineSheetState.Record): NuxRecordStatus = when (record) {
+            NuxMachineSheetState.Record.NotStarted -> NuxRecordStatus.NOT_STARTED
+            is NuxMachineSheetState.Record.Open -> NuxRecordStatus.OPEN
+            NuxMachineSheetState.Record.Ended -> NuxRecordStatus.ENDED
+            is NuxMachineSheetState.Record.Faulted -> NuxRecordStatus.FAULT
+            NuxMachineSheetState.Record.Declined -> NuxRecordStatus.DID_NOT_START
+        }
+
+        private fun toSheetRecord(record: NuxMachineSheetState.Record): NuxMachineSheetStatus.Record = when (record) {
+            NuxMachineSheetState.Record.NotStarted -> NuxMachineSheetStatus.Record.NotStarted
+            is NuxMachineSheetState.Record.Open -> NuxMachineSheetStatus.Record.Open(record.wakeAtMillis)
+            NuxMachineSheetState.Record.Ended -> NuxMachineSheetStatus.Record.Ended
+            is NuxMachineSheetState.Record.Faulted -> NuxMachineSheetStatus.Record.Fault(record.fault.code)
+            NuxMachineSheetState.Record.Declined -> NuxMachineSheetStatus.Record.DidNotStart
+        }
+    }
+}

@@ -38,8 +38,15 @@ internal class NuxPresenceQueue {
 
     fun receive(here: Boolean, atMillis: Long): Long? {
         if (queue.lastOrNull()?.here == here) return null
-        queue.addLast(NuxPresenceNotice(here = here, atMillis = atMillis))
-        return atMillis
+        val kept = maxOf(atMillis, queue.lastOrNull()?.atMillis ?: Long.MIN_VALUE)
+        queue.addLast(NuxPresenceNotice(here = here, atMillis = kept))
+        return kept
+    }
+
+    fun nextBy(nowMillis: Long): NuxPresenceNotice? {
+        val first = queue.firstOrNull() ?: return null
+        if (first.atMillis > nowMillis) return null
+        return queue.removeFirst()
     }
 
     fun dropBeforeFirstLeave() {
