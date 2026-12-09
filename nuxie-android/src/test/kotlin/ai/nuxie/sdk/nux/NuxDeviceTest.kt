@@ -973,9 +973,11 @@ class NuxDeviceTest {
         runCurrent()
         deliveryEntered.await()
 
-        // Enqueue intermediate lane entry B (allowAfterEnd = false) behind A, then immediately
-        // call recordOver(presenter) (handingBack, allowAfterEnd = true) and end() (cancelling B!).
+        // Enqueue intermediate lane entry B (allowAfterEnd = false) behind A, advance so B
+        // actually enters queued(...) and suspends on A.join(), then call recordOver(presenter)
+        // (handingBack, allowAfterEnd = true) and end() (cancelling B!).
         device.world(NuxMachineWorldWord.Clock(NuxClock()))
+        runCurrent()
         device.recordOver(presenter)
         device.end()
         runCurrent()
