@@ -443,7 +443,10 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
         }
         if (!reach() || !captured.isFocused || captured.parent == null || captured.visibility != View.VISIBLE) {
             touchCapturedField = null
-            if (action != MotionEvent.ACTION_CANCEL && captured.parent != null) {
+            if (action == MotionEvent.ACTION_CANCEL) {
+                return super.dispatchTouchEvent(ev)
+            }
+            if (captured.parent != null) {
                 val cancel = MotionEvent.obtain(ev).apply {
                     this.action = MotionEvent.ACTION_CANCEL
                 }

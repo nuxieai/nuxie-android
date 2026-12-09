@@ -3,6 +3,7 @@ package ai.nuxie.sdk.nux
 import android.app.Activity
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.RectF
 import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -623,6 +624,80 @@ class AndroidNuxSegmentHostTest {
         dialog2.sheetContentContainer.dispatchTouchEvent(pUp)
         assertEquals(listOf("began:22", "ended:22:true"), events)
         pDown.recycle(); pMove.recycle(); pUp.recycle()
+
+        host.onReleased()
+        controller.destroy()
+    }
+
+    @Test
+    fun sheetDragDoesNotFallThroughScaledFocusedIslandToUnscaledChildBounds() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val events = mutableListOf<String>()
+
+        val islandsView = NuxMachineIslandsView(activity)
+        val islandId = NuxMachineIslandId(NuxMachineShown(1, 30), "scaled")
+        val field = NuxMachineIslandField(activity, islandId) { _, done -> done() }
+        val scaledFrame = NuxMachineIslandFrame(
+            visible = true,
+            placeable = true,
+            frame = RectF(0f, 0f, 200f, 80f),
+            content = RectF(0f, 0f, 200f, 80f),
+            worldTransform = NuxMachineAffine2D(a = 0.5f, b = 0f, c = 0f, d = 0.5f, tx = 0f, ty = 0f),
+        )
+        islandsView.place(listOf(NuxMachinePlacedIsland(islandId, field, scaledFrame)))
+
+        val host = AndroidNuxSegmentHost(
+            activity = activity,
+            recoveryAffordanceDelayMillis = 0L,
+            pageContentFactory = { _, _ -> islandsView },
+        )
+        host.setCallbacks(object : AndroidNuxSegmentCallbacks {
+            override fun onSwipeBegan(segmentId: NuxMachineShown) { events.add("began:${segmentId.instance}") }
+            override fun onSwipeEnded(segmentId: NuxMachineShown, completed: Boolean) {
+                events.add("ended:${segmentId.instance}:$completed")
+            }
+            override fun onSwipeRefused(segmentId: NuxMachineShown) { events.add("refused:${segmentId.instance}") }
+            override fun onEdgeSwipeBegan(page: NuxMachineShown) = Unit
+            override fun onEdgeSwipeEnded(page: NuxMachineShown, completed: Boolean) = Unit
+            override fun onEdgeSwipeRefused(page: NuxMachineShown) = Unit
+            override fun onRefreshTapped() = Unit
+            override fun onExitTapped() = Unit
+            override fun onEnvironmentChanged() = Unit
+        })
+
+        val sheet = page(1, 30, "scaled_island", NuxMachinePresentation.SHEET, swipeDown = NuxMachineSwipeWould.CLOSES)
+        host.present(listOf(sheet), over = null) {}
+        val dialog = host.segmentDialog(sheet.shown)!!
+        dialog.sheetContentContainer.measure(
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY),
+        )
+        dialog.sheetContentContainer.layout(0, 0, 400, 600)
+        assertTrue(field.requestFocus())
+        assertSame(field, islandsView.focusedField)
+        assertNull(islandsView.focusTarget(150f, 20f))
+        assertSame(field, islandsView.focusTarget(50f, 20f))
+
+        // Inside the visible 100x40 scaled box -> downward sheet drag IS blocked for the focused island.
+        val t0 = SystemClock.uptimeMillis()
+        val inDown = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, 50f, 20f, 0)
+        val inMove = MotionEvent.obtain(t0, t0 + 10, MotionEvent.ACTION_MOVE, 50f, 220f, 0)
+        assertFalse(dialog.sheetContentContainer.onInterceptTouchEvent(inDown))
+        assertFalse(dialog.sheetContentContainer.onInterceptTouchEvent(inMove))
+        assertTrue(events.isEmpty())
+        inDown.recycle(); inMove.recycle()
+
+        // Outside the visible 100x40 scaled box (but inside unscaled 200x80 child bounds) at (150, 20)
+        // -> must NOT fall through to unscaled ViewGroup bounds; sheet drag MUST proceed!
+        val outDown = MotionEvent.obtain(t0 + 20, t0 + 20, MotionEvent.ACTION_DOWN, 150f, 20f, 0)
+        val outMove = MotionEvent.obtain(t0 + 20, t0 + 30, MotionEvent.ACTION_MOVE, 150f, 220f, 0)
+        val outUp = MotionEvent.obtain(t0 + 20, t0 + 40, MotionEvent.ACTION_UP, 150f, 220f, 0)
+        assertFalse(dialog.sheetContentContainer.onInterceptTouchEvent(outDown))
+        assertTrue(dialog.sheetContentContainer.onInterceptTouchEvent(outMove))
+        assertTrue(dialog.sheetContentContainer.onTouchEvent(outUp))
+        assertEquals(listOf("began:30", "ended:30:true"), events)
+        outDown.recycle(); outMove.recycle(); outUp.recycle()
 
         host.onReleased()
         controller.destroy()

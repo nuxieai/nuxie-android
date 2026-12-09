@@ -436,5 +436,29 @@ class NuxMachineIslandFieldAndPlacementTest {
         assertFalse(overlay.dispatchTouchEvent(moveAfterCancel))
         assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_CANCEL), receivedActions)
         down2.recycle(); moveAfterUnreachable.recycle(); moveAfterCancel.recycle()
+
+        // R4 P2 #2: Incoming ACTION_CANCEL after !reach() OR focus loss still forwards ACTION_CANCEL to captured field!
+        overlay.reach = { true }
+        assertTrue(fieldA.requestFocus())
+        receivedActions.clear()
+        val down3 = MotionEvent.obtain(60L, 60L, MotionEvent.ACTION_DOWN, 50f, 30f, 0)
+        assertTrue(overlay.dispatchTouchEvent(down3))
+        overlay.reach = { false }
+        val incomingCancelUnreachable = MotionEvent.obtain(60L, 70L, MotionEvent.ACTION_CANCEL, 50f, 30f, 0)
+        overlay.dispatchTouchEvent(incomingCancelUnreachable)
+        assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_CANCEL), receivedActions)
+        down3.recycle(); incomingCancelUnreachable.recycle()
+
+        overlay.reach = { true }
+        assertTrue(fieldA.requestFocus())
+        receivedActions.clear()
+        val down4 = MotionEvent.obtain(80L, 80L, MotionEvent.ACTION_DOWN, 50f, 30f, 0)
+        assertTrue(overlay.dispatchTouchEvent(down4))
+        fieldA.clearFocus()
+        assertFalse(fieldA.isFocused)
+        val incomingCancelUnfocused = MotionEvent.obtain(80L, 90L, MotionEvent.ACTION_CANCEL, 50f, 30f, 0)
+        overlay.dispatchTouchEvent(incomingCancelUnfocused)
+        assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_CANCEL), receivedActions)
+        down4.recycle(); incomingCancelUnfocused.recycle()
     }
 }

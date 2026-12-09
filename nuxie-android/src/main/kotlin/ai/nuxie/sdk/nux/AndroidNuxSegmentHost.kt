@@ -495,7 +495,7 @@ internal class AndroidNuxSegmentDialog(
             if (view.visibility != View.VISIBLE) return false
             if (view is NuxMachineIslandsView) {
                 val focused = view.focusedField
-                if (focused != null && view.focusTarget(x, y) === focused) return true
+                return focused != null && view.focusTarget(x, y) === focused
             }
             if (view is EditText && view.isFocused) return true
             if (view is ViewGroup) {
