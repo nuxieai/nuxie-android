@@ -633,4 +633,269 @@ class NuxDeviceTest {
         assertEquals(listOf("fresh-ask-2"), session.answersReceived.map { it.decodeToString() })
         device.end()
     }
+
+    @Test
+    fun endCancelsQueuedLaneEntriesAndNeverTouchesClosedSession() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val failOnClosedAccess = AtomicBoolean(false)
+        val session = object : NuxMachineSession by FakeNuxMachineSession() {
+            var closed = false
+            private fun guardOpen() {
+                if (closed && failOnClosedAccess.get()) {
+                    throw AssertionError("NuxDevice touched closed session after end()")
+                }
+            }
+
+            override fun setClock(clock: NuxClock, nowMillis: Long) {
+                guardOpen()
+            }
+
+            override fun setOnline(online: Boolean, nowMillis: Long) {
+                guardOpen()
+            }
+
+            override fun setClear(clear: Boolean, nowMillis: Long) {
+                guardOpen()
+            }
+
+            override fun setPresence(here: Boolean, nowMillis: Long) {
+                guardOpen()
+            }
+
+            override fun disk(): ByteArray {
+                guardOpen()
+                return "disk".encodeToByteArray()
+            }
+
+            override fun close() {
+                closed = true
+            }
+        }
+        val device = NuxDevice(
+            kept = kept,
+            viewsSha256 = viewsSha,
+            openSession = { session },
+            transport = FakeNuxTransport(),
+            disk = disk,
+            tracks = null,
+            refusal = NuxRefusal(),
+            askWaitMillis = 1_000L,
+            appHere = { true },
+            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+            rounds = null,
+            actorDispatcher = dispatcher,
+        )
+
+        val holdEntered = CompletableDeferred<Unit>()
+        val releaseHold = CompletableDeferred<Unit>()
+        val holdJob = launch(dispatcher) {
+            device.holdingLane {
+                holdEntered.complete(Unit)
+                releaseHold.await()
+            }
+        }
+        runCurrent()
+        holdEntered.await()
+
+        // Enqueue multiple lane entries while the lane is held.
+        device.world(NuxMachineWorldWord.Clock(NuxClock()))
+        device.world(NuxMachineWorldWord.Online(false))
+        runCurrent()
+
+        // End the device (closing session), then release the held lane entry.
+        failOnClosedAccess.set(true)
+        device.end()
+        assertTrue(session.closed)
+        releaseHold.complete(Unit)
+        advanceUntilIdle()
+        holdJob.cancel()
+    }
+
+    @Test
+    fun supersededAskAndProfileAnswersAreRecheckedAtPresenterDeliveryPoint() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val deliveryEntered = CompletableDeferred<Unit>()
+        val releaseDelivery = CompletableDeferred<Unit>()
+        val askSeq = AtomicInteger(0)
+        val firstAnswerReturned = AtomicBoolean(false)
+        val secondAskGate = CompletableDeferred<NuxReply>()
+
+        val session = FakeNuxMachineSession().apply {
+            openRecord = true
+            askPayload = nuxAskBytes(hasCopy = true, payload = byteArrayOf(0x11))
+        }
+        val transport = FakeNuxTransport { req, _ ->
+            if (req.kind == NuxRequest.Kind.ASK_IF_CURRENT) {
+                when (askSeq.getAndIncrement()) {
+                    0 -> {
+                        firstAnswerReturned.set(true)
+                        NuxReply.Answer("stale-direct-answer".encodeToByteArray())
+                    }
+                    else -> secondAskGate.await()
+                }
+            } else {
+                NuxReply.Later("none")
+            }
+        }
+        val device = NuxDevice(
+            kept = kept,
+            viewsSha256 = viewsSha,
+            openSession = { session },
+            transport = transport,
+            disk = disk,
+            tracks = null,
+            refusal = NuxRefusal(),
+            askWaitMillis = 5_000L,
+            appHere = { true },
+            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+            rounds = null,
+            actorDispatcher = dispatcher,
+        )
+
+        val slowPresenter = object : NuxRecordPresenter by FakeNuxRecordPresenter() {
+            var interceptNextAnswer = true
+            override suspend fun <T> server(
+                admitted: () -> Boolean,
+                block: (NuxMachineSession, Long) -> T,
+            ): NuxPresenterDelivery<T> {
+                if (firstAnswerReturned.get() && interceptNextAnswer && !deliveryEntered.isCompleted) {
+                    interceptNextAnswer = false
+                    deliveryEntered.complete(Unit)
+                    releaseDelivery.await()
+                }
+                if (!admitted()) return NuxPresenterDelivery.Dropped
+                return NuxPresenterDelivery.Delivered(block(session, 1_000L))
+            }
+        }
+        device.free(slowPresenter)
+        device.lend(slowPresenter) { s -> FakeNuxRecordEdge(s) }
+
+        // Start ask #1; wait until its answer is suspended inside presenter.server(...).
+        device.launch()
+        runCurrent()
+        deliveryEntered.await()
+
+        // Supersede askTicket (#1 -> #2) BEFORE presenter.server checks admitted()!
+        device.presence(here = false)
+        device.presence(here = true)
+        runCurrent()
+
+        // Now release presenter.server -> admitted() must reject stale ask #1!
+        releaseDelivery.complete(Unit)
+        runCurrent()
+        assertTrue(
+            "Superseded direct ask answer must be dropped at presenter delivery point",
+            session.answersReceived.none { it.decodeToString() == "stale-direct-answer" },
+        )
+
+        secondAskGate.complete(NuxReply.Answer("fresh-direct-answer".encodeToByteArray()))
+        advanceUntilIdle()
+        assertEquals(listOf("fresh-direct-answer"), session.answersReceived.map { it.decodeToString() })
+        device.end()
+
+        // Part B: profile handIn superseded while suspended at presenter delivery point.
+        val profileDeliveryEntered = CompletableDeferred<Unit>()
+        val releaseProfileDelivery = CompletableDeferred<Unit>()
+        val copyAsk = nuxAskBytes(hasCopy = true, payload = byteArrayOf(0x22))
+        val session2 = FakeNuxMachineSession().apply {
+            openRecord = true
+            askPayload = copyAsk
+        }
+        val rounds = NuxProfileRounds()
+        val round1 = rounds.begin(kept.person)
+        rounds.answered(
+            answers = listOf(NuxProfileAnswer(kept.experience, kept.plan, "stale-profile-answer".encodeToByteArray())),
+            to = NuxProfileAsks(round1, kept.person, true, listOf(NuxProfileCopy(kept.experience, kept.plan, copyAsk))),
+        )
+        val device2 = NuxDevice(
+            kept = kept,
+            viewsSha256 = viewsSha,
+            openSession = { session2 },
+            transport = FakeNuxTransport { req, _ ->
+                if (req.kind == NuxRequest.Kind.ASK_IF_CURRENT) {
+                    NuxReply.Answer("fresh-after-supersede".encodeToByteArray())
+                } else {
+                    NuxReply.Later("none")
+                }
+            },
+            disk = disk,
+            tracks = null,
+            refusal = NuxRefusal(),
+            askWaitMillis = 5_000L,
+            appHere = { true },
+            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+            rounds = rounds,
+            actorDispatcher = dispatcher,
+        )
+        val slowPresenter2 = object : NuxRecordPresenter by FakeNuxRecordPresenter() {
+            var interceptOnce = true
+            override suspend fun <T> server(
+                admitted: () -> Boolean,
+                block: (NuxMachineSession, Long) -> T,
+            ): NuxPresenterDelivery<T> {
+                if (interceptOnce && !profileDeliveryEntered.isCompleted) {
+                    interceptOnce = false
+                    profileDeliveryEntered.complete(Unit)
+                    releaseProfileDelivery.await()
+                }
+                if (!admitted()) return NuxPresenterDelivery.Dropped
+                return NuxPresenterDelivery.Delivered(block(session2, 1_000L))
+            }
+        }
+        device2.free(slowPresenter2)
+        device2.lend(slowPresenter2) { s -> FakeNuxRecordEdge(s) }
+
+        device2.launch()
+        runCurrent()
+        profileDeliveryEntered.await()
+
+        // Supersede ticket while profile handIn waits at presenter delivery point.
+        device2.presence(here = false)
+        device2.presence(here = true)
+        runCurrent()
+        releaseProfileDelivery.complete(Unit)
+        advanceUntilIdle()
+
+        assertTrue(
+            "Superseded profile answer must be dropped at presenter delivery point",
+            session2.answersReceived.none { it.decodeToString() == "stale-profile-answer" },
+        )
+        assertEquals(listOf("fresh-after-supersede"), session2.answersReceived.map { it.decodeToString() })
+        device2.end()
+    }
+
+    @Test
+    fun openConfiguredSessionClosesCreatedSessionIfInitialConfigurationThrows() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var createdClosed = false
+        val brokenSession = object : NuxMachineSession by FakeNuxMachineSession() {
+            override fun setClock(clock: NuxClock, nowMillis: Long) {
+                throw IllegalStateException("initial clock setup failed")
+            }
+
+            override fun close() {
+                createdClosed = true
+            }
+        }
+
+        val thrown = runCatching {
+            NuxDevice(
+                kept = kept,
+                viewsSha256 = viewsSha,
+                openSession = { brokenSession },
+                transport = FakeNuxTransport(),
+                disk = disk,
+                tracks = null,
+                refusal = NuxRefusal(),
+                askWaitMillis = 1_000L,
+                appHere = { true },
+                worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+                rounds = null,
+                actorDispatcher = dispatcher,
+            )
+        }.exceptionOrNull()
+
+        assertTrue("Constructor must rethrow initial configuration failure", thrown is IllegalStateException)
+        assertTrue("Created session must be closed when initial configuration throws", createdClosed)
+    }
 }
