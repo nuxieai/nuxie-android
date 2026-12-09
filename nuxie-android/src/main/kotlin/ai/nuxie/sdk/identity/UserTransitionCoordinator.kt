@@ -29,18 +29,30 @@ internal class UserTransitionCoordinator(
         val to: String,
         /** Migrate the old user's local events (anonymous -> identified only). */
         val migrateEvents: Boolean,
+        /** Whether identify only named the anonymous person already on this device. */
+        val samePerson: Boolean = false,
     )
 
     internal fun interface Observer {
         suspend fun handleUserChange(kind: Kind, from: String, to: String)
     }
 
+    internal fun interface TransitionObserver {
+        suspend fun handleTransition(transition: Transition)
+    }
+
     private val lock = Any()
     private var tail: Job? = null
     private var closed = false
-    private val observers = java.util.concurrent.CopyOnWriteArrayList<Observer>()
+    private val observers = java.util.concurrent.CopyOnWriteArrayList<TransitionObserver>()
 
     fun addObserver(observer: Observer) {
+        observers.add(TransitionObserver { transition ->
+            observer.handleUserChange(transition.kind, transition.from, transition.to)
+        })
+    }
+
+    fun addTransitionObserver(observer: TransitionObserver) {
         observers.add(observer)
     }
 
@@ -81,7 +93,7 @@ internal class UserTransitionCoordinator(
             }.onFailure { Log.w(LOG_TAG, "Failed to reassign anonymous events", it) }
         }
         observers.forEach { observer ->
-            runCatching { observer.handleUserChange(transition.kind, transition.from, transition.to) }
+            runCatching { observer.handleTransition(transition) }
                 .onFailure { Log.w(LOG_TAG, "User-transition observer failed", it) }
         }
     }

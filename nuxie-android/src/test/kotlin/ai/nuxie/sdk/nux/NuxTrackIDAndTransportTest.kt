@@ -114,7 +114,7 @@ class NuxTrackIDAndTransportTest {
             open = true,
             body = byteArrayOf(1),
         )
-        assertEquals(NuxReply.Later("unreachable"), NuxNoServer.post(request, person = 1L))
+        assertEquals(NuxReply.Later("nux.no_server"), NuxNoServer.post(request, person = 1L))
 
         val runner = object : NuxExperienceRunner {
             override suspend fun begin(services: NuxExperienceServices) {}

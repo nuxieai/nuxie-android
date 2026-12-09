@@ -43,6 +43,13 @@ import ai.nuxie.sdk.journey.JourneyEffectDispatcher
 import ai.nuxie.sdk.network.HttpTransport
 import ai.nuxie.sdk.network.HttpUrlConnectionTransport
 import ai.nuxie.sdk.network.NuxieApi
+import ai.nuxie.sdk.nux.NuxEvent
+import ai.nuxie.sdk.nux.NuxExperienceRunner
+import ai.nuxie.sdk.nux.NuxExperienceServices
+import ai.nuxie.sdk.nux.NuxFiles
+import ai.nuxie.sdk.nux.NuxInstall
+import ai.nuxie.sdk.nux.NuxieNuxTransport
+import ai.nuxie.sdk.nux.NuxieTrackService
 import ai.nuxie.sdk.profile.ProfileService
 import ai.nuxie.sdk.profile.ProfileLocaleSettings
 import ai.nuxie.sdk.profile.ProfileStorageScope
@@ -166,9 +173,22 @@ internal class NuxieCore(
         val billingClientFactory: BillingClientAdapterFactory? = null,
         /** Unit suites observe each committed event the Journey subscriber receives. */
         val journeyEventObserver: ((StoredEvent) -> Unit)? = null,
+        /** Optional Nux Experience runner (null leaves Nux storage and requests untouched). */
+        val nuxExperiences: NuxExperienceRunner? = null,
+        /** Base directory for Nux files/install ID in unit tests. */
+        val nuxStorageDirectory: File? = null,
     )
 
     private val appContext = context.applicationContext ?: context
+    private val nuxExperiences: NuxExperienceRunner? = overrides.nuxExperiences
+    private val nuxDirectory: File? = if (nuxExperiences == null) {
+        null
+    } else {
+        NuxInstall.directory(overrides.nuxStorageDirectory ?: appContext.filesDir)
+    }
+    internal val nuxInstall: java.util.UUID? = nuxDirectory?.let(NuxInstall::id)
+    private var nuxFiles: NuxFiles? = null
+    private var nuxBeginJob: Job? = null
 
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default).also { construction?.scope = it }
     // Purchase/startup producers drain while the parent-owned consumers remain live.
@@ -505,6 +525,8 @@ internal class NuxieCore(
         localeSettings = profileLocale,
         nowMillis = nowMillis,
         cacheDirectory = overrides.profileCacheDirectory,
+        nuxExperiences = nuxExperiences,
+        nuxInstall = nuxInstall,
     )
 
     val lifecycleTracker = AppLifecycleTracker(
@@ -518,7 +540,10 @@ internal class NuxieCore(
         lifecycleTracker,
         sessions,
         scope,
-        onVisibilityChanged = journeys::onAppVisibilityChanged,
+        onVisibilityChanged = { visible ->
+            journeys.onAppVisibilityChanged(visible)
+            nuxExperiences?.presence(visible)
+        },
         onBackground = {
             journeys.settleAppBackground()
         },
@@ -539,6 +564,12 @@ internal class NuxieCore(
         },
     )
 
+    /** Notifies the installed Nux runner synchronously when the local person changes. */
+    fun notifyNuxPersonIfChanged(previousPerson: Long?, currentPerson: Long?) {
+        if (currentPerson == null || currentPerson == previousPerson) return
+        nuxExperiences?.personIs(currentPerson)
+    }
+
     /** Called once from Nuxie.setup after construction. */
     fun start(initialActivity: android.app.Activity? = null) {
         featureUsage.startRecovery()
@@ -555,6 +586,28 @@ internal class NuxieCore(
         )
         // Every committed capture nudges the delivery threshold check.
         eventLog.subscribeCommitted { delivery.kick() }
+        if (nuxExperiences != null && nuxDirectory != null && nuxInstall != null) {
+            val files = NuxFiles(directory = nuxDirectory, transport = transport)
+            nuxFiles = files
+            val services = NuxExperienceServices(
+                directory = nuxDirectory,
+                files = files,
+                install = nuxInstall,
+                tracks = NuxieTrackService(eventLog, identity),
+                transport = NuxieNuxTransport(api, identity, nuxInstall),
+            )
+            val beginJob = scope.launch {
+                nuxExperiences.begin(services)
+                identity.withDecision {
+                    identity.distinctIdAndPerson().second?.let(nuxExperiences::personIs)
+                }
+            }
+            nuxBeginJob = beginJob
+            eventLog.subscribeNuxCaptured { stored, capture ->
+                beginJob.join()
+                nuxExperiences.offer(NuxEvent.fromStoredEvent(stored, capture.person, capture.atMillis))
+            }
+        }
         userTransitions.addObserver(UserTransitionCoordinator.Observer { _, from, _ ->
             presentations.shutdownOwnedBy(from)
         })
@@ -567,10 +620,10 @@ internal class NuxieCore(
             // and backend state without becoming the source of local readiness.
             purchases.recover()
         })
-        userTransitions.addObserver(UserTransitionCoordinator.Observer { kind, from, to ->
+        userTransitions.addTransitionObserver(UserTransitionCoordinator.TransitionObserver { transition ->
             var refresh: CompletableDeferred<Boolean>? = null
             try {
-                profile.transitionObserver.handleUserChange(kind, from, to)
+                profile.nuxAwareTransitionObserver.handleTransition(transition)
                 // A reset can remove the returning customer's cache. Revalidate
                 // through the ordinary profile worker instead of leaving Feature
                 // readiness unknown until the next foreground transition.
@@ -580,13 +633,13 @@ internal class NuxieCore(
                 // transition until this refresh settles.
                 val pending = refresh
                 if (pending == null) {
-                    withContext(NonCancellable) { journeys.profileRefetchDidSettle(to) }
+                    withContext(NonCancellable) { journeys.profileRefetchDidSettle(transition.to) }
                 } else {
                     scope.launch {
                         try {
                             pending.await()
                         } finally {
-                            withContext(NonCancellable) { journeys.profileRefetchDidSettle(to) }
+                            withContext(NonCancellable) { journeys.profileRefetchDidSettle(transition.to) }
                         }
                     }
                 }
@@ -669,6 +722,9 @@ internal class NuxieCore(
         { responseSaveDelivery.shutdown() },
         { delivery.close() },
         { eventLog.closeWorkers() },
+        { nuxBeginJob?.join() },
+        { nuxExperiences?.end() },
+        { nuxFiles?.close() },
         {
             scope.cancel()
             scope.coroutineContext[Job]?.join()

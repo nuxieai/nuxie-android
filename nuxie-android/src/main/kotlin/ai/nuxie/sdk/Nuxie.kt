@@ -239,12 +239,13 @@ object Nuxie {
             val copiedUserPropertiesSetOnce = userPropertiesSetOnce?.toMap()
             val publication = core.identity.withDecision {
                 val identity = core.identity
-                val oldDistinctId = identity.distinctId()
+                val (oldDistinctId, previousPerson) = identity.distinctIdAndPerson()
                 val wasIdentified = identity.isIdentified
                 val hasDifferentDistinctId = distinctId != oldDistinctId
 
                 identity.setDistinctId(distinctId)
-                val currentDistinctId = identity.distinctId()
+                val (currentDistinctId, currentPerson) = identity.distinctIdAndPerson()
+                core.notifyNuxPersonIfChanged(previousPerson, currentPerson)
                 if (hasDifferentDistinctId) {
                     core.userTransitions.enqueue(
                         UserTransitionCoordinator.Transition(
@@ -252,6 +253,7 @@ object Nuxie {
                             from = oldDistinctId,
                             to = currentDistinctId,
                             migrateEvents = !wasIdentified,
+                            samePerson = !wasIdentified,
                         ),
                     )
                     // Rotating on every same-id identify would fragment sessions.
@@ -304,15 +306,17 @@ object Nuxie {
         try {
             val publication = core.identity.withDecision {
                 val identity = core.identity
-                val previousDistinctId = identity.distinctId()
+                val (previousDistinctId, previousPerson) = identity.distinctIdAndPerson()
                 identity.reset(keepAnonymousId)
-                val newDistinctId = identity.distinctId()
+                val (newDistinctId, newPerson) = identity.distinctIdAndPerson()
+                core.notifyNuxPersonIfChanged(previousPerson, newPerson)
                 core.userTransitions.enqueue(
                     UserTransitionCoordinator.Transition(
                         kind = UserTransitionCoordinator.Kind.RESET,
                         from = previousDistinctId,
                         to = newDistinctId,
                         migrateEvents = false,
+                        samePerson = false,
                     ),
                 )
                 core.sessions.resetSession()

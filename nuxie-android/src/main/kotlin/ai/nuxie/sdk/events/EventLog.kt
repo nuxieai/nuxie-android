@@ -62,6 +62,15 @@ internal class EventLog(
         suspend fun onForwarding(event: StoredEvent)
     }
 
+    internal data class NuxEventCapture(
+        val person: Long,
+        val atMillis: Long,
+    )
+
+    internal fun interface NuxCapturedSubscription {
+        suspend fun onCaptured(event: StoredEvent, capture: NuxEventCapture)
+    }
+
     internal fun interface AdmissionCommittedSubscription {
         /** False keeps the durable local-route receipt pending for replay. */
         suspend fun onCommitted(event: StoredEvent, admissionGeneration: Long): Boolean
@@ -96,6 +105,7 @@ internal class EventLog(
             val properties: Map<String, Any?>?,
             val admissionTickets: List<AdmissionTicket>,
             val activityIdentity: ActivityIdentity,
+            val nuxCapture: NuxEventCapture? = null,
         ) : Command
         data class CaptureIdempotently(
             val name: String,
@@ -109,6 +119,7 @@ internal class EventLog(
             val activityIdentity: ActivityIdentity,
             val done: CompletableDeferred<StableEventCaptureResult>,
             val journeyOrigin: JourneyEventOrigin? = null,
+            val nuxCapture: NuxEventCapture? = null,
         ) : Command
         data class CaptureDeliveredIdempotently(
             val name: String,
@@ -140,6 +151,7 @@ internal class EventLog(
             val event: StoredEvent,
             val admissionTickets: List<AdmissionTicket>,
             val localRouteEventId: String? = null,
+            val nuxCapture: NuxEventCapture? = null,
         ) : RouteCommand
         data class Barrier(val done: CompletableDeferred<Unit>) : RouteCommand
     }
@@ -154,6 +166,8 @@ internal class EventLog(
         java.util.concurrent.CopyOnWriteArrayList<ForwardingSubscriber>()
     private val admissionSubscribers =
         java.util.concurrent.CopyOnWriteArrayList<AdmissionSubscriber>()
+    private val nuxCaptureSubscribers =
+        java.util.concurrent.CopyOnWriteArrayList<NuxCapturedSubscription>()
     private val activeLocalRouteIds = Collections.newSetFromMap(
         ConcurrentHashMap<String, Boolean>(),
     )
@@ -172,6 +186,7 @@ internal class EventLog(
                         command.properties,
                         command.admissionTickets,
                         command.activityIdentity,
+                        command.nuxCapture,
                     )
                 }
                     .onFailure { Log.w(LOG_TAG, "Event capture failed", it) }
@@ -188,6 +203,7 @@ internal class EventLog(
                             command.admissionTickets,
                             command.activityIdentity,
                             command.journeyOrigin,
+                            command.nuxCapture,
                         )
                     }.onFailure { Log.w(LOG_TAG, "Idempotent event capture failed", it) }
                         .getOrDefault(StableEventCaptureResult(false, null))
@@ -238,6 +254,12 @@ internal class EventLog(
                     } else {
                         command.localRouteEventId?.let(activeLocalRouteIds::remove)
                     }
+                    command.nuxCapture?.let { capture ->
+                        nuxCaptureSubscribers.forEach { subscriber ->
+                            runCatching { subscriber.onCaptured(command.event, capture) }
+                                .onFailure { Log.w(LOG_TAG, "Nux captured-event subscriber failed", it) }
+                        }
+                    }
                     routeProgress.incrementAndGet()
                 }
                 is RouteCommand.Barrier -> command.done.complete(Unit)
@@ -278,10 +300,19 @@ internal class EventLog(
             Log.w(LOG_TAG, "Event name cannot be empty")
             return
         }
+        val (activityIdentity, capturedScope) = captureActivityIdentityWithScope(distinctIdOverride)
+        val nuxCapture = if (distinctIdOverride == null) {
+            capturedScope.person?.let { person -> NuxEventCapture(person, nowMillis()) }
+        } else {
+            null
+        }
         val result = commands.trySend(
             Command.Capture(
-                name, properties, sampleAdmissionTickets(),
-                captureActivityIdentity(distinctIdOverride),
+                name,
+                properties,
+                sampleAdmissionTickets(),
+                activityIdentity,
+                nuxCapture,
             ),
         )
         if (result.isFailure) {
@@ -313,6 +344,15 @@ internal class EventLog(
         admissionSubscribers.add(
             AdmissionSubscriber(predicate, sampleGeneration, handler),
         )
+    }
+
+    /**
+     * Registers a subscriber for newly committed events captured for the active
+     * local person (ordinary captures and Nux tracks). Duplicate stable captures
+     * and persisted local-route replays are never delivered here.
+     */
+    fun subscribeNuxCaptured(handler: NuxCapturedSubscription) {
+        nuxCaptureSubscribers.add(handler)
     }
 
     /**
@@ -510,6 +550,25 @@ internal class EventLog(
         commitAdmission = admission,
     )
 
+    /** Stable system event capture for Nux tracks, routing newly inserted events to Nux subscribers too. */
+    suspend fun captureNuxTrack(
+        name: String,
+        properties: Map<String, Any?>,
+        eventId: String,
+        distinctId: String,
+        occurredAtMillis: Long,
+        person: Long,
+    ): StableEventCaptureResult = captureStable(
+        name,
+        properties,
+        eventId,
+        distinctId,
+        applyBeforeSend = false,
+        occurredAtMillis = occurredAtMillis,
+        commitAdmission = null,
+        nuxCapture = NuxEventCapture(person, occurredAtMillis),
+    )
+
     private suspend fun captureStable(
         name: String,
         properties: Map<String, Any?>,
@@ -519,6 +578,7 @@ internal class EventLog(
         occurredAtMillis: Long?,
         commitAdmission: StableEventCommitAdmission?,
         journeyOrigin: JourneyEventOrigin? = null,
+        nuxCapture: NuxEventCapture? = null,
     ): StableEventCaptureResult {
         if (name.isEmpty() || eventId.isEmpty() || distinctId.isEmpty()) {
             return StableEventCaptureResult(false, null)
@@ -536,6 +596,7 @@ internal class EventLog(
             captureActivityIdentity(distinctId),
             done,
             journeyOrigin,
+            nuxCapture,
         )
         if (commands.trySend(command).isFailure) {
             return StableEventCaptureResult(false, null)
@@ -592,6 +653,7 @@ internal class EventLog(
         commandProperties: Map<String, Any?>?,
         admissionTickets: List<AdmissionTicket>,
         activityIdentity: ActivityIdentity,
+        nuxCapture: NuxEventCapture?,
     ): StoredEvent? {
         var sanitized = EventSanitizer.sanitizeDataTypes(commandProperties ?: emptyMap())
         if (!sanitized.containsKey(SESSION_ID_PROPERTY)) {
@@ -604,7 +666,7 @@ internal class EventLog(
             name = name,
             distinctId = activityIdentity.customerId,
             properties = enriched,
-            timestampMillis = nowMillis(),
+            timestampMillis = nuxCapture?.atMillis ?: nowMillis(),
         )
         val transformed = applyBeforeSendForOrdinaryCapture(original)
         if (transformed == null) {
@@ -617,9 +679,12 @@ internal class EventLog(
 
         val stored = projectPostTransform(original, transformed, activityIdentity)
         val commit = store.insertPendingAndStageRoute(stored)
+        val routeNuxCapture = if (commit.inserted) nuxCapture else null
         if (commit.inserted) resolveForwarding(stored)
         if (commit.localRoutePending && activeLocalRouteIds.add(stored.id)) {
-            resolveRoute(stored, admissionTickets, localRouteEventId = stored.id)
+            resolveRoute(stored, admissionTickets, localRouteEventId = stored.id, nuxCapture = routeNuxCapture)
+        } else if (routeNuxCapture != null) {
+            resolveRoute(stored, emptyList(), localRouteEventId = null, nuxCapture = routeNuxCapture)
         }
         return stored
     }
@@ -635,6 +700,7 @@ internal class EventLog(
         admissionTickets: List<AdmissionTicket>,
         activityIdentity: ActivityIdentity,
         journeyOrigin: JourneyEventOrigin?,
+        nuxCapture: NuxEventCapture?,
     ): StableEventCaptureResult {
         existingStableCapture(eventId)?.let { return it }
         var sanitized = EventSanitizer.sanitizeDataTypes(commandProperties)
@@ -682,11 +748,14 @@ internal class EventLog(
             store.insertPendingIfAbsentAndStageRoute(stored, commitAdmission)
                 ?: return StableEventCaptureResult(false, null)
         }
+        val routeNuxCapture = if (commit.inserted) nuxCapture else null
         if (commit.inserted) {
             resolveForwarding(stored)
         }
         if (commit.localRoutePending && activeLocalRouteIds.add(stored.id)) {
-            resolveRoute(stored, admissionTickets, localRouteEventId = stored.id)
+            resolveRoute(stored, admissionTickets, localRouteEventId = stored.id, nuxCapture = routeNuxCapture)
+        } else if (routeNuxCapture != null) {
+            resolveRoute(stored, emptyList(), localRouteEventId = null, nuxCapture = routeNuxCapture)
         }
         return if (commit.inserted) {
             StableEventCaptureResult(
@@ -770,15 +839,21 @@ internal class EventLog(
         return true
     }
 
-    private fun captureActivityIdentity(expectedCustomerId: String?): ActivityIdentity {
+    private fun captureActivityIdentity(expectedCustomerId: String?): ActivityIdentity =
+        captureActivityIdentityWithScope(expectedCustomerId).first
+
+    private fun captureActivityIdentityWithScope(
+        expectedCustomerId: String?,
+    ): Pair<ActivityIdentity, ai.nuxie.sdk.identity.IdentityScope> {
         val captured = identity.captureScope()
         val customerId = expectedCustomerId ?: captured.distinctId
         val provider = java.lang.ref.WeakReference(identity)
         val active = forwardingActive
-        return ActivityIdentity(customerId) {
+        val activityIdentity = ActivityIdentity(customerId) {
             active.get() && captured.distinctId == customerId &&
                 provider.get()?.isCurrentScope(captured) == true
         }
+        return activityIdentity to captured
     }
 
     private fun forwardingAdmission(receivedAtMillis: Long): Long? =
@@ -796,9 +871,10 @@ internal class EventLog(
         event: StoredEvent,
         admissionTickets: List<AdmissionTicket>,
         localRouteEventId: String? = null,
+        nuxCapture: NuxEventCapture? = null,
     ) {
         val result = routeCommands.trySend(
-            RouteCommand.Event(event, admissionTickets, localRouteEventId),
+            RouteCommand.Event(event, admissionTickets, localRouteEventId, nuxCapture),
         )
         if (result.isFailure) {
             localRouteEventId?.let(activeLocalRouteIds::remove)

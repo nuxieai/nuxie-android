@@ -1,6 +1,9 @@
 package ai.nuxie.sdk.nux
 
+import ai.nuxie.sdk.identity.IdentityProvider
+import ai.nuxie.sdk.logging.NuxieLog
 import java.net.SocketTimeoutException
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -127,5 +130,77 @@ internal interface NuxTransport {
 
 /** Default stand-in transport when no server connection is configured. */
 internal object NuxNoServer : NuxTransport {
-    override suspend fun post(request: NuxRequest, person: Long): NuxReply = NuxReply.Later("unreachable")
+    override suspend fun post(request: NuxRequest, person: Long): NuxReply = NuxReply.Later("nux.no_server")
+}
+
+/** Wire body of `POST /nux` (excluding `apiKey`, which `NuxieApi` attaches). */
+internal data class NuxRequestBody(
+    val distinctId: String,
+    val installId: String,
+    val experienceId: String,
+    val planSha256: String,
+    val kind: String,
+    val open: Boolean,
+    val body: String,
+) {
+    constructor(distinctId: String, installId: String, request: NuxRequest) : this(
+        distinctId = distinctId,
+        installId = installId,
+        experienceId = request.experienceId,
+        planSha256 = request.planSha256,
+        kind = request.kind.wireValue,
+        open = request.open,
+        body = NuxJsonCodec.encodeBase64(request.body),
+    )
+}
+
+/** Minimal API seam for `POST /nux`. */
+internal interface NuxRequesting {
+    suspend fun postNux(body: NuxRequestBody): NuxHTTPReply
+}
+
+/**
+ * The SDK's own [NuxTransport]: posts `POST /nux` with this install's ID while
+ * the requested [person] is still on the device; requests for a departed person
+ * are refused locally without hitting the network. Mirrors iOS `NuxieNuxTransport`.
+ */
+internal class NuxieNuxTransport(
+    private val api: NuxRequesting,
+    private val identity: IdentityProvider,
+    private val installId: UUID,
+) : NuxTransport {
+    override suspend fun post(request: NuxRequest, person: Long): NuxReply {
+        val (distinctId, here) = identity.distinctIdAndPerson()
+        if (here != person) {
+            NuxieLog.i(
+                LOG_TAG,
+                "Nux request not sent because its person is no longer on this device",
+                null,
+                NuxieLog.sensitive("kind", request.kind.wireValue),
+                NuxieLog.sensitive("experienceId", request.experienceId),
+            )
+            return NuxReply.Refused("nux.person_gone")
+        }
+        val body = NuxRequestBody(
+            distinctId = distinctId,
+            installId = NuxInstall.wire(installId),
+            request = request,
+        )
+        val reply = NuxReply.from(runCatching { api.postNux(body) })
+        if (reply !is NuxReply.Answer) {
+            NuxieLog.i(
+                LOG_TAG,
+                "Nux request did not return an answer",
+                null,
+                NuxieLog.sensitive("kind", request.kind.wireValue),
+                NuxieLog.sensitive("reply", reply::class.simpleName ?: "unknown"),
+                NuxieLog.sensitive("experienceId", request.experienceId),
+            )
+        }
+        return reply
+    }
+
+    private companion object {
+        const val LOG_TAG = "Nuxie"
+    }
 }
