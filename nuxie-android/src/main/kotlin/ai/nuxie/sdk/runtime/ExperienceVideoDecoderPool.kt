@@ -1,5 +1,6 @@
 package ai.nuxie.sdk.runtime
 
+import ai.nuxie.sdk.logging.NuxieLog
 import java.util.UUID
 
 /**
@@ -15,6 +16,7 @@ internal class ExperienceVideoDecoderPool(
         budget = budget,
         allocator = JniNuxieTypedRuntimeNative::videoAllocateDecoders,
     )
+
     companion object {
         // Shared across overlapping screens and Experiences. SDK workload
         // ceilings do not assert the platform's hardware decoder capacity.
@@ -35,7 +37,8 @@ internal class ExperienceVideoDecoderPool(
 
     /**
      * Registers a callback invoked when another owner releases or withdraws
-     * decoder capacity. Automatically removed when [remove] is called.
+     * decoder capacity, or when a higher-priority sibling preempts a claim held
+     * by [owner]. Automatically removed when [remove] is called.
      */
     fun setCapacityListener(owner: UUID, listener: (() -> Unit)?) {
         synchronized(this) {
@@ -51,8 +54,14 @@ internal class ExperienceVideoDecoderPool(
      * Pure allocation only: never calls into another owner's player or render lane.
      * Atomic on throw: if validation or native allocation throws, previous demand
      * entries and IDs are restored untouched.
+     *
+     * If this update preempts a claim still held by another owner (for example, a
+     * paused host that stopped ticking), notifies that preempted owner's capacity
+     * listener outside the pool lock so it can retire its decoder promptly.
      */
     fun update(owner: UUID, requests: List<NuxieVideoDecoderRequest>): Set<Long> {
+        val admitted: Set<Long>
+        val preemptedListeners: List<() -> Unit>
         synchronized(this) {
             require(requests.map { it.id }.toSet().size == requests.size)
             require(requests.all { it.managedSupported && !it.hardwareSupported && !it.softwareSupported })
@@ -84,12 +93,12 @@ internal class ExperienceVideoDecoderPool(
                 .filter { it.second == NuxieVideoAllocation.PlatformManaged }
                 .map { it.first.key }
                 .toSet()
-            val admitted = mutableSetOf<Long>()
+            val granted = mutableSetOf<Long>()
             for ((key, entry) in ordered) {
                 if (key.owner != owner || key !in selected) continue
                 val held = claims[key]
                 if (held != null) {
-                    if (held == entry.request.pixelsPerSecond) admitted.add(key.componentId)
+                    if (held == entry.request.pixelsPerSecond) granted.add(key.componentId)
                     continue
                 }
                 if (claims.size >= minOf(limits.maxPlayers, limits.managedPlayers)) continue
@@ -97,10 +106,18 @@ internal class ExperienceVideoDecoderPool(
                 for (cost in claims.values) available = if (cost > available) 0 else available - cost
                 if (entry.request.pixelsPerSecond > available) continue
                 claims[key] = entry.request.pixelsPerSecond
-                admitted.add(key.componentId)
+                granted.add(key.componentId)
             }
-            return admitted
+            admitted = granted
+            val preemptedOwners = claims.keys
+                .asSequence()
+                .filter { it.owner != owner && it !in selected }
+                .map { it.owner }
+                .toSet()
+            preemptedListeners = preemptedOwners.mapNotNull { capacityListeners[it] }
         }
+        invokeListeners(preemptedListeners)
+        return admitted
     }
 
     /** Call only after close succeeds; a timed-out close still owns its reservation. */
@@ -131,6 +148,26 @@ internal class ExperienceVideoDecoderPool(
                     freed = true
                 }
                 if (claims.remove(key) != null) {
+                    freed = true
+                }
+            }
+            if (freed) siblingListenersLocked(owner) else emptyList()
+        }
+        invokeListeners(listeners)
+    }
+
+    /**
+     * Removes demand entries for [componentIds] while keeping any active
+     * [claims] reserved (for example, when a failed decoder's synchronous close
+     * timed out and still holds native media resources until `whenReleased`).
+     */
+    fun withdrawDemandOnly(owner: UUID, componentIds: Set<Long>) {
+        if (componentIds.isEmpty()) return
+        val listeners = synchronized(this) {
+            var freed = false
+            for (componentId in componentIds) {
+                val key = Key(owner, componentId)
+                if (entries.remove(key)?.request?.visible == true) {
                     freed = true
                 }
             }
@@ -189,7 +226,11 @@ internal class ExperienceVideoDecoderPool(
 
     private fun invokeListeners(listeners: List<() -> Unit>) {
         for (listener in listeners) {
-            listener()
+            try {
+                listener()
+            } catch (error: RuntimeException) {
+                NuxieLog.w("Nuxie", "Video decoder capacity listener failed", error)
+            }
         }
     }
 }

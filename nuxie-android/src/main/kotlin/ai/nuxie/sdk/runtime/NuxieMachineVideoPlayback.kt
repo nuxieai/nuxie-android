@@ -5,6 +5,7 @@ import android.content.Context
 import java.io.File
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -37,11 +38,19 @@ internal data class NuxieMachineVideoStats(
 
 /**
  * Minimal decoder surface driven by [NuxieMachineVideoPlayback]. Production wraps
- * [AndroidVideoDecoder]; unit tests substitute deterministic fakes without MediaPlayer.
+ * [AndroidVideoDecoder]; unit tests substitute deterministic sync or async-queued
+ * fakes without MediaPlayer.
  */
 internal interface NuxieMachineVideoDecoder : AutoCloseable {
     fun generation(): Long
+    fun isSeeking(): Boolean
     fun action(kind: Int, value: Double, generation: Long)
+    fun actionBatch(actions: List<NuxieVideoAction>): Long {
+        for (action in actions) {
+            action(action.kind, action.value, action.generation)
+        }
+        return -1L
+    }
     fun ready(): Boolean
     fun playing(): Boolean
     fun ended(): Boolean
@@ -50,9 +59,11 @@ internal interface NuxieMachineVideoDecoder : AutoCloseable {
     fun interrupted(): Boolean
     fun takeInterruptionEnded(): Boolean
     fun takePermanentLoss(): Boolean
-    fun takePlayBlocked(): Boolean
+    fun takePlayBlockedGeneration(): Long
+    fun takePlayBlocked(): Boolean = takePlayBlockedGeneration() >= 0L
     fun clock(): AndroidVideoDecoder.Clock?
     fun takeFrame(): AndroidVideoDecoder.Frame?
+    fun setStateListener(listener: Runnable?) {}
     fun whenReleased(callback: Runnable)
     override fun close()
 }
@@ -62,7 +73,18 @@ internal class AndroidMachineVideoDecoder(
     private val delegate: AndroidVideoDecoder,
 ) : NuxieMachineVideoDecoder {
     override fun generation(): Long = delegate.generation()
+    override fun isSeeking(): Boolean = delegate.isSeeking()
     override fun action(kind: Int, value: Double, generation: Long) = delegate.action(kind, value, generation)
+    override fun actionBatch(actions: List<NuxieVideoAction>): Long {
+        if (actions.isEmpty()) return -1L
+        val kinds = IntArray(actions.size) { actions[it].kind }
+        val values = DoubleArray(actions.size) { actions[it].value }
+        val generations = LongArray(actions.size) { actions[it].generation }
+        delegate.actionBatch(kinds, values, generations)
+        // AndroidVideoDecoder runs asynchronously on its HandlerThread and
+        // delivers PlayBlocked via takePlayBlockedGeneration() + stateListener.
+        return -1L
+    }
     override fun ready(): Boolean = delegate.ready()
     override fun playing(): Boolean = delegate.playing()
     override fun ended(): Boolean = delegate.ended()
@@ -71,9 +93,10 @@ internal class AndroidMachineVideoDecoder(
     override fun interrupted(): Boolean = delegate.interrupted()
     override fun takeInterruptionEnded(): Boolean = delegate.takeInterruptionEnded()
     override fun takePermanentLoss(): Boolean = delegate.takePermanentLoss()
-    override fun takePlayBlocked(): Boolean = delegate.takePlayBlocked()
+    override fun takePlayBlockedGeneration(): Long = delegate.takePlayBlockedGeneration()
     override fun clock(): AndroidVideoDecoder.Clock? = delegate.clock()
     override fun takeFrame(): AndroidVideoDecoder.Frame? = delegate.takeFrame()
+    override fun setStateListener(listener: Runnable?) = delegate.setStateListener(listener)
     override fun whenReleased(callback: Runnable) = delegate.whenReleased(callback)
     override fun close() = delegate.close()
 }
@@ -82,12 +105,6 @@ internal class AndroidMachineVideoDecoder(
  * Drives Nux `Video` occurrences (type 60001 / `VideoAsset` type 60000) for a
  * `NuxieMachine` presentation against [NuxieRuntimePlayer] and the shared
  * [ExperienceVideoDecoderPool].
- *
- * Unlike legacy [ExperienceVideoPlayback], Nux scenes match occurrences to
- * published files by scene asset ordinal (`assetId`) rather than signed
- * `ExperienceVideoElement` inventories. All admission, revocation, capacity
- * wakeup, audio-focus `PlayBlocked` generation sync, suspension, and cleanup
- * invariants are enforced here.
  */
 internal class NuxieMachineVideoPlayback(
     private val player: NuxieRuntimePlayer,
@@ -120,11 +137,16 @@ internal class NuxieMachineVideoPlayback(
         onNeedsFrame = onNeedsFrame,
     )
 
-    internal class Entry(var generation: Long) {
+    internal class Entry(
+        val assetId: Long,
+        var generation: Long,
+    ) {
         var decoder: NuxieMachineVideoDecoder? = null
         var ready = false
         var ended = false
         var failed = false
+        var wantsPlay = false
+        var seeking = false
         var interrupted = false
         var resourceBlocked = false
         var retiredForSuspension = false
@@ -177,8 +199,6 @@ internal class NuxieMachineVideoPlayback(
 
         val isNowSuspended = suspensionReasons.isNotEmpty()
         if (isNowSuspended) {
-            // Withdraw unowned visible demands immediately and drop remaining
-            // demands so waiting sibling hosts can claim freed slots right away.
             val unownedIds = entries.filterValues { it.decoder == null }.keys.toSet()
             if (unownedIds.isNotEmpty()) {
                 decoderPool.withdraw(decoderOwner, unownedIds)
@@ -192,9 +212,9 @@ internal class NuxieMachineVideoPlayback(
                 player.videoCommand(componentId, 6, if (suspended) 1.0 else 0.0, reason.runtimeBit)
             }
             if (isNowSuspended && entry.decoder != null) {
-                val decoder = entry.decoder
-                decoder?.action(1, 0.0, entry.generation)
-                decoder?.whenReleased { decoderPool.release(decoderOwner, componentId) }
+                entry.wantsPlay = false
+                entry.seeking = false
+                entry.decoder?.action(1, 0.0, entry.generation)
                 entry.retiredForSuspension = true
                 try {
                     retire(componentId, entry)
@@ -212,8 +232,8 @@ internal class NuxieMachineVideoPlayback(
 
     /**
      * Advances video playback one frame using a real Vulkan renderer.
-     * Returns `true` when frames should keep being scheduled (active loading/playing),
-     * or `false` when idle, paused, suspended, failed, or closed.
+     * Returns `true` when frames should keep being scheduled (active loading,
+     * seeking, or playing), or `false` when idle, paused, suspended, failed, or closed.
      */
     fun tick(renderer: NuxieAndroidVulkanRenderer, monotonicSeconds: Double): Boolean =
         tick(monotonicSeconds) { componentId, frame ->
@@ -253,7 +273,6 @@ internal class NuxieMachineVideoPlayback(
         }
 
         val liveAfterAdmit = videos.map { it.componentId }.toSet()
-        // Withdraw any admitted ID that disappeared before decoder creation.
         val vanishedAdmitted = admitted.filter { it !in liveAfterAdmit }.toSet()
         if (vanishedAdmitted.isNotEmpty()) {
             withdrawUnownedDemands(vanishedAdmitted)
@@ -283,7 +302,11 @@ internal class NuxieMachineVideoPlayback(
                     continue
                 }
                 try {
-                    entry.decoder = decoderFactory(file, video.generation, video.audioPolicy)
+                    val created = decoderFactory(file, video.generation, video.audioPolicy)
+                    created.setStateListener(Runnable {
+                        if (!closed) onNeedsFrame()
+                    })
+                    entry.decoder = created
                     entry.generation = video.generation
                 } catch (_: Throwable) {
                     markOccurrenceFailed(video, entry, markAssetFailed = false)
@@ -299,9 +322,23 @@ internal class NuxieMachineVideoPlayback(
             }
 
             if (decoder != null) {
+                // Drain any asynchronous PlayBlocked result from an earlier worker
+                // action BEFORE stepping/dispatching new commands so a stale failure
+                // can never cancel a newer explicit retry.
+                val blockedGen = decoder.takePlayBlockedGeneration()
+                if (blockedGen >= 0L) {
+                    entry.generation = maxOf(entry.generation, blockedGen)
+                    handleAudioActivationBlocked(video.componentId, entry)
+                }
+                if (entry.failed) {
+                    runCatching { retire(video.componentId, entry) }
+                    continue
+                }
+
                 val interruptionEnded = decoder.takeInterruptionEnded()
                 val interrupted = decoder.interrupted()
                 if (decoder.takePermanentLoss()) {
+                    entry.wantsPlay = false
                     runCatching { player.videoCommand(video.componentId, 1) }
                 }
                 entry.interrupted = try {
@@ -316,14 +353,19 @@ internal class NuxieMachineVideoPlayback(
                 }
             }
 
-            if (decoder?.takePlayBlocked() == true) {
-                entry.generation = maxOf(entry.generation, decoder.generation())
-                handleAudioActivationBlocked(video.componentId, entry)
-            }
-
             if (entry.failed) {
                 runCatching { retire(video.componentId, entry) }
                 continue
+            }
+
+            // Gate ended/playing observations on the decoder having reached
+            // `entry.generation` (and not still seeking) so a stale `ended()`
+            // from an earlier generation never terminates an in-flight async replay.
+            val decoderAtCurrentGeneration = decoder != null &&
+                decoder.generation() == entry.generation &&
+                !decoder.isSeeking()
+            if (decoderAtCurrentGeneration) {
+                entry.seeking = false
             }
 
             val observation = when {
@@ -331,11 +373,12 @@ internal class NuxieMachineVideoPlayback(
                     entry.ready = true
                     1
                 }
-                decoder != null && decoder.ended() && !entry.ended -> {
+                decoderAtCurrentGeneration && decoder!!.ended() && !entry.ended -> {
                     entry.ended = true
+                    entry.wantsPlay = false
                     3
                 }
-                decoder != null && decoder.playing() -> {
+                decoderAtCurrentGeneration && decoder!!.playing() -> {
                     entry.ended = false
                     2
                 }
@@ -394,29 +437,30 @@ internal class NuxieMachineVideoPlayback(
                 }
             }
 
-            // Keep ticking only while unsuspended and a decoder is actively loading or playing.
+            // Keep ticking while unsuspended and the decoder is loading, seeking,
+            // playing, or has an in-flight async play/seek command posted to its worker.
             if (suspensionReasons.isEmpty() && liveDecoder != null) {
-                val active = !entry.ready || liveDecoder.playing()
+                val active = !entry.ready ||
+                    liveDecoder.playing() ||
+                    liveDecoder.isSeeking() ||
+                    entry.seeking ||
+                    (entry.wantsPlay && !entry.ended && !entry.interrupted)
                 if (active) keepTicking = true
             }
         }
 
-        // Release any admitted slots that ended up without a live decoder.
         withdrawUnownedDemands(admitted)
-
         return keepTicking
     }
 
-    /**
-     * Test-visible action application entry point matching the runtime action batch
-     * contract, including `PlayBlocked` generation sync across outer-batch seeks.
-     */
     internal fun applyActionsForTesting(componentId: Long, actions: List<NuxieVideoAction>) {
         val entry = entries[componentId] ?: return
         dispatchActions(componentId, entry, actions)
     }
 
     internal fun entryGenerationForTesting(componentId: Long): Long? = entries[componentId]?.generation
+
+    internal fun entryAssetIdForTesting(componentId: Long): Long? = entries[componentId]?.assetId
 
     internal fun entryDecoderForTesting(componentId: Long): NuxieMachineVideoDecoder? = entries[componentId]?.decoder
 
@@ -430,28 +474,50 @@ internal class NuxieMachineVideoPlayback(
 
         val removed = entries.keys.filter { it !in live }
         var failure: Throwable? = null
+        val retiredRemoved = mutableSetOf<Long>()
+        val timedOutRemoved = mutableSetOf<Long>()
         for (id in removed) {
             val entry = entries[id] ?: continue
             try {
                 retire(id, entry)
                 entries.remove(id)
+                retiredRemoved.add(id)
             } catch (error: Throwable) {
+                timedOutRemoved.add(id)
                 if (failure == null) failure = error else failure.addSuppressed(error)
             }
         }
-        if (removed.isNotEmpty()) {
-            withdrawUnownedDemands(removed.toSet())
+        if (retiredRemoved.isNotEmpty()) {
+            decoderPool.withdraw(decoderOwner, retiredRemoved)
         }
-        failure?.let { throw it }
-
+        if (timedOutRemoved.isNotEmpty()) {
+            decoderPool.withdrawDemandOnly(decoderOwner, timedOutRemoved)
+        }
         for (video in videos) {
-            if (video.componentId !in entries) {
-                entries[video.componentId] = Entry(video.generation)
+            val existing = entries[video.componentId]
+            if (existing != null && existing.assetId != video.assetId) {
+                // Live component rebound to a different asset: retire old decoder
+                // and replace Entry state so media, ready/failed flags, and cost
+                // are cleanly rebuilt for the new asset.
+                try {
+                    retire(video.componentId, existing)
+                    decoderPool.withdraw(decoderOwner, setOf(video.componentId))
+                    entries[video.componentId] = Entry(video.assetId, video.generation)
+                    for (reason in suspensionReasons) {
+                        runCatching { player.videoCommand(video.componentId, 6, 1.0, reason.runtimeBit) }
+                    }
+                } catch (error: Throwable) {
+                    decoderPool.withdrawDemandOnly(decoderOwner, setOf(video.componentId))
+                    if (failure == null) failure = error else failure.addSuppressed(error)
+                }
+            } else if (existing == null) {
+                entries[video.componentId] = Entry(video.assetId, video.generation)
                 for (reason in suspensionReasons) {
                     runCatching { player.videoCommand(video.componentId, 6, 1.0, reason.runtimeBit) }
                 }
             }
         }
+        failure?.let { throw it }
         return videos
     }
 
@@ -475,6 +541,8 @@ internal class NuxieMachineVideoPlayback(
             }
             entry.ready = false
             entry.ended = false
+            entry.wantsPlay = false
+            entry.seeking = false
             entry.interrupted = false
             entry.resourceBlocked = false
             entry.retiredForSuspension = false
@@ -483,9 +551,10 @@ internal class NuxieMachineVideoPlayback(
     }
 
     /**
-     * Retires all denied owners before admitting replacements. Always rolls back
-     * unowned pool demands/claims if `decoderPool.update` or any subsequent runtime
-     * call throws so sibling hosts are never starved.
+     * Retires all denied owners before admitting replacements. If retiring a
+     * denied decoder frees a slot held by this same owner, re-runs
+     * `decoderPool.update` immediately so a higher-priority occurrence on this
+     * host claims the freed slot in the same tick.
      */
     private fun admit(videos: List<NuxieVideoOccurrence>): Pair<List<NuxieVideoOccurrence>, Set<Long>> {
         visibleOccurrences = videos
@@ -496,7 +565,16 @@ internal class NuxieMachineVideoPlayback(
         for (video in videos) {
             val entry = entries[video.componentId] ?: continue
             if (entry.failed || video.state == 7 || video.state == 8) continue
-            dispatchActions(video.componentId, entry, player.videoStep(video.componentId, 0, video.generation))
+            val decoder = entry.decoder
+            if (decoder != null) {
+                val blockedGen = decoder.takePlayBlockedGeneration()
+                if (blockedGen >= 0L) {
+                    entry.generation = maxOf(entry.generation, blockedGen)
+                    handleAudioActivationBlocked(video.componentId, entry)
+                }
+                if (entry.failed) continue
+            }
+            dispatchActions(video.componentId, entry, player.videoStep(video.componentId, 0, entry.generation))
         }
 
         val requests = videos.mapNotNull { video ->
@@ -518,9 +596,10 @@ internal class NuxieMachineVideoPlayback(
         val demandIds = requests.map { it.id }.toSet()
         var returnedAdmitted = false
         try {
-            val admitted = decoderPool.update(decoderOwner, requests)
+            var admitted = decoderPool.update(decoderOwner, requests)
 
-            // Always close & reclaim denied decoders BEFORE admitting replacements.
+            // 1) Always close & reclaim denied decoders BEFORE admitting replacements.
+            var retiredSameOwnerClaim = false
             for (video in videos) {
                 if (video.state == 7 || video.state == 8) continue
                 val entry = entries[video.componentId] ?: continue
@@ -528,17 +607,28 @@ internal class NuxieMachineVideoPlayback(
                 val blocked = video.componentId !in admitted
                 val hasMedia = sourcesByAssetId[video.assetId]?.file != null
                 if (blocked && (entry.decoder != null || (!entry.resourceBlocked && hasMedia))) {
+                    val hadDecoder = entry.decoder != null
                     retire(video.componentId, entry)
+                    if (hadDecoder) retiredSameOwnerClaim = true
                     if (entry.interrupted) {
                         player.videoCommand(video.componentId, 6, 0.0, 4)
-                        dispatchActions(video.componentId, entry, player.videoStep(video.componentId, 0, video.generation))
+                        dispatchActions(video.componentId, entry, player.videoStep(video.componentId, 0, entry.generation))
                     }
                     entry.generation = player.videoReclaimDecoder(video.componentId, true)
                     entry.resourceBlocked = true
                     entry.ready = false
                     entry.ended = false
+                    entry.wantsPlay = false
+                    entry.seeking = false
                     entry.interrupted = false
                 }
+            }
+
+            // 2) If we just retired a denied decoder on this owner, recompute
+            // admission so a higher-priority occurrence on this same host claims
+            // the freed slot immediately instead of stalling decoderless.
+            if (retiredSameOwnerClaim && requests.isNotEmpty()) {
+                admitted = decoderPool.update(decoderOwner, requests)
             }
 
             for (video in videos) {
@@ -596,11 +686,19 @@ internal class NuxieMachineVideoPlayback(
     ) {
         if (entry.failed) return
         entry.failed = true
+        entry.wantsPlay = false
+        entry.seeking = false
         if (markAssetFailed) {
             failedAssets.add(video.assetId)
         }
-        runCatching { retire(video.componentId, entry) }
-        decoderPool.withdraw(decoderOwner, setOf(video.componentId))
+        val retiredCleanly = runCatching { retire(video.componentId, entry) }.isSuccess
+        if (retiredCleanly) {
+            decoderPool.withdraw(decoderOwner, setOf(video.componentId))
+        } else {
+            // Keep pool claim reserved until the timed-out decoder's
+            // whenReleased callback finishes releasing native resources.
+            decoderPool.withdrawDemandOnly(decoderOwner, setOf(video.componentId))
+        }
         runCatching { player.videoStep(video.componentId, 6, entry.generation) }
     }
 
@@ -614,7 +712,6 @@ internal class NuxieMachineVideoPlayback(
     }
 
     private fun syncPlayBlockedGeneration(componentId: Long, entry: Entry) {
-        // Bound retries while handling chained seek/reenter drains cleanly.
         repeat(MAX_PLAY_BLOCKED_SYNC_RETRIES) {
             if (closed || entry.failed) return
             val sentGeneration = entry.generation
@@ -622,8 +719,6 @@ internal class NuxieMachineVideoPlayback(
                 player.videoStep(componentId, 5, sentGeneration)
             }.getOrDefault(emptyList())
             if (closed || entry.failed) return
-            // Apply non-play actions drained before `observed_play_blocked`
-            // (such as queued seeks or disposes) while dropping stale `Play` actions.
             val nonPlayActions = drained.filter { it.kind != 0 }
             if (nonPlayActions.isNotEmpty()) {
                 dispatchActions(componentId, entry, nonPlayActions)
@@ -635,60 +730,94 @@ internal class NuxieMachineVideoPlayback(
     }
 
     private fun handleAudioActivationBlocked(componentId: Long, entry: Entry) {
+        entry.wantsPlay = false
         entry.decoder?.action(1, 0.0, entry.generation)
         syncPlayBlockedGeneration(componentId, entry)
     }
 
+    /**
+     * Dispatches one runtime action batch atomically to the decoder worker
+     * (preserving `[Volume, Seek, Play]` batch focus suppression even across
+     * asynchronous `Handler` execution) while also updating synchronous host
+     * state (`wantsPlay`, `seeking`, `generation`) and handling synchronous
+     * `PlayBlocked` results.
+     */
     private fun dispatchActions(componentId: Long, entry: Entry, actions: List<NuxieVideoAction>) {
-        var audioBlockedGeneration: Long? = null
+        if (actions.isEmpty() || closed || entry.failed) return
+
+        // Split on Dispose (kind 5) so any actions after Dispose are never sent.
+        val decoderBatch = ArrayList<NuxieVideoAction>(actions.size)
+        var disposed = false
         for (action in actions) {
-            if (closed || entry.failed) return
-            when (action.kind) {
-                0 -> { // play
-                    if (audioBlockedGeneration != null) continue
-                    val decoder = entry.decoder ?: continue
-                    decoder.action(0, action.value, action.generation)
-                    if (decoder.takePlayBlocked()) {
-                        handleAudioActivationBlocked(componentId, entry)
-                        audioBlockedGeneration = entry.generation
+            if (action.kind == 5) {
+                disposed = true
+                break
+            }
+            decoderBatch.add(action)
+        }
+
+        if (decoderBatch.isNotEmpty()) {
+            val decoder = entry.decoder
+            for (action in decoderBatch) {
+                when (action.kind) {
+                    0 -> entry.wantsPlay = true
+                    1 -> entry.wantsPlay = false
+                    2 -> {
+                        entry.generation = action.generation
+                        entry.ended = false
+                        entry.seeking = true
                     }
-                }
-                1 -> { // pause
-                    entry.decoder?.action(1, action.value, action.generation)
-                }
-                2 -> { // seek
-                    entry.generation = action.generation
-                    entry.ended = false
-                    entry.decoder?.action(2, action.value, action.generation)
-                    val blockedGen = audioBlockedGeneration
-                    if (blockedGen != null && entry.generation != blockedGen) {
-                        syncPlayBlockedGeneration(componentId, entry)
-                        audioBlockedGeneration = entry.generation
-                    }
-                }
-                3 -> { // rate
-                    entry.decoder?.action(3, action.value, action.generation)
-                }
-                4 -> { // volume
-                    val decoder = entry.decoder ?: continue
-                    decoder.action(4, action.value, action.generation)
-                    if (decoder.takePlayBlocked()) {
-                        handleAudioActivationBlocked(componentId, entry)
-                        audioBlockedGeneration = entry.generation
-                    }
-                }
-                5 -> { // dispose
-                    retire(componentId, entry)
-                    entry.failed = true
                 }
             }
+            if (decoder != null) {
+                val syncBlockedGen = decoder.actionBatch(decoderBatch)
+                // Only synchronous decoders return >= 0 here; async decoders
+                // report PlayBlocked via takePlayBlockedGeneration() on the
+                // next tick so a stale worker failure cannot cancel a fresh retry.
+                if (syncBlockedGen >= 0L) {
+                    entry.generation = maxOf(entry.generation, syncBlockedGen)
+                    handleAudioActivationBlocked(componentId, entry)
+                }
+            }
+        }
+
+        if (disposed && !entry.failed) {
+            entry.wantsPlay = false
+            entry.seeking = false
+            val retiredCleanly = runCatching { retire(componentId, entry) }.isSuccess
+            if (retiredCleanly) {
+                decoderPool.withdraw(decoderOwner, setOf(componentId))
+            } else {
+                decoderPool.withdrawDemandOnly(decoderOwner, setOf(componentId))
+            }
+            entry.failed = true
         }
     }
 
     private fun retire(componentId: Long, entry: Entry) {
-        entry.decoder?.close()
+        val decoder = entry.decoder ?: return
+        decoder.setStateListener(null)
+        val releasedOnce = AtomicBoolean(false)
+        val asyncRelease = AtomicBoolean(false)
+        val releaseClaim = Runnable {
+            if (releasedOnce.compareAndSet(false, true)) {
+                decoderPool.release(decoderOwner, componentId)
+                // Wake this host if an async release finished after a timed-out
+                // close so a waiting occurrence on this host can admit.
+                if (asyncRelease.get() && !closed) onNeedsFrame()
+            }
+        }
+        // Register BEFORE close() so even if synchronous close() times out and
+        // throws, the pool claim is still released once async cleanup completes.
+        decoder.whenReleased(releaseClaim)
+        try {
+            decoder.close()
+        } catch (error: Throwable) {
+            asyncRelease.set(true)
+            throw error
+        }
         entry.decoder = null
-        decoderPool.release(decoderOwner, componentId)
+        releaseClaim.run()
     }
 
     /**
@@ -712,12 +841,22 @@ internal class NuxieMachineVideoPlayback(
         for ((id, entry) in entries) {
             val decoder = entry.decoder
             if (decoder == null) {
-                decoderPool.release(decoderOwner, id)
-                released()
-            } else {
-                decoder.whenReleased {
+                try {
                     decoderPool.release(decoderOwner, id)
+                } finally {
                     released()
+                }
+            } else {
+                decoder.setStateListener(null)
+                val releasedOnce = AtomicBoolean(false)
+                decoder.whenReleased {
+                    if (releasedOnce.compareAndSet(false, true)) {
+                        try {
+                            decoderPool.release(decoderOwner, id)
+                        } finally {
+                            released()
+                        }
+                    }
                 }
                 try {
                     decoder.close()
@@ -740,18 +879,23 @@ internal class NuxieMachineVideoPlayback(
         decoderPool.setCapacityListener(decoderOwner, null)
         var failure: Throwable? = null
         val retiredIds = mutableSetOf<Long>()
+        val timedOutIds = mutableSetOf<Long>()
         for ((id, entry) in entries.toMap()) {
             try {
                 retire(id, entry)
                 entries.remove(id)
                 retiredIds.add(id)
             } catch (error: Throwable) {
+                timedOutIds.add(id)
                 if (failure == null) failure = error else failure.addSuppressed(error)
             }
         }
         if (failure != null) {
             if (retiredIds.isNotEmpty()) {
                 decoderPool.withdraw(decoderOwner, retiredIds)
+            }
+            if (timedOutIds.isNotEmpty()) {
+                decoderPool.withdrawDemandOnly(decoderOwner, timedOutIds)
             }
             throw failure
         }

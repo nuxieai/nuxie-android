@@ -75,6 +75,7 @@ class NuxieMachineVideoPlaybackTest {
         initialGeneration: Long,
     ) : NuxieMachineVideoDecoder {
         var generationValue: Long = initialGeneration
+        var seekingValue: Boolean = false
         var isReady: Boolean = false
         var isPlaying: Boolean = false
         var isEnded: Boolean = false
@@ -83,17 +84,38 @@ class NuxieMachineVideoPlaybackTest {
         var isInterrupted: Boolean = false
         var interruptionEndedFlag: Boolean = false
         var permanentLossFlag: Boolean = false
-        var playBlockedFlag: Boolean = false
+        var playBlockedGenerationValue: Long = -1L
         var failNextAudibleVolume: Boolean = false
         var failNextPlay: Boolean = false
         var throwOnClose: Boolean = false
         var closedCount: Int = 0
         val receivedActions = mutableListOf<Triple<Int, Double, Long>>()
         var clockSample: AndroidVideoDecoder.Clock? = null
+        private var stateListener: Runnable? = null
         private val releaseCallbacks = mutableListOf<Runnable>()
         private var released = false
 
         override fun generation(): Long = generationValue
+        override fun isSeeking(): Boolean = seekingValue
+
+        override fun setStateListener(listener: Runnable?) {
+            stateListener = listener
+        }
+
+        override fun actionBatch(actions: List<NuxieVideoAction>): Long {
+            var blockedGen = -1L
+            for (action in actions) {
+                if (action.kind == 0 && blockedGen >= 0L) continue
+                action(action.kind, action.value, action.generation)
+                val currentBlocked = takePlayBlockedGeneration()
+                if (currentBlocked >= 0L) {
+                    blockedGen = currentBlocked
+                } else if (action.kind == 2 && blockedGen >= 0L) {
+                    blockedGen = action.generation
+                }
+            }
+            return blockedGen
+        }
 
         override fun action(kind: Int, value: Double, generation: Long) {
             receivedActions.add(Triple(kind, value, generation))
@@ -102,7 +124,7 @@ class NuxieMachineVideoPlaybackTest {
                     if (failNextPlay) {
                         failNextPlay = false
                         isPlaying = false
-                        playBlockedFlag = true
+                        playBlockedGenerationValue = generationValue
                     } else {
                         isPlaying = true
                     }
@@ -118,7 +140,7 @@ class NuxieMachineVideoPlaybackTest {
                     if (value > 0.0 && isPlaying && failNextAudibleVolume) {
                         failNextAudibleVolume = false
                         isPlaying = false
-                        playBlockedFlag = true
+                        playBlockedGenerationValue = generationValue
                     }
                 }
             }
@@ -140,9 +162,9 @@ class NuxieMachineVideoPlaybackTest {
             permanentLossFlag = false
             return value
         }
-        override fun takePlayBlocked(): Boolean {
-            val value = playBlockedFlag
-            playBlockedFlag = false
+        override fun takePlayBlockedGeneration(): Long {
+            val value = playBlockedGenerationValue
+            playBlockedGenerationValue = -1L
             return value
         }
         override fun clock(): AndroidVideoDecoder.Clock? = clockSample
@@ -160,6 +182,7 @@ class NuxieMachineVideoPlaybackTest {
         }
 
         override fun close() {
+            if (released) return
             closedCount++
             if (throwOnClose) {
                 throw IllegalStateException("video decoder teardown timed out")
@@ -474,7 +497,7 @@ class NuxieMachineVideoPlaybackTest {
         assertEquals(3L, decoder.generationValue)
         assertFalse(decoder.isPlaying)
         assertFalse("runtime wantsPlay must be synced to false on gen 3", runtimeWantsPlay)
-        assertEquals(listOf(Triple(7L, 5, 2L), Triple(7L, 5, 3L)), native.steps)
+        assertEquals(listOf(Triple(7L, 5, 3L)), native.steps)
         assertTrue("trailing Play after outer Seek must be suppressed", decoder.receivedActions.none { it.first == 0 })
 
         playback.close()
@@ -653,5 +676,567 @@ class NuxieMachineVideoPlaybackTest {
         assertThrows(IllegalStateException::class.java) {
             playback.closeAfterRetirement {}
         }
+    }
+
+    /**
+     * Deterministic async-queued decoder modeling production [AndroidVideoDecoder]'s
+     * `HandlerThread`: every [actionBatch] is queued and only executes when
+     * [drainWorker] runs, exercising real async ordering races.
+     */
+    private class AsyncQueuedFakeDecoder(
+        initialGeneration: Long,
+    ) : NuxieMachineVideoDecoder {
+        var generationValue: Long = initialGeneration
+        var seekingValue: Boolean = false
+        var isReady: Boolean = false
+        var isPlaying: Boolean = false
+        var isEnded: Boolean = false
+        var wantsPlay: Boolean = false
+        var volume: Double = 0.0
+        var failureMessage: String? = null
+        var durationSeconds: Double = 5.0
+        var failNextFocus: Boolean = false
+        var focusRequestCount: Int = 0
+        var playBlockedGenerationValue: Long = -1L
+        private var stateListener: Runnable? = null
+        var pendingSeekGeneration: Long? = null
+        private val workerQueue = ArrayDeque<() -> Unit>()
+        private val releaseCallbacks = mutableListOf<Runnable>()
+        private var released = false
+
+        override fun generation(): Long = generationValue
+        override fun isSeeking(): Boolean = seekingValue
+        override fun setStateListener(listener: Runnable?) { stateListener = listener }
+
+        override fun action(kind: Int, value: Double, generation: Long) {
+            actionBatch(listOf(NuxieVideoAction(kind, value, generation)))
+        }
+
+        override fun actionBatch(actions: List<NuxieVideoAction>): Long {
+            val copy = actions.toList()
+            workerQueue.addLast {
+                var audioBlockedInBatch = false
+                for (action in copy) {
+                    when (action.kind) {
+                        0 -> {
+                            if (audioBlockedInBatch) continue
+                            wantsPlay = true
+                            if (isReady && !seekingValue) {
+                                if (acquireFocus()) {
+                                    playBlockedGenerationValue = -1L
+                                    isPlaying = true
+                                } else {
+                                    audioBlockedInBatch = true
+                                }
+                            }
+                        }
+                        1 -> {
+                            wantsPlay = false
+                            isPlaying = false
+                        }
+                        2 -> {
+                            isEnded = false
+                            seekingValue = true
+                            generationValue = action.generation
+                            pendingSeekGeneration = action.generation
+                            if (audioBlockedInBatch) {
+                                playBlockedGenerationValue = action.generation
+                            }
+                        }
+                        4 -> {
+                            volume = action.value
+                            if (wantsPlay && !acquireFocus()) {
+                                wantsPlay = false
+                                isPlaying = false
+                                audioBlockedInBatch = true
+                            }
+                        }
+                    }
+                }
+                stateListener?.run()
+            }
+            return -1L
+        }
+
+        private fun acquireFocus(): Boolean {
+            if (volume == 0.0) return true
+            focusRequestCount++
+            if (failNextFocus) {
+                failNextFocus = false
+                wantsPlay = false
+                playBlockedGenerationValue = generationValue
+                return false
+            }
+            return true
+        }
+
+        fun drainWorker() {
+            while (workerQueue.isNotEmpty()) {
+                workerQueue.removeFirst().invoke()
+            }
+        }
+
+        fun completeSeek() {
+            val gen = pendingSeekGeneration ?: return
+            pendingSeekGeneration = null
+            generationValue = gen
+            seekingValue = false
+            if (wantsPlay) {
+                if (acquireFocus()) {
+                    isPlaying = true
+                }
+            }
+            stateListener?.run()
+        }
+
+        override fun ready(): Boolean = isReady
+        override fun playing(): Boolean = isPlaying
+        override fun ended(): Boolean = isEnded
+        override fun failure(): String? = failureMessage
+        override fun duration(): Double = durationSeconds
+        override fun interrupted(): Boolean = false
+        override fun takeInterruptionEnded(): Boolean = false
+        override fun takePermanentLoss(): Boolean = false
+        override fun takePlayBlockedGeneration(): Long {
+            val value = playBlockedGenerationValue
+            playBlockedGenerationValue = -1L
+            return value
+        }
+        override fun clock(): AndroidVideoDecoder.Clock? = null
+        override fun takeFrame(): AndroidVideoDecoder.Frame? = null
+        override fun whenReleased(callback: Runnable) {
+            if (released) callback.run() else releaseCallbacks.add(callback)
+        }
+        override fun close() {
+            released = true
+            val callbacks = releaseCallbacks.toList()
+            releaseCallbacks.clear()
+            callbacks.forEach(Runnable::run)
+        }
+    }
+
+    @Test
+    fun asyncDecoderKeepsTickingAfterReadyPlayPausedSeekAndLoopRestart() {
+        val native = FakeRuntimeNative()
+        native.videos = listOf(occurrence(componentId = 1L, assetId = 0L, generation = 1L))
+        var loopOnEnded = false
+        native.onStep = { _, observation, generation, _ ->
+            when (observation) {
+                1 -> listOf(NuxieVideoAction(kind = 0, value = 0.0, generation = generation))
+                3 -> if (loopOnEnded) {
+                    listOf(
+                        NuxieVideoAction(kind = 2, value = 0.0, generation = generation + 1L),
+                        NuxieVideoAction(kind = 0, value = 0.0, generation = generation + 1L),
+                    )
+                } else emptyList()
+                else -> emptyList()
+            }
+        }
+
+        val decoders = mutableListOf<AsyncQueuedFakeDecoder>()
+        val wakes = AtomicInteger(0)
+        val playback = NuxieMachineVideoPlayback(
+            player = NuxieRuntimePlayer(1L, native),
+            sources = listOf(NuxieMachineVideoSource(assetId = 0L, path = "assets/clip.mp4", file = tempClip(), contentType = "video/mp4")),
+            initialViewport = VideoViewport(0f, 0f, 390f, 844f),
+            decoderPool = pool(maxPlayers = 2),
+            decoderFactory = { _, gen, _ -> AsyncQueuedFakeDecoder(gen).also(decoders::add) },
+            decodeCostReader = { 64L * 32L * 30L },
+            onNeedsFrame = { wakes.incrementAndGet() },
+        )
+
+        // Tick 1: loading.
+        assertTrue(playback.tick(0.016))
+        val decoder = decoders.single()
+
+        // Tick 2: Ready tick dispatches Play asynchronously; decoder.playing() is
+        // STILL false synchronously, yet tick() MUST return true so playback does not stall.
+        decoder.isReady = true
+        assertTrue("Ready tick with async Play must keep ticking", playback.tick(0.033))
+        assertFalse("worker has not drained yet", decoder.playing())
+
+        decoder.drainWorker()
+        assertTrue(decoder.playing())
+        assertTrue(playback.tick(0.050))
+
+        // Pause, then dispatch a paused Seek: tick() must keep ticking until seek completes,
+        // then stop ticking once paused seek settles.
+        playback.applyActionsForTesting(
+            1L,
+            listOf(
+                NuxieVideoAction(kind = 1, value = 0.0, generation = 1L),
+                NuxieVideoAction(kind = 2, value = 1.5, generation = 2L),
+            ),
+        )
+        assertTrue("paused seek must keep ticking until worker completes seek", playback.tick(0.066))
+        decoder.drainWorker()
+        assertTrue("in-progress seek must keep ticking", playback.tick(0.083))
+        decoder.completeSeek()
+        assertFalse("settled paused seek must become idle", playback.tick(0.100))
+
+        // Loop restart after Ended: runtime emits async [Seek(gen=3), Play(gen=3)];
+        // tick() must stay true while the worker restarts.
+        loopOnEnded = true
+        decoder.isEnded = true
+        assertTrue("loop restart on Ended must keep ticking", playback.tick(0.116))
+        assertEquals(3L, playback.entryGenerationForTesting(1L))
+
+        playback.close()
+    }
+
+    @Test
+    fun asyncDecoderPlayBlockedSuppressesTrailingPlayInBatchAndStaleFailureNeverCancelsExplicitRetry() {
+        val native = FakeRuntimeNative()
+        var runtimeGen = 1L
+        var runtimeWantsPlay = true
+        native.videos = listOf(occurrence(componentId = 7L, assetId = 0L, generation = runtimeGen))
+        native.onStep = { _, observation, generation, _ ->
+            if (observation == 5 && generation == runtimeGen && runtimeWantsPlay) {
+                runtimeWantsPlay = false
+            }
+            emptyList()
+        }
+
+        val decoders = mutableListOf<AsyncQueuedFakeDecoder>()
+        val wakes = AtomicInteger(0)
+        val playback = NuxieMachineVideoPlayback(
+            player = NuxieRuntimePlayer(1L, native),
+            sources = listOf(NuxieMachineVideoSource(assetId = 0L, path = "assets/clip.mp4", file = tempClip(), contentType = "video/mp4")),
+            initialViewport = VideoViewport(0f, 0f, 390f, 844f),
+            decoderPool = pool(maxPlayers = 2),
+            decoderFactory = { _, gen, _ -> AsyncQueuedFakeDecoder(gen).also(decoders::add) },
+            decodeCostReader = { 64L * 32L * 30L },
+            onNeedsFrame = { wakes.incrementAndGet() },
+        )
+
+        assertTrue(playback.tick(0.016))
+        val decoder = decoders.single()
+        decoder.isReady = true
+        decoder.isPlaying = true
+        decoder.wantsPlay = true
+
+        // Sub-case A: async `[Volume(1.0, gen = 1), Seek(0.0, gen = 2), Play(gen = 2)]`
+        // where Volume fails focus on the worker thread. Trailing Play must NOT retry
+        // focus, and the next tick woken by stateListener reports PlayBlocked(2).
+        runtimeGen = 2L
+        runtimeWantsPlay = true
+        decoder.failNextFocus = true
+        decoder.focusRequestCount = 0
+        wakes.set(0)
+        playback.applyActionsForTesting(
+            7L,
+            listOf(
+                NuxieVideoAction(kind = 4, value = 1.0, generation = 1L),
+                NuxieVideoAction(kind = 2, value = 0.0, generation = 2L),
+                NuxieVideoAction(kind = 0, value = 0.0, generation = 2L),
+            ),
+        )
+        decoder.drainWorker()
+        assertEquals("trailing Play in batch must NOT retry audio focus", 1, decoder.focusRequestCount)
+        assertFalse(decoder.wantsPlay)
+        assertFalse(decoder.playing())
+        assertTrue("worker must wake host via stateListener", wakes.get() >= 1)
+
+        // Next tick drains PlayBlocked(2) and synchronizes runtime wantsPlay = false.
+        native.steps.clear()
+        decoder.completeSeek()
+        assertFalse(playback.tick(0.033))
+        assertTrue(native.steps.contains(Triple(7L, 5, 2L)))
+        assertFalse("runtime must be synchronized to wantsPlay=false", runtimeWantsPlay)
+
+        // Sub-case B (converse): a stale unpolled PlayBlocked from an earlier worker run
+        // must NOT synchronously cancel a newly dispatched explicit Play retry.
+        decoder.playBlockedGenerationValue = 2L
+        decoder.failNextFocus = false
+        playback.applyActionsForTesting(
+            7L,
+            listOf(NuxieVideoAction(kind = 0, value = 0.0, generation = 2L)),
+        )
+        // Worker runs explicit retry with focus granted -> clears stale block and plays!
+        decoder.drainWorker()
+        assertTrue("explicit Play retry must succeed and not be cancelled by stale block", decoder.playing())
+        assertEquals(-1L, decoder.takePlayBlockedGeneration())
+
+        playback.close()
+    }
+
+    @Test
+    fun asyncReplaySeekDoesNotEmitStaleEndedFromPreviousGeneration() {
+        val native = FakeRuntimeNative()
+        native.videos = listOf(occurrence(componentId = 1L, assetId = 0L, generation = 1L))
+        native.onStep = { _, observation, generation, _ ->
+            when {
+                observation == 1 -> listOf(NuxieVideoAction(kind = 0, value = 0.0, generation = generation))
+                observation == 3 && generation == 1L -> listOf(
+                    NuxieVideoAction(kind = 2, value = 0.0, generation = 2L),
+                    NuxieVideoAction(kind = 0, value = 0.0, generation = 2L),
+                )
+                else -> emptyList()
+            }
+        }
+
+        val decoders = mutableListOf<AsyncQueuedFakeDecoder>()
+        val playback = NuxieMachineVideoPlayback(
+            player = NuxieRuntimePlayer(1L, native),
+            sources = listOf(NuxieMachineVideoSource(assetId = 0L, path = "assets/clip.mp4", file = tempClip(), contentType = "video/mp4")),
+            initialViewport = VideoViewport(0f, 0f, 390f, 844f),
+            decoderPool = pool(maxPlayers = 2),
+            decoderFactory = { _, gen, _ -> AsyncQueuedFakeDecoder(gen).also(decoders::add) },
+            decodeCostReader = { 64L * 32L * 30L },
+        )
+
+        assertTrue(playback.tick(0.016))
+        val decoder = decoders.single()
+        decoder.isReady = true
+        assertTrue(playback.tick(0.033))
+
+        // Video ends on gen 1 -> runtime emits async Seek(gen 2) + Play(gen 2).
+        decoder.isEnded = true
+        native.steps.clear()
+        assertTrue(playback.tick(0.050))
+        assertTrue(native.steps.contains(Triple(1L, 3, 1L)))
+        assertEquals(2L, playback.entryGenerationForTesting(1L))
+
+        // Next tick runs BEFORE async worker drains the seek: decoder.ended() is STILL
+        // true for gen 1, so tick() MUST NOT report Ended (3) on gen 2!
+        native.steps.clear()
+        assertTrue(playback.tick(0.066))
+        assertTrue(
+            "stale ended() from gen 1 must not be reported on gen 2: ${native.steps}",
+            native.steps.none { it.second == 3 && it.third == 2L },
+        )
+
+        // Once worker completes seek + play on gen 2, Playing (2) is reported on gen 2.
+        decoder.drainWorker()
+        decoder.completeSeek()
+        native.steps.clear()
+        assertTrue(playback.tick(0.083))
+        assertTrue(native.steps.contains(Triple(1L, 2, 2L)))
+
+        playback.close()
+    }
+
+    @Test
+    fun failedOccurrenceWithTimedOutCloseRetainsClaimUntilAsyncReleaseCompletes() {
+        val sharedPool = pool(maxPlayers = 1)
+        val siblingOwner = UUID.randomUUID()
+        val siblingWakes = AtomicInteger(0)
+        sharedPool.setCapacityListener(siblingOwner) { siblingWakes.incrementAndGet() }
+
+        val native = FakeRuntimeNative().apply {
+            videos = listOf(occurrence(componentId = 1L, assetId = 0L, generation = 1L))
+        }
+        val decoders = mutableListOf<FakeDecoder>()
+        val playback = NuxieMachineVideoPlayback(
+            player = NuxieRuntimePlayer(1L, native),
+            sources = listOf(NuxieMachineVideoSource(assetId = 0L, path = "assets/clip.mp4", file = tempClip(), contentType = "video/mp4")),
+            initialViewport = VideoViewport(0f, 0f, 390f, 844f),
+            decoderPool = sharedPool,
+            decoderFactory = { _, gen, _ -> FakeDecoder(gen).also(decoders::add) },
+            decodeCostReader = { 64L * 32L * 30L },
+        )
+
+        assertTrue(playback.tick(0.016))
+        val decoder = decoders.single()
+        assertEquals(1, sharedPool.claimCount(playback.decoderOwner))
+
+        // Decoder fails AND synchronous close() times out -> demand is withdrawn,
+        // but physical pool claim MUST stay reserved until async release completes.
+        decoder.failureMessage = "hardware codec wedged"
+        decoder.throwOnClose = true
+        assertFalse(playback.tick(0.033))
+        assertTrue(playback.entryFailedForTesting(1L))
+        assertEquals(0, sharedPool.entryCount(playback.decoderOwner))
+        assertEquals("timed-out decoder must retain pool claim", 1, sharedPool.claimCount(playback.decoderOwner))
+
+        val siblingReq = NuxieVideoDecoderRequest(id = 9L, pixelsPerSecond = 64L * 32L * 30L, priority = 0L, visible = true)
+        assertEquals(emptySet<Long>(), sharedPool.update(siblingOwner, listOf(siblingReq)))
+
+        // When async cleanup later finishes, retire()'s whenReleased callback frees the claim.
+        siblingWakes.set(0)
+        decoder.completeAsyncRelease()
+        assertEquals(0, sharedPool.claimCount(playback.decoderOwner))
+        assertEquals(0, sharedPool.totalClaimCount)
+        assertTrue(siblingWakes.get() >= 1)
+        assertEquals(setOf(9L), sharedPool.update(siblingOwner, listOf(siblingReq)))
+
+        sharedPool.remove(siblingOwner)
+        playback.close()
+    }
+
+    @Test
+    fun sameOwnerPriorityPreemptionRetiresLowerAndAdmitsHigherInSingleTick() {
+        val sharedPool = pool(maxPlayers = 1)
+        val clip = tempClip()
+        val native = FakeRuntimeNative().apply {
+            videos = listOf(occurrence(componentId = 1L, assetId = 0L, priority = 0))
+        }
+        val createdFor = mutableListOf<FakeDecoder>()
+        val playback = NuxieMachineVideoPlayback(
+            player = NuxieRuntimePlayer(1L, native),
+            sources = listOf(NuxieMachineVideoSource(assetId = 0L, path = "assets/clip.mp4", file = clip, contentType = "video/mp4")),
+            initialViewport = VideoViewport(0f, 0f, 390f, 844f),
+            decoderPool = sharedPool,
+            decoderFactory = { _, gen, _ -> FakeDecoder(gen).also(createdFor::add) },
+            decodeCostReader = { 64L * 32L * 30L },
+        )
+
+        // Video A (low priority) opens and holds the sole slot.
+        assertTrue(playback.tick(0.016))
+        assertNotNull(playback.entryDecoderForTesting(1L))
+        assertEquals(1, sharedPool.claimCount(playback.decoderOwner))
+
+        // Higher-priority Video B appears on the SAME owner: single tick must
+        // retire A, reclaim A blocked=true, immediately admit B, and open B's decoder.
+        native.videos = listOf(
+            occurrence(componentId = 1L, assetId = 0L, priority = 0),
+            occurrence(componentId = 2L, assetId = 0L, priority = 10),
+        )
+        assertTrue("higher-priority B must be active immediately", playback.tick(0.033))
+        assertNull(playback.entryDecoderForTesting(1L))
+        assertTrue(playback.entryResourceBlockedForTesting(1L))
+        assertNotNull(playback.entryDecoderForTesting(2L))
+        assertFalse(playback.entryResourceBlockedForTesting(2L))
+        assertEquals(1, playback.stats.activeDecoderCount)
+        assertEquals(1, sharedPool.claimCount(playback.decoderOwner))
+
+        playback.close()
+    }
+
+    @Test
+    fun pausedHostPreemptedByHigherPrioritySiblingWakesRetiresAndHandsOverSlot() {
+        val sharedPool = pool(maxPlayers = 1)
+        val clip = tempClip()
+        val nativeA = FakeRuntimeNative().apply {
+            videos = listOf(occurrence(componentId = 1L, assetId = 0L, priority = 0))
+        }
+        val nativeB = FakeRuntimeNative().apply {
+            videos = listOf(occurrence(componentId = 2L, assetId = 0L, priority = 10))
+        }
+        val wakeA = AtomicInteger(0)
+        val wakeB = AtomicInteger(0)
+        val decodersA = mutableListOf<FakeDecoder>()
+        val decodersB = mutableListOf<FakeDecoder>()
+
+        val hostA = NuxieMachineVideoPlayback(
+            player = NuxieRuntimePlayer(1L, nativeA),
+            sources = listOf(NuxieMachineVideoSource(assetId = 0L, path = "assets/clip.mp4", file = clip, contentType = "video/mp4")),
+            initialViewport = VideoViewport(0f, 0f, 390f, 844f),
+            decoderPool = sharedPool,
+            decoderFactory = { _, gen, _ -> FakeDecoder(gen).also(decodersA::add) },
+            decodeCostReader = { 64L * 32L * 30L },
+            onNeedsFrame = { wakeA.incrementAndGet() },
+        )
+        val hostB = NuxieMachineVideoPlayback(
+            player = NuxieRuntimePlayer(2L, nativeB),
+            sources = listOf(NuxieMachineVideoSource(assetId = 0L, path = "assets/clip.mp4", file = clip, contentType = "video/mp4")),
+            initialViewport = VideoViewport(0f, 0f, 390f, 844f),
+            decoderPool = sharedPool,
+            decoderFactory = { _, gen, _ -> FakeDecoder(gen).also(decodersB::add) },
+            decodeCostReader = { 64L * 32L * 30L },
+            onNeedsFrame = { wakeB.incrementAndGet() },
+        )
+
+        // Host A opens and becomes ready/paused -> stops ticking.
+        assertTrue(hostA.tick(0.016))
+        decodersA.single().isReady = true
+        assertFalse("paused Host A stops ticking", hostA.tick(0.033))
+
+        // Higher-priority Host B ticks: pool preemption wakes paused Host A!
+        wakeA.set(0)
+        wakeB.set(0)
+        assertFalse(hostB.tick(0.050))
+        assertEquals("paused Host A must be woken to release preempted claim", 1, wakeA.get())
+
+        // Host A wakes, ticks, retires its decoder -> wakes Host B!
+        assertFalse(hostA.tick(0.066))
+        assertNull(hostA.entryDecoderForTesting(1L))
+        assertTrue("retiring Host A must wake Host B", wakeB.get() >= 1)
+
+        // Host B wakes, ticks, and claims the slot!
+        assertTrue(hostB.tick(0.083))
+        assertNotNull(hostB.entryDecoderForTesting(2L))
+
+        hostA.close()
+        hostB.close()
+    }
+
+    @Test
+    fun reconcileRebindsLiveComponentWhenAssetIdChangesWithSameDecodeCost() {
+        val clipA = tempClip("a.mp4")
+        val clipB = tempClip("b.mp4")
+        val native = FakeRuntimeNative().apply {
+            videos = listOf(occurrence(componentId = 10L, assetId = 0L, generation = 1L))
+        }
+        val openedFiles = mutableListOf<File>()
+        val decoders = mutableListOf<FakeDecoder>()
+        val playback = NuxieMachineVideoPlayback(
+            player = NuxieRuntimePlayer(1L, native),
+            sources = listOf(
+                NuxieMachineVideoSource(assetId = 0L, path = "assets/a.mp4", file = clipA, contentType = "video/mp4"),
+                NuxieMachineVideoSource(assetId = 1L, path = "assets/b.mp4", file = clipB, contentType = "video/mp4"),
+            ),
+            initialViewport = VideoViewport(0f, 0f, 390f, 844f),
+            decoderPool = pool(maxPlayers = 2),
+            decoderFactory = { file, gen, _ ->
+                openedFiles.add(file)
+                FakeDecoder(gen).also(decoders::add)
+            },
+            decodeCostReader = { 64L * 32L * 30L }, // identical decode cost for both assets
+        )
+
+        assertTrue(playback.tick(0.016))
+        assertEquals(listOf(clipA), openedFiles)
+        assertEquals(0L, playback.entryAssetIdForTesting(10L))
+
+        // Rebind live component 10 from asset 0 to asset 1 with the exact same cost.
+        native.videos = listOf(occurrence(componentId = 10L, assetId = 1L, generation = 2L))
+        assertTrue(playback.tick(0.033))
+        assertEquals(1, decoders[0].closedCount)
+        assertEquals(listOf(clipA, clipB), openedFiles)
+        assertEquals(1L, playback.entryAssetIdForTesting(10L))
+        assertEquals(1, playback.stats.activeDecoderCount)
+
+        playback.close()
+    }
+
+    @Test
+    fun closeAfterRetirementCompletesEvenWhenSiblingCapacityListenerThrows() {
+        val sharedPool = pool(maxPlayers = 2)
+        val throwingSibling = UUID.randomUUID()
+        val healthySibling = UUID.randomUUID()
+        val healthyWakes = AtomicInteger(0)
+        sharedPool.setCapacityListener(throwingSibling) { throw IllegalStateException("sibling crash") }
+        sharedPool.setCapacityListener(healthySibling) { healthyWakes.incrementAndGet() }
+
+        val native = FakeRuntimeNative().apply {
+            videos = listOf(occurrence(componentId = 1L, assetId = 0L))
+        }
+        val decoders = mutableListOf<FakeDecoder>()
+        val playback = NuxieMachineVideoPlayback(
+            player = NuxieRuntimePlayer(1L, native),
+            sources = listOf(NuxieMachineVideoSource(assetId = 0L, path = "assets/clip.mp4", file = tempClip(), contentType = "video/mp4")),
+            initialViewport = VideoViewport(0f, 0f, 390f, 844f),
+            decoderPool = sharedPool,
+            decoderFactory = { _, gen, _ -> FakeDecoder(gen).also(decoders::add) },
+            decodeCostReader = { 64L * 32L * 30L },
+        )
+
+        assertTrue(playback.tick(0.016))
+        val decoder = decoders.single()
+        decoder.throwOnClose = true
+
+        var retired = false
+        playback.closeAfterRetirement { retired = true }
+        assertFalse(retired)
+
+        decoder.completeAsyncRelease()
+        assertTrue("onRetired must still complete even if a sibling listener throws", retired)
+        assertTrue("healthy sibling must still be notified", healthyWakes.get() >= 1)
+        assertEquals(0, sharedPool.claimCount(playback.decoderOwner))
+        assertEquals(0, sharedPool.totalClaimCount)
+
+        sharedPool.remove(throwingSibling)
+        sharedPool.remove(healthySibling)
     }
 }

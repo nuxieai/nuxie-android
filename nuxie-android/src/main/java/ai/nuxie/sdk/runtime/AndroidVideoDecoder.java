@@ -177,8 +177,9 @@ final class AndroidVideoDecoder {
   private Image latchedDuringSeek;
   private int rotationDegrees, displayWidth, displayHeight, colorMatrix, colorRange;
   private volatile long generation;
-  private boolean seeking, wantsPlay;
-  private double queuedSeek = -1;
+  private volatile boolean seeking;
+  private boolean wantsPlay;
+  private volatile double queuedSeek = -1;
   private long queuedGeneration;
   private float rate = 1, volume = 0;
   private final AudioManager audio;
@@ -197,6 +198,7 @@ final class AndroidVideoDecoder {
         if (ready) player.pause();
         releaseFocus();
       } catch (RuntimeException error) { fail("audio route change: " + error); }
+      notifyStateChanged();
     }
   };
   private final int audioPolicy;
@@ -204,7 +206,15 @@ final class AndroidVideoDecoder {
   private volatile boolean interrupted;
   private final AtomicBoolean interruptionEnded = new AtomicBoolean();
   private final AtomicBoolean permanentLoss = new AtomicBoolean();
-  private final AtomicBoolean playBlocked = new AtomicBoolean();
+  private final AtomicLong playBlockedGeneration = new AtomicLong(-1L);
+  private volatile Runnable stateListener;
+  public void setStateListener(Runnable listener) { stateListener = listener; }
+  private void notifyStateChanged() {
+    Runnable listener = stateListener;
+    if (listener != null && !closed) {
+      listener.run();
+    }
+  }
   private final AudioManager.OnAudioFocusChangeListener focusListener =
       this::focusChanged;
   private void focusChanged(int change) {
@@ -230,6 +240,7 @@ final class AndroidVideoDecoder {
         } else
           interrupted = true;
       }
+      notifyStateChanged();
     });
   }
   AndroidVideoDecoder(Context application, java.io.File source, long generation,
@@ -288,11 +299,13 @@ final class AndroidVideoDecoder {
           queuedSeek = -1;
           beginSeek(target, token);
         }
+        notifyStateChanged();
       });
       player.setOnCompletionListener(p -> {
         invalidateClock();
         playing = false;
         ended = true;
+        notifyStateChanged();
       });
       player.setOnErrorListener((p, what, extra) -> {
         fail("MediaPlayer " + what + ":" + extra);
@@ -321,6 +334,7 @@ final class AndroidVideoDecoder {
               fail("resume after seek: " + e);
             }
           }
+          notifyStateChanged();
         }
       });
       try (java.io.FileInputStream input = new java.io.FileInputStream(source)) {
@@ -549,66 +563,95 @@ final class AndroidVideoDecoder {
     }
   }
   public void action(int action, double value, long token) {
+    actionBatch(new int[] {action}, new double[] {value}, new long[] {token});
+  }
+  public void actionBatch(int[] kinds, double[] values, long[] tokens) {
+    if (kinds.length == 0)
+      return;
+    if (kinds.length != values.length || kinds.length != tokens.length)
+      throw new IllegalArgumentException("video action batch length mismatch");
     invalidateClock();
     if (closed)
       return;
+    final int[] batchKinds = kinds.clone();
+    final double[] batchValues = values.clone();
+    final long[] batchTokens = tokens.clone();
     handler.post(() -> {
       if (closed || failure != null)
         return;
+      boolean audioBlockedInBatch = false;
       try {
-        switch (action) {
-        case 0:
-          wantsPlay = true;
-          if (ready && !seeking && !interrupted && acquireFocus()) {
-            player.setPlaybackParams(new PlaybackParams().setSpeed(rate));
-            player.start();
-            playing = true;
-          }
-          break;
-        case 1:
-          wantsPlay = false;
-          if (ready)
-            player.pause();
-          playing = false;
-          // Retain the focus request during transient loss so Android can
-          // deliver AUDIOFOCUS_GAIN. Runtime intent decides whether to resume.
-          if (!interrupted) releaseFocus();
-          break;
-        case 2:
-          synchronized (this) {
-            if (latest != null)
-              latest.close();
-            latest = null;
-          }
-          ended = false;
-          if (seeking || !ready) {
-            queuedSeek = value;
-            queuedGeneration = token;
-            if (!ready)
-              generation = token;
-          } else
-            beginSeek(value, token);
-          break;
-        case 3:
-          rate = (float)value;
-          if (ready && playing)
-            player.setPlaybackParams(new PlaybackParams().setSpeed(rate));
-          break;
-        case 4:
-          volume = (float)value;
-          if (volume == 0)
-            releaseFocus();
-          if (!wantsPlay || acquireFocus())
-            player.setVolume(volume, volume);
-          else {
+        for (int i = 0; i < batchKinds.length; i++) {
+          int action = batchKinds[i];
+          double value = batchValues[i];
+          long token = batchTokens[i];
+          switch (action) {
+          case 0:
+            if (audioBlockedInBatch)
+              break;
+            wantsPlay = true;
+            if (ready && !seeking && !interrupted) {
+              if (acquireFocus()) {
+                playBlockedGeneration.set(-1L);
+                player.setPlaybackParams(new PlaybackParams().setSpeed(rate));
+                player.start();
+                playing = true;
+              } else {
+                audioBlockedInBatch = true;
+              }
+            }
+            break;
+          case 1:
+            wantsPlay = false;
             if (ready)
               player.pause();
             playing = false;
+            // Retain the focus request during transient loss so Android can
+            // deliver AUDIOFOCUS_GAIN. Runtime intent decides whether to resume.
+            if (!interrupted) releaseFocus();
+            break;
+          case 2:
+            synchronized (this) {
+              if (latest != null)
+                latest.close();
+              latest = null;
+            }
+            ended = false;
+            if (seeking || !ready) {
+              queuedSeek = value;
+              queuedGeneration = token;
+              if (!ready)
+                generation = token;
+            } else
+              beginSeek(value, token);
+            if (audioBlockedInBatch) {
+              playBlockedGeneration.set(token);
+            }
+            break;
+          case 3:
+            rate = (float)value;
+            if (ready && playing)
+              player.setPlaybackParams(new PlaybackParams().setSpeed(rate));
+            break;
+          case 4:
+            volume = (float)value;
+            if (volume == 0)
+              releaseFocus();
+            if (!wantsPlay || acquireFocus())
+              player.setVolume(volume, volume);
+            else {
+              wantsPlay = false;
+              if (ready)
+                player.pause();
+              playing = false;
+              audioBlockedInBatch = true;
+            }
+            break;
+          default:
+            throw new IllegalArgumentException("unknown video command");
           }
-          break;
-        default:
-          throw new IllegalArgumentException("unknown video command");
         }
+        notifyStateChanged();
       } catch (Exception e) {
         fail(e.toString());
       }
@@ -626,7 +669,7 @@ final class AndroidVideoDecoder {
                 AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
     if (!ownsFocus) {
       wantsPlay = false;
-      playBlocked.set(true);
+      playBlockedGeneration.set(generation);
     }
     return ownsFocus;
   }
@@ -640,7 +683,8 @@ final class AndroidVideoDecoder {
   public boolean interrupted() { return interrupted; }
   public boolean takeInterruptionEnded() { return interruptionEnded.getAndSet(false); }
   public boolean takePermanentLoss() { return permanentLoss.getAndSet(false); }
-  public boolean takePlayBlocked() { return playBlocked.getAndSet(false); }
+  public long takePlayBlockedGeneration() { return playBlockedGeneration.getAndSet(-1L); }
+  public boolean takePlayBlocked() { return takePlayBlockedGeneration() >= 0L; }
   private void beginSeek(double seconds, long token) {
     if ((Double.isNaN(seconds) || Double.isInfinite(seconds)) || seconds < 0)
       throw new IllegalArgumentException("invalid seek");
@@ -670,8 +714,10 @@ final class AndroidVideoDecoder {
       } catch (Exception ignored) {
       }
     }
+    notifyStateChanged();
   }
   public long generation() { return generation; }
+  public boolean isSeeking() { return seeking || queuedSeek >= 0; }
   public boolean ready() { return ready; }
   public boolean playing() { return playing; }
   public boolean ended() { return ended; }

@@ -142,4 +142,92 @@ class ExperienceVideoDecoderPoolTest {
         assertEquals(0, pool.capacityListenerCount)
         assertEquals(0, pool.totalClaimCount)
     }
+
+    @Test
+    fun updatePreemptsPausedOwnerAndNotifiesPreemptedListenerOutsideLock() {
+        val pool = ExperienceVideoDecoderPool(
+            budget = { singleSlotBudget },
+            allocator = ::priorityAllocator,
+        )
+        val ownerA = UUID.randomUUID()
+        val ownerB = UUID.randomUUID()
+        val lowPriority = NuxieVideoDecoderRequest(id = 1L, pixelsPerSecond = 64L * 32L * 30L, priority = 0L, visible = true)
+        val highPriority = NuxieVideoDecoderRequest(id = 2L, pixelsPerSecond = 64L * 32L * 30L, priority = 10L, visible = true)
+
+        val wakeA = AtomicInteger(0)
+        val wakeB = AtomicInteger(0)
+        pool.setCapacityListener(ownerA) {
+            wakeA.incrementAndGet()
+            // Re-entering pool inside preemption wakeup proves lock was released.
+            pool.release(ownerA, 1L)
+        }
+        pool.setCapacityListener(ownerB) { wakeB.incrementAndGet() }
+
+        assertEquals(setOf(1L), pool.update(ownerA, listOf(lowPriority)))
+        // Owner B submits higher-priority demand while paused owner A still holds the claim.
+        assertEquals(emptySet<Long>(), pool.update(ownerB, listOf(highPriority)))
+        assertEquals("preempted owner A must be notified", 1, wakeA.get())
+        assertEquals("releasing A must notify waiting owner B", 1, wakeB.get())
+        assertEquals(setOf(2L), pool.update(ownerB, listOf(highPriority)))
+
+        pool.remove(ownerA)
+        pool.remove(ownerB)
+    }
+
+    @Test
+    fun throwingCapacityListenerDoesNotSkipOtherWaitingOwners() {
+        val pool = ExperienceVideoDecoderPool(
+            budget = { singleSlotBudget },
+            allocator = ::priorityAllocator,
+        )
+        val ownerA = UUID.randomUUID()
+        val ownerB = UUID.randomUUID()
+        val ownerC = UUID.randomUUID()
+        val wakeC = AtomicInteger(0)
+
+        pool.setCapacityListener(ownerB) { throw IllegalStateException("listener boom") }
+        pool.setCapacityListener(ownerC) { wakeC.incrementAndGet() }
+
+        val req = NuxieVideoDecoderRequest(id = 1L, pixelsPerSecond = 64L * 32L * 30L, priority = 1L, visible = true)
+        assertEquals(setOf(1L), pool.update(ownerA, listOf(req)))
+
+        // Releasing A must isolate B's exception and still wake C.
+        pool.release(ownerA, 1L)
+        assertEquals(1, wakeC.get())
+
+        pool.remove(ownerA)
+        pool.remove(ownerB)
+        pool.remove(ownerC)
+    }
+
+    @Test
+    fun withdrawDemandOnlyDropsEntryWhileRetainingActiveClaimUntilRelease() {
+        val pool = ExperienceVideoDecoderPool(
+            budget = { singleSlotBudget },
+            allocator = ::priorityAllocator,
+        )
+        val ownerA = UUID.randomUUID()
+        val ownerB = UUID.randomUUID()
+        val wakeB = AtomicInteger(0)
+        pool.setCapacityListener(ownerB) { wakeB.incrementAndGet() }
+
+        val reqA = NuxieVideoDecoderRequest(id = 1L, pixelsPerSecond = 64L * 32L * 30L, priority = 10L, visible = true)
+        val reqB = NuxieVideoDecoderRequest(id = 2L, pixelsPerSecond = 64L * 32L * 30L, priority = 0L, visible = true)
+        assertEquals(setOf(1L), pool.update(ownerA, listOf(reqA)))
+
+        pool.withdrawDemandOnly(ownerA, setOf(1L))
+        assertEquals(0, pool.entryCount(ownerA))
+        assertEquals(1, pool.claimCount(ownerA))
+        assertEquals(1, pool.totalClaimCount)
+        assertEquals(1, wakeB.get())
+        // B cannot claim the physical slot until A's decoder actually releases it.
+        assertEquals(emptySet<Long>(), pool.update(ownerB, listOf(reqB)))
+
+        pool.release(ownerA, 1L)
+        assertEquals(0, pool.claimCount(ownerA))
+        assertEquals(setOf(2L), pool.update(ownerB, listOf(reqB)))
+
+        pool.remove(ownerA)
+        pool.remove(ownerB)
+    }
 }
