@@ -11,6 +11,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -498,6 +499,7 @@ internal class NuxDevice(
     private val notices = NuxPresenceQueue()
     private val underWay = LinkedHashMap<Long, Job>()
     private val queuedJobs = ConcurrentHashMap<Long, Job>()
+    private val activeLaneJobs = ConcurrentHashMap<Long, Job>()
     private val refusedOfflinePending = mutableListOf<NuxMachineCallID>()
 
     private var session: NuxMachineSession = openConfiguredSession()
@@ -1540,20 +1542,34 @@ internal class NuxDevice(
         entry: suspend () -> T,
     ): Deferred<T> {
         val before = laneTail
+        val priorActive = if (allowAfterEnd) activeLaneJobs.values.toList() else emptyList()
         made += 1L
         val key = made
         val next = actorScope.async(NuxDeviceLaneElement(entered = true)) {
             try {
-                before?.join()
-                if (!allowAfterEnd && ended) throw CancellationException("NuxDevice ended")
+                withContext(NonCancellable) {
+                    before?.join()
+                    if (allowAfterEnd) {
+                        priorActive.forEach { it.join() }
+                    }
+                }
+                if (!allowAfterEnd) {
+                    coroutineContext.ensureActive()
+                    if (ended) throw CancellationException("NuxDevice ended")
+                }
                 entry()
             } finally {
                 queuedJobs.remove(key)
+                activeLaneJobs.remove(key)
             }
         }
+        activeLaneJobs[key] = next
         if (!allowAfterEnd) {
             queuedJobs[key] = next
-            next.invokeOnCompletion { queuedJobs.remove(key) }
+        }
+        next.invokeOnCompletion {
+            queuedJobs.remove(key)
+            activeLaneJobs.remove(key)
         }
         laneTail = next
         return next
