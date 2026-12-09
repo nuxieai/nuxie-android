@@ -1,0 +1,586 @@
+package ai.nuxie.sdk.nux
+
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class NuxHostTest {
+    private lateinit var tempDir: File
+
+    @Before
+    fun setUp() {
+        tempDir = Files.createTempDirectory("nux-host-test").toFile()
+    }
+
+    @After
+    fun tearDown() {
+        tempDir.deleteRecursively()
+    }
+
+    @Test
+    fun profileFetchesFilesOpensDeviceAndOfferWaitsForLaunchAskBeforeStartingRecord() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val planBytes = "plan-paywall".encodeToByteArray()
+        val viewsBytes = "views-paywall".encodeToByteArray()
+        val heroBytes = "hero-png".encodeToByteArray()
+        val publication = samplePublication(
+            experienceId = "exp_paywall",
+            planBytes = planBytes,
+            viewsBytes = viewsBytes,
+            assets = listOf("images/hero.png" to heroBytes),
+        )
+        val httpTransport = FakeHttpAssetTransport().apply {
+            register(publication, planBytes, viewsBytes, mapOf("images/hero.png" to heroBytes))
+        }
+        val askGate = CompletableDeferred<NuxReply>()
+        val nuxTransport = FakeNuxTransport { req, _ ->
+            if (req.kind == NuxRequest.Kind.ASK_IF_CURRENT) askGate.await() else NuxReply.Later("none")
+        }
+        val services = testServices(tempDir, httpTransport = httpTransport, nuxTransport = nuxTransport, ioDispatcher = dispatcher)
+        val presenters = mutableListOf<FakeNuxRecordPresenter>()
+
+        val host = NuxHost(
+            sessionFactory = { _, _ -> FakeNuxMachineSession(starts = setOf("upgrade_tapped")) },
+            presenterFactory = { req -> FakeNuxRecordPresenter(req).also { presenters.add(it) } },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.profile(listOf(publication), TEST_ASSET_BASE, person = 1L, admission = 1L)
+        runCurrent()
+
+        // Plan, views, and background asset are fetched and verified into NuxFiles.
+        assertNotNull(services.files.stored(publication.plan.sha256))
+        assertNotNull(services.files.stored(publication.views.sha256))
+        assertNotNull(services.files.stored(publication.assets.single().sha256))
+
+        // Offer event while launch ask is still pending -> record is queued, NOT started yet.
+        clock.set(10_100L)
+        host.offer(NuxEvent("upgrade_tapped", atMillis = 10_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertEquals(0, host.recordsStarted)
+
+        // Once launch ask answers, queued record starts automatically!
+        askGate.complete(NuxReply.Answer("current".encodeToByteArray()))
+        advanceUntilIdle()
+        assertEquals(1, host.recordsStarted)
+        assertEquals(1, presenters.size)
+        assertEquals(NuxRecordStatus.OPEN, presenters.single().status)
+        assertEquals(
+            NuxRecordStart.Event("upgrade_tapped", emptyMap()),
+            presenters.single().startedWith,
+        )
+
+        host.end()
+    }
+
+    @Test
+    fun singlePageScreenOwnershipFollowsProfileOrderAndPropagatesClear() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(20_000L)
+        val planA = "plan-a".encodeToByteArray()
+        val viewsA = "views-a".encodeToByteArray()
+        val planB = "plan-b".encodeToByteArray()
+        val viewsB = "views-b".encodeToByteArray()
+        val pubA = samplePublication("exp_a", planA, viewsA)
+        val pubB = samplePublication("exp_b", planB, viewsB)
+        val httpTransport = FakeHttpAssetTransport().apply {
+            register(pubA, planA, viewsA)
+            register(pubB, planB, viewsB)
+        }
+        val services = testServices(tempDir, httpTransport = httpTransport, ioDispatcher = dispatcher)
+        val presentersByExp = linkedMapOf<String, FakeNuxRecordPresenter>()
+
+        val host = NuxHost(
+            sessionFactory = { _, _ -> FakeNuxMachineSession(starts = setOf("go")) },
+            presenterFactory = { req ->
+                FakeNuxRecordPresenter(req).also { presentersByExp[req.publication.experienceId] = it }
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.profile(listOf(pubA, pubB), TEST_ASSET_BASE, person = 1L, admission = 1L)
+        advanceUntilIdle()
+
+        clock.set(20_500L)
+        host.offer(NuxEvent("go", atMillis = 20_500L, values = emptyMap(), person = 1L))
+        advanceUntilIdle()
+
+        val presenterA = presentersByExp.getValue("exp_a")
+        val presenterB = presentersByExp.getValue("exp_b")
+
+        // Both want the screen before settle runs; even though B called first,
+        // pubA precedes pubB in profile order, so A wins screen ownership!
+        presenterB.updateScreenClaim(wants = true, showing = false)
+        presenterA.updateScreenClaim(wants = true, showing = false)
+        advanceUntilIdle()
+        assertFalse(presenterA.blocked)
+        assertTrue(presenterB.blocked)
+
+        presenterA.updateScreenClaim(wants = true, showing = true)
+        advanceUntilIdle()
+        assertEquals(NuxMachineWorldWord.Clear(false), presenterB.worldWords.lastOrNull())
+
+        // When A dismisses, B gets unblocked and hears clear(true)!
+        presenterA.updateScreenClaim(wants = false, showing = false)
+        advanceUntilIdle()
+        assertFalse(presenterB.blocked)
+        assertEquals(NuxMachineWorldWord.Clear(true), presenterB.worldWords.lastOrNull())
+
+        host.end()
+    }
+
+    @Test
+    fun copyNotOpenDefersEventUntilCopyRecordFinishesWithoutOpening() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(30_000L)
+        val plan = "plan-copy".encodeToByteArray()
+        val views = "views-copy".encodeToByteArray()
+        val pub = samplePublication("exp_copy", plan, views)
+        val httpTransport = FakeHttpAssetTransport().apply { register(pub, plan, views) }
+        val nuxTransport = FakeNuxTransport { req, _ ->
+            when (req.kind) {
+                NuxRequest.Kind.ASK_IF_CURRENT -> NuxReply.Answer("current".encodeToByteArray())
+                NuxRequest.Kind.TAKE_COPY -> NuxReply.Answer("empty-copy".encodeToByteArray())
+                else -> NuxReply.Later("none")
+            }
+        }
+        val services = testServices(tempDir, httpTransport = httpTransport, nuxTransport = nuxTransport, ioDispatcher = dispatcher)
+        val copyGate = CompletableDeferred<Unit>()
+        val started = mutableListOf<NuxRecordStart>()
+
+        val host = NuxHost(
+            sessionFactory = { _, _ -> FakeNuxMachineSession(starts = setOf("tap")) },
+            presenterFactory = { req ->
+                FakeNuxRecordPresenter(req) { presenter, beginning, _ ->
+                    started.add(beginning)
+                    if (beginning is NuxRecordStart.Copy) {
+                        copyGate.await()
+                        presenter.updateStatus(NuxRecordStatus.DID_NOT_START)
+                    } else {
+                        presenter.updateStatus(NuxRecordStatus.OPEN)
+                    }
+                }
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.profile(listOf(pub), TEST_ASSET_BASE, person = 1L, admission = 1L)
+        runCurrent()
+        assertEquals(1, started.size)
+        assertTrue(started[0] is NuxRecordStart.Copy)
+
+        // Offer event while copy record is NOT_STARTED -> event waits instead of being dropped!
+        clock.set(30_100L)
+        host.offer(NuxEvent("tap", atMillis = 30_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertEquals(1, started.size)
+
+        // Copy finishes with DID_NOT_START -> deferred event now starts!
+        copyGate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(2, started.size)
+        assertEquals(NuxRecordStart.Event("tap", emptyMap()), started[1])
+
+        host.end()
+    }
+
+    @Test
+    fun personSwitchImmediatelyTearsDownDepartingRecordsDevicesAndDisks() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(40_000L)
+        val plan = "plan-p1".encodeToByteArray()
+        val views = "views-p1".encodeToByteArray()
+        val pub = samplePublication("exp_p1", plan, views)
+        val httpTransport = FakeHttpAssetTransport().apply { register(pub, plan, views) }
+        val services = testServices(tempDir, httpTransport = httpTransport, ioDispatcher = dispatcher)
+        val presenters = mutableListOf<FakeNuxRecordPresenter>()
+
+        val host = NuxHost(
+            sessionFactory = { _, _ -> FakeNuxMachineSession(starts = setOf("start")) },
+            presenterFactory = { req -> FakeNuxRecordPresenter(req).also { presenters.add(it) } },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(1L)
+        host.profile(listOf(pub), TEST_ASSET_BASE, person = 1L, admission = 1L)
+        advanceUntilIdle()
+
+        clock.set(40_100L)
+        host.offer(NuxEvent("start", atMillis = 40_100L, values = emptyMap(), person = 1L))
+        advanceUntilIdle()
+        assertEquals(1, presenters.size)
+        assertNotNull(host.device("exp_p1"))
+        val p1Kept = NuxDisk.Kept(person = 1L, experience = "exp_p1", plan = pub.plan.sha256)
+        assertNotNull(NuxDisk(File(tempDir, "disk")).read(p1Kept))
+
+        // Switch to person 2 -> person 1's record closes, device ends, disk is pruned!
+        host.personIs(2L)
+        advanceUntilIdle()
+
+        assertTrue(presenters.single().endedCount >= 1)
+        assertNull(host.device("exp_p1"))
+        assertNull(NuxDisk(File(tempDir, "disk")).read(p1Kept))
+
+        // Late withdrawal for person 1 with PERSON_CHANGED does not disturb person 2's admitted profile.
+        host.profile(listOf(pub), TEST_ASSET_BASE, person = 2L, admission = 3L)
+        host.withdraw(admission = 2L, reason = NuxWithdrawal.PERSON_CHANGED)
+        advanceUntilIdle()
+        assertNotNull(host.device("exp_p1"))
+        assertEquals(2L, host.device("exp_p1")?.kept?.person)
+
+        host.end()
+    }
+
+    @Test
+    fun withdrawalReasonsHoldForSignedInAndClearEverythingForCleared() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(50_000L)
+        val plan = "plan-w".encodeToByteArray()
+        val views = "views-w".encodeToByteArray()
+        val pub = samplePublication("exp_w", plan, views)
+        val httpTransport = FakeHttpAssetTransport().apply { register(pub, plan, views) }
+        val services = testServices(tempDir, httpTransport = httpTransport, ioDispatcher = dispatcher)
+        val presenters = mutableListOf<FakeNuxRecordPresenter>()
+
+        val host = NuxHost(
+            sessionFactory = { _, _ -> FakeNuxMachineSession(starts = setOf("go")) },
+            presenterFactory = { req -> FakeNuxRecordPresenter(req).also { presenters.add(it) } },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.profile(listOf(pub), TEST_ASSET_BASE, person = 1L, admission = 1L)
+        advanceUntilIdle()
+        clock.set(50_100L)
+        host.offer(NuxEvent("go", atMillis = 50_100L, values = emptyMap(), person = 1L))
+        advanceUntilIdle()
+        assertEquals(NuxRecordStatus.OPEN, presenters.single().status)
+
+        // SIGNED_IN holds running records and stored files/disks.
+        host.withdraw(admission = 2L, reason = NuxWithdrawal.SIGNED_IN)
+        advanceUntilIdle()
+        assertEquals(NuxRecordStatus.OPEN, presenters.single().status)
+        assertNotNull(services.files.stored(pub.plan.sha256))
+
+        // Superseded admission is ignored.
+        host.withdraw(admission = 1L, reason = NuxWithdrawal.CLEARED)
+        advanceUntilIdle()
+        assertEquals(NuxRecordStatus.OPEN, presenters.single().status)
+
+        // CLEARED ends all records, ends all devices, and prunes files and disks.
+        host.withdraw(admission = 3L, reason = NuxWithdrawal.CLEARED)
+        advanceUntilIdle()
+        assertEquals(NuxRecordStatus.ENDED, presenters.single().status)
+        assertNull(host.device("exp_w"))
+        assertNull(services.files.stored(pub.plan.sha256))
+
+        host.end()
+    }
+
+    @Test
+    fun profileAsksCollectsCopiesAndProfileAnsweredFeedsForegroundReturn() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val plan = "plan-round".encodeToByteArray()
+        val views = "views-round".encodeToByteArray()
+        val pub = samplePublication("exp_round", plan, views)
+        val httpTransport = FakeHttpAssetTransport().apply { register(pub, plan, views) }
+        val copyAsk = nuxAskBytes(hasCopy = true, payload = byteArrayOf(0x7A))
+        val createdSessions = mutableListOf<FakeNuxMachineSession>()
+        val nuxTransport = FakeNuxTransport()
+        val services = testServices(tempDir, httpTransport = httpTransport, nuxTransport = nuxTransport, ioDispatcher = dispatcher)
+
+        val host = NuxHost(
+            sessionFactory = { _, _ ->
+                FakeNuxMachineSession().apply {
+                    askPayload = copyAsk
+                }.also { createdSessions.add(it) }
+            },
+            presenterFactory = { req -> FakeNuxRecordPresenter(req) },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+        )
+
+        host.begin(services)
+        host.profile(listOf(pub), TEST_ASSET_BASE, person = 5L, admission = 1L)
+        advanceUntilIdle()
+
+        val asks = host.profileAsks(person = 5L)
+        assertNotNull(asks)
+        assertEquals(1, asks!!.copies.size)
+        assertEquals("exp_round", asks.copies.single().experienceId)
+        assertArrayEquals(copyAsk, asks.copies.single().body)
+        assertNull("profileAsks for another person must return null", host.profileAsks(person = 99L))
+
+        val directAsksBefore = nuxTransport.requests.count { it.first.kind == NuxRequest.Kind.ASK_IF_CURRENT }
+        host.presence(here = false)
+        advanceUntilIdle()
+        val returnAsks = host.profileAsks(person = 5L)!!
+        host.presence(here = true)
+        runCurrent()
+        host.profileAnswered(
+            answers = listOf(NuxProfileAnswer("exp_round", pub.plan.sha256, "round-answer".encodeToByteArray())),
+            to = returnAsks,
+        )
+        advanceUntilIdle()
+
+        assertEquals(
+            "Foreground return must consume profile round answer without posting direct ask_if_current",
+            directAsksBefore,
+            nuxTransport.requests.count { it.first.kind == NuxRequest.Kind.ASK_IF_CURRENT },
+        )
+        assertArrayEquals("round-answer".encodeToByteArray(), createdSessions.last().answersReceived.last())
+        host.end()
+    }
+
+    @Test
+    fun leavingDiskRetainsPlanViewsAndDiskUntilUncapturedTracksDrain() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val planV1 = "plan-v1".encodeToByteArray()
+        val viewsV1 = "views-v1".encodeToByteArray()
+        val pubV1 = samplePublication("exp_track", planV1, viewsV1, versionNumber = 1)
+        val httpTransport = FakeHttpAssetTransport().apply { register(pubV1, planV1, viewsV1) }
+
+        val allowCapture = AtomicBoolean(false)
+        val trackService = FakeNuxTrackService { allowCapture.get() }
+        val services = testServices(tempDir, httpTransport = httpTransport, trackService = trackService, ioDispatcher = dispatcher)
+
+        val uncapturedTrack = NuxMachineTrack(
+            name = "onboarding_done",
+            properties = "{}",
+            record = 1L,
+            generation = 1L,
+            counter = 1L,
+            atMillis = 60_000L,
+        )
+        val diskBytesWithTrack = "disk-with-track".encodeToByteArray()
+
+        val host = NuxHost(
+            sessionFactory = { _, _ ->
+                FakeNuxMachineSession(initialDisk = diskBytesWithTrack).apply {
+                    onRestore = { s, bytes ->
+                        if (bytes.contentEquals(diskBytesWithTrack)) {
+                            s.pendingTracks.add(uncapturedTrack)
+                        }
+                    }
+                }
+            },
+            presenterFactory = { req -> FakeNuxRecordPresenter(req) },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+        )
+
+        host.begin(services)
+        host.profile(listOf(pubV1), TEST_ASSET_BASE, person = 1L, admission = 1L)
+        advanceUntilIdle()
+
+        val v1Kept = NuxDisk.Kept(person = 1L, experience = "exp_track", plan = pubV1.plan.sha256)
+        assertNotNull(NuxDisk(File(tempDir, "disk")).read(v1Kept))
+
+        // Unlist pubV1 while capture still fails -> leaving disk + plan + views must stay!
+        host.profile(emptyList(), TEST_ASSET_BASE, person = 1L, admission = 2L)
+        advanceUntilIdle()
+        assertNotNull("Leaving disk with uncaptured track must stay", NuxDisk(File(tempDir, "disk")).read(v1Kept))
+        assertNotNull("Leaving disk plan must stay", services.files.stored(pubV1.plan.sha256))
+        assertNotNull("Leaving disk views must stay", services.files.stored(pubV1.views.sha256))
+
+        // Allow capture and trigger next prune -> track drains and leaving disk + files are pruned!
+        allowCapture.set(true)
+        host.profile(emptyList(), TEST_ASSET_BASE, person = 1L, admission = 3L)
+        advanceUntilIdle()
+        assertEquals(1, trackService.captured.size)
+        assertNull("Leaving disk must be pruned once tracks are captured", NuxDisk(File(tempDir, "disk")).read(v1Kept))
+        assertNull("Leaving plan must be pruned once tracks are captured", services.files.stored(pubV1.plan.sha256))
+        assertNull("Leaving views must be pruned once tracks are captured", services.files.stored(pubV1.views.sha256))
+
+        host.end()
+    }
+
+    @Test
+    fun reconnectRefetchesUnfetchedPublicationAndViewsUpdateReopensIdleDevice() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val plan = "plan-r".encodeToByteArray()
+        val viewsV1 = "views-r1".encodeToByteArray()
+        val viewsV2 = "views-r2".encodeToByteArray()
+        val pubV1 = samplePublication("exp_r", plan, viewsV1, versionNumber = 1)
+        val pubV2 = samplePublication("exp_r", plan, viewsV2, versionNumber = 2)
+        val httpTransport = FakeHttpAssetTransport(failAll = true).apply {
+            register(pubV1, plan, viewsV1)
+            register(pubV2, plan, viewsV2)
+        }
+        val services = testServices(tempDir, httpTransport = httpTransport, ioDispatcher = dispatcher)
+
+        val host = NuxHost(
+            sessionFactory = { _, _ -> FakeNuxMachineSession() },
+            presenterFactory = { req -> FakeNuxRecordPresenter(req) },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+        )
+
+        host.begin(services)
+        host.profile(listOf(pubV1), TEST_ASSET_BASE, person = 1L, admission = 1L)
+        advanceUntilIdle()
+        assertNull("Device must not open while plan/views failed to fetch", host.device("exp_r"))
+
+        // Go offline then back online with server healthy -> refetches and opens device!
+        host.connectionChanged(false)
+        httpTransport.failAll = false
+        host.connectionChanged(true)
+        advanceUntilIdle()
+        val firstDevice = host.device("exp_r")
+        assertNotNull(firstDevice)
+        assertEquals(pubV1.views.sha256, firstDevice!!.viewsSha256)
+
+        // Update views only with same plan SHA-256 -> idle device reopens over new views!
+        host.profile(listOf(pubV2), TEST_ASSET_BASE, person = 1L, admission = 2L)
+        advanceUntilIdle()
+        val secondDevice = host.device("exp_r")
+        assertNotNull(secondDevice)
+        assertTrue(firstDevice.ended)
+        assertEquals(pubV2.views.sha256, secondDevice!!.viewsSha256)
+
+        host.end()
+        assertTrue(secondDevice.ended)
+    }
+
+    @Test
+    fun launchAskWaitTimeoutUnblocksQueuedEventInHost() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(70_000L)
+        val plan = "plan-timeout".encodeToByteArray()
+        val views = "views-timeout".encodeToByteArray()
+        val pub = samplePublication("exp_timeout", plan, views)
+        val httpTransport = FakeHttpAssetTransport().apply { register(pub, plan, views) }
+        val neverAnswers = CompletableDeferred<NuxReply>()
+        val nuxTransport = FakeNuxTransport { req, _ ->
+            if (req.kind == NuxRequest.Kind.ASK_IF_CURRENT) neverAnswers.await() else NuxReply.Later("none")
+        }
+        val services = testServices(tempDir, httpTransport = httpTransport, nuxTransport = nuxTransport, ioDispatcher = dispatcher)
+
+        val host = NuxHost(
+            sessionFactory = { _, _ -> FakeNuxMachineSession(starts = setOf("go")) },
+            presenterFactory = { req -> FakeNuxRecordPresenter(req) },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.profile(listOf(pub), TEST_ASSET_BASE, person = 1L, admission = 1L)
+        runCurrent()
+
+        clock.set(70_100L)
+        host.offer(NuxEvent("go", atMillis = 70_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertEquals(0, host.recordsStarted)
+
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(1, host.recordsStarted)
+        assertNotNull(host.presenter("exp_timeout"))
+
+        host.end()
+        assertNull(host.presenter("exp_timeout"))
+    }
+
+    @Test
+    fun letGoEndsRunningRecordWhileKeepingDeviceAlive() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(80_000L)
+        val plan = "plan-letgo".encodeToByteArray()
+        val views = "views-letgo".encodeToByteArray()
+        val pub = samplePublication("exp_letgo", plan, views)
+        val httpTransport = FakeHttpAssetTransport().apply { register(pub, plan, views) }
+        val askCount = AtomicLong(0L)
+        val nuxTransport = FakeNuxTransport { req, _ ->
+            when (req.kind) {
+                NuxRequest.Kind.ASK_IF_CURRENT -> {
+                    val n = askCount.incrementAndGet()
+                    NuxReply.Answer((if (n == 1L) "current" else "let-go").encodeToByteArray())
+                }
+                else -> NuxReply.Later("none")
+            }
+        }
+        val services = testServices(tempDir, httpTransport = httpTransport, nuxTransport = nuxTransport, ioDispatcher = dispatcher)
+        val presenters = mutableListOf<FakeNuxRecordPresenter>()
+
+        val host = NuxHost(
+            sessionFactory = { _, _ ->
+                FakeNuxMachineSession(starts = setOf("open_me")).apply {
+                    onAnswer = { s, bytes ->
+                        if (bytes.decodeToString() == "let-go") s.openRecord = false
+                    }
+                }
+            },
+            presenterFactory = { req -> FakeNuxRecordPresenter(req).also { presenters.add(it) } },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.profile(listOf(pub), TEST_ASSET_BASE, person = 1L, admission = 1L)
+        advanceUntilIdle()
+
+        clock.set(80_100L)
+        host.offer(NuxEvent("open_me", atMillis = 80_100L, values = emptyMap(), person = 1L))
+        advanceUntilIdle()
+        assertEquals(NuxRecordStatus.OPEN, presenters.single().status)
+
+        // Foreground bounce triggers a second ask_if_current whose answer closes the copy -> letGo!
+        host.presence(here = false)
+        advanceUntilIdle()
+        host.presence(here = true)
+        advanceUntilIdle()
+
+        assertEquals(NuxRecordStatus.ENDED, presenters.single().status)
+        assertNull(host.presenter("exp_letgo"))
+        val activeDevice = host.device("exp_letgo")
+        assertNotNull("Device must stay alive after its record is let go", activeDevice)
+        assertFalse(activeDevice!!.ended)
+
+        host.end()
+    }
+}
