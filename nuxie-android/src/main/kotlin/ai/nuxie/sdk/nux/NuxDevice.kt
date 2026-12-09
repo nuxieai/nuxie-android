@@ -1,6 +1,7 @@
 package ai.nuxie.sdk.nux
 
 import ai.nuxie.sdk.logging.NuxieLog
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.coroutineContext
@@ -496,6 +497,7 @@ internal class NuxDevice(
     private val deliveryGate = NuxCallDeliveryGate()
     private val notices = NuxPresenceQueue()
     private val underWay = LinkedHashMap<Long, Job>()
+    private val queuedJobs = ConcurrentHashMap<Long, Job>()
     private val refusedOfflinePending = mutableListOf<NuxMachineCallID>()
 
     private var session: NuxMachineSession = openConfiguredSession()
@@ -510,6 +512,7 @@ internal class NuxDevice(
     private var waited: Job? = null
     private var askOut: Job? = null
     private var made = 0L
+    @Volatile
     private var askTicket = 0
     private var askUnderWay = false
     private var owesAsk = false
@@ -553,26 +556,31 @@ internal class NuxDevice(
 
     private fun openConfiguredSession(): NuxMachineSession {
         val created = openSession()
-        val persisted = disk.read(kept)
-        if (persisted != null) {
-            try {
-                created.restore(persisted)
-            } catch (error: Throwable) {
-                if (error is CancellationException) throw error
-                NuxieLog.e(
-                    LOG_TAG,
-                    "Failed to restore persisted Nux device disk",
-                    error,
-                    NuxieLog.sensitive("experienceId", kept.experience),
-                )
+        try {
+            val persisted = disk.read(kept)
+            if (persisted != null) {
+                try {
+                    created.restore(persisted)
+                } catch (error: Throwable) {
+                    if (error is CancellationException) throw error
+                    NuxieLog.e(
+                        LOG_TAG,
+                        "Failed to restore persisted Nux device disk",
+                        error,
+                        NuxieLog.sensitive("experienceId", kept.experience),
+                    )
+                }
             }
+            val now = clockMillis()
+            val world = worldNow()
+            created.setClock(wallClock(), now)
+            created.setOnline(world.online, now)
+            created.setClear(world.clear, now)
+            return created
+        } catch (error: Throwable) {
+            runCatching { created.close() }
+            throw error
         }
-        val now = clockMillis()
-        val world = worldNow()
-        created.setClock(wallClock(), now)
-        created.setOnline(world.online, now)
-        created.setClear(world.clear, now)
-        return created
     }
 
     fun launch() {
@@ -686,7 +694,7 @@ internal class NuxDevice(
         val currentEdge = edge ?: return
         handingBack = actorScope.launch(NuxDeviceLaneElement(entered = false)) {
             try {
-                lane {
+                lane(allowAfterEnd = true) {
                     try {
                         currentEdge.close()
                     } catch (error: Throwable) {
@@ -721,6 +729,9 @@ internal class NuxDevice(
         val jobs = underWay.values.toList()
         underWay.clear()
         jobs.forEach { it.cancel() }
+        val laneJobs = queuedJobs.values.toList()
+        queuedJobs.clear()
+        laneJobs.forEach { it.cancel() }
         waited?.cancel()
         waited = null
         askOut?.cancel()
@@ -883,9 +894,9 @@ internal class NuxDevice(
                 return true
             }
             if (ended) throw CancellationException("NuxDevice ended")
-            val handedIn = lane {
-                if (admit(Inbound.Answer(ticket)) != Admission.NOW) return@lane false
-                run(again = false) { s, _ ->
+            val delivery = lane {
+                if (admit(Inbound.Answer(ticket)) != Admission.NOW) return@lane NuxEdgeDelivery.Dropped
+                runWhen(again = false, admitted = { admit(Inbound.Answer(ticket)) == Admission.NOW }) { s, _ ->
                     val currentAsk = s.askIfCurrent()
                     if (currentAsk == null || !currentAsk.contentEquals(bytes)) {
                         false
@@ -896,6 +907,7 @@ internal class NuxDevice(
                 }
             }
             if (askTicket != ticket) return false
+            val handedIn = delivery is NuxEdgeDelivery.Delivered && delivery.value
             if (!handedIn) {
                 NuxieLog.i(
                     LOG_TAG,
@@ -926,9 +938,9 @@ internal class NuxDevice(
         if (ended) return false
         val plan = kept.plan
         return try {
-            lane {
-                if (admit(Inbound.Answer(ticket)) != Admission.NOW) return@lane false
-                run(again = false) { s, _ ->
+            val delivery = lane {
+                if (admit(Inbound.Answer(ticket)) != Admission.NOW) return@lane NuxEdgeDelivery.Dropped
+                runWhen(again = false, admitted = { admit(Inbound.Answer(ticket)) == Admission.NOW }) { s, _ ->
                     val asksNow = s.askIfCurrent()
                     if (!NuxProfileRounds.answers(held, plan = plan, asksNow = asksNow)) {
                         false
@@ -938,6 +950,7 @@ internal class NuxDevice(
                     }
                 }
             }
+            delivery is NuxEdgeDelivery.Delivered && delivery.value
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
@@ -1522,22 +1535,39 @@ internal class NuxDevice(
         return deferred
     }
 
-    private fun <T> queued(entry: suspend () -> T): Deferred<T> {
+    private fun <T> queued(
+        allowAfterEnd: Boolean = false,
+        entry: suspend () -> T,
+    ): Deferred<T> {
         val before = laneTail
+        made += 1L
+        val key = made
         val next = actorScope.async(NuxDeviceLaneElement(entered = true)) {
-            before?.join()
-            entry()
+            try {
+                before?.join()
+                if (!allowAfterEnd && ended) throw CancellationException("NuxDevice ended")
+                entry()
+            } finally {
+                queuedJobs.remove(key)
+            }
+        }
+        if (!allowAfterEnd) {
+            queuedJobs[key] = next
+            next.invokeOnCompletion { queuedJobs.remove(key) }
         }
         laneTail = next
         return next
     }
 
-    private suspend fun <T> lane(entry: suspend () -> T): T = queued(entry).await()
+    private suspend fun <T> lane(
+        allowAfterEnd: Boolean = false,
+        entry: suspend () -> T,
+    ): T = queued(allowAfterEnd = allowAfterEnd, entry = entry).await()
 
     private fun spawnEntry(entry: suspend () -> Unit) {
         spawn {
             try {
-                lane(entry)
+                lane(entry = entry)
             } catch (_: CancellationException) {
                 // Device ended.
             }
@@ -1714,6 +1744,7 @@ internal class NuxDevice(
     }
 
     private fun <T> direct(body: (NuxMachineSession) -> T): T {
+        if (ended) throw CancellationException("NuxDevice ended")
         val value = body(session)
         keep(session.disk())
         return value

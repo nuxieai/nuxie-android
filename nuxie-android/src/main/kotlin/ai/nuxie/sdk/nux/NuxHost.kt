@@ -3,13 +3,13 @@ package ai.nuxie.sdk.nux
 import ai.nuxie.sdk.logging.NuxieLog
 import java.io.File
 import java.net.URI
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -674,6 +674,7 @@ internal class NuxHost(
             person = record.person,
             publication = record.experience.publication,
         )
+        val boundServerCall = AtomicReference<(suspend (NuxMachineCallID, ByteArray) -> Unit)?>(null)
         val presenter = presenterFactory.create(
             NuxRecordPresenterRequest(
                 publication = record.experience.publication,
@@ -685,7 +686,12 @@ internal class NuxHost(
                 files = activeServices.files,
                 keepDisk = device.keepDisk(),
                 tracked = device.tracked(),
-                serverCall = device.postServerCall(),
+                serverCall = { call, body ->
+                    val activeCall = boundServerCall.get()
+                    if (activeCall != null) {
+                        activeCall(call, body)
+                    }
+                },
                 onDownloadChanged = { asking ->
                     actorScope.launch {
                         record.downloads += if (asking) 1 else -1
@@ -713,21 +719,23 @@ internal class NuxHost(
         record.device = device
         record.phase = RecordPhase.Starting
         recordsStarted += 1
-        record.startJob = actorScope.launch {
-            try {
-                device.free(presenter)
-                if (!record.closing && !device.ended) {
-                    presenter.start(queued.beginning) { makeEdge ->
-                        device.lend(presenter, makeEdge)
-                    }
-                }
-            } finally {
-                withContext(NonCancellable + actorDispatcher) {
-                    record.startReturned = true
-                    settle()
+        val startJob = actorScope.launch {
+            device.free(presenter)
+            if (!record.closing && !device.ended) {
+                boundServerCall.set(device.postServerCall())
+                presenter.start(queued.beginning) { makeEdge ->
+                    boundServerCall.set(device.postServerCall())
+                    device.lend(presenter, makeEdge)
                 }
             }
         }
+        startJob.invokeOnCompletion {
+            actorScope.launch {
+                record.startReturned = true
+                settle()
+            }
+        }
+        record.startJob = startJob
         return true
     }
 
@@ -932,79 +940,75 @@ internal class NuxHost(
         val files = activeServices.files
         experience.running += 1 + publication.assets.size
 
-        experience.fetching.add(
-            actorScope.launch {
+        val planAndViewsJob = actorScope.launch {
+            try {
+                val (planBytes, viewsBytes) = withContext(ioDispatcher) {
+                    val planDeferred = async {
+                        files.ensure(
+                            key = publication.plan.key,
+                            sha256 = publication.plan.sha256,
+                            sizeBytes = publication.plan.sizeBytes,
+                            base = base,
+                        )
+                    }
+                    val viewsDeferred = async {
+                        files.ensure(
+                            key = publication.views.key,
+                            sha256 = publication.views.sha256,
+                            sizeBytes = publication.views.sizeBytes,
+                            base = base,
+                        )
+                    }
+                    val planFile = planDeferred.await()
+                    val viewsFile = viewsDeferred.await()
+                    planFile.readBytes() to viewsFile.readBytes()
+                }
+                if (!experience.closing) {
+                    open(experience, planBytes, viewsBytes)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                NuxieLog.e(
+                    LOG_TAG,
+                    "Failed to fetch Nux plan and views",
+                    error,
+                    NuxieLog.sensitive("experienceId", publication.experienceId),
+                )
+                experience.unfetched = true
+                watchConnection()
+            }
+        }
+        planAndViewsJob.invokeOnCompletion {
+            actorScope.launch { fetchEnded(experience) }
+        }
+        experience.fetching.add(planAndViewsJob)
+
+        for (asset in publication.assets) {
+            val assetJob = actorScope.launch {
                 try {
-                    val (planBytes, viewsBytes) = withContext(ioDispatcher) {
-                        val planDeferred = async {
-                            files.ensure(
-                                key = publication.plan.key,
-                                sha256 = publication.plan.sha256,
-                                sizeBytes = publication.plan.sizeBytes,
-                                base = base,
-                            )
-                        }
-                        val viewsDeferred = async {
-                            files.ensure(
-                                key = publication.views.key,
-                                sha256 = publication.views.sha256,
-                                sizeBytes = publication.views.sizeBytes,
-                                base = base,
-                            )
-                        }
-                        val planFile = planDeferred.await()
-                        val viewsFile = viewsDeferred.await()
-                        planFile.readBytes() to viewsFile.readBytes()
-                    }
-                    if (!experience.closing) {
-                        open(experience, planBytes, viewsBytes)
-                    }
+                    files.ensure(
+                        key = asset.key,
+                        sha256 = asset.sha256,
+                        sizeBytes = asset.sizeBytes,
+                        base = base,
+                    )
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Throwable) {
                     NuxieLog.e(
                         LOG_TAG,
-                        "Failed to fetch Nux plan and views",
+                        "Failed to fetch Nux asset in background",
                         error,
                         NuxieLog.sensitive("experienceId", publication.experienceId),
+                        NuxieLog.sensitive("assetPath", asset.path),
                     )
-                    experience.unfetched = true
-                    watchConnection()
-                } finally {
-                    withContext(NonCancellable + actorDispatcher) {
-                        fetchEnded(experience)
-                    }
                 }
-            },
-        )
-
-        for (asset in publication.assets) {
-            experience.fetching.add(
-                actorScope.launch {
-                    try {
-                        files.ensure(
-                            key = asset.key,
-                            sha256 = asset.sha256,
-                            sizeBytes = asset.sizeBytes,
-                            base = base,
-                        )
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: Throwable) {
-                        NuxieLog.e(
-                            LOG_TAG,
-                            "Failed to fetch Nux asset in background",
-                            error,
-                            NuxieLog.sensitive("experienceId", publication.experienceId),
-                            NuxieLog.sensitive("assetPath", asset.path),
-                        )
-                    } finally {
-                        withContext(NonCancellable + actorDispatcher) {
-                            fetchEnded(experience)
-                        }
-                    }
-                },
-            )
+            }
+            assetJob.invokeOnCompletion {
+                actorScope.launch { fetchEnded(experience) }
+            }
+            experience.fetching.add(assetJob)
         }
     }
 

@@ -583,4 +583,154 @@ class NuxHostTest {
 
         host.end()
     }
+
+    @Test
+    fun serverCallBindsEpochAfterPriorRecordHandBackSoNewPresenterCallsAreNotRejected() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(90_000L)
+        val plan = "plan-epoch".encodeToByteArray()
+        val views = "views-epoch".encodeToByteArray()
+        val pub = samplePublication("exp_epoch", plan, views)
+        val httpTransport = FakeHttpAssetTransport().apply { register(pub, plan, views) }
+        val callId = NuxMachineCallID(777L)
+        val nuxTransport = FakeNuxTransport { req, _ ->
+            when (req.kind) {
+                NuxRequest.Kind.ASK_IF_CURRENT -> NuxReply.Answer("current".encodeToByteArray())
+                NuxRequest.Kind.TAKE_COPY -> NuxReply.Answer("copy-1".encodeToByteArray())
+                NuxRequest.Kind.CALL_ARRIVAL -> NuxReply.Answer("call-ok".encodeToByteArray())
+                else -> NuxReply.Later("none")
+            }
+        }
+        val services = testServices(tempDir, httpTransport = httpTransport, nuxTransport = nuxTransport, ioDispatcher = dispatcher)
+        val priorEdgeCloseGate = CompletableDeferred<Unit>()
+        val priorEdgeClosing = CompletableDeferred<Unit>()
+        var secondPresenterRequest: NuxRecordPresenterRequest? = null
+        var activeSession: FakeNuxMachineSession? = null
+        var createdCount = 0
+
+        val host = NuxHost(
+            sessionFactory = { _, _ ->
+                FakeNuxMachineSession(starts = setOf("go")).also { activeSession = it }
+            },
+            presenterFactory = { req ->
+                val isFirst = (createdCount++ == 0)
+                if (isFirst) {
+                    // First record (from server copy): its edge suspends during close() so hand-back
+                    // happens AFTER the second presenter is constructed, advancing recordEpoch!
+                    object : NuxRecordPresenter by FakeNuxRecordPresenter(req) {
+                        private var _status = NuxRecordStatus.NOT_STARTED
+                        override val status: NuxRecordStatus get() = _status
+                        override var onStatusChanged: (() -> Unit)? = null
+                        override suspend fun start(
+                            beginning: NuxRecordStart,
+                            lend: ((NuxMachineSession) -> NuxRecordEdge) -> NuxRecordEdge,
+                        ) {
+                            lend { session ->
+                                (session as FakeNuxMachineSession).openRecord = false
+                                object : NuxRecordEdge {
+                                    override suspend fun <T> server(
+                                        nowMillis: Long,
+                                        admitted: () -> Boolean,
+                                        block: (NuxMachineSession) -> T,
+                                    ): NuxEdgeDelivery<T> = NuxEdgeDelivery.Delivered(block(session))
+
+                                    override suspend fun close() {
+                                        priorEdgeClosing.complete(Unit)
+                                        priorEdgeCloseGate.await()
+                                    }
+                                }
+                            }
+                            _status = NuxRecordStatus.DID_NOT_START
+                            onStatusChanged?.invoke()
+                        }
+                    }
+                } else {
+                    secondPresenterRequest = req
+                    FakeNuxRecordPresenter(req) { presenter, _, edge ->
+                        val s = edge.session as FakeNuxMachineSession
+                        s.openRecord = true
+                        s.pendingCalls[callId] = "ask-777".encodeToByteArray() to "arrival-777".encodeToByteArray()
+                        presenter.updateStatus(NuxRecordStatus.OPEN)
+                        // Immediately issue a serverCall from the new presenter!
+                        req.serverCall(callId, "arrival-777".encodeToByteArray())
+                    }
+                }
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.profile(listOf(pub), TEST_ASSET_BASE, person = 1L, admission = 1L)
+        runCurrent()
+        // Wait until first (copy) record finishes DID_NOT_START and its edge.close() is suspended in hand-back.
+        priorEdgeClosing.await()
+
+        // Offer event while prior hand-back is still in flight -> creates presenter #2 BEFORE recordEpoch increments!
+        clock.set(90_100L)
+        host.offer(NuxEvent("go", atMillis = 90_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertNotNull(secondPresenterRequest)
+
+        // Release prior edge.close() -> resetCallAttempts() increments recordEpoch, then presenter #2 starts and posts call_arrival!
+        priorEdgeCloseGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertTrue(
+            "New presenter's serverCall must use post-hand-back epoch and post CALL_ARRIVAL",
+            nuxTransport.requests.any { it.first.kind == NuxRequest.Kind.CALL_ARRIVAL },
+        )
+        assertFalse(
+            "Server call must be settled once CALL_ARRIVAL answered",
+            callId in activeSession!!.pendingCalls,
+        )
+        host.end()
+    }
+
+    @Test
+    fun preExecutionFetchCancellationStillDecrementsRunningAndUnblocksEnd() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val plan = "plan-pre".encodeToByteArray()
+        val views = "views-pre".encodeToByteArray()
+        val asset1 = "asset-1".encodeToByteArray()
+        val asset2 = "asset-2".encodeToByteArray()
+        val pub1 = samplePublication(
+            experienceId = "exp_pre_1",
+            planBytes = plan,
+            viewsBytes = views,
+            assets = listOf("a1.png" to asset1, "a2.png" to asset2),
+        )
+        val pub2 = samplePublication(
+            experienceId = "exp_pre_2",
+            planBytes = "plan-pre-2".encodeToByteArray(),
+            viewsBytes = "views-pre-2".encodeToByteArray(),
+            assets = listOf("b1.png" to "asset-b1".encodeToByteArray()),
+        )
+        val httpTransport = FakeHttpAssetTransport().apply {
+            register(pub1, plan, views, mapOf("a1.png" to asset1, "a2.png" to asset2))
+            register(pub2, "plan-pre-2".encodeToByteArray(), "views-pre-2".encodeToByteArray(), mapOf("b1.png" to "asset-b1".encodeToByteArray()))
+        }
+        val services = testServices(tempDir, httpTransport = httpTransport, ioDispatcher = dispatcher)
+        val host = NuxHost(
+            sessionFactory = { _, _ -> FakeNuxMachineSession() },
+            presenterFactory = { req -> FakeNuxRecordPresenter(req) },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+        )
+
+        host.begin(services)
+        // List pub1, immediately replace with pub2, and immediately end() WITHOUT pumping
+        // dispatcher in between so newly launched fetch/asset jobs are cancelled BEFORE
+        // their coroutine bodies ever start executing!
+        host.profile(listOf(pub1), TEST_ASSET_BASE, person = 1L, admission = 1L)
+        host.profile(listOf(pub2), TEST_ASSET_BASE, person = 1L, admission = 2L)
+        host.end()
+        advanceUntilIdle()
+        // Reaching here without hanging proves invokeOnCompletion decremented running to 0!
+        assertNull(host.device("exp_pre_1"))
+        assertNull(host.device("exp_pre_2"))
+    }
 }
