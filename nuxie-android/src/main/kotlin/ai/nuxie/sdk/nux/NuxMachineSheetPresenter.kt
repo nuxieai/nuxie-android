@@ -421,7 +421,7 @@ internal class NuxMachineSheetPresenter(
         ensureLaneWorkerStarted()
 
         runInLane(fallback = {}) {
-            if (isEnded() || activeEdge() == null) return@runInLane
+            if (isEnded() || activeEdge() == null || state.record.isFinal) return@runInLane
             val initialBlocked = synchronized(lock) { desiredBlocked }
             if (state.blocked != initialBlocked) {
                 send(NuxMachineSheetState.Event.Blocked(initialBlocked))
@@ -430,7 +430,7 @@ internal class NuxMachineSheetPresenter(
             val now = maxOf(machineNow(), waitingLast ?: Long.MIN_VALUE)
             tellEnvironment(now)
             tellPresencesBy(now)
-            if (isEnded() || activeEdge() == null) return@runInLane
+            if (isEnded() || activeEdge() == null || state.record.isFinal) return@runInLane
             when (beginning) {
                 is NuxRecordStart.Event -> openedEdge.start(beginning.name, beginning.values, now)
                 is NuxRecordStart.Copy -> openedEdge.copy(beginning.bytes, now)
@@ -511,6 +511,18 @@ internal class NuxMachineSheetPresenter(
             }
         }
         return would
+    }
+
+    /** Notifies the presenter that the host Activity was destroyed so the record retires cleanly. */
+    fun onHostDestroyed() {
+        dispatchEvent(
+            NuxMachineSheetState.Event.HostFault(
+                NuxMachineEdgeFault(
+                    code = "edge.no-host",
+                    detail = "Host activity was destroyed",
+                ),
+            ),
+        )
     }
 
     /** Notifies the presenter that the person began swiping a sheet down. */

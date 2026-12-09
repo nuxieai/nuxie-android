@@ -1,6 +1,7 @@
 package ai.nuxie.sdk.nux
 
 import android.app.Activity
+import android.content.Context
 import android.content.res.Configuration
 import android.os.Looper
 import android.os.SystemClock
@@ -8,7 +9,10 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.EditText
+import java.nio.file.Files
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -393,13 +397,234 @@ class AndroidNuxSegmentHostTest {
         assertTrue(liveHost.hasRegisteredObservers)
         assertEquals(NuxScreenClaim(wants = true, showing = true), presenter.screenClaim)
 
-        // Destroy activity -> observers unregistered, dialogs dismissed, presenter screenClaim cleared, edge closed!
+        // Destroy activity -> observers unregistered, activity ref cleared, dialogs dismissed, presenter faults & retires!
         controller.destroy()
         advanceUntilIdle()
         assertFalse("Observers must be unregistered on onActivityDestroyed", liveHost.hasRegisteredObservers)
+        assertFalse("Destroyed activity reference must be cleared", liveHost.retainsHostActivity)
         assertTrue(liveHost.activeSegmentIds.isEmpty())
+        assertEquals(NuxRecordStatus.FAULT, presenter.status)
         assertEquals(NuxScreenClaim(wants = false, showing = false), presenter.screenClaim)
         assertEquals(1, edgeClosed)
         presenter.closeScope()
+    }
+
+    @Test
+    fun hostActivityDestructionRetiresRecordInNuxHostAndAllowsFreshTriggerOnNewActivity() = runTest {
+        val tempDir = Files.createTempDirectory("nux-host-destroy-e2e").toFile()
+        val controller1 = Robolectric.buildActivity(Activity::class.java).setup()
+        val controller2 = Robolectric.buildActivity(Activity::class.java).setup()
+        try {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val plan = "plan-destroy".encodeToByteArray()
+            val views = "views-destroy".encodeToByteArray()
+            val pub = samplePublication("exp_destroy", planBytes = plan, viewsBytes = views)
+            val httpTransport = FakeHttpAssetTransport().apply { register(pub, plan, views) }
+            val services = testServices(tempDir, httpTransport = httpTransport, ioDispatcher = dispatcher)
+
+            val currentActivity = AtomicReference(controller1.get())
+            val hosts = mutableListOf<AndroidNuxSegmentHost>()
+            val presenters = mutableListOf<NuxMachineSheetPresenter>()
+            var journeySeq = 0L
+
+            val nuxHost = NuxHost(
+                sessionFactory = { _, _ -> FakeNuxMachineSession(starts = setOf("go")) },
+                presenterFactory = { _ ->
+                    val segHost = AndroidNuxSegmentHost(
+                        activity = currentActivity.get(),
+                        recoveryAffordanceDelayMillis = 0L,
+                    ).also { hosts.add(it) }
+                    val jId = ++journeySeq
+                    val root = page(jId, 1, "root", NuxMachinePresentation.COVER)
+                    NuxMachineSheetPresenter(
+                        segmentHost = segHost,
+                        edgeBuilder = { session, onReport ->
+                            object : NuxMachinePresenterEdge {
+                                override suspend fun start(event: String, values: Map<String, NuxEventValue>, nowMillis: Long) {
+                                    onReport(NuxMachineEdgeReport.Delivered(listOf(root), emptyList()))
+                                }
+                                override suspend fun copy(bytes: ByteArray, nowMillis: Long) = Unit
+                                override suspend fun wake(nowMillis: Long) = Unit
+                                override suspend fun presence(here: Boolean, nowMillis: Long) = Unit
+                                override suspend fun world(word: NuxMachineWorldWord, nowMillis: Long) = Unit
+                                override suspend fun environment(environment: NuxMachineEnvironment, nowMillis: Long) = Unit
+                                override suspend fun place(place: NuxMachineScreenPlace, shown: NuxMachineShown, nowMillis: Long) = Unit
+                                override suspend fun swipe(gesture: NuxMachineSwipeGesture, shown: NuxMachineShown, nowMillis: Long) =
+                                    NuxMachineSwipeDid.Dropped
+                                override suspend fun navigate(address: String, nowMillis: Long) = false
+                                override suspend fun refreshAssets() = Unit
+                                override suspend fun hostFault(fault: NuxMachineHostFault, nowMillis: Long) = Unit
+                                override suspend fun <T> server(
+                                    nowMillis: Long,
+                                    admitted: () -> Boolean,
+                                    block: (NuxMachineSession) -> T,
+                                ): NuxEdgeDelivery<T> = NuxEdgeDelivery.Delivered(block(session))
+                                override suspend fun close() = Unit
+                            }
+                        },
+                        mainDispatcher = dispatcher,
+                        clockMillis = { 10_000L },
+                    ).also { presenter ->
+                        segHost.attach(presenter)
+                        presenters.add(presenter)
+                    }
+                },
+                actorDispatcher = dispatcher,
+                ioDispatcher = dispatcher,
+                clockMillis = { 10_000L },
+            )
+
+            nuxHost.begin(services)
+            nuxHost.profile(listOf(pub), TEST_ASSET_BASE, person = 1L, admission = 1L)
+            advanceUntilIdle()
+            nuxHost.waitForIdle()
+
+            // First trigger on Activity 1 opens & presents.
+            nuxHost.offer(NuxEvent("go", atMillis = 10_100L, values = emptyMap(), person = 1L))
+            advanceUntilIdle()
+            nuxHost.waitForIdle()
+            assertEquals(1, nuxHost.recordsStarted)
+            assertEquals(NuxRecordStatus.OPEN, presenters[0].status)
+            assertEquals(NuxScreenClaim(wants = true, showing = true), presenters[0].screenClaim)
+
+            // Destroy Activity 1 -> presenter transitions to FAULT, releases Activity, and NuxHost retires the record!
+            controller1.destroy()
+            advanceUntilIdle()
+            nuxHost.waitForIdle()
+            assertEquals(NuxRecordStatus.FAULT, presenters[0].status)
+            assertFalse(hosts[0].hasRegisteredObservers)
+            assertFalse(hosts[0].retainsHostActivity)
+            assertNull("NuxHost must retire record once destroyed host faults", nuxHost.presenter("exp_destroy"))
+
+            // Switch to Activity 2 and trigger again -> NuxHost starts a fresh record cleanly!
+            currentActivity.set(controller2.get())
+            nuxHost.offer(NuxEvent("go", atMillis = 10_200L, values = emptyMap(), person = 1L))
+            advanceUntilIdle()
+            nuxHost.waitForIdle()
+            assertEquals(2, nuxHost.recordsStarted)
+            assertEquals(NuxRecordStatus.OPEN, presenters[1].status)
+            assertEquals(NuxScreenClaim(wants = true, showing = true), presenters[1].screenClaim)
+
+            nuxHost.end()
+            advanceUntilIdle()
+            presenters.forEach { it.closeScope() }
+        } finally {
+            controller2.destroy()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun sheetDragRespectsScrollableAndFocusedChildrenHandlesLoadingAndSnapshotsPolicy() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val events = mutableListOf<String>()
+
+        class AlwaysScrollableUpView(ctx: Context) : View(ctx) {
+            override fun canScrollVertically(direction: Int): Boolean = direction < 0
+        }
+
+        var contentView: View = AlwaysScrollableUpView(activity)
+        val host = AndroidNuxSegmentHost(
+            activity = activity,
+            recoveryAffordanceDelayMillis = 0L,
+            pageContentFactory = { _, _ -> contentView },
+        )
+        host.setCallbacks(object : AndroidNuxSegmentCallbacks {
+            override fun onSwipeBegan(segmentId: NuxMachineShown) { events.add("began:${segmentId.instance}") }
+            override fun onSwipeEnded(segmentId: NuxMachineShown, completed: Boolean) {
+                events.add("ended:${segmentId.instance}:$completed")
+            }
+            override fun onSwipeRefused(segmentId: NuxMachineShown) { events.add("refused:${segmentId.instance}") }
+            override fun onEdgeSwipeBegan(page: NuxMachineShown) = Unit
+            override fun onEdgeSwipeEnded(page: NuxMachineShown, completed: Boolean) = Unit
+            override fun onEdgeSwipeRefused(page: NuxMachineShown) = Unit
+            override fun onRefreshTapped() = Unit
+            override fun onExitTapped() = Unit
+            override fun onEnvironmentChanged() = Unit
+        })
+
+        val sheet1 = page(1, 20, "scrollable", NuxMachinePresentation.SHEET, swipeDown = NuxMachineSwipeWould.CLOSES)
+        host.present(listOf(sheet1), over = null) {}
+        val dialog1 = host.segmentDialog(sheet1.shown)!!
+        dialog1.sheetContentContainer.measure(
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY),
+        )
+        dialog1.sheetContentContainer.layout(0, 0, 400, 600)
+
+        // P2 #1: Downward drag over scrollable child is NOT intercepted!
+        val t0 = SystemClock.uptimeMillis()
+        val dDown = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, 100f, 50f, 0)
+        val dMove = MotionEvent.obtain(t0, t0 + 10, MotionEvent.ACTION_MOVE, 100f, 250f, 0)
+        assertFalse(dialog1.sheetContentContainer.onInterceptTouchEvent(dDown))
+        assertFalse(dialog1.sheetContentContainer.onInterceptTouchEvent(dMove))
+        assertTrue(events.isEmpty())
+        dDown.recycle(); dMove.recycle()
+
+        // P2 #1: Downward drag over focused EditText is NOT intercepted!
+        val focusedEditor = EditText(activity).apply {
+            isFocusable = true
+            isFocusableInTouchMode = true
+            requestFocus()
+        }
+        contentView = focusedEditor
+        val sheetEditor = page(1, 21, "editor", NuxMachinePresentation.SHEET, swipeDown = NuxMachineSwipeWould.CLOSES)
+        host.dismiss(sheet1.shown, animated = false) {}
+        host.present(listOf(sheetEditor), over = null) {}
+        val dialogEditor = host.segmentDialog(sheetEditor.shown)!!
+        dialogEditor.sheetContentContainer.measure(
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY),
+        )
+        dialogEditor.sheetContentContainer.layout(0, 0, 400, 600)
+        focusedEditor.requestFocus()
+        val eDown = MotionEvent.obtain(t0 + 20, t0 + 20, MotionEvent.ACTION_DOWN, 100f, 50f, 0)
+        val eMove = MotionEvent.obtain(t0 + 20, t0 + 30, MotionEvent.ACTION_MOVE, 100f, 250f, 0)
+        assertFalse(dialogEditor.sheetContentContainer.onInterceptTouchEvent(eDown))
+        assertFalse(dialogEditor.sheetContentContainer.onInterceptTouchEvent(eMove))
+        assertTrue(events.isEmpty())
+        eDown.recycle(); eMove.recycle()
+        host.dismiss(sheetEditor.shown, animated = false) {}
+
+        // P2 #2: LOADING arriving mid-drag cancels drag, restores translationY = 0f, and fires ended:false!
+        contentView = View(activity)
+        val sheet2 = page(1, 22, "loading_drag", NuxMachinePresentation.SHEET, swipeDown = NuxMachineSwipeWould.CLOSES)
+        host.present(listOf(sheet2), over = null) {}
+        val dialog2 = host.segmentDialog(sheet2.shown)!!
+        dialog2.sheetContentContainer.measure(
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY),
+        )
+        dialog2.sheetContentContainer.layout(0, 0, 400, 600)
+
+        val lDown = MotionEvent.obtain(t0 + 40, t0 + 40, MotionEvent.ACTION_DOWN, 100f, 50f, 0)
+        val lMove = MotionEvent.obtain(t0 + 40, t0 + 50, MotionEvent.ACTION_MOVE, 100f, 150f, 0)
+        dialog2.sheetContentContainer.dispatchTouchEvent(lDown)
+        dialog2.sheetContentContainer.dispatchTouchEvent(lMove)
+        assertEquals(listOf("began:22"), events)
+        assertTrue(dialog2.sheetContentContainer.translationY > 0f)
+        dialog2.updateAssets(NuxMachineAssets.Waiting(listOf("assets/a.png")))
+        assertEquals(0f, dialog2.sheetContentContainer.translationY, 0.001f)
+        assertEquals(listOf("began:22", "ended:22:false"), events)
+        lDown.recycle(); lMove.recycle()
+
+        // P2 #3: Policy flip (CLOSES -> STAYS) mid-drag still uses snapshotted CLOSES policy so began/ended pair cleanly!
+        events.clear()
+        dialog2.updateAssets(NuxMachineAssets.Ready)
+        val pDown = MotionEvent.obtain(t0 + 60, t0 + 60, MotionEvent.ACTION_DOWN, 100f, 50f, 0)
+        val pMove = MotionEvent.obtain(t0 + 60, t0 + 70, MotionEvent.ACTION_MOVE, 100f, 260f, 0)
+        val pUp = MotionEvent.obtain(t0 + 60, t0 + 80, MotionEvent.ACTION_UP, 100f, 260f, 0)
+        dialog2.sheetContentContainer.dispatchTouchEvent(pDown)
+        dialog2.sheetContentContainer.dispatchTouchEvent(pMove)
+        assertEquals(listOf("began:22"), events)
+        // Flip policy to STAYS mid-drag -> finishDrag MUST still emit ended:22:true matching began:22!
+        dialog2.follow(sheet2.copy(swipeDown = NuxMachineSwipeWould.STAYS))
+        dialog2.sheetContentContainer.dispatchTouchEvent(pUp)
+        assertEquals(listOf("began:22", "ended:22:true"), events)
+        pDown.recycle(); pMove.recycle(); pUp.recycle()
+
+        host.onReleased()
+        controller.destroy()
     }
 }

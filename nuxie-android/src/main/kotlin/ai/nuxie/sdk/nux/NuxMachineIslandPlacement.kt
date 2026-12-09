@@ -374,8 +374,8 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
     private class PlacedEntry(
         val islandId: NuxMachineIslandId,
         val field: NuxMachineIslandField,
+        val transformWrapper: FrameLayout,
         val holders: MutableList<NuxMachineIslandHolder> = mutableListOf(),
-        var skewWrapper: FrameLayout? = null,
         var worldToField: NuxMachineAffine2D? = null,
         var holderTransforms: List<Pair<NuxMachineIslandHolder, NuxMachineAffine2D>> = emptyList(),
         var boxWidth: Float = 0f,
@@ -441,8 +441,18 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
         if (isTerminal) {
             touchCapturedField = null
         }
-        if (!reach() || captured.parent == null || captured.visibility != View.VISIBLE) {
+        if (!reach() || !captured.isFocused || captured.parent == null || captured.visibility != View.VISIBLE) {
             touchCapturedField = null
+            if (action != MotionEvent.ACTION_CANCEL && captured.parent != null) {
+                val cancel = MotionEvent.obtain(ev).apply {
+                    this.action = MotionEvent.ACTION_CANCEL
+                }
+                try {
+                    super.dispatchTouchEvent(cancel)
+                } finally {
+                    cancel.recycle()
+                }
+            }
             return false
         }
         return super.dispatchTouchEvent(ev)
@@ -536,7 +546,7 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
                 if (touchCapturedField === gone.field) touchCapturedField = null
                 if (gone.field.isFocused) gone.field.blur()
                 (gone.field.parent as? ViewGroup)?.removeView(gone.field)
-                gone.skewWrapper?.let { (it.parent as? ViewGroup)?.removeView(it) }
+                (gone.transformWrapper.parent as? ViewGroup)?.removeView(gone.transformWrapper)
                 for (holder in gone.holders.asReversed()) {
                     (holder.parent as? ViewGroup)?.removeView(holder)
                 }
@@ -550,7 +560,7 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
             zOrder.add(island.islandId)
             placeOne(island, extent)
             val entry = placed[island.islandId]
-            val outermost: View? = entry?.holders?.firstOrNull() ?: entry?.skewWrapper ?: entry?.field
+            val outermost: View? = entry?.holders?.firstOrNull() ?: entry?.transformWrapper
             if (outermost != null && outermost.parent === this) {
                 outermost.bringToFront()
             }
@@ -559,7 +569,19 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
 
     private fun placeOne(island: NuxMachinePlacedIsland, surfaceExtent: RectF) {
         val entry = placed.getOrPut(island.islandId) {
-            PlacedEntry(islandId = island.islandId, field = island.field)
+            val wrapper = FrameLayout(context).apply {
+                clipChildren = false
+                clipToPadding = false
+            }
+            if (island.field.parent !== wrapper) {
+                (island.field.parent as? ViewGroup)?.removeView(island.field)
+                wrapper.addView(island.field)
+            }
+            PlacedEntry(
+                islandId = island.islandId,
+                field = island.field,
+                transformWrapper = wrapper,
+            )
         }
         val field = entry.field
         val frame = island.frame
@@ -641,22 +663,20 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
             )
         }
 
+        val wrapper = entry.transformWrapper
+        if (wrapper.parent !== parent) {
+            (wrapper.parent as? ViewGroup)?.removeView(wrapper)
+            parent.addView(wrapper)
+        }
+        if (field.parent !== wrapper) {
+            (field.parent as? ViewGroup)?.removeView(field)
+            wrapper.addView(field)
+        }
+
         val boxWidthPx = box.width().coerceAtLeast(0f).roundToInt()
         val boxHeightPx = box.height().coerceAtLeast(0f).roundToInt()
         val svd = localInParent.decomposeSvd(box.width().coerceAtLeast(0f), box.height().coerceAtLeast(0f))
         if (svd != null && svd.hasSkew) {
-            val wrapper = entry.skewWrapper ?: FrameLayout(context).apply {
-                clipChildren = false
-                clipToPadding = false
-            }.also { entry.skewWrapper = it }
-            if (wrapper.parent !== parent) {
-                (wrapper.parent as? ViewGroup)?.removeView(wrapper)
-                parent.addView(wrapper)
-            }
-            if (field.parent !== wrapper) {
-                (field.parent as? ViewGroup)?.removeView(field)
-                wrapper.addView(field)
-            }
             applyPhysicalLayoutParams(wrapper, svd.wrapperWidthPx, svd.wrapperHeightPx)
             wrapper.pivotX = 0f
             wrapper.pivotY = 0f
@@ -675,23 +695,22 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
             field.scaleX = 1f
             field.scaleY = 1f
         } else {
-            entry.skewWrapper?.let { oldWrapper ->
-                (field.parent as? ViewGroup)?.removeView(field)
-                (oldWrapper.parent as? ViewGroup)?.removeView(oldWrapper)
-                entry.skewWrapper = null
-            }
-            if (field.parent !== parent) {
-                (field.parent as? ViewGroup)?.removeView(field)
-                parent.addView(field)
-            }
             applyViewPlacement(
-                view = field,
+                view = wrapper,
                 widthPx = boxWidthPx,
                 heightPx = boxHeightPx,
                 tx = localInParent.tx,
                 ty = localInParent.ty,
                 linear = localInParent,
             )
+            applyPhysicalLayoutParams(field, boxWidthPx, boxHeightPx)
+            field.pivotX = 0f
+            field.pivotY = 0f
+            field.translationX = 0f
+            field.translationY = 0f
+            field.rotation = 0f
+            field.scaleX = 1f
+            field.scaleY = 1f
         }
         field.alpha = frame.opacity.coerceIn(0f, 1f)
         field.visibility = View.VISIBLE
@@ -703,8 +722,8 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
     }
 
     private fun hideField(entry: PlacedEntry) {
-        if (entry.field.parent == null) {
-            addView(entry.field)
+        if (entry.transformWrapper.parent == null) {
+            addView(entry.transformWrapper)
         }
         entry.field.visibility = View.GONE
         entry.worldToField = null
