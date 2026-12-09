@@ -1,5 +1,7 @@
 package ai.nuxie.sdk.experiences
 
+import ai.nuxie.sdk.nux.NuxProfileAnswer
+import ai.nuxie.sdk.nux.NuxPublication
 import java.net.URI
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -17,6 +19,8 @@ internal class JourneyPlaneProfile private constructor(
     val facts: JsonObject,
     val armedLegs: List<Arm>,
     val releases: List<Release>,
+    val nuxExperiences: List<NuxPublication> = emptyList(),
+    val nuxAnswers: List<NuxProfileAnswer> = emptyList(),
 ) {
     data class Arm(val reference: JsonObject, val binding: JsonObject,
         val entryCondition: JsonObject, val context: JsonObject, val conversion: Conversion? = null)
@@ -32,14 +36,13 @@ internal class JourneyPlaneProfile private constructor(
 
         fun decode(bytes: ByteArray): JourneyPlaneProfile {
             if (bytes.size > PROFILE_BYTES) fail("profile size")
-            // `nuxExperiences` lists an App's Experiences written in Nux. This
-            // SDK does not run them yet (UNIV-7521), so it takes the key and
-            // reads nothing of it, whatever its value; every other key stays
-            // exact.
+            // `nuxExperiences` and `nuxAnswers` carry Nux Experience publications
+            // and per-Experience server answers. Decoding them never fails the
+            // Journey profile; malformed entries are dropped individually.
             val root = exact(
                 JourneyReleaseEnvelope.parseObject(bytes),
                 setOf("schemaVersion", "status", "delivery", "features", "facts", "armedLegs", "releases"),
-                optional = setOf("nuxExperiences"),
+                optional = setOf("nuxExperiences", "nuxAnswers"),
             )
             if (text(root["schemaVersion"]) != "nuxie.journey-plane-profile.v2" || text(root["status"]) != "ok") fail("profile version")
             val delivery = exact(root["delivery"], setOf("renderBaseUrl", "assetBaseUrl"))
@@ -132,7 +135,17 @@ internal class JourneyPlaneProfile private constructor(
                 Arm(reference, binding, entry, context, measurement)
             }
             if (referenced != byDigest.keys) fail("unreferenced release")
-            return JourneyPlaneProfile(JourneyReleaseDelivery(origins[0], origins[1]), features, facts, arms, releases)
+            val nuxExperiences = NuxPublication.decodeEach(root["nuxExperiences"])
+            val nuxAnswers = NuxProfileAnswer.decodeEach(root["nuxAnswers"])
+            return JourneyPlaneProfile(
+                JourneyReleaseDelivery(origins[0], origins[1]),
+                features,
+                facts,
+                arms,
+                releases,
+                nuxExperiences,
+                nuxAnswers,
+            )
         }
 
         private fun conversion(value: JsonElement): Conversion {
