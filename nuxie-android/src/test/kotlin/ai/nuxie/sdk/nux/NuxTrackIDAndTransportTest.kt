@@ -4,10 +4,12 @@ import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class NuxTrackIDAndTransportTest {
@@ -98,6 +100,9 @@ class NuxTrackIDAndTransportTest {
             NuxReply.Later("unreachable"),
             NuxReply.from(Result.failure(IOException("offline"))),
         )
+        assertThrows(CancellationException::class.java) {
+            NuxReply.from(Result.failure(CancellationException("request cancelled")))
+        }
     }
 
     @Test

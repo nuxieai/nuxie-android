@@ -49,10 +49,10 @@ internal class NuxKeptFiles {
         }
     }
 
-    internal fun removeUnlessNamed(sha256: String, file: File) {
+    internal fun removeUnlessNamed(sha256: String, file: File): Boolean {
         synchronized(lock) {
-            if (sha256 in named) return
-            file.delete()
+            if (sha256 in named) return false
+            return file.delete()
         }
     }
 }
@@ -86,6 +86,8 @@ internal class NuxFiles(
     private val lock = Any()
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val fetching = mutableMapOf<String, Fetch>()
+    private val lastPromotedEpoch = mutableMapOf<String, Long>()
+    private var promotionEpoch = 0L
     private var closed = false
 
     suspend fun ensure(key: String, sha256: String, sizeBytes: Long, base: URI): File {
@@ -182,7 +184,11 @@ internal class NuxFiles(
                     copyVerified(response.body, tempFile, expectedSize, expectedSha256)
                 }
             }
-            promoteAtomically(tempFile, destination)
+            synchronized(lock) {
+                promoteAtomically(tempFile, destination)
+                promotionEpoch++
+                lastPromotedEpoch[expectedSha256] = promotionEpoch
+            }
             destination
         } finally {
             if (tempFile.exists()) {
@@ -237,35 +243,55 @@ internal class NuxFiles(
         }
     }
 
-    /** Stops every in-flight fetch and rejects future fetches. Stored files stay. */
+    /**
+     * Stops every in-flight fetch and rejects future fetches. Waits for every
+     * download to unwind (even if the caller is cancelled) before returning,
+     * then preserves caller cancellation. Stored files stay.
+     */
     suspend fun close() {
         val running = synchronized(lock) {
             closed = true
-            val list = fetching.values.toList()
-            fetching.clear()
-            list
+            fetching.values.toList()
         }
         for (fetch in running) {
             fetch.cancellation.cancel()
             fetch.work.cancel()
         }
-        for (fetch in running) {
-            runCatching { fetch.work.join() }
+        withContext(NonCancellable) {
+            for (fetch in running) {
+                try {
+                    fetch.work.join()
+                } finally {
+                    synchronized(lock) {
+                        fetching.entries.removeAll { it.value === fetch }
+                    }
+                }
+            }
         }
+        kotlin.coroutines.coroutineContext.ensureActive()
     }
 
     /**
      * Removes every stored file whose SHA-256 [kept] does not name as the prune
-     * reaches it, skipping files currently being fetched.
+     * reaches it, skipping files currently being fetched or promoted after this
+     * prune began.
      */
-    fun keep(kept: NuxKeptFiles) {
+    fun keep(kept: NuxKeptFiles) = keep(kept, beforeCheckingFile = null)
+
+    internal fun keep(kept: NuxKeptFiles, beforeCheckingFile: ((String) -> Unit)?) {
+        val pruneStartEpoch = synchronized(lock) { promotionEpoch }
         val storedDir = File(directory, "sha256")
         val files = storedDir.listFiles() ?: return
         for (file in files) {
             val name = file.name
-            val isFetching = synchronized(lock) { name in fetching }
-            if (!isFetching) {
-                kept.removeUnlessNamed(name, file)
+            beforeCheckingFile?.invoke(name)
+            synchronized(lock) {
+                val promotedAt = lastPromotedEpoch[name] ?: 0L
+                if (name !in fetching && promotedAt <= pruneStartEpoch) {
+                    if (kept.removeUnlessNamed(name, file)) {
+                        lastPromotedEpoch.remove(name)
+                    }
+                }
             }
         }
     }

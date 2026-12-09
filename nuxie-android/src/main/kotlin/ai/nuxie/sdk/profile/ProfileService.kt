@@ -2,6 +2,7 @@ package ai.nuxie.sdk.profile
 
 import ai.nuxie.sdk.features.FeatureInfo
 import ai.nuxie.sdk.experiences.JourneyArtifactManager
+import ai.nuxie.sdk.experiences.JourneyPlaneProfile
 import ai.nuxie.sdk.experiences.JourneyProfileCatalog
 import ai.nuxie.sdk.experiences.PreparedJourneyArtifacts
 import ai.nuxie.sdk.identity.IdentityProvider
@@ -452,8 +453,15 @@ internal class ProfileService(
                                     Log.w(LOG_TAG, "Journey plane profile commit failed", it)
                                     return@withContext false
                                 }
-                                resident = cached
-                                persist(cached)
+                                val persisted = CachedProfile(
+                                    distinctId = cached.distinctId,
+                                    locale = cached.locale,
+                                    cachedAtMillis = cached.cachedAtMillis,
+                                    validator = cached.validator,
+                                    body = JourneyPlaneProfile.stripTransientNuxAnswers(cached.body),
+                                )
+                                resident = persisted
+                                persist(persisted)
                                 featurePublication = stageFeatureProfile(
                                     cached.distinctId,
                                     cached.body,
@@ -639,7 +647,7 @@ internal class ProfileService(
                 cachedAtMillis = (root["cachedAtMillis"] as? JsonPrimitive)
                     ?.content?.toLongOrNull() ?: 0L,
                 validator = validator,
-                body = root.getValue("body").jsonObject,
+                body = JourneyPlaneProfile.stripTransientNuxAnswers(root.getValue("body").jsonObject),
             )
         }.getOrElse {
             Log.w(LOG_TAG, "Failed to load cached profile; evicting.", it)
@@ -667,7 +675,7 @@ internal class ProfileService(
                         }
                     })
                 }
-                put("body", cached.body)
+                put("body", JourneyPlaneProfile.stripTransientNuxAnswers(cached.body))
             }
             fileFor(cached.distinctId).writeText(root.toString())
         }.onFailure { Log.w(LOG_TAG, "Failed to persist profile cache", it) }

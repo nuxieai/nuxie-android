@@ -178,4 +178,109 @@ class NuxFilesTest {
         }
         cancelFiles.close()
     }
+
+    @Test
+    fun closeAwaitsInFlightDownloadCleanupEvenWhenCallerIsCancelledAndPreservesCancellation() = runBlocking {
+        val dir = tempDir()
+        val downloadStarted = CountDownLatch(1)
+        val allowStreamExit = CountDownLatch(1)
+        val streamClosed = CountDownLatch(1)
+        val digest = "3".repeat(64)
+
+        val transport = object : HttpTransport {
+            override fun execute(request: HttpTransport.Request): HttpTransport.Response =
+                error("should use open()")
+
+            override fun open(request: HttpTransport.Request): HttpTransport.StreamingResponse {
+                val stream = object : InputStream() {
+                    private var emittedFirstByte = false
+                    override fun read(): Int {
+                        if (!emittedFirstByte) {
+                            emittedFirstByte = true
+                            downloadStarted.countDown()
+                            return 0x42
+                        }
+                        allowStreamExit.await(5, TimeUnit.SECONDS)
+                        return -1
+                    }
+
+                    override fun close() {
+                        streamClosed.countDown()
+                    }
+                }
+                return HttpTransport.StreamingResponse(200, stream, finalUrl = request.url)
+            }
+        }
+
+        val files = NuxFiles(dir, transport)
+        val base = URI("https://assets.example.com/")
+        val fetchJob = launch(Dispatchers.Default) {
+            runCatching { files.ensure("slow.bin", digest, 1024L, base) }
+        }
+        assertTrue(downloadStarted.await(5, TimeUnit.SECONDS))
+
+        // Start close() and cancel its caller while the download is still unwinding.
+        val closeStarted = CountDownLatch(1)
+        var closeCaughtCancellation = false
+        val closeJob = launch(Dispatchers.Default) {
+            closeStarted.countDown()
+            try {
+                files.close()
+            } catch (_: CancellationException) {
+                closeCaughtCancellation = true
+            }
+        }
+        assertTrue(closeStarted.await(5, TimeUnit.SECONDS))
+        // Briefly yield so files.close() enters NonCancellable join before cancel.
+        Thread.sleep(50)
+        closeJob.cancel()
+        assertFalse(streamClosed.await(100, TimeUnit.MILLISECONDS))
+        assertFalse("close() must not complete while download unwinds", closeJob.isCompleted)
+
+        allowStreamExit.countDown()
+        closeJob.join()
+        fetchJob.join()
+
+        assertTrue("stream must be closed before close() returns", streamClosed.await(5, TimeUnit.SECONDS))
+        assertTrue("close() must preserve caller CancellationException", closeCaughtCancellation)
+        val leftoverTemps = File(dir, "incoming").listFiles().orEmpty()
+        assertEquals("expected zero leftover temp files after close()", 0, leftoverTemps.size)
+    }
+
+    @Test
+    fun staleKeepDoesNotDeleteFilePromotedAfterPruneStarted() = runBlocking {
+        val dir = tempDir()
+        val payload = "promoted-video-bytes".encodeToByteArray()
+        val digest = sha256(payload)
+        val transport = HttpTransport { _ -> HttpTransport.Response(200, payload) }
+        val files = NuxFiles(dir, transport)
+        val base = URI("https://assets.example.com/")
+
+        // Initial store promotes digest at epoch 1.
+        files.ensure("clip.mp4", digest, payload.size.toLong(), base)
+        assertNotNull(files.stored(digest))
+
+        // Prune 1 starts at epoch 1, lists `digest`, and pauses before checking it.
+        // While paused, Prune 2 deletes the old file and ensure() re-downloads & promotes
+        // a replacement (epoch 2) and completes. Prune 1 must NOT delete the replacement!
+        val emptyKept = NuxKeptFiles()
+        files.keep(emptyKept) { name ->
+            if (name == digest) {
+                files.keep(emptyKept)
+                assertNull(files.stored(digest))
+                runBlocking {
+                    files.ensure("clip.mp4", digest, payload.size.toLong(), base)
+                }
+                assertNotNull(files.stored(digest))
+            }
+        }
+        assertNotNull("stale prune must not delete file promoted after prune started", files.stored(digest))
+        assertArrayEquals(payload, files.stored(digest))
+
+        // A subsequent prune started AFTER promotion cleanly removes the unnamed file.
+        files.keep(emptyKept)
+        assertNull(files.stored(digest))
+
+        files.close()
+    }
 }

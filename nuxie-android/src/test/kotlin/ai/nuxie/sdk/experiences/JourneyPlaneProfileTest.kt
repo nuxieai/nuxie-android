@@ -177,6 +177,14 @@ class JourneyPlaneProfileTest {
         assertEquals("video", profile.nuxExperiences.single().assets.single().kind)
         assertEquals(1, profile.nuxAnswers.size)
         assertArrayEquals("hello".encodeToByteArray(), profile.nuxAnswers.single().body)
+
+        // Cached / disk re-decodes keep nuxExperiences while ignoring transient nuxAnswers.
+        val cachedProfile = JourneyPlaneProfile.decode(
+            root.toString().encodeToByteArray(),
+            includeTransientNuxAnswers = false,
+        )
+        assertEquals(1, cachedProfile.nuxExperiences.size)
+        assertTrue(cachedProfile.nuxAnswers.isEmpty())
     }
 
     @Test fun `every other unknown root key is still refused`() {
