@@ -4,6 +4,7 @@ import ai.nuxie.sdk.testsupport.InertBillingClientAdapter
 import ai.nuxie.sdk.Nuxie
 import ai.nuxie.sdk.NuxieConfiguration
 import ai.nuxie.sdk.NuxieEnvironment
+import ai.nuxie.sdk.NuxieEvent
 import ai.nuxie.sdk.core.NuxieCore
 import ai.nuxie.sdk.events.EventLog
 import ai.nuxie.sdk.events.NuxieContextBuilder
@@ -16,6 +17,7 @@ import java.net.URI
 import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -532,5 +534,271 @@ class NuxSdkWiringTest {
         assertFalse(req.containsKey("open"))
         assertFalse(req.containsKey("nuxCopies"))
         assertFalse(NuxInstall.directory(storageDir).exists())
+    }
+
+    @Test
+    fun nuxieTrackServiceHonorsBeforeSendRedactionAndDrop() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        File(context.filesDir, "nuxie/identity.json").delete()
+        val identity = IdentityService(context)
+        val person = requireNotNull(identity.distinctIdAndPerson().second)
+        val dbDir = tempDir("nux-beforesend-")
+        val store = SQLiteEventStore(context, databaseFile = File(dbDir, "events.db"))
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+        val beforeSendCalls = CopyOnWriteArrayList<String>()
+        val eventLog = EventLog(
+            store = store,
+            contextBuilder = NuxieContextBuilder(context, NuxieEnvironment.DEVELOPMENT, ai.nuxie.sdk.LogLevel.WARN, identity),
+            identity = identity,
+            beforeSend = { event ->
+                beforeSendCalls.add(event.name)
+                if (event.name == "drop_me") {
+                    null
+                } else {
+                    NuxieEvent(
+                        id = event.id,
+                        name = event.name,
+                        distinctId = event.distinctId,
+                        properties = event.properties + ("secret" to "[redacted]"),
+                        timestampMillis = event.timestampMillis,
+                    )
+                }
+            },
+            scope = scope,
+        )
+        val offered = CopyOnWriteArrayList<NuxEvent>()
+        eventLog.subscribeNuxCaptured { stored, capture ->
+            offered.add(NuxEvent.fromStoredEvent(stored, capture.person, capture.atMillis))
+        }
+        val tracks = NuxieTrackService(eventLog, identity)
+
+        try {
+            val redactId = UUID.fromString("22222222-3333-5444-8555-666666666666")
+            assertTrue(
+                tracks.capture(
+                    NuxTrack(
+                        name = "redact_me",
+                        properties = """{"secret":"raw-pii","ok":true}""",
+                        experienceId = "exp_privacy",
+                        eventId = redactId,
+                        atMillis = 1_700_000_010_000L,
+                        person = person,
+                    ),
+                ),
+            )
+            eventLog.awaitBarrier()
+            assertEquals(1, offered.size)
+            assertEquals(NuxEventValue.TextValue("[redacted]"), offered.single().values["secret"])
+            assertEquals(NuxEventValue.TextValue("exp_privacy"), offered.single().values["experience_id"])
+            val persisted = requireNotNull(store.stableEvent(redactId.toString()))
+            assertEquals("[redacted]", persisted.properties.getValue("secret").jsonPrimitive.content)
+
+            val dropId = UUID.fromString("33333333-4444-5555-8666-777777777777")
+            val dropTrack = NuxTrack(
+                name = "drop_me",
+                properties = """{"a":1}""",
+                experienceId = "exp_privacy",
+                eventId = dropId,
+                atMillis = 1_700_000_020_000L,
+                person = person,
+            )
+            assertTrue("dropped track is terminally settled", tracks.capture(dropTrack))
+            eventLog.awaitBarrier()
+            assertEquals(1, offered.size)
+            assertNull(store.stableEvent(dropId.toString()))
+            assertTrue(store.hasStableOutcome(dropId.toString()))
+            assertEquals(listOf("redact_me", "drop_me"), beforeSendCalls)
+
+            // Re-capturing the dropped eventId stays settled without re-running beforeSend.
+            assertTrue(tracks.capture(dropTrack))
+            assertEquals(listOf("redact_me", "drop_me"), beforeSendCalls)
+        } finally {
+            eventLog.closeWorkers()
+            store.close()
+        }
+    }
+
+    @Test
+    fun queuedNuxTrackForDepartedPersonIsFencedBeforeEnrichmentAndPersistence() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        File(context.filesDir, "nuxie/identity.json").delete()
+        val identity = IdentityService(context)
+        identity.setDistinctId("user_a")
+        val personA = requireNotNull(identity.distinctIdAndPerson().second)
+        var currentSessionId = "session_a"
+
+        val blockerEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val blockerRelease = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val beforeSendNames = CopyOnWriteArrayList<String>()
+
+        val dbDir = tempDir("nux-fence-")
+        val store = SQLiteEventStore(context, databaseFile = File(dbDir, "events.db"))
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+        val eventLog = EventLog(
+            store = store,
+            contextBuilder = NuxieContextBuilder(context, NuxieEnvironment.DEVELOPMENT, ai.nuxie.sdk.LogLevel.WARN, identity),
+            identity = identity,
+            beforeSend = { event ->
+                beforeSendNames.add(event.name)
+                if (event.name == "blocker") {
+                    blockerEntered.complete(Unit)
+                    runBlocking { blockerRelease.await() }
+                }
+                event
+            },
+            scope = scope,
+            sessionIdProvider = { currentSessionId },
+        )
+        val offered = CopyOnWriteArrayList<NuxEvent>()
+        eventLog.subscribeNuxCaptured { stored, capture ->
+            offered.add(NuxEvent.fromStoredEvent(stored, capture.person, capture.atMillis))
+        }
+        val tracks = NuxieTrackService(eventLog, identity)
+
+        try {
+            // Stall EventLog's commit worker on an earlier event for user A.
+            eventLog.capture("blocker")
+            blockerEntered.await()
+
+            // Enqueue user A's NuxTrack while user A is still current.
+            val trackId = UUID.fromString("44444444-5555-5666-8777-888888888888")
+            val captureJob = async(kotlinx.coroutines.Dispatchers.Default) {
+                tracks.capture(
+                    NuxTrack(
+                        name = "track_for_a",
+                        properties = """{"step":1}""",
+                        experienceId = "exp_a",
+                        eventId = trackId,
+                        atMillis = 1_700_000_030_000L,
+                        person = personA,
+                    ),
+                )
+            }
+            // Give captureJob a moment to enqueue behind "blocker".
+            kotlinx.coroutines.delay(50L)
+
+            // Switch to user B and rotate session before "blocker" completes.
+            identity.reset(keepAnonymousId = false)
+            identity.setDistinctId("user_b")
+            currentSessionId = "session_b"
+
+            blockerRelease.complete(Unit)
+            assertTrue("departed person's track resolves cleanly as dropped", captureJob.await())
+            eventLog.awaitBarrier()
+
+            // track_for_a must NOT have been enriched/passed to beforeSend, persisted, or offered.
+            assertFalse("beforeSend must not run for fenced departed track", "track_for_a" in beforeSendNames)
+            assertNull("departed track must not be persisted with user B context", store.stableEvent(trackId.toString()))
+            assertFalse(offered.any { it.name == "track_for_a" })
+        } finally {
+            blockerRelease.complete(Unit)
+            eventLog.closeWorkers()
+            store.close()
+        }
+    }
+
+    @Test
+    fun profileServiceSkipsFetchAndSettlesEmptyAnswersWhenSupersededDuringNuxProfileAsks() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        File(context.filesDir, "nuxie/identity.json").delete()
+        val storageDir = tempDir("nux-superseded-asks-")
+        val profileRequests = CopyOnWriteArrayList<JsonObject>()
+        val asksEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseAsks = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val settledAnswers = CopyOnWriteArrayList<Pair<List<NuxProfileAnswer>, NuxProfileAsks>>()
+
+        val suspendingRunner = object : NuxExperienceRunner {
+            override suspend fun begin(services: NuxExperienceServices) {}
+            override fun personIs(person: Long) {}
+            override suspend fun profile(publications: List<NuxPublication>, assetBase: URI, person: Long, admission: Long) {}
+            override suspend fun withdraw(admission: Long, reason: NuxWithdrawal) {}
+            override fun presence(here: Boolean) {}
+            override suspend fun offer(event: NuxEvent) {}
+            override suspend fun end() {}
+            override suspend fun profileAsks(person: Long): NuxProfileAsks {
+                asksEntered.complete(Unit)
+                releaseAsks.await()
+                return NuxProfileAsks(round = 1L, person = person, open = true, copies = emptyList())
+            }
+            override suspend fun profileAnswered(answers: List<NuxProfileAnswer>, to: NuxProfileAsks) {
+                settledAnswers.add(answers to to)
+            }
+        }
+
+        val transport = HttpTransport { request ->
+            if (request.url.path.endsWith("/profile")) {
+                profileRequests.add(Json.parseToJsonElement(request.body.decodeToString()).jsonObject)
+            }
+            HttpTransport.Response(500, """{"error":"should not be called"}""".encodeToByteArray())
+        }
+
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            transport = transport,
+            registerLifecycle = false,
+            requestInitialProfileRefresh = false,
+            eventDatabaseFile = File(storageDir, "events.db"),
+            profileCacheDirectory = File(storageDir, "profiles"),
+            nuxExperiences = suspendingRunner,
+            nuxStorageDirectory = storageDir,
+            billingClientFactory = InertBillingClientAdapter.factory,
+        )
+        Nuxie.setup(context, NuxieConfiguration("pk_test_superseded").apply {
+            environment = NuxieEnvironment.DEVELOPMENT
+        })
+        val core = requireNotNull(Nuxie.core)
+
+        val refreshJob = async(kotlinx.coroutines.Dispatchers.Default) {
+            core.profile.refreshAndWait()
+        }
+        asksEntered.await()
+
+        // Supersede the admission by changing locale while profileAsks is suspended!
+        val localeJob = async(kotlinx.coroutines.Dispatchers.Default) {
+            core.profile.setLocaleIdentifier("fr-FR")
+        }
+        kotlinx.coroutines.delay(50L)
+        releaseAsks.complete(Unit)
+
+        assertFalse("superseded refresh must abort before HTTP fetch", refreshJob.await())
+        assertTrue(localeJob.await())
+        assertEquals("superseded admission must not send POST /profile", 0, profileRequests.size)
+        assertEquals("begun asks must still settle once with empty answers", 1, settledAnswers.size)
+        assertTrue(settledAnswers.single().first.isEmpty())
+    }
+
+    @Test
+    fun eventLogNuxCaptureSubscriberRethrowsCancellationException() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        File(context.filesDir, "nuxie/identity.json").delete()
+        val identity = IdentityService(context)
+        val dbDir = tempDir("nux-cancel-sub-")
+        val store = SQLiteEventStore(context, databaseFile = File(dbDir, "events.db"))
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+        val eventLog = EventLog(
+            store = store,
+            contextBuilder = NuxieContextBuilder(context, NuxieEnvironment.DEVELOPMENT, ai.nuxie.sdk.LogLevel.WARN, identity),
+            identity = identity,
+            beforeSend = null,
+            scope = scope,
+        )
+        val firstInvoked = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val secondInvoked = java.util.concurrent.atomic.AtomicBoolean(false)
+        eventLog.subscribeNuxCaptured { _, _ ->
+            firstInvoked.complete(Unit)
+            throw kotlinx.coroutines.CancellationException("stop route worker")
+        }
+        eventLog.subscribeNuxCaptured { _, _ ->
+            secondInvoked.set(true)
+        }
+
+        try {
+            eventLog.capture("trigger_cancel")
+            firstInvoked.await()
+            kotlinx.coroutines.delay(50L)
+            assertFalse("CancellationException must not be swallowed to continue to next subscriber", secondInvoked.get())
+        } finally {
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            store.close()
+        }
     }
 }
