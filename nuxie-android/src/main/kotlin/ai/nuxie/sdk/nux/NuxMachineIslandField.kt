@@ -1,0 +1,554 @@
+package ai.nuxie.sdk.nux
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Color
+import android.graphics.Typeface
+import android.os.Build
+import android.text.Editable
+import android.text.InputType
+import android.text.Selection
+import android.text.TextWatcher
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputConnectionWrapper
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+
+/** Input keyboard/semantics kind for one `input` island. */
+internal enum class NuxMachineFieldKind {
+    TEXT,
+    EMAIL,
+    PASSWORD,
+    SEARCH,
+    TEL,
+    URL,
+    NUMBER,
+}
+
+/**
+ * Whether a presentation's fields may take new focus (`OPEN`) or only keep an
+ * existing focus while an in-page transition plays (`KEPT`).
+ */
+internal enum class NuxMachineFieldFocus {
+    OPEN,
+    KEPT,
+}
+
+/** Control event emitted by a native [NuxMachineIslandField] (text is never logged). */
+internal sealed class NuxMachineControl {
+    data class Change(val text: String) : NuxMachineControl()
+    data object Submit : NuxMachineControl()
+}
+
+/** Stable identifier of one `input` island on a Nux machine presentation. */
+internal data class NuxMachineIslandId(
+    val shown: NuxMachineShown,
+    val objectKey: String,
+)
+
+/** Visual and behavioral properties read from the runtime for one `input` island. */
+internal data class NuxMachineTextFieldLook(
+    val fontSizeSp: Float = 16f,
+    val weight: Float? = null,
+    val letterSpacing: Float = 0f,
+    val colorArgb: Int = Color.BLACK,
+    val placeholderColorArgb: Int? = null,
+    val align: Int = 0,
+    val obscured: Boolean = false,
+    val disabled: Boolean = false,
+    val maxCharacters: Int = 0,
+)
+
+/**
+ * Native Android [EditText] placed over one compiled `input` island, mirroring
+ * iOS `NuxieMachineIslandField`:
+ * - Serializes edits through [onControl] (`editsWaiting`) without merging.
+ * - Enforces UTF-16 `maxCharacters` on whole Unicode scalar boundaries without
+ *   refusing active IME composition spans, and never truncates Experience writes.
+ * - Reconciles Experience writes ([write]) while preserving selection across
+ *   common UTF-16 prefix/suffix and deferring writes arriving mid-composition.
+ * - Honors [presentationFocus] (`OPEN` vs `KEPT`) so fields never steal focus
+ *   mid-transition.
+ */
+// Nux supplies the text appearance; this editor needs platform IME behavior without AppCompat tinting.
+@SuppressLint("AppCompatCustomView")
+internal class NuxMachineIslandField(
+    context: Context,
+    var islandId: NuxMachineIslandId,
+    private val onControl: (NuxMachineControl, () -> Unit) -> Unit,
+) : EditText(context) {
+
+    private data class AppliedStyle(
+        val look: NuxMachineTextFieldLook,
+        val placeholder: String?,
+        val kind: NuxMachineFieldKind,
+        val hasTypeface: Boolean,
+    )
+
+    private data class CompositionWindow(
+        val startLength: Int,
+        val before: Int,
+        val after: Int,
+    )
+
+    /** Notified when editing starts (`true`) and ends (`false`). */
+    var onEditingChanged: ((Boolean) -> Unit)? = null
+
+    /** Number of local edits still waiting for lane delivery. */
+    var editsWaiting: Int = 0
+        private set
+
+    /** Latest Experience write deferred while an IME composition span was active. */
+    var heldWrite: String? = null
+        private set
+
+    /** Whether this presentation currently permits acquiring new keyboard focus. */
+    var presentationFocus: NuxMachineFieldFocus = NuxMachineFieldFocus.OPEN
+        private set
+
+    private var lastSent: String? = null
+    private var settledLength: Int = 0
+    private var composition: CompositionWindow? = null
+    private var maxCharacters: Int = 0
+    private var appliedStyle: AppliedStyle? = null
+    private var suppressWatcher: Boolean = false
+    private var lastAppliedInsets: IntArray = intArrayOf(0, 0, 0, 0)
+
+    init {
+        background = null
+        isSingleLine = true
+        setPadding(0, 0, 0, 0)
+        gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        applyKeyboard(NuxMachineFieldKind.TEXT, obscured = false)
+
+        addTextChangedListener(object : TextWatcher {
+            private var beforeLength: Int = 0
+            private var editStart: Int = 0
+            private var editBeforeCount: Int = 0
+            private var editAfterCount: Int = 0
+
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {
+                if (suppressWatcher) return
+                beforeLength = s?.length ?: 0
+                editStart = start
+                editBeforeCount = count
+                editAfterCount = after
+            }
+
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+
+            override fun afterTextChanged(editable: Editable?) {
+                if (suppressWatcher || editable == null) return
+                handleAfterTextChanged(editable, beforeLength, editStart, editBeforeCount, editAfterCount)
+            }
+        })
+
+        setOnEditorActionListener { _, actionId, event ->
+            val isAction = actionId == EditorInfo.IME_ACTION_DONE ||
+                actionId == EditorInfo.IME_ACTION_SEARCH ||
+                actionId == EditorInfo.IME_ACTION_GO ||
+                actionId == EditorInfo.IME_ACTION_SEND
+            val isEnterUp = event != null &&
+                event.keyCode == KeyEvent.KEYCODE_ENTER &&
+                event.action == KeyEvent.ACTION_DOWN
+            if (!isAction && !isEnterUp) return@setOnEditorActionListener false
+            if (isComposing(text)) return@setOnEditorActionListener false
+            submitAndBlur()
+            true
+        }
+
+        setOnFocusChangeListener { _, hasFocus ->
+            onEditingChanged?.invoke(hasFocus)
+        }
+    }
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        val base = super.onCreateInputConnection(outAttrs) ?: return null
+        return object : InputConnectionWrapper(base, false) {
+            override fun finishComposingText(): Boolean {
+                val result = super.finishComposingText()
+                onCompositionFinished()
+                return result
+            }
+        }
+    }
+
+    internal fun onCompositionFinished() {
+        val editable = text ?: return
+        if (isComposing(editable)) return
+        val deferredWrite = heldWrite
+        if (deferredWrite != null) {
+            heldWrite = null
+            composition = null
+            replaceTextPreservingSelection(deferredWrite)
+            return
+        }
+        val committed = composition
+        if (committed != null) {
+            composition = null
+            enforceLimitOnCommittedComposition(editable, committed)
+            val nowText = editable.toString()
+            settledLength = nowText.length
+            if (lastSent != nowText) {
+                dispatchControl(NuxMachineControl.Change(nowText))
+            }
+        }
+    }
+
+    fun takeFocusPolicy(focus: NuxMachineFieldFocus) {
+        presentationFocus = focus
+        val canFocusNow = isEnabled && (focus == NuxMachineFieldFocus.OPEN || isFocused)
+        isFocusable = canFocusNow
+        isFocusableInTouchMode = canFocusNow
+    }
+
+    /** Attempts to focus this field (honoring [presentationFocus] and [isEnabled]). */
+    fun focusAt(caretOffset: Int? = null): Boolean {
+        if (!isEnabled || presentationFocus != NuxMachineFieldFocus.OPEN) return false
+        isFocusable = true
+        isFocusableInTouchMode = true
+        val focused = requestFocus()
+        if (!focused) return false
+        val currentLen = text?.length ?: 0
+        val targetOffset = (caretOffset ?: currentLen).coerceIn(0, currentLen)
+        setSelection(targetOffset)
+        showSoftInput()
+        return true
+    }
+
+    fun blur() {
+        if (isFocused) {
+            clearFocus()
+        }
+        hideSoftInput()
+    }
+
+    fun setContentInsets(leftPx: Int, topPx: Int, rightPx: Int, bottomPx: Int) {
+        val l = leftPx.coerceAtLeast(0)
+        val t = topPx.coerceAtLeast(0)
+        val r = rightPx.coerceAtLeast(0)
+        val b = bottomPx.coerceAtLeast(0)
+        if (lastAppliedInsets[0] == l && lastAppliedInsets[1] == t &&
+            lastAppliedInsets[2] == r && lastAppliedInsets[3] == b
+        ) {
+            return
+        }
+        lastAppliedInsets = intArrayOf(l, t, r, b)
+        setPadding(l, t, r, b)
+    }
+
+    fun applyLook(
+        look: NuxMachineTextFieldLook,
+        placeholder: String?,
+        kind: NuxMachineFieldKind,
+        typeface: Typeface? = null,
+    ) {
+        maxCharacters = look.maxCharacters.coerceAtLeast(0)
+        val style = AppliedStyle(
+            look = look,
+            placeholder = placeholder,
+            kind = kind,
+            hasTypeface = typeface != null,
+        )
+        if (style == appliedStyle) return
+        val keyboardChanged = appliedStyle == null ||
+            appliedStyle?.kind != kind ||
+            appliedStyle?.look?.obscured != look.obscured
+        appliedStyle = style
+
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, look.fontSizeSp.coerceAtLeast(1f))
+        setTypeface(resolveTypeface(typeface, look.weight))
+        setTextColor(look.colorArgb)
+        letterSpacing = if (look.fontSizeSp > 0f) look.letterSpacing / look.fontSizeSp else 0f
+        gravity = when (look.align) {
+            1 -> Gravity.END or Gravity.CENTER_VERTICAL
+            2 -> Gravity.CENTER
+            else -> Gravity.START or Gravity.CENTER_VERTICAL
+        }
+        hint = placeholder
+        if (look.placeholderColorArgb != null) {
+            setHintTextColor(look.placeholderColorArgb)
+        }
+        isEnabled = !look.disabled
+        takeFocusPolicy(presentationFocus)
+        if (keyboardChanged) {
+            applyKeyboard(kind, look.obscured)
+        }
+    }
+
+    /** Applies text written by the Experience, respecting pending local edits and IME composition. */
+    fun write(value: String) {
+        if (editsWaiting > 0) return
+        val current = text?.toString().orEmpty()
+        if (isComposing(text)) {
+            heldWrite = if (current == value) null else value
+            return
+        }
+        if (current == value) return
+        replaceTextPreservingSelection(value)
+    }
+
+    private fun handleAfterTextChanged(
+        editable: Editable,
+        beforeLength: Int,
+        editStart: Int,
+        editBeforeCount: Int,
+        editAfterCount: Int,
+    ) {
+        val composingStart = BaseInputConnection.getComposingSpanStart(editable)
+        val composingEnd = BaseInputConnection.getComposingSpanEnd(editable)
+        val hasComposing = composingStart >= 0 && composingEnd >= composingStart
+
+        val deferredWrite = heldWrite
+        if (deferredWrite != null) {
+            heldWrite = null
+            if (!hasComposing) {
+                composition = null
+                replaceTextPreservingSelection(deferredWrite)
+                return
+            }
+        }
+
+        if (hasComposing) {
+            composition = CompositionWindow(
+                startLength = composition?.startLength ?: settledLength,
+                before = composingStart,
+                after = (editable.length - composingEnd).coerceAtLeast(0),
+            )
+        } else {
+            val committed = composition
+            if (committed != null) {
+                composition = null
+                enforceLimitOnCommittedComposition(editable, committed)
+            } else {
+                enforceLimitOnDirectEdit(editable, beforeLength, editStart, editBeforeCount, editAfterCount)
+            }
+        }
+
+        val nowText = editable.toString()
+        if (!hasComposing) {
+            settledLength = nowText.length
+        }
+        dispatchControl(NuxMachineControl.Change(nowText))
+    }
+
+    private fun enforceLimitOnDirectEdit(
+        editable: Editable,
+        beforeLength: Int,
+        editStart: Int,
+        editBeforeCount: Int,
+        editAfterCount: Int,
+    ) {
+        val limit = maxCharacters
+        if (limit <= 0) return
+        val newLength = editable.length
+        if (newLength <= limit || newLength <= beforeLength) return
+        val unchangedLength = (beforeLength - editBeforeCount).coerceAtLeast(0)
+        val room = (limit - unchangedLength).coerceAtLeast(0)
+        val insertedEnd = (editStart + editAfterCount).coerceAtMost(editable.length)
+        if (editStart < 0 || editStart > insertedEnd) return
+        val inserted = editable.subSequence(editStart, insertedEnd).toString()
+        val kept = prefixFittingUtf16(inserted, room)
+        if (kept.length == inserted.length) return
+        suppressWatcher = true
+        try {
+            editable.replace(editStart, insertedEnd, kept)
+            Selection.setSelection(editable, (editStart + kept.length).coerceAtMost(editable.length))
+        } finally {
+            suppressWatcher = false
+        }
+    }
+
+    private fun enforceLimitOnCommittedComposition(
+        editable: Editable,
+        committed: CompositionWindow,
+    ) {
+        val limit = maxCharacters
+        if (limit <= 0) return
+        val nowLength = editable.length
+        val outside = committed.before + committed.after
+        if (nowLength <= limit || nowLength <= committed.startLength || nowLength < outside) return
+        val runEnd = nowLength - committed.after
+        if (committed.before < 0 || runEnd < committed.before || runEnd > nowLength) return
+        val run = editable.subSequence(committed.before, runEnd).toString()
+        val kept = prefixFittingUtf16(run, (limit - outside).coerceAtLeast(0))
+        if (kept.length == run.length) return
+        suppressWatcher = true
+        try {
+            editable.replace(committed.before, runEnd, kept)
+            Selection.setSelection(editable, (committed.before + kept.length).coerceAtMost(editable.length))
+        } finally {
+            suppressWatcher = false
+        }
+    }
+
+    private fun replaceTextPreservingSelection(value: String) {
+        val current = text?.toString().orEmpty()
+        val (prefix, suffix) = commonUtf16(current, value)
+        val oldLength = current.length
+        val newLength = value.length
+        val rawStart = selectionStart
+        val rawEnd = selectionEnd
+        val hasSelection = rawStart >= 0 && rawEnd >= 0
+        val selStart = rawStart.coerceIn(0, oldLength)
+        val selEnd = rawEnd.coerceIn(0, oldLength)
+
+        fun carry(offset: Int): Int = when {
+            offset <= prefix -> offset
+            offset >= oldLength - suffix -> (offset + newLength - oldLength).coerceIn(0, newLength)
+            else -> (newLength - suffix).coerceIn(0, newLength)
+        }
+
+        suppressWatcher = true
+        try {
+            setText(value)
+            settledLength = newLength
+            if (hasSelection) {
+                setSelection(carry(selStart), carry(selEnd))
+            }
+        } finally {
+            suppressWatcher = false
+        }
+    }
+
+    internal fun submitAndBlur() {
+        val now = text?.toString().orEmpty()
+        if (lastSent != now) {
+            dispatchControl(NuxMachineControl.Change(now))
+        }
+        dispatchControl(NuxMachineControl.Submit)
+        blur()
+    }
+
+    private fun dispatchControl(control: NuxMachineControl) {
+        if (control is NuxMachineControl.Change) {
+            lastSent = control.text
+        }
+        editsWaiting += 1
+        onControl(control) {
+            editsWaiting = (editsWaiting - 1).coerceAtLeast(0)
+        }
+    }
+
+    private fun applyKeyboard(kind: NuxMachineFieldKind, obscured: Boolean) {
+        val baseInputType = when (kind) {
+            NuxMachineFieldKind.TEXT ->
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            NuxMachineFieldKind.EMAIL ->
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS or
+                    InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            NuxMachineFieldKind.PASSWORD ->
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or
+                    InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            NuxMachineFieldKind.SEARCH ->
+                InputType.TYPE_CLASS_TEXT
+            NuxMachineFieldKind.TEL ->
+                InputType.TYPE_CLASS_PHONE
+            NuxMachineFieldKind.URL ->
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or
+                    InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            NuxMachineFieldKind.NUMBER ->
+                InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or
+                    InputType.TYPE_NUMBER_FLAG_SIGNED
+        }
+        inputType = if (obscured && kind != NuxMachineFieldKind.PASSWORD) {
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        } else {
+            baseInputType
+        }
+        imeOptions = when (kind) {
+            NuxMachineFieldKind.SEARCH -> EditorInfo.IME_ACTION_SEARCH
+            else -> EditorInfo.IME_ACTION_DONE
+        }
+    }
+
+    private fun resolveTypeface(face: Typeface?, weight: Float?): Typeface {
+        val base = face ?: Typeface.DEFAULT
+        if (weight == null) return base
+        val clamped = weight.toInt().coerceIn(100, 900)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            Typeface.create(base, clamped, base.isItalic)
+        } else {
+            val style = if (clamped >= 600) Typeface.BOLD else Typeface.NORMAL
+            Typeface.create(base, style)
+        }
+    }
+
+    private fun showSoftInput() {
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    private fun hideSoftInput() {
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(windowToken, 0)
+    }
+
+    companion object {
+        internal fun isComposing(editable: Editable?): Boolean {
+            if (editable == null) return false
+            val start = BaseInputConnection.getComposingSpanStart(editable)
+            val end = BaseInputConnection.getComposingSpanEnd(editable)
+            return start >= 0 && end >= start
+        }
+
+        /**
+         * Longest prefix of whole Unicode scalars in [text] occupying at most
+         * [room] UTF-16 code units.
+         */
+        fun prefixFittingUtf16(text: String, room: Int): String {
+            if (room <= 0 || text.isEmpty()) return ""
+            var index = 0
+            while (index < text.length) {
+                val cp = text.codePointAt(index)
+                val step = Character.charCount(cp)
+                if (index + step > room) break
+                index += step
+            }
+            return text.substring(0, index)
+        }
+
+        /**
+         * Non-overlapping common prefix and suffix lengths (in UTF-16 code units)
+         * counted in whole Unicode scalars.
+         */
+        fun commonUtf16(old: String, new: String): Pair<Int, Int> {
+            val a = codePoints(old)
+            val b = codePoints(new)
+            var start = 0
+            while (start < a.size && start < b.size && a[start] == b[start]) {
+                start += 1
+            }
+            var end = 0
+            while (end < a.size - start && end < b.size - start &&
+                a[a.size - 1 - end] == b[b.size - 1 - end]
+            ) {
+                end += 1
+            }
+            var prefixUnits = 0
+            for (i in 0 until start) prefixUnits += Character.charCount(a[i])
+            var suffixUnits = 0
+            for (i in (a.size - end) until a.size) suffixUnits += Character.charCount(a[i])
+            return prefixUnits to suffixUnits
+        }
+
+        private fun codePoints(text: String): IntArray {
+            val count = text.codePointCount(0, text.length)
+            val out = IntArray(count)
+            var i = 0
+            var offset = 0
+            while (offset < text.length) {
+                val cp = text.codePointAt(offset)
+                out[i++] = cp
+                offset += Character.charCount(cp)
+            }
+            return out
+        }
+    }
+}
