@@ -1,6 +1,7 @@
 package ai.nuxie.sdk.nux
 
 import java.net.SocketTimeoutException
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -93,6 +94,7 @@ internal sealed class NuxReply {
     companion object {
         fun from(result: Result<NuxHTTPReply>): NuxReply {
             val reply = result.getOrElse { error ->
+                if (error is CancellationException) throw error
                 return Later(errorCode(error))
             }
             val code = reply.code ?: "status_${reply.status}"

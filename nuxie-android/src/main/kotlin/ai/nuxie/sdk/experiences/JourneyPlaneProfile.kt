@@ -34,7 +34,10 @@ internal class JourneyPlaneProfile private constructor(
         private val digest = Regex("^[a-f0-9]{64}$")
         private val journeyId = Regex("^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-7[a-fA-F0-9]{3}-[89abAB][a-fA-F0-9]{3}-[a-fA-F0-9]{12}$")
 
-        fun decode(bytes: ByteArray): JourneyPlaneProfile {
+        fun stripTransientNuxAnswers(body: JsonObject): JsonObject =
+            if ("nuxAnswers" in body) JsonObject(body - "nuxAnswers") else body
+
+        fun decode(bytes: ByteArray, includeTransientNuxAnswers: Boolean = true): JourneyPlaneProfile {
             if (bytes.size > PROFILE_BYTES) fail("profile size")
             // `nuxExperiences` and `nuxAnswers` carry Nux Experience publications
             // and per-Experience server answers. Decoding them never fails the
@@ -136,7 +139,11 @@ internal class JourneyPlaneProfile private constructor(
             }
             if (referenced != byDigest.keys) fail("unreferenced release")
             val nuxExperiences = NuxPublication.decodeEach(root["nuxExperiences"])
-            val nuxAnswers = NuxProfileAnswer.decodeEach(root["nuxAnswers"])
+            val nuxAnswers = if (includeTransientNuxAnswers) {
+                NuxProfileAnswer.decodeEach(root["nuxAnswers"])
+            } else {
+                emptyList()
+            }
             return JourneyPlaneProfile(
                 JourneyReleaseDelivery(origins[0], origins[1]),
                 features,

@@ -892,6 +892,108 @@ class ProfileServiceTest {
         Unit
     }
 
+    @Test
+    fun cachedPlaneProfileStripsTransientNuxAnswersAcrossProcessRestart() = runBlocking {
+        val fixture = planeProfileFixture()
+        val shaA = "a".repeat(64)
+        val shaB = "b".repeat(64)
+        val baseRoot = Json.parseToJsonElement(fixture.first).jsonObject
+        val withNux = JsonObject(
+            baseRoot + mapOf(
+                "nuxExperiences" to JsonArray(
+                    listOf(
+                        buildJsonObject {
+                            put("schema", "nuxie.nux-publication.v1")
+                            put("experienceId", "exp_nux_1")
+                            put("experienceVersionId", "ver_1")
+                            put("versionNumber", 1)
+                            put("environment", "live")
+                            put("appPlatformId", "app_platform_android")
+                            put("buildId", "build_1")
+                            putJsonObject("plan") { put("key", "nux/plan.bin"); put("sha256", shaA); put("sizeBytes", 8) }
+                            putJsonObject("views") { put("key", "nux/views.bin"); put("sha256", shaB); put("sizeBytes", 16) }
+                            putJsonArray("assets") {}
+                        },
+                    ),
+                ),
+                "nuxAnswers" to JsonArray(
+                    listOf(
+                        buildJsonObject {
+                            put("experienceId", "exp_nux_1")
+                            put("planSha256", shaA)
+                            put("body", "aGVsbG8=")
+                        },
+                    ),
+                ),
+            ),
+        ).toString()
+
+        val context = RuntimeEnvironment.getApplication()
+        val distinctId = IdentityService(context).distinctId()
+        val profileFile = profileFile(
+            context,
+            ProfileStorageScope("pk_test_profile", NuxieEnvironment.DEVELOPMENT),
+            distinctId,
+        )
+        profileFile.delete()
+
+        val writer = core(
+            profileTransport(body = withNux, etag = "\"plane-nux-v1\""),
+            journeyRuntime = { fixture.second },
+        )
+        assertTrue(writer.profile.refreshAndWait())
+        val liveSnapshot = requireNotNull(writer.journeyProfiles.snapshot(distinctId))
+        assertEquals(1, liveSnapshot.profile.nuxExperiences.size)
+        assertEquals(1, liveSnapshot.profile.nuxAnswers.size)
+        assertFalse(
+            "resident cached profile must not retain transient nuxAnswers",
+            requireNotNull(writer.profile.currentProfile()).body.containsKey("nuxAnswers"),
+        )
+        assertFalse(
+            "persisted profile cache on disk must not contain transient nuxAnswers",
+            profileFile.readText().contains("nuxAnswers"),
+        )
+        writer.stop()
+
+        // Reload offline in a fresh process: nuxExperiences persist, nuxAnswers stay empty.
+        val offline = FakeTransport().apply {
+            respond = { throw IOException("offline") }
+        }
+        val reader = core(offline, journeyRuntime = { fixture.second })
+        assertFalse(reader.profile.refreshAndWait())
+        val reloaded = requireNotNull(reader.journeyProfiles.snapshot(distinctId))
+        assertEquals(1, reloaded.profile.nuxExperiences.size)
+        assertTrue("reloaded cached profile must not carry stale nuxAnswers", reloaded.profile.nuxAnswers.isEmpty())
+        reader.stop()
+
+        // Even if a pre-fix disk cache file contains nuxAnswers, loadCached strips them on read.
+        val storedRoot = Json.parseToJsonElement(profileFile.readText()).jsonObject
+        val poisonedBody = JsonObject(
+            storedRoot.getValue("body").jsonObject + (
+                "nuxAnswers" to JsonArray(
+                    listOf(
+                        buildJsonObject {
+                            put("experienceId", "exp_nux_1")
+                            put("planSha256", shaA)
+                            put("body", "aGVsbG8=")
+                        },
+                    ),
+                )
+            ),
+        )
+        profileFile.writeText(JsonObject(storedRoot + ("body" to poisonedBody)).toString())
+        val legacyReader = core(offline, journeyRuntime = { fixture.second })
+        assertFalse(legacyReader.profile.refreshAndWait())
+        val legacyReloaded = requireNotNull(legacyReader.journeyProfiles.snapshot(distinctId))
+        assertTrue(
+            "legacy disk cache containing nuxAnswers must still strip them on read",
+            legacyReloaded.profile.nuxAnswers.isEmpty(),
+        )
+        legacyReader.stop()
+        profileFile.delete()
+        Unit
+    }
+
 
 
     @Test
