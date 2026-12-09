@@ -1,6 +1,8 @@
 package ai.nuxie.sdk.nux
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * In-memory coordinator for per-person profile `nuxAnswers` rounds, enforcing
@@ -112,6 +114,7 @@ internal class NuxProfileRounds {
      * then removes and returns the held answer iff [ask] is still the newest ask.
      */
     suspend fun take(ask: Ask): Held? {
+        currentCoroutineContext().ensureActive()
         while (true) {
             val registration: Pair<Long, CompletableDeferred<Unit>>? = synchronized(lock) {
                 if (live[ask.kept.person] == null || newestAsk[ask.kept] != ask.id) {
@@ -134,6 +137,7 @@ internal class NuxProfileRounds {
                 }
             }
         }
+        currentCoroutineContext().ensureActive()
         return synchronized(lock) {
             if (newestAsk[ask.kept] != ask.id) null else held.remove(ask.kept)
         }

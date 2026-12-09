@@ -93,6 +93,10 @@ internal class NuxieTestStore(
         }
     }
 
+    suspend fun isOwned(distinctId: String, productId: String): Boolean = mutex.withLock {
+        purchases[distinctId]?.containsKey(productId) == true
+    }
+
     suspend fun restorePurchases(distinctId: String): TestStoreRestoreResponse = when (choices.restore()) {
         // Like iOS, choosing Restored is explicit success even without history.
         TestStoreRestoreChoice.RESTORED -> TestStoreRestoreResponse(

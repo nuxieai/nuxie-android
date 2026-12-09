@@ -2,7 +2,9 @@ package ai.nuxie.sdk.nux
 
 import ai.nuxie.sdk.billing.ActivePurchasesResult
 import ai.nuxie.sdk.billing.BillingUnavailableException
+import ai.nuxie.sdk.billing.NuxieTestStore
 import ai.nuxie.sdk.billing.PlayBillingGateway
+import ai.nuxie.sdk.billing.PlayOneTimePurchaseOffer
 import ai.nuxie.sdk.billing.PlayPricingPhase
 import ai.nuxie.sdk.billing.PlayProductDetails
 import ai.nuxie.sdk.billing.PlayRecurrenceMode
@@ -47,6 +49,7 @@ internal class NuxieStoreService(
     private val identity: IdentityProvider,
     private val activityProvider: () -> Activity?,
     private val localeProvider: () -> Locale = Locale::getDefault,
+    private val testStore: NuxieTestStore? = null,
 ) : NuxStoreService {
 
     internal data class ParsedProductId(
@@ -61,6 +64,19 @@ internal class NuxieStoreService(
 
     override suspend fun product(id: String): NuxStoreProduct? {
         val parsed = parseProductId(id) ?: return null
+        val activeTestStore = testStore
+        if (activeTestStore != null) {
+            val owned = activeTestStore.isOwned(identity.distinctId(), id)
+            return NuxStoreProduct(
+                id = id,
+                title = parsed.storeProductId,
+                price = "",
+                period = "",
+                perMonth = null,
+                owned = owned,
+                offer = null,
+            )
+        }
         val matched = queryProduct(parsed) ?: return null
         val owned = isOwned(matched.productId, matched.productType)
         return projectProduct(id, parsed, matched, owned, localeProvider())
@@ -71,8 +87,8 @@ internal class NuxieStoreService(
         person: Long,
         publication: NuxPublication,
     ): NuxPurchaseStatus {
-        val here = identity.distinctIdAndPerson().second
-        if (here != person) {
+        val initialIdentity = identity.distinctIdAndPerson()
+        if (initialIdentity.second != person) {
             NuxieLog.i(
                 LOG_TAG,
                 "Nux purchase refused because its person is no longer on this device",
@@ -92,21 +108,28 @@ internal class NuxieStoreService(
             return NuxPurchaseStatus.FAILED
         }
         val parsed = parseProductId(id) ?: return NuxPurchaseStatus.FAILED
-        val matched = try {
-            queryProduct(parsed)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Throwable) {
-            NuxieLog.w(LOG_TAG, "Nux purchase product lookup failed", error, NuxieLog.sensitive("productId", id))
-            return NuxPurchaseStatus.FAILED
-        } ?: run {
-            NuxieLog.w(LOG_TAG, "Nux purchase failed because the store has no matching product", null, NuxieLog.sensitive("productId", id))
-            return NuxPurchaseStatus.FAILED
+        val storeProduct = if (testStore != null) {
+            buildTestStoreProduct(id, parsed, publication)
+        } else {
+            val matched = try {
+                queryProduct(parsed)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                NuxieLog.w(LOG_TAG, "Nux purchase product lookup failed", error, NuxieLog.sensitive("productId", id))
+                return NuxPurchaseStatus.FAILED
+            } ?: run {
+                NuxieLog.w(LOG_TAG, "Nux purchase failed because the store has no matching product", null, NuxieLog.sensitive("productId", id))
+                return NuxPurchaseStatus.FAILED
+            }
+            buildStoreProduct(id, parsed, matched, publication)
         }
 
-        // Re-check person immediately before launching billing flow in case
-        // identity changed while product details were being fetched.
-        if (identity.distinctIdAndPerson().second != person) {
+        // Capture ownerDistinctId atomically with the person check immediately
+        // before launching checkout so a departing person can never charge an
+        // arriving customer.
+        val (ownerDistinctId, currentPerson) = identity.distinctIdAndPerson()
+        if (currentPerson != person) {
             NuxieLog.i(
                 LOG_TAG,
                 "Nux purchase refused because its person changed before checkout began",
@@ -116,8 +139,20 @@ internal class NuxieStoreService(
             return NuxPurchaseStatus.FAILED
         }
 
-        val storeProduct = buildStoreProduct(id, parsed, matched, publication)
-        return when (val result = purchases.purchase(activity, storeProduct, replacement = null)) {
+        val result = try {
+            purchases.purchase(
+                activity = activity,
+                product = storeProduct,
+                replacement = null,
+                expectedOwnerDistinctId = ownerDistinctId,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            NuxieLog.w(LOG_TAG, "Nux purchase threw an unexpected error", error, NuxieLog.sensitive("productId", id))
+            return NuxPurchaseStatus.FAILED
+        }
+        return when (result) {
             is PurchaseResult.Purchased -> NuxPurchaseStatus.COMPLETED
             is PurchaseResult.Cancelled -> NuxPurchaseStatus.CANCELLED
             is PurchaseResult.Pending -> NuxPurchaseStatus.PENDING
@@ -129,11 +164,20 @@ internal class NuxieStoreService(
     }
 
     override suspend fun restore(person: Long): NuxPurchaseStatus {
-        if (identity.distinctIdAndPerson().second != person) {
+        val (ownerDistinctId, currentPerson) = identity.distinctIdAndPerson()
+        if (currentPerson != person) {
             NuxieLog.i(LOG_TAG, "Nux restore refused because its person is no longer on this device")
             return NuxPurchaseStatus.FAILED
         }
-        return when (val result = purchases.restorePurchases()) {
+        val result = try {
+            purchases.restorePurchases(expectedOwnerDistinctId = ownerDistinctId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            NuxieLog.w(LOG_TAG, "Nux restore threw an unexpected error", error)
+            return NuxPurchaseStatus.FAILED
+        }
+        return when (result) {
             is RestoreResult.Restored -> NuxPurchaseStatus.COMPLETED
             is RestoreResult.NoPurchases -> {
                 NuxieLog.i(LOG_TAG, "Nux restore found no purchases")
@@ -193,25 +237,70 @@ internal class NuxieStoreService(
         }
     }
 
-    private fun buildStoreProduct(
+    private fun buildTestStoreProduct(
+        id: String,
+        parsed: ParsedProductId,
+        publication: NuxPublication,
+    ): StoreProduct = StoreProduct(
+        productId = id,
+        storeProductId = parsed.storeProductId,
+        basePlanId = parsed.basePlanId,
+        purchaseOptionId = null,
+        offerId = null,
+        placementId = null,
+        rawProduct = null,
+        offerToken = null,
+        isOfferPersonalized = false,
+        productType = if (parsed.basePlanId != null) {
+            BillingClient.ProductType.SUBS
+        } else {
+            BillingClient.ProductType.INAPP
+        },
+        consumable = false,
+        purchaseContext = PurchaseContext(
+            experienceId = publication.experienceId,
+            experienceVersion = publication.experienceVersionId,
+        ),
+    )
+
+    internal fun buildStoreProduct(
         id: String,
         parsed: ParsedProductId,
         details: PlayProductDetails,
         publication: NuxPublication,
     ): StoreProduct {
-        val selectedOffer = selectSubscriptionOffer(details, parsed.basePlanId)
-        val offerToken = if (details.productType == BillingClient.ProductType.SUBS) {
-            selectedOffer?.offerToken
-        } else {
-            details.oneTimePurchaseOfferToken
-                ?: details.oneTimePurchaseOffers.firstOrNull()?.offerToken
+        if (details.productType == BillingClient.ProductType.SUBS) {
+            val selectedOffer = selectSubscriptionOffer(details, parsed.basePlanId)
+            return StoreProduct(
+                productId = id,
+                storeProductId = details.productId,
+                basePlanId = selectedOffer?.basePlanId ?: parsed.basePlanId,
+                purchaseOptionId = null,
+                offerId = selectedOffer?.offerId,
+                placementId = null,
+                rawProduct = details.rawProduct,
+                offerToken = selectedOffer?.offerToken,
+                isOfferPersonalized = false,
+                productType = details.productType,
+                consumable = false,
+                purchaseContext = PurchaseContext(
+                    experienceId = publication.experienceId,
+                    experienceVersion = publication.experienceVersionId,
+                ),
+            )
         }
+        val selectedOneTimeOffer = selectOneTimeOffer(details)
+        val offerToken = selectedOneTimeOffer?.offerToken ?: details.oneTimePurchaseOfferToken
+        val offerId = selectedOneTimeOffer?.offerId
+            ?: details.rawProduct?.oneTimePurchaseOfferDetails?.offerId
+        val purchaseOptionId = selectedOneTimeOffer?.purchaseOptionId
+            ?: details.rawProduct?.oneTimePurchaseOfferDetails?.purchaseOptionId
         return StoreProduct(
             productId = id,
             storeProductId = details.productId,
-            basePlanId = selectedOffer?.basePlanId ?: parsed.basePlanId,
-            purchaseOptionId = details.oneTimePurchaseOffers.firstOrNull()?.purchaseOptionId,
-            offerId = selectedOffer?.offerId,
+            basePlanId = null,
+            purchaseOptionId = purchaseOptionId,
+            offerId = offerId,
             placementId = null,
             rawProduct = details.rawProduct,
             offerToken = offerToken,
@@ -228,6 +317,8 @@ internal class NuxieStoreService(
     companion object {
         private const val LOG_TAG = "Nuxie"
         private const val MICROS_SCALE = 6
+        private const val IGNORE_OFFER_TAG = "-ignore-offer"
+        private val ISO_PERIOD_DAYS_PATTERN = Regex("P(?:(\\d+)Y)?(?:(\\d+)M)?(?:(\\d+)W)?(?:(\\d+)D)?")
 
         internal fun parseProductId(id: String): ParsedProductId? {
             val trimmed = id.trim()
@@ -275,6 +366,16 @@ internal class NuxieStoreService(
             return formatter.format(monthly)
         }
 
+        internal fun selectOneTimeOffer(details: PlayProductDetails): PlayOneTimePurchaseOffer? {
+            if (details.productType != BillingClient.ProductType.INAPP) return null
+            val defaultToken = details.oneTimePurchaseOfferToken
+            if (defaultToken != null) {
+                details.oneTimePurchaseOffers.firstOrNull { it.offerToken == defaultToken }?.let { return it }
+            }
+            return details.oneTimePurchaseOffers.firstOrNull { it.offerToken != null }
+                ?: details.oneTimePurchaseOffers.firstOrNull()
+        }
+
         internal fun selectSubscriptionOffer(
             details: PlayProductDetails,
             basePlanId: String?,
@@ -286,10 +387,50 @@ internal class NuxieStoreService(
                 details.subscriptionOffers
             }
             if (matching.isEmpty()) return null
-            // Prefer an offer with an intro phase (offerId != null), otherwise the base plan offer.
-            return matching.firstOrNull { it.offerId != null && it.pricingPhases.size > 1 }
+            val eligible = matching.filter { offer ->
+                offer.offerId != null &&
+                    offer.offerTags.none { tag -> IGNORE_OFFER_TAG in tag } &&
+                    offer.hasTimeOrderedPricingPhases &&
+                    offer.pricingPhases.size > 1
+            }
+            val freeTrials = eligible.mapNotNull { offer ->
+                offer.pricingPhases.dropLast(1)
+                    .firstOrNull { it.priceAmountMicros == 0L }
+                    ?.let { offer to it }
+            }
+            if (freeTrials.isNotEmpty()) {
+                return freeTrials.sortedWith(
+                    compareByDescending<Pair<PlaySubscriptionOffer, PlayPricingPhase>> { (_, phase) ->
+                        billingPeriodDays(phase.billingPeriod) * phase.billingCycleCount.coerceAtLeast(1)
+                    }.thenBy { it.first.offerId }
+                        .thenBy { it.first.offerToken },
+                ).first().first
+            }
+            val paidIntro = eligible.mapNotNull { offer ->
+                offer.pricingPhases.dropLast(1).firstOrNull()?.let { offer to it }
+            }.filter { it.second.priceAmountMicros > 0L }
+                .sortedWith(
+                    compareBy<Pair<PlaySubscriptionOffer, PlayPricingPhase>> { it.second.priceAmountMicros }
+                        .thenBy { it.first.offerId }
+                        .thenBy { it.first.offerToken },
+                )
+                .firstOrNull()
+                ?.first
+            return paidIntro
                 ?: matching.firstOrNull { it.offerId == null }
+                ?: matching.firstOrNull { offer -> offer.offerTags.none { tag -> IGNORE_OFFER_TAG in tag } }
                 ?: matching.first()
+        }
+
+        private val PlaySubscriptionOffer.hasTimeOrderedPricingPhases: Boolean
+            get() = pricingPhases.isNotEmpty() &&
+                pricingPhases.last().recurrenceMode == PlayRecurrenceMode.INFINITE &&
+                pricingPhases.dropLast(1).none { it.recurrenceMode == PlayRecurrenceMode.INFINITE }
+
+        private fun billingPeriodDays(period: String): Long {
+            val match = ISO_PERIOD_DAYS_PATTERN.matchEntire(period) ?: return 0L
+            fun value(group: Int): Long = match.groupValues[group].toLongOrNull() ?: 0L
+            return value(1) * 365L + value(2) * 30L + value(3) * 7L + value(4)
         }
 
         internal fun projectProduct(

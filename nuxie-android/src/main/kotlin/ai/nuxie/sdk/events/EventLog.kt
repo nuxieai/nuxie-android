@@ -10,6 +10,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -180,114 +182,149 @@ internal class EventLog(
     private val forwardingProgress = java.util.concurrent.atomic.AtomicLong(0)
 
     private val worker = scope.launch {
-        for (command in commands) {
-            when (command) {
-                is Command.Capture -> runCatching {
-                    process(
-                        command.name,
-                        command.properties,
-                        command.admissionTickets,
-                        command.activityIdentity,
-                        command.nuxCapture,
-                    )
-                }
-                    .onFailure { Log.w(LOG_TAG, "Event capture failed", it) }
-                is Command.CaptureIdempotently -> {
-                    val result = runCatching {
-                        processIdempotently(
+        try {
+            for (command in commands) {
+                when (command) {
+                    is Command.Capture -> runCatching {
+                        process(
                             command.name,
                             command.properties,
-                            command.eventId,
-                            command.distinctId,
-                            command.applyBeforeSend,
-                            command.occurredAtMillis,
-                            command.commitAdmission,
                             command.admissionTickets,
                             command.activityIdentity,
-                            command.journeyOrigin,
                             command.nuxCapture,
-                            command.enrichmentScope,
                         )
-                    }.onFailure { Log.w(LOG_TAG, "Idempotent event capture failed", it) }
-                        .getOrDefault(StableEventCaptureResult(false, null))
-                    command.done.complete(result)
-                }
-                is Command.CaptureDeliveredIdempotently -> {
-                    val captured = runCatching {
-                        processDeliveredIdempotently(
-                            command.name,
-                            command.properties,
-                            command.eventId,
-                            command.distinctId,
-                            command.occurredAtMillis,
+                    }
+                        .onFailure { Log.w(LOG_TAG, "Event capture failed", it) }
+                    is Command.CaptureIdempotently -> {
+                        val result = runCatching {
+                            processIdempotently(
+                                command.name,
+                                command.properties,
+                                command.eventId,
+                                command.distinctId,
+                                command.applyBeforeSend,
+                                command.occurredAtMillis,
+                                command.commitAdmission,
+                                command.admissionTickets,
+                                command.activityIdentity,
+                                command.journeyOrigin,
+                                command.nuxCapture,
+                                command.enrichmentScope,
+                            )
+                        }.onFailure { Log.w(LOG_TAG, "Idempotent event capture failed", it) }
+                            .getOrDefault(StableEventCaptureResult(false, null))
+                        command.done.complete(result)
+                    }
+                    is Command.CaptureDeliveredIdempotently -> {
+                        val captured = runCatching {
+                            processDeliveredIdempotently(
+                                command.name,
+                                command.properties,
+                                command.eventId,
+                                command.distinctId,
+                                command.occurredAtMillis,
+                                command.admissionTickets,
+                                command.activityIdentity,
+                            )
+                        }.onFailure { Log.w(LOG_TAG, "Delivered event capture failed", it) }
+                            .getOrDefault(false)
+                        command.done.complete(captured)
+                    }
+                    is Command.CommitServerFact -> runCatching {
+                        commitServerFactNow(
+                            command.event,
+                            command.receivedAtMillis,
                             command.admissionTickets,
                             command.activityIdentity,
                         )
-                    }.onFailure { Log.w(LOG_TAG, "Delivered event capture failed", it) }
-                        .getOrDefault(false)
-                    command.done.complete(captured)
+                    }.fold(command.done::complete, command.done::completeExceptionally)
+                    is Command.Barrier -> command.done.complete(Unit)
                 }
-                is Command.CommitServerFact -> runCatching {
-                    commitServerFactNow(
-                        command.event,
-                        command.receivedAtMillis,
-                        command.admissionTickets,
-                        command.activityIdentity,
-                    )
-                }.fold(command.done::complete, command.done::completeExceptionally)
-                is Command.Barrier -> command.done.complete(Unit)
+                if (command !is Command.Barrier) commitProgress.incrementAndGet()
             }
-            if (command !is Command.Barrier) commitProgress.incrementAndGet()
+        } finally {
+            commands.close()
+            while (true) {
+                val buffered = commands.tryReceive().getOrNull() ?: break
+                when (buffered) {
+                    is Command.Barrier -> buffered.done.complete(Unit)
+                    is Command.CaptureIdempotently -> buffered.done.complete(StableEventCaptureResult(false, null))
+                    is Command.CaptureDeliveredIdempotently -> buffered.done.complete(false)
+                    is Command.CommitServerFact -> buffered.done.cancel()
+                    is Command.Capture -> Unit
+                }
+            }
         }
     }
 
     private val routeWorker = scope.launch {
-        for (command in routeCommands) {
-            when (command) {
-                is RouteCommand.Event -> {
-                    var accepted = announce(command.event, command.admissionTickets)
-                    if (!accepted) {
-                        val refreshedAdmissions = sampleAdmissionTickets()
-                        if (refreshedAdmissions != command.admissionTickets) {
-                            accepted = announceAdmissions(command.event, refreshedAdmissions)
-                        }
-                    }
-                    if (accepted) {
-                        acknowledgeLocalRouteIfNeeded(command.localRouteEventId)
-                    } else {
-                        command.localRouteEventId?.let(activeLocalRouteIds::remove)
-                    }
-                    command.nuxCapture?.let { capture ->
-                        nuxCaptureSubscribers.forEach { subscriber ->
-                            try {
-                                subscriber.onCaptured(command.event, capture)
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (failure: Throwable) {
-                                Log.w(LOG_TAG, "Nux captured-event subscriber failed", failure)
+        try {
+            for (command in routeCommands) {
+                when (command) {
+                    is RouteCommand.Event -> {
+                        var accepted = announce(command.event, command.admissionTickets)
+                        if (!accepted) {
+                            val refreshedAdmissions = sampleAdmissionTickets()
+                            if (refreshedAdmissions != command.admissionTickets) {
+                                accepted = announceAdmissions(command.event, refreshedAdmissions)
                             }
                         }
+                        if (accepted) {
+                            acknowledgeLocalRouteIfNeeded(command.localRouteEventId)
+                        } else {
+                            command.localRouteEventId?.let(activeLocalRouteIds::remove)
+                        }
+                        command.nuxCapture?.let { capture ->
+                            nuxCaptureSubscribers.forEach { subscriber ->
+                                try {
+                                    subscriber.onCaptured(command.event, capture)
+                                } catch (cancelled: CancellationException) {
+                                    if (!currentCoroutineContext().isActive) throw cancelled
+                                    Log.w(LOG_TAG, "Nux captured-event subscriber cancelled", cancelled)
+                                } catch (failure: Throwable) {
+                                    Log.w(LOG_TAG, "Nux captured-event subscriber failed", failure)
+                                }
+                            }
+                        }
+                        routeProgress.incrementAndGet()
                     }
-                    routeProgress.incrementAndGet()
+                    is RouteCommand.Barrier -> command.done.complete(Unit)
                 }
-                is RouteCommand.Barrier -> command.done.complete(Unit)
+            }
+        } finally {
+            routeCommands.close()
+            while (true) {
+                val buffered = routeCommands.tryReceive().getOrNull() ?: break
+                if (buffered is RouteCommand.Barrier) {
+                    buffered.done.complete(Unit)
+                }
             }
         }
     }
 
     private val forwardingWorker = scope.launch {
-        for (command in forwardingCommands) {
-            when (command) {
-                is ForwardingCommand.Event -> {
-                    forwardingSubscribers.forEach { subscriber ->
-                        if (subscriber.isEnabled()) {
-                            runCatching { subscriber.handler.onForwarding(command.event) }
-                                .onFailure { Log.w(LOG_TAG, "Forwarding subscriber failed", it) }
+        try {
+            for (command in forwardingCommands) {
+                when (command) {
+                    is ForwardingCommand.Event -> {
+                        forwardingSubscribers.forEach { subscriber ->
+                            if (subscriber.isEnabled()) {
+                                runCatching { subscriber.handler.onForwarding(command.event) }
+                                    .onFailure { Log.w(LOG_TAG, "Forwarding subscriber failed", it) }
+                            }
                         }
+                        forwardingProgress.incrementAndGet()
                     }
-                    forwardingProgress.incrementAndGet()
+                    is ForwardingCommand.Barrier -> command.done.complete(Unit)
                 }
-                is ForwardingCommand.Barrier -> command.done.complete(Unit)
+            }
+        } finally {
+            forwardingCommands.close()
+            while (true) {
+                val buffered = forwardingCommands.tryReceive().getOrNull() ?: break
+                if (buffered is ForwardingCommand.Barrier) {
+                    buffered.done.complete(Unit)
+                }
             }
         }
     }
