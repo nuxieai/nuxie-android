@@ -733,4 +733,42 @@ class NuxHostTest {
         assertNull(host.device("exp_pre_1"))
         assertNull(host.device("exp_pre_2"))
     }
+
+    @Test
+    fun timeZoneWatcherForwardsClockChangesToOpenDevicesAndStopsOnEnd() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val plan = "plan-tz".encodeToByteArray()
+        val views = "views-tz".encodeToByteArray()
+        val pub = samplePublication("exp_tz", plan, views)
+        val httpTransport = FakeHttpAssetTransport().apply { register(pub, plan, views) }
+        val services = testServices(tempDir, httpTransport = httpTransport, ioDispatcher = dispatcher)
+        val sessions = mutableListOf<FakeNuxMachineSession>()
+        var emitClock: ((NuxClock) -> Unit)? = null
+        var stopped = false
+
+        val host = NuxHost(
+            sessionFactory = { _, _ -> FakeNuxMachineSession().also { sessions.add(it) } },
+            presenterFactory = { req -> FakeNuxRecordPresenter(req) },
+            askWaitMillis = 1_000L,
+            timeZoneWatcher = NuxTimeZoneWatcher { onChanged ->
+                emitClock = onChanged
+                object : NuxTimeZoneHandle {
+                    override fun stop() { stopped = true }
+                }
+            },
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+        )
+
+        host.begin(services)
+        host.profile(listOf(pub), TEST_ASSET_BASE, person = 1L, admission = 1L)
+        advanceUntilIdle()
+        val tokyo = NuxClock(java.util.TimeZone.getTimeZone("Asia/Tokyo"))
+        emitClock?.invoke(tokyo)
+        advanceUntilIdle()
+
+        assertTrue("Device session must receive updated NuxClock", sessions.last().clockLog.contains(tokyo))
+        host.end()
+        assertTrue("TimeZone watcher handle must stop on host.end()", stopped)
+    }
 }
