@@ -346,7 +346,11 @@ class NuxHostPrimitivesTest {
         val dir = tempDir("nux-disk-atomic-")
         val kept = NuxDisk.Kept(person = 1L, experience = "exp_atomic", plan = "c".repeat(64))
         val workingDisk = NuxDisk(dir)
+        workingDisk.describe(kept, views = "d".repeat(64))
+        workingDisk.describe(kept, views = "e".repeat(64))
+        workingDisk.write("initial-live-state".encodeToByteArray(), kept)
         workingDisk.write("good-live-state".encodeToByteArray(), kept)
+        assertArrayEquals("good-live-state".encodeToByteArray(), workingDisk.read(kept))
 
         val failingDisk = NuxDisk(dir, renameAtomically = { _, _ -> false })
         val error = runCatching {

@@ -1,8 +1,13 @@
 package ai.nuxie.sdk.nux
 
+import android.annotation.SuppressLint
+import android.os.Build
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.serialization.json.Json
@@ -20,7 +25,7 @@ import kotlinx.serialization.json.jsonObject
  */
 internal class NuxDisk(
     private val directory: File,
-    private val renameAtomically: (File, File) -> Boolean = { source, dest -> source.renameTo(dest) },
+    private val renameAtomically: (File, File) -> Boolean = ::defaultRenameAtomically,
 ) {
     /** Identity of one persisted disk file: local person key, Experience ID, and plan SHA-256. */
     data class Kept(
@@ -171,5 +176,31 @@ internal class NuxDisk(
         }
 
         private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
+        internal fun defaultRenameAtomically(source: File, dest: File): Boolean {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O || Build.VERSION.SDK_INT == 0) {
+                try {
+                    if (NioAtomicMove.tryMove(source, dest)) return true
+                } catch (_: LinkageError) {
+                    // Defensive fallback if java.nio.file is unavailable.
+                }
+            }
+            return source.renameTo(dest)
+        }
+    }
+
+    @SuppressLint("NewApi")
+    private object NioAtomicMove {
+        fun tryMove(source: File, dest: File): Boolean = try {
+            Files.move(
+                source.toPath(),
+                dest.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+            true
+        } catch (_: AtomicMoveNotSupportedException) {
+            false
+        }
     }
 }
