@@ -11,9 +11,16 @@ import ai.nuxie.sdk.identity.UserTransitionCoordinator
 import ai.nuxie.sdk.network.NuxieApi
 import ai.nuxie.sdk.network.ProfileDeliveryAuthority
 import ai.nuxie.sdk.journey.JourneyProfileConsumer
+import ai.nuxie.sdk.nux.NuxExperienceRunner
+import ai.nuxie.sdk.nux.NuxInstall
+import ai.nuxie.sdk.nux.NuxProfileAnswer
+import ai.nuxie.sdk.nux.NuxProfileAsks
+import ai.nuxie.sdk.nux.NuxWithdrawal
 import android.content.Context
 import ai.nuxie.sdk.logging.NuxieLog as Log
 import java.io.File
+import java.net.URI
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -80,6 +87,8 @@ internal class ProfileService(
     private val nowMillis: () -> Long = System::currentTimeMillis,
     cacheDirectory: File? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val nuxExperiences: NuxExperienceRunner? = null,
+    private val nuxInstall: UUID? = null,
 ) {
     class CachedProfile(
         val distinctId: String,
@@ -91,6 +100,9 @@ internal class ProfileService(
 
     // Lock order for nested admission work: identity -> locale -> profile.
     private val lock = Mutex()
+    // Serializes all runner notifications (profileAsks, profileAnswered, profile, withdraw)
+    // in arrival order outside identity/locale/profile locks.
+    private val nuxMutex = Mutex()
     private val appContext = context.applicationContext ?: context
     private val baseDir = cacheDirectory ?: storageScope.cacheDirectory(appContext.cacheDir)
     private val authorityStore = ProfileAuthorityBindingStore(appContext, storageScope)
@@ -234,11 +246,26 @@ internal class ProfileService(
         } ?: return true
         obsolete?.cancel(CancellationException("Profile locale changed"))
         journeys.profileDidWithdraw(withdrawal.first, withdrawal.second)
+        tellNux { it.withdraw(withdrawal.second, NuxWithdrawal.LOCALE) }
         return true
     }
 
     /** User-transition observer: clear the old owner and hydrate cached authority only. */
     val transitionObserver = UserTransitionCoordinator.Observer { kind, from, to ->
+        handleUserTransition(kind, from, to, samePerson = false)
+    }
+
+    /** Transition observer carrying `samePerson` so Nux receives SIGNED_IN vs PERSON_CHANGED. */
+    val nuxAwareTransitionObserver = UserTransitionCoordinator.TransitionObserver { transition ->
+        handleUserTransition(transition.kind, transition.from, transition.to, transition.samePerson)
+    }
+
+    private suspend fun handleUserTransition(
+        kind: UserTransitionCoordinator.Kind,
+        from: String,
+        to: String,
+        samePerson: Boolean,
+    ) {
         if (kind == UserTransitionCoordinator.Kind.RESET) {
             // Ordered cleanup belongs to the old identity's keys. A newer
             // admission must never cancel it.
@@ -247,7 +274,11 @@ internal class ProfileService(
         val admission = beginAdmission(expectedDistinctId = to)
         if (admission == null) {
             Log.w(LOG_TAG, "Discarding superseded profile transition")
-            return@Observer
+            return
+        }
+        if (kind == UserTransitionCoordinator.Kind.IDENTIFY) {
+            val reason = if (samePerson) NuxWithdrawal.SIGNED_IN else NuxWithdrawal.PERSON_CHANGED
+            tellNux { it.withdraw(admission.generation, reason) }
         }
         handleUserChange(to, admission)
     }
@@ -301,49 +332,92 @@ internal class ProfileService(
             evictCache(distinctId, admission)
         }
         val validator = previous?.validator
-
-        val result = runCatching {
-            api.fetchProfile(distinctId, locale, revalidating = validator)
-        }.getOrElse {
-            if (it is CancellationException) throw it
-            Log.w(LOG_TAG, "Profile fetch failed; signed authority stays as-is", it)
-            return false
+        val asks = nuxProfileAsks(admission)
+        val nuxRequest = asks?.let { currentAsks ->
+            nuxInstall?.let { install ->
+                NuxieApi.ProfileNuxRequest(
+                    installId = NuxInstall.wire(install),
+                    open = currentAsks.open,
+                    copies = currentAsks.copies,
+                )
+            }
         }
+        var answersSettled = false
+        try {
+            val result = runCatching {
+                api.fetchProfile(distinctId, locale, revalidating = validator, nux = nuxRequest)
+            }.getOrElse {
+                if (it is CancellationException) throw it
+                Log.w(LOG_TAG, "Profile fetch failed; signed authority stays as-is", it)
+                return false
+            }
 
-        if (!identity.isCurrentScope(admission.identityScope)) {
-            Log.w(LOG_TAG, "Discarding stale profile fetch - customer changed mid-flight")
-            return false
-        }
+            val modifiedBody: JsonObject?
+            val answers: List<NuxProfileAnswer>
+            if (result is NuxieApi.ProfileFetchResult.Modified) {
+                modifiedBody = runCatching {
+                    Json.parseToJsonElement(result.bodyText).jsonObject
+                }.getOrElse {
+                    Log.w(LOG_TAG, "Profile response was not a JSON object", it)
+                    null
+                }
+                answers = modifiedBody?.let { NuxProfileAnswer.decodeEach(it["nuxAnswers"]) } ?: emptyList()
+            } else {
+                modifiedBody = null
+                answers = emptyList()
+            }
 
-        if (result is NuxieApi.ProfileFetchResult.NotModified) {
-            val refreshedPrevious = previous ?: return false
-            return refreshCacheFreshness(
-                CachedProfile(
+            if (asks != null) {
+                answersSettled = true
+                withContext(NonCancellable) {
+                    nuxProfileAnswered(answers, asks, admission)
+                }
+            }
+
+            if (!identity.isCurrentScope(admission.identityScope)) {
+                Log.w(LOG_TAG, "Discarding stale profile fetch - customer changed mid-flight")
+                return false
+            }
+
+            if (result is NuxieApi.ProfileFetchResult.NotModified) {
+                val refreshedPrevious = previous ?: return false
+                val refreshed = CachedProfile(
                     distinctId = refreshedPrevious.distinctId,
                     locale = refreshedPrevious.locale,
                     cachedAtMillis = nowMillis(),
                     validator = refreshedPrevious.validator,
                     body = refreshedPrevious.body,
-                ),
-                admission,
+                )
+                val updated = refreshCacheFreshness(refreshed, admission)
+                if (updated) {
+                    runCatching {
+                        JourneyPlaneProfile.decode(
+                            refreshed.body.toString().encodeToByteArray(),
+                            includeTransientNuxAnswers = false,
+                        )
+                    }.onSuccess { planeProfile ->
+                        handNuxExperiences(planeProfile, admission)
+                    }
+                }
+                return updated
+            }
+            val modified = result as NuxieApi.ProfileFetchResult.Modified
+            val body = modifiedBody ?: return false
+            val cached = CachedProfile(
+                distinctId = distinctId,
+                locale = locale,
+                cachedAtMillis = nowMillis(),
+                validator = modified.validator,
+                body = body,
             )
+            return applyProfile(cached, admission, AuthoritySource.NETWORK)
+        } finally {
+            if (!answersSettled && asks != null) {
+                withContext(NonCancellable) {
+                    nuxProfileAnswered(emptyList(), asks, admission)
+                }
+            }
         }
-        val modified = result as NuxieApi.ProfileFetchResult.Modified
-
-        val body = runCatching {
-            Json.parseToJsonElement(modified.bodyText).jsonObject
-        }.getOrElse {
-            Log.w(LOG_TAG, "Profile response was not a JSON object", it)
-            return false
-        }
-        val cached = CachedProfile(
-            distinctId = distinctId,
-            locale = locale,
-            cachedAtMillis = nowMillis(),
-            validator = modified.validator,
-            body = body,
-        )
-        return applyProfile(cached, admission, AuthoritySource.NETWORK)
     }
 
     private suspend fun refreshSafely(): Boolean {
@@ -502,9 +576,55 @@ internal class ProfileService(
             }.onFailure {
                 Log.w(LOG_TAG, "Journey runtime profile publication failed", it)
             }
+            handNuxExperiences(planePrepared.catalog.snapshot.profile, admission)
         }
 
         return admitted
+    }
+
+    private suspend fun <T> tellNux(call: suspend (NuxExperienceRunner) -> T): T? {
+        val runner = nuxExperiences ?: return null
+        return nuxMutex.withLock { call(runner) }
+    }
+
+    private suspend fun nuxProfileAsks(admission: Admission): NuxProfileAsks? {
+        if (nuxExperiences == null || nuxInstall == null) return null
+        val person = admission.identityScope.person ?: return null
+        if (!isAdmissionPending(admission)) return null
+        return tellNux { runner ->
+            if (!isAdmissionPending(admission)) null else runner.profileAsks(person)
+        }
+    }
+
+    private suspend fun nuxProfileAnswered(
+        answers: List<NuxProfileAnswer>,
+        asks: NuxProfileAsks,
+        admission: Admission,
+    ) {
+        tellNux { runner ->
+            val delivered = if (isAdmissionPending(admission)) answers else emptyList()
+            runner.profileAnswered(delivered, asks)
+        }
+    }
+
+    private suspend fun handNuxExperiences(profile: JourneyPlaneProfile, admission: Admission) {
+        if (nuxExperiences == null || !isAdmissionCurrent(admission)) return
+        val person = admission.identityScope.person ?: return
+        val assetBase = runCatching { URI(profile.delivery.assetBaseUrl) }.getOrNull()
+        if (assetBase == null) {
+            Log.w(LOG_TAG, "Nux profile asset base URL is invalid; skipping Nux publications")
+            return
+        }
+        tellNux { runner ->
+            if (isAdmissionCurrent(admission)) {
+                runner.profile(
+                    publications = profile.nuxExperiences,
+                    assetBase = assetBase,
+                    person = person,
+                    admission = admission.generation,
+                )
+            }
+        }
     }
 
     private suspend fun prepareArtifacts(
@@ -561,6 +681,11 @@ internal class ProfileService(
         return admission
     }
 
+    private fun isAdmissionPending(admission: Admission): Boolean =
+        identity.isCurrentScope(admission.identityScope) &&
+            localeSettings.isCurrentScope(admission.localeScope) &&
+            nextProfileGeneration == admission.generation
+
     private fun isAdmissionCurrent(admission: Admission): Boolean =
         identity.isCurrentScope(admission.identityScope) &&
             localeSettings.isCurrentScope(admission.localeScope) &&
@@ -592,6 +717,7 @@ internal class ProfileService(
         obsolete?.cancel(CancellationException("Profile cache cleared"))
         journeyProfiles.clear(distinctId)
         journeys.profileDidClear(distinctId, admissionGeneration)
+        tellNux { it.withdraw(admissionGeneration, NuxWithdrawal.PERSON_CHANGED) }
     }
 
     private suspend fun evictCache(distinctId: String, admission: Admission) {
@@ -611,6 +737,7 @@ internal class ProfileService(
         } == true
         if (evicted) {
             journeys.profileDidClear(distinctId, admission.generation)
+            tellNux { it.withdraw(admission.generation, NuxWithdrawal.REFUSED) }
         }
     }
 

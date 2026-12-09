@@ -249,6 +249,29 @@ internal object NuxJsonCodec {
         return out
     }
 
+    private val BASE64_ALPHABET =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray()
+
+    fun encodeBase64(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+        val out = StringBuilder(((bytes.size + 2) / 3) * 4)
+        var i = 0
+        while (i < bytes.size) {
+            val b0 = bytes[i].toInt() and 0xFF
+            val hasB1 = i + 1 < bytes.size
+            val hasB2 = i + 2 < bytes.size
+            val b1 = if (hasB1) bytes[i + 1].toInt() and 0xFF else 0
+            val b2 = if (hasB2) bytes[i + 2].toInt() and 0xFF else 0
+            val triple = (b0 shl 16) or (b1 shl 8) or b2
+            out.append(BASE64_ALPHABET[(triple shr 18) and 0x3F])
+            out.append(BASE64_ALPHABET[(triple shr 12) and 0x3F])
+            out.append(if (hasB1) BASE64_ALPHABET[(triple shr 6) and 0x3F] else '=')
+            out.append(if (hasB2) BASE64_ALPHABET[triple and 0x3F] else '=')
+            i += 3
+        }
+        return out.toString()
+    }
+
     private fun decodeChar(ch: Char): Int {
         val code = ch.code
         return if (code < BASE64_TABLE.size) BASE64_TABLE[code] else -1

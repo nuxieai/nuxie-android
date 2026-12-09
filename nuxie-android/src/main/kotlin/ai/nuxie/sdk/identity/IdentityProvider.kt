@@ -9,6 +9,7 @@ internal enum class CustomerKind(val wireValue: String) {
 internal data class IdentityScope(
     val distinctId: String,
     val revision: Long,
+    val person: Long? = null,
 )
 
 /** Identity seam consumed by the event pipeline. */
@@ -35,6 +36,16 @@ internal interface IdentityProvider {
         // An earlier customer this device no longer knows: the server merges only owners declared anonymous.
         else -> CustomerKind.IDENTIFIED
     }
+
+    /**
+     * Opaque local key for the person on this device while [ifCurrentDistinctId]
+     * is current: stays the same through an anonymous person's sign-in and rotates
+     * on identify to another person or reset. Never leaves the device.
+     */
+    fun person(ifCurrentDistinctId: String): Long? = null
+
+    /** Current distinct ID and local person key read atomically together. */
+    fun distinctIdAndPerson(): Pair<String, Long?> = distinctId() to null
 
     /** Capture the effective customer and its monotonic identity revision. */
     fun captureScope(): IdentityScope = IdentityScope(distinctId(), 0L)

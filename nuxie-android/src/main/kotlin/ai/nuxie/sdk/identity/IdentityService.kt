@@ -8,6 +8,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
+import java.security.SecureRandom
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -36,6 +37,7 @@ internal class IdentityService(
     // In-memory snapshot (guarded by lock)
     private var identifiedId: String? = null
     private var anonymousIdValue: String? = null
+    private var personValue: Long = 0L
     private var userPropertiesById: MutableMap<String, JsonObject> = linkedMapOf()
     private var identityRevision = 0L
 
@@ -45,8 +47,16 @@ internal class IdentityService(
         file = File(baseDir, "identity.json")
         synchronized(lock) {
             loadLocked()
+            var changed = false
             if (anonymousIdValue == null) {
                 anonymousIdValue = TimeBasedEpochGenerator.shared.next()
+                changed = true
+            }
+            if (personValue == 0L) {
+                personValue = newPerson(after = null)
+                changed = true
+            }
+            if (changed) {
                 persistLocked()
             }
         }
@@ -89,6 +99,11 @@ internal class IdentityService(
                 userPropertiesById[distinctId] = merged
                 userPropertiesById.remove(oldEffectiveId)
             }
+            // An anonymous person signing in stays the same person; switching
+            // from one identified user to another creates a new person key.
+            if (wasIdentified && oldEffectiveId != distinctId) {
+                personValue = newPerson(after = personValue)
+            }
             persistLocked()
             if (!wasIdentified || effectiveIdLocked() != oldEffectiveId) identityRevision += 1
         }
@@ -105,22 +120,34 @@ internal class IdentityService(
             if (anonymousIdValue == null) {
                 anonymousIdValue = TimeBasedEpochGenerator.shared.next()
             }
+            // The device lets go of the previous person on every reset.
+            personValue = newPerson(after = personValue)
             persistLocked()
             if (wasIdentified || effectiveIdLocked() != previousEffectiveId) identityRevision += 1
         }
     }
 
+    override fun person(ifCurrentDistinctId: String): Long? = synchronized(lock) {
+        if (effectiveIdLocked() == ifCurrentDistinctId) personValue else null
+    }
+
+    override fun distinctIdAndPerson(): Pair<String, Long?> = synchronized(lock) {
+        effectiveIdLocked() to personValue
+    }
+
     override fun captureScope(): IdentityScope = synchronized(lock) {
-        IdentityScope(distinctId(), identityRevision)
+        IdentityScope(distinctId(), identityRevision, personValue)
     }
 
     override fun isCurrentScope(scope: IdentityScope): Boolean = synchronized(lock) {
-        identityRevision == scope.revision && distinctId() == scope.distinctId
+        identityRevision == scope.revision &&
+            distinctId() == scope.distinctId &&
+            (scope.person == null || personValue == scope.person)
     }
 
     override fun <T> withCurrentScope(scope: IdentityScope, block: () -> T): T? =
         withDecision {
-            if (identityRevision == scope.revision && distinctId() == scope.distinctId) block() else null
+            if (isCurrentScope(scope)) block() else null
         }
 
     override suspend fun <T> withCurrentScopeSuspending(scope: IdentityScope, block: suspend () -> T): T? =
@@ -219,6 +246,8 @@ internal class IdentityService(
                 ?.takeIf { it.isString }?.content
             anonymousIdValue = (root["anonymousId"] as? JsonPrimitive)
                 ?.takeIf { it.isString }?.content
+            personValue = (root["person"] as? JsonPrimitive)
+                ?.takeIf { it.isString }?.content?.toLongOrNull() ?: 0L
             val propertiesById = root["userPropertiesById"] as? JsonObject
             userPropertiesById = linkedMapOf()
             propertiesById?.forEach { (userId, value) ->
@@ -235,6 +264,9 @@ internal class IdentityService(
             val root = buildJsonObject {
                 identifiedId?.let { put("distinctId", JsonPrimitive(it)) }
                 anonymousIdValue?.let { put("anonymousId", JsonPrimitive(it)) }
+                if (personValue != 0L) {
+                    put("person", JsonPrimitive(personValue.toString()))
+                }
                 put(
                     "userPropertiesById",
                     JsonObject(userPropertiesById.mapValues { (_, v) -> v as JsonElement }),
@@ -251,5 +283,14 @@ internal class IdentityService(
 
     private companion object {
         const val LOG_TAG = "Nuxie"
+        private val personRandom = SecureRandom()
+
+        fun newPerson(after: Long?): Long {
+            var candidate: Long
+            do {
+                candidate = personRandom.nextLong()
+            } while (candidate == 0L || candidate == after)
+            return candidate
+        }
     }
 }

@@ -3,6 +3,11 @@ package ai.nuxie.sdk.network
 import ai.nuxie.sdk.journey.JourneyResponseSave
 import ai.nuxie.sdk.journey.JourneyResponseSaveReply
 import ai.nuxie.sdk.journey.JourneyResponseSaveTransport
+import ai.nuxie.sdk.nux.NuxHTTPReply
+import ai.nuxie.sdk.nux.NuxJsonCodec
+import ai.nuxie.sdk.nux.NuxProfileCopy
+import ai.nuxie.sdk.nux.NuxRequestBody
+import ai.nuxie.sdk.nux.NuxRequesting
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -37,7 +42,7 @@ internal class NuxieApi(
     private val transport: HttpTransport = HttpUrlConnectionTransport(),
     baseUrlOverride: URL? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-) : JourneyResponseSaveTransport {
+) : JourneyResponseSaveTransport, NuxRequesting {
     private val baseUrl: String = baseUrlOverride?.let(::normalizedBaseUrl) ?: when (environment) {
         NuxieEnvironment.PRODUCTION -> "https://i.nuxie.ai"
         NuxieEnvironment.DEVELOPMENT -> "https://dev-i.nuxie.ai"
@@ -146,6 +151,17 @@ internal class NuxieApi(
     )
 
     /**
+     * Nux fields attached at the top level of `POST /profile` when a
+     * [ai.nuxie.sdk.nux.NuxExperienceRunner] is active: `installId`, `open`,
+     * and optional `nuxCopies` (omitted when empty).
+     */
+    data class ProfileNuxRequest(
+        val installId: String,
+        val open: Boolean,
+        val copies: List<NuxProfileCopy> = emptyList(),
+    )
+
+    /**
      * POST /profile with an optional If-None-Match conditional (iOS parity:
      * 304 without a validator is an invalid response). The body text is
      * duplicate-key validated and bounded by the transport read cap; callers
@@ -155,6 +171,7 @@ internal class NuxieApi(
         distinctId: String,
         locale: String?,
         revalidating: ProfileCacheValidator? = null,
+        nux: ProfileNuxRequest? = null,
     ): ProfileFetchResult {
         val body = buildString {
             append("{\"apiKey\":")
@@ -165,7 +182,28 @@ internal class NuxieApi(
                 append(",\"locale\":")
                 append(jsonString(locale))
             }
-            append(",\"version\":1}")
+            append(",\"version\":1")
+            if (nux != null) {
+                append(",\"installId\":")
+                append(jsonString(nux.installId))
+                append(",\"open\":")
+                append(if (nux.open) "true" else "false")
+                if (nux.copies.isNotEmpty()) {
+                    append(",\"nuxCopies\":[")
+                    nux.copies.forEachIndexed { index, copy ->
+                        if (index > 0) append(',')
+                        append("{\"experienceId\":")
+                        append(jsonString(copy.experienceId))
+                        append(",\"planSha256\":")
+                        append(jsonString(copy.planSha256))
+                        append(",\"body\":")
+                        append(jsonString(NuxJsonCodec.encodeBase64(copy.body)))
+                        append('}')
+                    }
+                    append(']')
+                }
+            }
+            append('}')
         }.encodeToByteArray()
 
         val resourceScope = "$baseUrl/profile"
@@ -240,6 +278,40 @@ internal class NuxieApi(
         val opaque = raw.removePrefix("W/")
         if (opaque.length < 2 || opaque.first() != '"' || opaque.last() != '"') return null
         return ProfileCacheValidator(raw, resourceScope, authority)
+    }
+
+    override suspend fun postNux(body: NuxRequestBody): NuxHTTPReply {
+        val payload = buildString {
+            append("{\"apiKey\":")
+            append(jsonString(apiKey))
+            append(",\"distinct_id\":")
+            append(jsonString(body.distinctId))
+            append(",\"installId\":")
+            append(jsonString(body.installId))
+            append(",\"experienceId\":")
+            append(jsonString(body.experienceId))
+            append(",\"planSha256\":")
+            append(jsonString(body.planSha256))
+            append(",\"kind\":")
+            append(jsonString(body.kind))
+            append(",\"open\":")
+            append(if (body.open) "true" else "false")
+            append(",\"body\":")
+            append(jsonString(body.body))
+            append('}')
+        }.encodeToByteArray()
+        val response = execute(
+            HttpTransport.Request(
+                url = URL("$baseUrl/nux"),
+                headers = mapOf(
+                    "Content-Type" to "application/json",
+                    "Accept-Encoding" to "gzip",
+                    "User-Agent" to "Nuxie-Android-SDK/${SdkVersion.VALUE}",
+                ),
+                body = payload,
+            ),
+        )
+        return NuxHTTPReply(status = response.statusCode, data = response.body)
     }
 
     override suspend fun sendResponseSave(sheet: JourneyResponseSave): JourneyResponseSaveReply = withContext(Dispatchers.IO) {
