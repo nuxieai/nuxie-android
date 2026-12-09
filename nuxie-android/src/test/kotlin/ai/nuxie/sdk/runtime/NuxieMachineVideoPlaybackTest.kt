@@ -1359,4 +1359,64 @@ class NuxieMachineVideoPlaybackTest {
 
         playback.close()
     }
+
+    @Test
+    fun returningOnscreenAfterAsyncReleaseDetachesSpentLeaseAndReleasesFreshClaim() {
+        val sharedPool = pool(maxPlayers = 1)
+        val clip = tempClip()
+        val native = FakeRuntimeNative().apply {
+            videos = listOf(occurrence(componentId = 1L, assetId = 0L, generation = 1L))
+        }
+        val decoders = mutableListOf<FakeDecoder>()
+        val playback = NuxieMachineVideoPlayback(
+            player = NuxieRuntimePlayer(1L, native),
+            sources = listOf(NuxieMachineVideoSource(assetId = 0L, path = "assets/clip.mp4", file = clip, contentType = "video/mp4")),
+            initialViewport = VideoViewport(0f, 0f, 390f, 844f),
+            decoderPool = sharedPool,
+            decoderFactory = { _, gen, _ -> FakeDecoder(gen).also(decoders::add) },
+            decodeCostReader = { 64L * 32L * 30L },
+        )
+
+        // 1) Occurrence 1 opens decoder 1 and holds the sole pool slot.
+        assertTrue(playback.tick(0.016))
+        val decoder1 = decoders.single()
+        decoder1.isReady = true
+        assertEquals(1, sharedPool.claimCount(playback.decoderOwner))
+
+        // 2) Occurrence 1 scrolls offscreen and its retire() times out.
+        decoder1.throwOnClose = true
+        native.visibleIds = emptySet()
+        assertFalse("timed-out offscreen retire aborts tick", playback.tick(0.033))
+        assertEquals("timed-out decoder retains pool claim until async release", 1, sharedPool.claimCount(playback.decoderOwner))
+
+        // 3) Async cleanup finishes and releases decoder 1's pool claim.
+        decoder1.completeAsyncRelease()
+        assertEquals(0, sharedPool.claimCount(playback.decoderOwner))
+
+        // 4) Occurrence 1 scrolls back onscreen before the next tick:
+        // admit() must detach the spent decoder/lease, reclaim the runtime
+        // occurrence, acquire a fresh pool claim, and open a fresh decoder 2.
+        native.visibleIds = setOf(1L)
+        assertTrue(playback.tick(0.050))
+        assertEquals("returning onscreen must open a fresh decoder", 2, decoders.size)
+        val decoder2 = decoders[1]
+        assertTrue(playback.entryDecoderForTesting(1L) === decoder2)
+        assertEquals(1, sharedPool.claimCount(playback.decoderOwner))
+
+        // 5) Occurrence 1 scrolls offscreen again: retiring decoder 2 must release
+        // its fresh pool claim instead of skipping release due to decoder 1's spent lease.
+        native.visibleIds = emptySet()
+        assertFalse(playback.tick(0.066))
+        assertNull(playback.entryDecoderForTesting(1L))
+        assertEquals(1, decoder2.closedCount)
+        assertEquals("fresh claim must be released cleanly", 0, sharedPool.claimCount(playback.decoderOwner))
+        assertEquals(0, sharedPool.totalClaimCount)
+
+        val siblingOwner = UUID.randomUUID()
+        val siblingReq = NuxieVideoDecoderRequest(id = 77L, pixelsPerSecond = 64L * 32L * 30L, priority = 0L, visible = true)
+        assertEquals(setOf(77L), sharedPool.update(siblingOwner, listOf(siblingReq)))
+
+        sharedPool.remove(siblingOwner)
+        playback.close()
+    }
 }

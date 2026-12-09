@@ -145,6 +145,10 @@ internal class NuxieMachineVideoPlayback(
         fun markReleaseCallbackRegistered(): Boolean =
             releaseCallbackRegistered.compareAndSet(false, true)
 
+        fun isRetiring(): Boolean = releaseCallbackRegistered.get()
+
+        fun isClaimReleased(): Boolean = synchronized(this) { claimReleased }
+
         /**
          * Releases this decoder lease's pool claim at most once across all
          * `retire()` retries and `closeAfterRetirement()` callbacks, and
@@ -650,9 +654,32 @@ internal class NuxieMachineVideoPlayback(
 
         for (video in videos) {
             val entry = entries[video.componentId] ?: continue
+            val lease = entry.decoderLease
+            if (entry.decoder != null && lease != null && lease.isClaimReleased()) {
+                // An earlier timed-out retire() already finished releasing this
+                // decoder's native resources and pool claim asynchronously.
+                // Detach the closed decoder and its spent lease before asking
+                // the pool for admission so a re-admitted occurrence opens a
+                // fresh decoder with a fresh lease instead of reusing a spent one.
+                entry.decoder = null
+                entry.decoderLease = null
+                if (!entry.failed && video.state != 7 && video.state != 8) {
+                    if (entry.interrupted) {
+                        player.videoCommand(video.componentId, 6, 0.0, 4)
+                        dispatchActions(video.componentId, entry, player.videoStep(video.componentId, 0, entry.generation))
+                    }
+                    entry.generation = player.videoReclaimDecoder(video.componentId, false)
+                    entry.ready = false
+                    entry.ended = false
+                    entry.wantsPlay = false
+                    entry.seeking = false
+                    entry.interrupted = false
+                    entry.resourceBlocked = false
+                }
+            }
             if (entry.failed || video.state == 7 || video.state == 8) continue
             val decoder = entry.decoder
-            if (decoder != null) {
+            if (decoder != null && entry.decoderLease?.isRetiring() != true) {
                 val blockedGen = decoder.takePlayBlockedGeneration()
                 if (blockedGen >= 0L) {
                     entry.generation = maxOf(entry.generation, blockedGen)
@@ -660,7 +687,9 @@ internal class NuxieMachineVideoPlayback(
                 }
                 if (entry.failed) continue
             }
-            dispatchActions(video.componentId, entry, player.videoStep(video.componentId, 0, entry.generation))
+            if (entry.decoderLease?.isRetiring() != true) {
+                dispatchActions(video.componentId, entry, player.videoStep(video.componentId, 0, entry.generation))
+            }
         }
 
         val requests = videos.mapNotNull { video ->
