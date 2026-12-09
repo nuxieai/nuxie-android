@@ -2,12 +2,14 @@ package ai.nuxie.sdk.nux
 
 import ai.nuxie.sdk.logging.NuxieLog
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
@@ -206,6 +208,7 @@ internal class NuxMachineSheetPresenter(
     private var ended = false
     private var edgeClosePosted = false
     private var laneStopped = false
+    private var resourcesReleased = false
     private var edge: NuxMachinePresenterEdge? = null
 
     private var desiredBlocked = false
@@ -224,6 +227,7 @@ internal class NuxMachineSheetPresenter(
     private val laneChannel = Channel<LaneItem>(Channel.UNLIMITED)
     private var laneWorker: Job? = null
     private var wakeJob: Job? = null
+    private var wakeGeneration: Long = 0L
 
     @Volatile
     private var clockAheadValue: Long = 0L
@@ -815,6 +819,10 @@ internal class NuxMachineSheetPresenter(
     private fun scheduleWake(momentMillis: Long?) {
         cancelWakeJob()
         if (momentMillis == null || isEnded() || isLaneStopped()) return
+        val generation = synchronized(lock) {
+            wakeGeneration += 1L
+            wakeGeneration
+        }
         val delayMillis = (momentMillis - machineNow()).coerceAtLeast(0L)
         val job = scope.launch {
             if (delayMillis > 0L) {
@@ -823,11 +831,21 @@ internal class NuxMachineSheetPresenter(
             if (!isEnded() && !isLaneStopped()) {
                 postToLane {
                     runDelivery { _, _ -> Unit }
+                    val stillThisWake = synchronized(lock) { wakeGeneration == generation }
+                    val remainingWake = (state.record as? NuxMachineSheetState.Record.Open)?.wakeAtMillis
+                    if (stillThisWake &&
+                        remainingWake != null &&
+                        remainingWake > machineNow() &&
+                        !isEnded() &&
+                        !isLaneStopped()
+                    ) {
+                        scheduleWake(remainingWake)
+                    }
                 }
             }
         }
         val cancelImmediately = synchronized(lock) {
-            if (ended || laneStopped) {
+            if (ended || laneStopped || wakeGeneration != generation) {
                 true
             } else {
                 wakeJob?.cancel()
@@ -842,6 +860,7 @@ internal class NuxMachineSheetPresenter(
 
     private fun cancelWakeJob() {
         val previous = synchronized(lock) {
+            wakeGeneration += 1L
             wakeJob.also { wakeJob = null }
         }
         previous?.cancel()
@@ -869,9 +888,13 @@ internal class NuxMachineSheetPresenter(
 
     private fun releaseResources() {
         cancelWakeJob()
-        synchronized(lock) {
+        val firstRelease = synchronized(lock) {
             edge = null
+            if (resourcesReleased) return@synchronized false
+            resourcesReleased = true
+            true
         }
+        if (!firstRelease) return
         toldPlaces = NuxMachineToldPlaces()
         segmentHost.onReleased()
     }
@@ -972,9 +995,16 @@ internal class NuxMachineSheetPresenter(
         block: suspend () -> T,
     ): T {
         ensureLaneWorkerStarted()
+        // 0 = PENDING, 1 = RUNNING, 2 = SKIPPED (cancelled before laneWorker started it)
+        val itemState = AtomicInteger(0)
+        val finished = CompletableDeferred<Unit>()
         val deferred = CompletableDeferred<T>()
         val item = LaneItem(
             run = {
+                if (!itemState.compareAndSet(0, 1)) {
+                    finished.complete(Unit)
+                    return@LaneItem
+                }
                 try {
                     deferred.complete(block())
                 } catch (cancelled: CancellationException) {
@@ -982,13 +1012,19 @@ internal class NuxMachineSheetPresenter(
                     if (!currentCoroutineContext().isActive) throw cancelled
                 } catch (error: Throwable) {
                     deferred.completeExceptionally(error)
+                } finally {
+                    finished.complete(Unit)
                 }
             },
             onCancelled = { cause ->
-                if (fallback != null) {
-                    deferred.complete(fallback())
-                } else {
-                    deferred.completeExceptionally(cause)
+                try {
+                    if (fallback != null) {
+                        deferred.complete(fallback())
+                    } else {
+                        deferred.completeExceptionally(cause)
+                    }
+                } finally {
+                    finished.complete(Unit)
                 }
             },
         )
@@ -996,7 +1032,16 @@ internal class NuxMachineSheetPresenter(
             if (fallback != null) return fallback()
             throw CancellationException("NuxMachineSheetPresenter lane closed")
         }
-        return deferred.await()
+        return try {
+            deferred.await()
+        } catch (cancelled: CancellationException) {
+            if (!itemState.compareAndSet(0, 2)) {
+                withContext(NonCancellable) {
+                    finished.await()
+                }
+            }
+            throw cancelled
+        }
     }
 
     private fun machineNow(): Long = clockMillis() + clockAheadValue
