@@ -104,6 +104,7 @@ internal data class NuxExperienceServices(
     val directory: File,
     val files: NuxFiles,
     val install: UUID,
+    val store: NuxStoreService = NuxNoStore,
     val tracks: NuxTrackService? = null,
     val transport: NuxTransport = NuxNoServer,
 )

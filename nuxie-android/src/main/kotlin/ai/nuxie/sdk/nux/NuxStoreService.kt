@@ -1,0 +1,66 @@
+package ai.nuxie.sdk.nux
+
+/** Why the store could not answer a product request. Mirrors iOS `NuxStoreFailure`. */
+internal sealed class NuxStoreFailure(message: String) : Exception(message) {
+    data object Offline : NuxStoreFailure("offline")
+    data object Timeout : NuxStoreFailure("timeout")
+    data class Other(val described: String) : NuxStoreFailure(described)
+}
+
+/** An introductory offer on a subscription product, matching `nuxie/store`'s `Product` shape. */
+internal data class NuxStoreOffer(
+    val kind: Kind,
+    val price: String?,
+    val period: String?,
+    val units: Double?,
+    val periods: Double?,
+    val eligible: Boolean,
+) {
+    enum class Kind(val wireValue: String) {
+        FREE_TRIAL("free_trial"),
+        PAY_AS_YOU_GO("pay_as_you_go"),
+        PAY_UP_FRONT("pay_up_front"),
+    }
+}
+
+/** A product as `nuxie/store`'s `Product` holds it. Mirrors iOS `NuxStoreProduct`. */
+internal data class NuxStoreProduct(
+    val id: String,
+    val title: String,
+    val price: String,
+    val period: String,
+    val perMonth: String?,
+    val owned: Boolean,
+    val offer: NuxStoreOffer? = null,
+)
+
+/** `nuxie/store`'s `PurchaseStatus`. */
+internal enum class NuxPurchaseStatus(val wireValue: String) {
+    COMPLETED("completed"),
+    CANCELLED("cancelled"),
+    FAILED("failed"),
+    PENDING("pending"),
+}
+
+/**
+ * The app's store as a Nux Experience's `nuxie/store` calls reach it.
+ * Mirrors iOS `NuxStoreService`.
+ */
+internal interface NuxStoreService {
+    /** The store product [id], or `null` when unavailable. Throws [NuxStoreFailure] on store errors. */
+    suspend fun product(id: String): NuxStoreProduct?
+
+    /** Buy product [id] for [person], attributed to [publication]. */
+    suspend fun purchase(id: String, person: Long, publication: NuxPublication): NuxPurchaseStatus
+
+    /** Restore purchases for [person]. */
+    suspend fun restore(person: Long): NuxPurchaseStatus
+}
+
+/** Stand-in store when none is wired (tests or headless runners). */
+internal object NuxNoStore : NuxStoreService {
+    override suspend fun product(id: String): NuxStoreProduct? = null
+    override suspend fun purchase(id: String, person: Long, publication: NuxPublication): NuxPurchaseStatus =
+        NuxPurchaseStatus.FAILED
+    override suspend fun restore(person: Long): NuxPurchaseStatus = NuxPurchaseStatus.FAILED
+}

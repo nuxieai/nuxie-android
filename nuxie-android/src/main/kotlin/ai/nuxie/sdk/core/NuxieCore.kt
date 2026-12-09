@@ -49,6 +49,7 @@ import ai.nuxie.sdk.nux.NuxExperienceServices
 import ai.nuxie.sdk.nux.NuxFiles
 import ai.nuxie.sdk.nux.NuxInstall
 import ai.nuxie.sdk.nux.NuxieNuxTransport
+import ai.nuxie.sdk.nux.NuxieStoreService
 import ai.nuxie.sdk.nux.NuxieTrackService
 import ai.nuxie.sdk.profile.ProfileService
 import ai.nuxie.sdk.profile.ProfileLocaleSettings
@@ -593,6 +594,13 @@ internal class NuxieCore(
                 directory = nuxDirectory,
                 files = files,
                 install = nuxInstall,
+                store = NuxieStoreService(
+                    productDetailsQuery = billing,
+                    billingGateway = billing,
+                    purchases = purchases,
+                    identity = identity,
+                    activityProvider = { presentations.purchaseActivity() ?: lifecycleCoordinator.purchaseActivity() },
+                ),
                 tracks = NuxieTrackService(eventLog, identity),
                 transport = NuxieNuxTransport(api, identity, nuxInstall),
             )

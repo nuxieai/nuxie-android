@@ -1,0 +1,170 @@
+package ai.nuxie.sdk.nux
+
+import java.io.File
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.UUID
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+
+/**
+ * Durable per-person, per-Experience, per-plan bytes persisted by a Nux device
+ * (`nux_machine_disk`), written atomically beside an `.about` descriptor so
+ * pruning can reopen a leaving session and drain its tracks first.
+ *
+ * Mirrors iOS `NuxDisk`.
+ */
+internal class NuxDisk(
+    private val directory: File,
+) {
+    /** Identity of one persisted disk file: local person key, Experience ID, and plan SHA-256. */
+    data class Kept(
+        val person: Long,
+        val experience: String,
+        val plan: String,
+    ) {
+        val name: String
+            get() = "${prefix(person)}${sha256Hex(experience)}-$plan"
+    }
+
+    /** Metadata written beside a disk file before the disk bytes are persisted. */
+    data class About(
+        val experience: String,
+        val plan: String,
+        val views: String,
+    )
+
+    /** A file about to be pruned, paired with its validated descriptor and bytes. */
+    class Leaving(
+        val kept: Kept,
+        val about: About,
+        bytes: ByteArray,
+    ) {
+        val bytes: ByteArray = bytes.copyOf()
+    }
+
+    /** Atomically writes the `.about` descriptor for [kept] naming [views] SHA-256. */
+    @Throws(IOException::class)
+    fun describe(kept: Kept, views: String) {
+        val payload = buildJsonObject {
+            put("experience", JsonPrimitive(kept.experience))
+            put("plan", JsonPrimitive(kept.plan))
+            put("views", JsonPrimitive(views))
+        }.toString().encodeToByteArray()
+        writeAtomically(File(directory, kept.name + ABOUT_SUFFIX), payload)
+    }
+
+    /**
+     * Returns every persisted disk file for [person] not in [kept] that has a
+     * matching `.about` descriptor, sorted by filename.
+     */
+    fun leaving(kept: List<Kept>, person: Long): List<Leaving> {
+        val keptNames = kept.mapTo(HashSet(kept.size)) { it.name }
+        val personPrefix = prefix(person)
+        val entries = directory.list() ?: return emptyList()
+        return entries
+            .filter {
+                it.startsWith(personPrefix) &&
+                    !it.endsWith(ABOUT_SUFFIX) &&
+                    !it.endsWith(TEMP_SUFFIX) &&
+                    it !in keptNames
+            }
+            .sorted()
+            .mapNotNull { name ->
+                val aboutFile = File(directory, name + ABOUT_SUFFIX)
+                val about = parseAbout(aboutFile) ?: return@mapNotNull null
+                val fileKey = Kept(person = person, experience = about.experience, plan = about.plan)
+                if (fileKey.name != name) return@mapNotNull null
+                val dataFile = File(directory, name)
+                val bytes = runCatching {
+                    if (dataFile.isFile) dataFile.readBytes() else null
+                }.getOrNull() ?: return@mapNotNull null
+                Leaving(kept = fileKey, about = about, bytes = bytes)
+            }
+    }
+
+    /** Reads the bytes kept for [kept], or `null` if absent. */
+    fun read(kept: Kept): ByteArray? {
+        val file = File(directory, kept.name)
+        return runCatching { if (file.isFile) file.readBytes() else null }.getOrNull()
+    }
+
+    /** Atomically writes [bytes] under [kept]. */
+    @Throws(IOException::class)
+    fun write(bytes: ByteArray, asKept: Kept) {
+        writeAtomically(File(directory, asKept.name), bytes)
+    }
+
+    /** Removes every file and `.about` descriptor not in [kept], including other persons'. */
+    fun keep(kept: List<Kept>) {
+        val keepNames = HashSet<String>(kept.size * 2)
+        for (item in kept) {
+            keepNames.add(item.name)
+            keepNames.add(item.name + ABOUT_SUFFIX)
+        }
+        val entries = directory.list() ?: return
+        for (name in entries) {
+            if (name !in keepNames) {
+                File(directory, name).delete()
+            }
+        }
+    }
+
+    /** Removes every file kept for anyone other than [person]. */
+    fun keepPerson(person: Long) {
+        val personPrefix = prefix(person)
+        val entries = directory.list() ?: return
+        for (name in entries) {
+            if (!name.startsWith(personPrefix)) {
+                File(directory, name).delete()
+            }
+        }
+    }
+
+    private fun parseAbout(file: File): About? = runCatching {
+        if (!file.isFile) return null
+        val obj = Json.parseToJsonElement(file.readText(Charsets.UTF_8)).jsonObject
+        val experience = (obj["experience"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+        val plan = (obj["plan"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+        val views = (obj["views"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+        About(experience = experience, plan = plan, views = views)
+    }.getOrNull()
+
+    private fun writeAtomically(target: File, bytes: ByteArray) {
+        if (!directory.exists() && !directory.mkdirs() && !directory.isDirectory) {
+            throw IOException("Failed to create Nux disk directory: ${directory.path}")
+        }
+        val temp = File(directory, "${target.name}.${UUID.randomUUID()}$TEMP_SUFFIX")
+        try {
+            temp.writeBytes(bytes)
+            if (!temp.renameTo(target)) {
+                target.writeBytes(bytes)
+            }
+        } finally {
+            if (temp.exists()) temp.delete()
+        }
+    }
+
+    companion object {
+        const val ABOUT_SUFFIX = ".about"
+        private const val TEMP_SUFFIX = ".tmp"
+
+        fun prefix(person: Long): String = "${java.lang.Long.toUnsignedString(person)}-"
+
+        fun sha256Hex(text: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(text.encodeToByteArray())
+            val out = StringBuilder(digest.size * 2)
+            for (b in digest) {
+                val v = b.toInt() and 0xFF
+                out.append(HEX_CHARS[v ushr 4])
+                out.append(HEX_CHARS[v and 0x0F])
+            }
+            return out.toString()
+        }
+
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
+    }
+}
