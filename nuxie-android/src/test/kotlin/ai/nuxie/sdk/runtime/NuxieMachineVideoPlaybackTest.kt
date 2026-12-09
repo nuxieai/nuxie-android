@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class NuxieMachineVideoPlaybackTest {
 
-    private class FakeRuntimeNative : NuxieTypedRuntimeNative {
+    private open class FakeRuntimeNative : NuxieTypedRuntimeNative {
         var videos: List<NuxieVideoOccurrence> = emptyList()
         var visibleIds: Set<Long>? = null
         var throwOnVideos: Boolean = false
@@ -1417,6 +1417,153 @@ class NuxieMachineVideoPlaybackTest {
         assertEquals(setOf(77L), sharedPool.update(siblingOwner, listOf(siblingReq)))
 
         sharedPool.remove(siblingOwner)
+        playback.close()
+    }
+
+    @Test
+    fun retiringLeaseIsExcludedFromPoolRequestsEvenWhenAsyncReleaseRacesBeforeUpdate() {
+        val sharedPool = pool(maxPlayers = 2)
+        val clipA = tempClip("a.mp4")
+        val clipB = tempClip("b.mp4")
+        val native = FakeRuntimeNative().apply {
+            videos = listOf(occurrence(componentId = 1L, assetId = 0L, generation = 1L))
+        }
+        val hostWakes = AtomicInteger(0)
+        val decoders = mutableListOf<FakeDecoder>()
+        var releaseDuringCostResolution: (() -> Unit)? = null
+        val playback = NuxieMachineVideoPlayback(
+            player = NuxieRuntimePlayer(1L, native),
+            sources = listOf(
+                NuxieMachineVideoSource(assetId = 0L, path = "assets/a.mp4", file = clipA, contentType = "video/mp4"),
+                NuxieMachineVideoSource(assetId = 1L, path = "assets/b.mp4", file = clipB, contentType = "video/mp4"),
+            ),
+            initialViewport = VideoViewport(0f, 0f, 390f, 844f),
+            decoderPool = sharedPool,
+            decoderFactory = { _, gen, _ -> FakeDecoder(gen).also(decoders::add) },
+            decodeCostReader = { file ->
+                if (file == clipB) {
+                    releaseDuringCostResolution?.invoke()
+                    releaseDuringCostResolution = null
+                }
+                64L * 32L * 30L
+            },
+            onNeedsFrame = { hostWakes.incrementAndGet() },
+        )
+
+        // 1) Occurrence 1 opens decoder 1 and holds 1 claim.
+        assertTrue(playback.tick(0.016))
+        val decoder1 = decoders.single()
+        assertEquals(1, sharedPool.claimCount(playback.decoderOwner))
+
+        // 2) Occurrence 1 scrolls offscreen and close() times out -> decoder 1 is retiring.
+        decoder1.throwOnClose = true
+        native.visibleIds = emptySet()
+        assertFalse(playback.tick(0.033))
+        assertEquals(1, sharedPool.claimCount(playback.decoderOwner))
+
+        // 3) Occurrence 1 scrolls back onscreen while decoder 1 is STILL retiring at the
+        // start of admit(), AND async release completes mid-admit() right before
+        // decoderPool.update() (during clipB's decodeCostReader).
+        hostWakes.set(0)
+        releaseDuringCostResolution = { decoder1.completeAsyncRelease() }
+        native.videos = listOf(
+            occurrence(componentId = 1L, assetId = 0L, generation = 1L),
+            occurrence(componentId = 2L, assetId = 1L, generation = 1L),
+        )
+        native.visibleIds = setOf(1L, 2L)
+        assertTrue(playback.tick(0.050))
+        // Occurrence 2 opened cleanly (1 claim); occurrence 1 must NOT have been
+        // granted a claim while its retiring lease was still attached!
+        assertNotNull(playback.entryDecoderForTesting(2L))
+        assertEquals("only occurrence 2 holds a claim until occurrence 1 detaches", 1, sharedPool.claimCount(playback.decoderOwner))
+        assertTrue("async release must have woken this host for the next tick", hostWakes.get() >= 1)
+
+        // 4) Next tick detaches decoder 1's spent lease and opens fresh decoder for 1.
+        assertTrue(playback.tick(0.066))
+        assertEquals(3, decoders.size)
+        val freshDecoder1 = decoders[2]
+        assertTrue(playback.entryDecoderForTesting(1L) === freshDecoder1)
+        assertEquals(2, sharedPool.claimCount(playback.decoderOwner))
+
+        // 5) Occurrence 1 scrolls offscreen again -> fresh claim is released cleanly.
+        native.visibleIds = setOf(2L)
+        assertTrue(playback.tick(0.083))
+        assertNull(playback.entryDecoderForTesting(1L))
+        assertEquals(1, freshDecoder1.closedCount)
+        assertEquals(1, sharedPool.claimCount(playback.decoderOwner))
+
+        playback.close()
+        assertEquals(0, sharedPool.totalClaimCount)
+    }
+
+    @Test
+    fun detachingReleasedLeaseDrainsVideoStepBeforeReclaimAndHonorsDisposeWhenNotInterrupted() {
+        val sharedPool = pool(maxPlayers = 1)
+        val clip = tempClip()
+        val callOrder = mutableListOf<String>()
+        val native = object : FakeRuntimeNative() {
+            override fun videoStep(
+                player: Long,
+                component: Long,
+                observation: Int,
+                generation: Long,
+                value: Double,
+            ): List<NuxieVideoAction> {
+                callOrder.add("step:$component:$generation")
+                return super.videoStep(player, component, observation, generation, value)
+            }
+
+            override fun videoReclaimDecoder(player: Long, component: Long, blocked: Boolean): Long {
+                callOrder.add("reclaim:$component:$blocked")
+                return super.videoReclaimDecoder(player, component, blocked)
+            }
+        }.apply {
+            videos = listOf(occurrence(componentId = 1L, assetId = 0L, generation = 1L))
+        }
+        val decoders = mutableListOf<FakeDecoder>()
+        val playback = NuxieMachineVideoPlayback(
+            player = NuxieRuntimePlayer(1L, native),
+            sources = listOf(NuxieMachineVideoSource(assetId = 0L, path = "assets/clip.mp4", file = clip, contentType = "video/mp4")),
+            initialViewport = VideoViewport(0f, 0f, 390f, 844f),
+            decoderPool = sharedPool,
+            decoderFactory = { _, gen, _ -> FakeDecoder(gen).also(decoders::add) },
+            decodeCostReader = { 64L * 32L * 30L },
+        )
+
+        // Open, then time out offscreen retire and complete async release (not interrupted).
+        assertTrue(playback.tick(0.016))
+        val decoder1 = decoders.single()
+        decoder1.throwOnClose = true
+        native.visibleIds = emptySet()
+        assertFalse(playback.tick(0.033))
+        decoder1.completeAsyncRelease()
+
+        // Queue Play on Ended (non-interrupted) and scroll back onscreen:
+        // videoStep(1, 0, gen=1) MUST execute BEFORE videoReclaimDecoder(1, false).
+        callOrder.clear()
+        native.onStep = { _, _, _, _ -> emptyList() }
+        native.visibleIds = setOf(1L)
+        assertTrue(playback.tick(0.050))
+        val firstStepIdx = callOrder.indexOf("step:1:1")
+        val reclaimIdx = callOrder.indexOf("reclaim:1:false")
+        assertTrue("step must run before reclaim: $callOrder", firstStepIdx >= 0 && reclaimIdx > firstStepIdx)
+
+        // Now verify queued Dispose (kind 5) on detach prevents reclaiming/reopening.
+        val decoder2 = decoders[1]
+        decoder2.throwOnClose = true
+        native.visibleIds = emptySet()
+        assertFalse(playback.tick(0.066))
+        decoder2.completeAsyncRelease()
+
+        callOrder.clear()
+        native.onStep = { _, _, gen, _ -> listOf(NuxieVideoAction(kind = 5, value = 0.0, generation = gen)) }
+        native.visibleIds = setOf(1L)
+        assertFalse("disposed occurrence must not reopen", playback.tick(0.083))
+        assertNull(playback.entryDecoderForTesting(1L))
+        assertEquals(2, decoders.size)
+        assertFalse("reclaim must not run after queued Dispose: $callOrder", callOrder.any { it.startsWith("reclaim:") })
+        assertEquals(0, sharedPool.claimCount(playback.decoderOwner))
+
         playback.close()
     }
 }
