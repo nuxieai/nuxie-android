@@ -176,7 +176,7 @@ final class AndroidVideoDecoder {
   /** An image that arrived during a seek, held until the seek commits. */
   private Image latchedDuringSeek;
   private int rotationDegrees, displayWidth, displayHeight, colorMatrix, colorRange;
-  private long generation;
+  private volatile long generation;
   private boolean seeking, wantsPlay;
   private double queuedSeek = -1;
   private long queuedGeneration;
@@ -624,8 +624,10 @@ final class AndroidVideoDecoder {
     ownsFocus = audio.requestAudioFocus(focusListener,
                                         AudioManager.STREAM_MUSIC, kind) ==
                 AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
-    if (!ownsFocus)
+    if (!ownsFocus) {
+      wantsPlay = false;
       playBlocked.set(true);
+    }
     return ownsFocus;
   }
   @SuppressWarnings("deprecation")
@@ -669,6 +671,7 @@ final class AndroidVideoDecoder {
       }
     }
   }
+  public long generation() { return generation; }
   public boolean ready() { return ready; }
   public boolean playing() { return playing; }
   public boolean ended() { return ended; }
