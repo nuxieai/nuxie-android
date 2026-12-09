@@ -88,6 +88,7 @@ class NuxieMachineVideoPlaybackTest {
         var failNextAudibleVolume: Boolean = false
         var failNextPlay: Boolean = false
         var throwOnClose: Boolean = false
+        var releaseDuringThrowingClose: Boolean = false
         var closedCount: Int = 0
         val receivedActions = mutableListOf<Triple<Int, Double, Long>>()
         var clockSample: AndroidVideoDecoder.Clock? = null
@@ -174,17 +175,24 @@ class NuxieMachineVideoPlaybackTest {
             if (released) callback.run() else releaseCallbacks.add(callback)
         }
 
-        fun completeAsyncRelease() {
+        fun beginAsyncReleaseWindow(): List<Runnable> {
             released = true
             val callbacks = releaseCallbacks.toList()
             releaseCallbacks.clear()
-            callbacks.forEach(Runnable::run)
+            return callbacks
+        }
+
+        fun completeAsyncRelease() {
+            beginAsyncReleaseWindow().forEach(Runnable::run)
         }
 
         override fun close() {
             if (released) return
             closedCount++
             if (throwOnClose) {
+                if (releaseDuringThrowingClose) {
+                    completeAsyncRelease()
+                }
                 throw IllegalStateException("video decoder teardown timed out")
             }
             completeAsyncRelease()
@@ -1238,5 +1246,117 @@ class NuxieMachineVideoPlaybackTest {
 
         sharedPool.remove(throwingSibling)
         sharedPool.remove(healthySibling)
+    }
+
+    @Test
+    fun delayedReleaseCallbackAfterRetireRetryDoesNotReleaseReplacementClaim() {
+        val sharedPool = pool(maxPlayers = 1)
+        val clipA = tempClip("a.mp4")
+        val clipB = tempClip("b.mp4")
+        val native = FakeRuntimeNative().apply {
+            videos = listOf(occurrence(componentId = 10L, assetId = 0L, generation = 1L))
+        }
+        val decoders = mutableListOf<FakeDecoder>()
+        val playback = NuxieMachineVideoPlayback(
+            player = NuxieRuntimePlayer(1L, native),
+            sources = listOf(
+                NuxieMachineVideoSource(assetId = 0L, path = "assets/a.mp4", file = clipA, contentType = "video/mp4"),
+                NuxieMachineVideoSource(assetId = 1L, path = "assets/b.mp4", file = clipB, contentType = "video/mp4"),
+            ),
+            initialViewport = VideoViewport(0f, 0f, 390f, 844f),
+            decoderPool = sharedPool,
+            decoderFactory = { _, gen, _ -> FakeDecoder(gen).also(decoders::add) },
+            decodeCostReader = { 64L * 32L * 30L },
+        )
+
+        // Open decoder 1 for asset 0 and claim the sole pool slot.
+        assertTrue(playback.tick(0.016))
+        val decoder1 = decoders.single()
+        assertEquals(1, sharedPool.claimCount(playback.decoderOwner))
+
+        // Rebind to asset 1 while decoder 1 times out during close().
+        decoder1.throwOnClose = true
+        native.videos = listOf(occurrence(componentId = 10L, assetId = 1L, generation = 2L))
+        assertFalse("timed-out rebind retire aborts tick", playback.tick(0.033))
+        assertEquals(1, sharedPool.claimCount(playback.decoderOwner))
+
+        // Simulate AndroidVideoDecoder.notifyReleased(): resourcesReleased becomes true
+        // and callbacks are snapshotted, BEFORE the original callback actually runs.
+        val delayedCallbacks = decoder1.beginAsyncReleaseWindow()
+        assertTrue("original retire callback must be queued", delayedCallbacks.isNotEmpty())
+
+        // Retry tick during that window: retire() finishes immediately, releases
+        // decoder 1's claim, and admits replacement decoder 2 on the same componentId.
+        assertTrue(playback.tick(0.050))
+        assertEquals(2, decoders.size)
+        val decoder2 = decoders[1]
+        assertTrue(playback.entryDecoderForTesting(10L) === decoder2)
+        assertEquals(1, sharedPool.claimCount(playback.decoderOwner))
+        assertEquals(1, sharedPool.totalClaimCount)
+
+        // Now the original delayed callback from decoder 1 finally executes:
+        // it must NOT release replacement decoder 2's active pool claim.
+        delayedCallbacks.forEach(Runnable::run)
+        assertEquals("replacement decoder must keep its pool claim", 1, sharedPool.claimCount(playback.decoderOwner))
+        assertEquals(1, sharedPool.totalClaimCount)
+
+        // A sibling host must still be denied the sole slot while decoder 2 is live.
+        val siblingOwner = UUID.randomUUID()
+        val siblingReq = NuxieVideoDecoderRequest(id = 99L, pixelsPerSecond = 64L * 32L * 30L, priority = 0L, visible = true)
+        assertEquals(emptySet<Long>(), sharedPool.update(siblingOwner, listOf(siblingReq)))
+
+        sharedPool.remove(siblingOwner)
+        playback.close()
+    }
+
+    @Test
+    fun asyncReleaseRacingWithCloseTimeoutStillWakesHostForWaitingOccurrence() {
+        val sharedPool = pool(maxPlayers = 1)
+        val clip = tempClip()
+        val native = FakeRuntimeNative().apply {
+            videos = listOf(occurrence(componentId = 1L, assetId = 0L, priority = 0))
+        }
+        val hostWakes = AtomicInteger(0)
+        val decoders = mutableListOf<FakeDecoder>()
+        val playback = NuxieMachineVideoPlayback(
+            player = NuxieRuntimePlayer(1L, native),
+            sources = listOf(NuxieMachineVideoSource(assetId = 0L, path = "assets/clip.mp4", file = clip, contentType = "video/mp4")),
+            initialViewport = VideoViewport(0f, 0f, 390f, 844f),
+            decoderPool = sharedPool,
+            decoderFactory = { _, gen, _ -> FakeDecoder(gen).also(decoders::add) },
+            decodeCostReader = { 64L * 32L * 30L },
+            onNeedsFrame = { hostWakes.incrementAndGet() },
+        )
+
+        // Low-priority occurrence 1 holds the sole slot.
+        assertTrue(playback.tick(0.016))
+        val decoder1 = decoders.single()
+        assertEquals(1, sharedPool.claimCount(playback.decoderOwner))
+
+        // Async release finishes just as close() times out (before retire()'s catch runs).
+        decoder1.throwOnClose = true
+        decoder1.releaseDuringThrowingClose = true
+        hostWakes.set(0)
+
+        // Higher-priority occurrence 2 appears on the same host.
+        native.videos = listOf(
+            occurrence(componentId = 1L, assetId = 0L, priority = 0),
+            occurrence(componentId = 2L, assetId = 0L, priority = 10),
+        )
+        assertFalse("timed-out retire aborts tick", playback.tick(0.033))
+        assertEquals("pool claim must already be released", 0, sharedPool.claimCount(playback.decoderOwner))
+        assertEquals(
+            "timeout-raced async release must still wake this host via onNeedsFrame",
+            1,
+            hostWakes.get(),
+        )
+
+        // Woken host ticks again and immediately admits higher-priority occurrence 2.
+        assertTrue(playback.tick(0.050))
+        assertNull(playback.entryDecoderForTesting(1L))
+        assertNotNull(playback.entryDecoderForTesting(2L))
+        assertEquals(1, sharedPool.claimCount(playback.decoderOwner))
+
+        playback.close()
     }
 }

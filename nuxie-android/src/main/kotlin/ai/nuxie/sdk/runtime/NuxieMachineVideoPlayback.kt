@@ -137,11 +137,96 @@ internal class NuxieMachineVideoPlayback(
         onNeedsFrame = onNeedsFrame,
     )
 
+    internal class DecoderLease {
+        private var claimReleased = false
+        private val releaseCallbackRegistered = AtomicBoolean(false)
+        private val wakeState = AtomicInteger(0)
+
+        fun markReleaseCallbackRegistered(): Boolean =
+            releaseCallbackRegistered.compareAndSet(false, true)
+
+        /**
+         * Releases this decoder lease's pool claim at most once across all
+         * `retire()` retries and `closeAfterRetirement()` callbacks, and
+         * serializes concurrent callers so a synchronous retry never admits a
+         * replacement before an in-flight async release removes the old claim.
+         */
+        fun releaseClaimOnce(
+            pool: ExperienceVideoDecoderPool,
+            owner: UUID,
+            componentId: Long,
+        ): Boolean {
+            synchronized(this) {
+                if (claimReleased) return false
+                claimReleased = true
+                pool.release(owner, componentId)
+                return true
+            }
+        }
+
+        /**
+         * Records that async resource cleanup finished after releasing this
+         * lease's pool claim. Returns `true` iff a timed-out `close()` already
+         * registered async wait and this call wins the right to call
+         * `onNeedsFrame()`.
+         */
+        fun onAsyncReleased(): Boolean {
+            while (true) {
+                val current = wakeState.get()
+                if ((current and WAKE_RELEASED) != 0) return false
+                val shouldWake = (current and WAKE_ASYNC_WAIT) != 0 && (current and WAKE_WOKEN) == 0
+                val next = current or WAKE_RELEASED or (if (shouldWake) WAKE_WOKEN else 0)
+                if (wakeState.compareAndSet(current, next)) {
+                    return shouldWake
+                }
+            }
+        }
+
+        /**
+         * Records that synchronous `close()` succeeded and its claim has been
+         * released, preventing any delayed async callback from firing a
+         * redundant wakeup.
+         */
+        fun onSyncReleased() {
+            while (true) {
+                val current = wakeState.get()
+                val next = current or WAKE_RELEASED or WAKE_WOKEN
+                if (wakeState.compareAndSet(current, next)) {
+                    return
+                }
+            }
+        }
+
+        /**
+         * Records that synchronous `close()` threw or timed out. Returns `true`
+         * iff async cleanup ALREADY finished and released the pool claim before
+         * this call, ensuring a timeout-raced release never drops
+         * `onNeedsFrame()`.
+         */
+        fun onCloseFailed(): Boolean {
+            while (true) {
+                val current = wakeState.get()
+                val shouldWake = (current and WAKE_RELEASED) != 0 && (current and WAKE_WOKEN) == 0
+                val next = current or WAKE_ASYNC_WAIT or (if (shouldWake) WAKE_WOKEN else 0)
+                if (wakeState.compareAndSet(current, next)) {
+                    return shouldWake
+                }
+            }
+        }
+
+        companion object {
+            private const val WAKE_RELEASED = 1
+            private const val WAKE_ASYNC_WAIT = 2
+            private const val WAKE_WOKEN = 4
+        }
+    }
+
     internal class Entry(
         val assetId: Long,
         var generation: Long,
     ) {
         var decoder: NuxieMachineVideoDecoder? = null
+        var decoderLease: DecoderLease? = null
         var ready = false
         var ended = false
         var failed = false
@@ -307,6 +392,7 @@ internal class NuxieMachineVideoPlayback(
                         if (!closed) onNeedsFrame()
                     })
                     entry.decoder = created
+                    entry.decoderLease = DecoderLease()
                     entry.generation = video.generation
                 } catch (_: Throwable) {
                     markOccurrenceFailed(video, entry, markAssetFailed = false)
@@ -796,28 +882,30 @@ internal class NuxieMachineVideoPlayback(
 
     private fun retire(componentId: Long, entry: Entry) {
         val decoder = entry.decoder ?: return
+        val lease = entry.decoderLease ?: DecoderLease().also { entry.decoderLease = it }
         decoder.setStateListener(null)
-        val releasedOnce = AtomicBoolean(false)
-        val asyncRelease = AtomicBoolean(false)
-        val releaseClaim = Runnable {
-            if (releasedOnce.compareAndSet(false, true)) {
-                decoderPool.release(decoderOwner, componentId)
-                // Wake this host if an async release finished after a timed-out
-                // close so a waiting occurrence on this host can admit.
-                if (asyncRelease.get() && !closed) onNeedsFrame()
+        if (lease.markReleaseCallbackRegistered()) {
+            // Register once per decoder lease BEFORE close() so even if synchronous
+            // close() times out and throws, the pool claim is still released once
+            // async cleanup completes, and a retry on the same decoder never
+            // attaches a duplicate callback that could release a replacement claim.
+            decoder.whenReleased {
+                lease.releaseClaimOnce(decoderPool, decoderOwner, componentId)
+                // Wake this host if an async release finished after (or raced with)
+                // a timed-out close so a waiting occurrence on this host can admit.
+                if (lease.onAsyncReleased() && !closed) onNeedsFrame()
             }
         }
-        // Register BEFORE close() so even if synchronous close() times out and
-        // throws, the pool claim is still released once async cleanup completes.
-        decoder.whenReleased(releaseClaim)
         try {
             decoder.close()
         } catch (error: Throwable) {
-            asyncRelease.set(true)
+            if (lease.onCloseFailed() && !closed) onNeedsFrame()
             throw error
         }
         entry.decoder = null
-        releaseClaim.run()
+        entry.decoderLease = null
+        lease.releaseClaimOnce(decoderPool, decoderOwner, componentId)
+        lease.onSyncReleased()
     }
 
     /**
@@ -848,12 +936,13 @@ internal class NuxieMachineVideoPlayback(
                 }
             } else {
                 decoder.setStateListener(null)
-                val releasedOnce = AtomicBoolean(false)
+                val lease = entry.decoderLease ?: DecoderLease()
+                val countedOnce = AtomicBoolean(false)
                 decoder.whenReleased {
-                    if (releasedOnce.compareAndSet(false, true)) {
-                        try {
-                            decoderPool.release(decoderOwner, id)
-                        } finally {
+                    try {
+                        lease.releaseClaimOnce(decoderPool, decoderOwner, id)
+                    } finally {
+                        if (countedOnce.compareAndSet(false, true)) {
                             released()
                         }
                     }
