@@ -1,11 +1,15 @@
 package ai.nuxie.sdk.nux
 
+import android.annotation.SuppressLint
 import android.graphics.Color
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.text.InputType
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.widget.FrameLayout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -226,5 +230,183 @@ class NuxMachineIslandFieldAndPlacementTest {
         overlay.place(emptyList())
         assertTrue(overlay.holdersFor(id1).isEmpty())
         assertNull(field1.parent)
+    }
+
+    @Test
+    fun passwordObscuredToggleAndTypefacePreservationAndSwappingWork() {
+        val context = RuntimeEnvironment.getApplication()
+        val field = NuxMachineIslandField(
+            context = context,
+            islandId = NuxMachineIslandId(NuxMachineShown(1, 1), "pw"),
+            onControl = { _, done -> done() },
+        )
+
+        // P2 #11 + #12: PASSWORD with obscured=true uses PASSWORD variation AND keeps authored typeface after setInputType.
+        field.applyLook(
+            look = NuxMachineTextFieldLook(obscured = true),
+            placeholder = "Password",
+            kind = NuxMachineFieldKind.PASSWORD,
+            typeface = Typeface.SERIF,
+        )
+        assertTrue((field.inputType and InputType.TYPE_TEXT_VARIATION_PASSWORD) != 0)
+        assertEquals(Typeface.SERIF, field.typeface)
+
+        // P2 #11: PASSWORD with obscured=false uses VISIBLE_PASSWORD!
+        field.applyLook(
+            look = NuxMachineTextFieldLook(obscured = false),
+            placeholder = "Password",
+            kind = NuxMachineFieldKind.PASSWORD,
+            typeface = Typeface.SERIF,
+        )
+        assertTrue((field.inputType and InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD) != 0)
+        assertEquals(Typeface.SERIF, field.typeface)
+
+        // P2 #13: Swapping Typeface A -> Typeface B updates field.typeface.
+        field.applyLook(
+            look = NuxMachineTextFieldLook(obscured = false),
+            placeholder = "Password",
+            kind = NuxMachineFieldKind.PASSWORD,
+            typeface = Typeface.MONOSPACE,
+        )
+        assertEquals(Typeface.MONOSPACE, field.typeface)
+    }
+
+    @SuppressLint("RtlHardcoded")
+    @Test
+    fun nestedClipsReflectionsSkewPhysicalGravityTouchCaptureTapCaretAndZOrderWork() {
+        val context = RuntimeEnvironment.getApplication()
+        val overlay = NuxMachineIslandsView(context).apply {
+            measure(
+                View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY),
+            )
+            layout(0, 0, 400, 800)
+        }
+
+        // P2 #5 + #7: Nested clips subtract parent holder (clipOffsetX, clipOffsetY) and use physical LEFT|TOP gravity.
+        val idNested = NuxMachineIslandId(NuxMachineShown(1, 1), "nested")
+        val nestedField = NuxMachineIslandField(context, idNested) { _, done -> done() }
+        val clip0 = NuxMachineIslandClip(rect = RectF(10f, 20f, 300f, 300f))
+        val clip1 = NuxMachineIslandClip(rect = RectF(30f, 50f, 250f, 250f))
+        val nestedFrame = NuxMachineIslandFrame(
+            visible = true,
+            placeable = true,
+            frame = RectF(35f, 60f, 200f, 110f),
+            content = RectF(35f, 60f, 200f, 110f),
+            clips = listOf(clip0, clip1),
+        )
+        overlay.place(listOf(NuxMachinePlacedIsland(idNested, nestedField, nestedFrame)))
+        val holders = overlay.holdersFor(idNested)
+        assertEquals(2, holders.size)
+        assertEquals(10f, holders[0].translationX, 0.01f)
+        assertEquals(20f, holders[0].translationY, 0.01f)
+        assertEquals(20f, holders[1].translationX, 0.01f) // 30 - 10
+        assertEquals(30f, holders[1].translationY, 0.01f) // 50 - 20
+        assertEquals(5f, nestedField.translationX, 0.01f) // 35 - 30
+        assertEquals(10f, nestedField.translationY, 0.01f) // 60 - 50
+        assertEquals(
+            Gravity.LEFT or Gravity.TOP,
+            (nestedField.layoutParams as FrameLayout.LayoutParams).gravity,
+        )
+        assertEquals(
+            Gravity.LEFT or Gravity.TOP,
+            (holders[0].layoutParams as FrameLayout.LayoutParams).gravity,
+        )
+
+        // P2 #6: Reflection (det < 0) sets negative scaleY; skew uses exact two-view SVD decomposition on API 23+!
+        val reflectedView = View(context)
+        applyViewPlacement(
+            view = reflectedView,
+            widthPx = 100,
+            heightPx = 40,
+            tx = 10f,
+            ty = 20f,
+            linear = NuxMachineAffine2D(a = -1f, b = 0f, c = 0f, d = 1f, tx = 0f, ty = 0f),
+        )
+        assertEquals(1f, reflectedView.scaleX, 0.01f)
+        assertEquals(-1f, reflectedView.scaleY, 0.01f)
+        assertEquals(180f, reflectedView.rotation, 0.01f)
+
+        val idSkewed = NuxMachineIslandId(NuxMachineShown(1, 1), "skew")
+        val skewedField = NuxMachineIslandField(context, idSkewed) { _, done -> done() }
+        val skewTransform = NuxMachineAffine2D(a = 1f, b = 0f, c = 0.5f, d = 1f, tx = 10f, ty = 20f)
+        val svd = skewTransform.decomposeSvd(100f, 40f)!!
+        assertTrue(svd.hasSkew)
+        overlay.place(
+            listOf(
+                NuxMachinePlacedIsland(
+                    islandId = idSkewed,
+                    field = skewedField,
+                    frame = NuxMachineIslandFrame(
+                        visible = true,
+                        placeable = true,
+                        frame = RectF(0f, 0f, 100f, 40f),
+                        content = RectF(0f, 0f, 100f, 40f),
+                        worldTransform = skewTransform,
+                    ),
+                ),
+            ),
+        )
+        // Skewed island is wrapped in a FrameLayout carrying outer rotation + scale while field carries inner rotation!
+        val wrapper = skewedField.parent as FrameLayout
+        assertTrue(wrapper !== overlay)
+        assertEquals(svd.outerRotationDeg, wrapper.rotation, 0.01f)
+        assertEquals(svd.scaleX, wrapper.scaleX, 0.01f)
+        assertEquals(svd.scaleY, wrapper.scaleY, 0.01f)
+        assertEquals(svd.innerRotationDeg, skewedField.rotation, 0.01f)
+
+        // P2 #10: Updating zOrder reorders actual child views in overlay.
+        val idA = NuxMachineIslandId(NuxMachineShown(1, 2), "a")
+        val idB = NuxMachineIslandId(NuxMachineShown(1, 2), "b")
+        val fieldA = NuxMachineIslandField(context, idA) { _, done -> done() }
+        val fieldB = NuxMachineIslandField(context, idB) { _, done -> done() }
+        val boxFrame = NuxMachineIslandFrame(
+            visible = true,
+            placeable = true,
+            frame = RectF(10f, 10f, 210f, 70f),
+            content = RectF(10f, 10f, 210f, 70f),
+        )
+        overlay.place(listOf(NuxMachinePlacedIsland(idA, fieldA, boxFrame), NuxMachinePlacedIsland(idB, fieldB, boxFrame)))
+        assertEquals(overlay.indexOfChild(fieldB), overlay.childCount - 1)
+        // Swap order -> fieldA must move to front (last child)!
+        overlay.place(listOf(NuxMachinePlacedIsland(idB, fieldB, boxFrame), NuxMachinePlacedIsland(idA, fieldA, boxFrame)))
+        assertEquals(overlay.indexOfChild(fieldA), overlay.childCount - 1)
+
+        // P2 #8 + #9: Tap coordinates set caret via focusAtPoint, and ACTION_DOWN captures MOVE/UP outside field bounds.
+        fieldA.setText("hello world")
+        overlay.measure(
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY),
+        )
+        overlay.layout(0, 0, 400, 800)
+        // Tap near the left edge of fieldA -> places caret at 0 (not end of string!).
+        overlay.tapped(pointerId = 10, x = 11f, y = 30f)
+        overlay.heard(
+            pointers = listOf(
+                NuxMachinePointerEvent(10, NuxMachinePointerKind.DOWN),
+                NuxMachinePointerEvent(10, NuxMachinePointerKind.UP),
+            ),
+            takenByScroll = emptyList(),
+            placed = true,
+            forwarded = true,
+        )
+        assertTrue(fieldA.isFocused)
+        if (fieldA.layout != null) {
+            assertEquals(0, fieldA.selectionStart)
+        }
+
+        val receivedActions = mutableListOf<Int>()
+        fieldA.setOnTouchListener { _, ev ->
+            receivedActions.add(ev.actionMasked)
+            true
+        }
+        val down = MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_DOWN, 50f, 30f, 0)
+        val moveOutside = MotionEvent.obtain(0L, 10L, MotionEvent.ACTION_MOVE, 350f, 500f, 0)
+        val upOutside = MotionEvent.obtain(0L, 20L, MotionEvent.ACTION_UP, 350f, 500f, 0)
+        assertTrue(overlay.dispatchTouchEvent(down))
+        assertTrue("Captured field must continue receiving MOVE outside bounds", overlay.dispatchTouchEvent(moveOutside))
+        assertTrue("Captured field must continue receiving UP outside bounds", overlay.dispatchTouchEvent(upOutside))
+        assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP), receivedActions)
+        down.recycle(); moveOutside.recycle(); upOutside.recycle()
     }
 }

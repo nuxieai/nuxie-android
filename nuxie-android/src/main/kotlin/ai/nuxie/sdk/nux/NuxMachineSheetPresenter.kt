@@ -835,7 +835,7 @@ internal class NuxMachineSheetPresenter(
                     val remainingWake = (state.record as? NuxMachineSheetState.Record.Open)?.wakeAtMillis
                     if (stillThisWake &&
                         remainingWake != null &&
-                        remainingWake > machineNow() &&
+                        (remainingWake > machineNow() || admitsWakes()) &&
                         !isEnded() &&
                         !isLaneStopped()
                     ) {
@@ -999,8 +999,17 @@ internal class NuxMachineSheetPresenter(
         val itemState = AtomicInteger(0)
         val finished = CompletableDeferred<Unit>()
         val deferred = CompletableDeferred<T>()
+        val callerJob = currentCoroutineContext()[Job]
+        val completionHandle = callerJob?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                itemState.compareAndSet(0, 2)
+            }
+        }
         val item = LaneItem(
             run = {
+                if (callerJob?.isActive == false) {
+                    itemState.compareAndSet(0, 2)
+                }
                 if (!itemState.compareAndSet(0, 1)) {
                     finished.complete(Unit)
                     return@LaneItem
@@ -1029,6 +1038,7 @@ internal class NuxMachineSheetPresenter(
             },
         )
         if (!laneChannel.trySend(item).isSuccess) {
+            completionHandle?.dispose()
             if (fallback != null) return fallback()
             throw CancellationException("NuxMachineSheetPresenter lane closed")
         }
@@ -1041,6 +1051,8 @@ internal class NuxMachineSheetPresenter(
                 }
             }
             throw cancelled
+        } finally {
+            completionHandle?.dispose()
         }
     }
 

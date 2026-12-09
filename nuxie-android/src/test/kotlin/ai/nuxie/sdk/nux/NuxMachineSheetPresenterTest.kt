@@ -890,4 +890,50 @@ class NuxMachineSheetPresenterTest {
         assertEquals(1, host.releasedCount)
         presenter.closeScope()
     }
+
+    @Test
+    fun wakeTimerRedeliversWhenClockCrossesDeadlineDuringEarlyWakeCatchUp() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(1_000L)
+        val clockReadsAfterFire = AtomicInteger(0)
+        val host = RecordingSegmentHost()
+        val session = FakeNuxMachineSession()
+        lateinit var edge: FakePresenterEdge
+        val presenter = NuxMachineSheetPresenter(
+            segmentHost = host,
+            edgeBuilder = { s, report ->
+                FakePresenterEdge(s, report).also { created ->
+                    edge = created
+                    created.onStart = { _, _, _ ->
+                        report(NuxMachineEdgeReport.Delivered(emptyList(), listOf(NuxMachineHostRow.WakeAt(2_000L))))
+                    }
+                    created.onWake = {
+                        report(NuxMachineEdgeReport.Delivered(emptyList(), listOf(NuxMachineHostRow.End(NuxMachineEnding.FINISHED))))
+                    }
+                }
+            },
+            mainDispatcher = dispatcher,
+            clockMillis = {
+                val base = clock.get()
+                if (base == 1_999L && clockReadsAfterFire.incrementAndGet() >= 2) {
+                    2_000L
+                } else {
+                    base
+                }
+            },
+        )
+
+        presenter.start(NuxRecordStart.Event("snooze", emptyMap())) { makeEdge -> makeEdge(session) }
+        runCurrent()
+
+        // First read inside runDelivery sees 1_999L (not yet due), then clock crosses 2_000L right after ->
+        // wake timer re-arms immediately because admitsWakes() is true, delivering 2_000L!
+        clock.set(1_999L)
+        advanceTimeBy(1_000L)
+        advanceUntilIdle()
+
+        assertEquals(listOf(2_000L), edge.wakes)
+        assertEquals(NuxRecordStatus.ENDED, presenter.status)
+        presenter.closeScope()
+    }
 }

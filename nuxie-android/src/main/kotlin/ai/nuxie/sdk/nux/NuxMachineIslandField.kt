@@ -87,7 +87,7 @@ internal class NuxMachineIslandField(
         val look: NuxMachineTextFieldLook,
         val placeholder: String?,
         val kind: NuxMachineFieldKind,
-        val hasTypeface: Boolean,
+        val typeface: Typeface?,
     )
 
     private data class CompositionWindow(
@@ -221,6 +221,16 @@ internal class NuxMachineIslandField(
         return true
     }
 
+    /** Attempts to focus this field at a local `(x, y)` coordinate using `getOffsetForPosition`. */
+    fun focusAtPoint(localX: Float, localY: Float): Boolean {
+        val offset = if (layout != null) {
+            getOffsetForPosition(localX, localY).takeIf { it >= 0 }
+        } else {
+            null
+        }
+        return focusAt(caretOffset = offset)
+    }
+
     fun blur() {
         if (isFocused) {
             clearFocus()
@@ -253,7 +263,7 @@ internal class NuxMachineIslandField(
             look = look,
             placeholder = placeholder,
             kind = kind,
-            hasTypeface = typeface != null,
+            typeface = typeface,
         )
         if (style == appliedStyle) return
         val keyboardChanged = appliedStyle == null ||
@@ -261,7 +271,11 @@ internal class NuxMachineIslandField(
             appliedStyle?.look?.obscured != look.obscured
         appliedStyle = style
 
+        if (keyboardChanged) {
+            applyKeyboard(kind, look.obscured)
+        }
         setTextSize(TypedValue.COMPLEX_UNIT_SP, look.fontSizeSp.coerceAtLeast(1f))
+        // Apply authored typeface AFTER setInputType() so password inputType cannot reset it.
         setTypeface(resolveTypeface(typeface, look.weight))
         setTextColor(look.colorArgb)
         letterSpacing = if (look.fontSizeSp > 0f) look.letterSpacing / look.fontSizeSp else 0f
@@ -276,9 +290,6 @@ internal class NuxMachineIslandField(
         }
         isEnabled = !look.disabled
         takeFocusPolicy(presentationFocus)
-        if (keyboardChanged) {
-            applyKeyboard(kind, look.obscured)
-        }
     }
 
     /** Applies text written by the Experience, respecting pending local edits and IME composition. */
@@ -442,9 +453,14 @@ internal class NuxMachineIslandField(
             NuxMachineFieldKind.EMAIL ->
                 InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS or
                     InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            NuxMachineFieldKind.PASSWORD ->
-                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or
-                    InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            NuxMachineFieldKind.PASSWORD -> {
+                val variation = if (obscured) {
+                    InputType.TYPE_TEXT_VARIATION_PASSWORD
+                } else {
+                    InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                }
+                InputType.TYPE_CLASS_TEXT or variation or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            }
             NuxMachineFieldKind.SEARCH ->
                 InputType.TYPE_CLASS_TEXT
             NuxMachineFieldKind.TEL ->
