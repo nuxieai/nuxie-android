@@ -745,4 +745,149 @@ class NuxMachineSheetPresenterTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun cancellingInFlightServerDeliveryWaitsForLaneItemBeforeReturningAndSkipsUnstarted() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val host = RecordingSegmentHost()
+        val session = FakeNuxMachineSession()
+        val serverEntered = CompletableDeferred<Unit>()
+        val releaseServer = CompletableDeferred<Unit>()
+        val serverBodyFinished = AtomicBoolean(false)
+        val skippedBodyRan = AtomicBoolean(false)
+
+        val presenter = NuxMachineSheetPresenter(
+            segmentHost = host,
+            edgeBuilder = { s, report ->
+                object : NuxMachinePresenterEdge by FakePresenterEdge(s, report) {
+                    override suspend fun start(event: String, values: Map<String, NuxEventValue>, nowMillis: Long) {
+                        report(NuxMachineEdgeReport.Delivered(emptyList(), emptyList()))
+                    }
+
+                    override suspend fun <T> server(
+                        nowMillis: Long,
+                        admitted: () -> Boolean,
+                        block: (NuxMachineSession) -> T,
+                    ): NuxEdgeDelivery<T> {
+                        serverEntered.complete(Unit)
+                        releaseServer.await()
+                        val result = block(s)
+                        serverBodyFinished.set(true)
+                        return NuxEdgeDelivery.Delivered(result)
+                    }
+                }
+            },
+            mainDispatcher = dispatcher,
+            clockMillis = { 1_000L },
+        )
+
+        presenter.start(NuxRecordStart.Event("open", emptyMap())) { makeEdge -> makeEdge(session) }
+        advanceUntilIdle()
+
+        // Launch in-flight delivery A and queued unstarted delivery B behind A.
+        val jobA = launch(dispatcher) {
+            presenter.server(admitted = { true }) { _, _ -> "a" }
+        }
+        runCurrent()
+        serverEntered.await()
+
+        val jobB = launch(dispatcher) {
+            presenter.server(admitted = { true }) { _, _ ->
+                skippedBodyRan.set(true)
+                "b"
+            }
+        }
+        runCurrent()
+
+        // Cancel unstarted B -> returns immediately and never executes B's body!
+        jobB.cancel()
+        runCurrent()
+        assertTrue(jobB.isCompleted)
+
+        // Cancel in-flight A -> MUST NOT finish cancelling while lane item A is still executing!
+        jobA.cancel()
+        runCurrent()
+        assertFalse("Cancelled runInLane must wait for in-flight item to finish", jobA.isCompleted)
+        assertFalse(serverBodyFinished.get())
+
+        // Release in-flight item A -> finishes cleanly, then jobA completes, and B never ran!
+        releaseServer.complete(Unit)
+        advanceUntilIdle()
+        assertTrue(serverBodyFinished.get())
+        assertTrue(jobA.isCompleted)
+        assertFalse("Cancelled unstarted lane item must be skipped", skippedBodyRan.get())
+
+        presenter.end()
+        advanceUntilIdle()
+        presenter.closeScope()
+    }
+
+    @Test
+    fun wakeTimerRearmsWhenWallClockStepsBackwardsBeforeScheduledMoment() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(1_000L)
+        val host = RecordingSegmentHost()
+        val session = FakeNuxMachineSession()
+        lateinit var edge: FakePresenterEdge
+        val presenter = NuxMachineSheetPresenter(
+            segmentHost = host,
+            edgeBuilder = { s, report ->
+                FakePresenterEdge(s, report).also { created ->
+                    edge = created
+                    created.onStart = { _, _, _ ->
+                        report(NuxMachineEdgeReport.Delivered(emptyList(), listOf(NuxMachineHostRow.WakeAt(2_000L))))
+                    }
+                    created.onWake = {
+                        report(NuxMachineEdgeReport.Delivered(emptyList(), listOf(NuxMachineHostRow.End(NuxMachineEnding.FINISHED))))
+                    }
+                }
+            },
+            mainDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        presenter.start(NuxRecordStart.Event("snooze", emptyMap())) { makeEdge -> makeEdge(session) }
+        runCurrent()
+
+        // Simulate wall clock stepping backwards so after 1_000ms delay, clock is only 1_400L (< 2_000L).
+        clock.set(1_400L)
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertTrue("Wake must not fire early at 1_400L", edge.wakes.isEmpty())
+
+        // Timer should have re-armed for the remaining 600ms; advance clock to 2_000L and virtual time by 600ms.
+        clock.set(2_000L)
+        advanceTimeBy(600L)
+        runCurrent()
+        assertEquals(listOf(2_000L), edge.wakes)
+        assertEquals(NuxRecordStatus.ENDED, presenter.status)
+        presenter.closeScope()
+    }
+
+    @Test
+    fun releaseResourcesIsSingleShotAcrossEffectReleaseAndSubsequentEnd() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val host = RecordingSegmentHost()
+        val session = FakeNuxMachineSession()
+        val presenter = NuxMachineSheetPresenter(
+            segmentHost = host,
+            edgeBuilder = { s, report ->
+                FakePresenterEdge(s, report).apply {
+                    onStart = { _, _, _ -> report(NuxMachineEdgeReport.NotStarted("once")) }
+                }
+            },
+            mainDispatcher = dispatcher,
+            clockMillis = { 1_000L },
+        )
+
+        presenter.start(NuxRecordStart.Event("open", emptyMap())) { makeEdge -> makeEdge(session) }
+        advanceUntilIdle()
+        assertEquals(1, host.releasedCount)
+
+        // Calling end() after Effect.Release must NOT call segmentHost.onReleased() a second time.
+        presenter.end()
+        advanceUntilIdle()
+        assertEquals(1, host.releasedCount)
+        presenter.closeScope()
+    }
 }
