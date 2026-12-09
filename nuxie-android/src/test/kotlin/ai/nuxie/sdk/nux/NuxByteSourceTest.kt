@@ -171,4 +171,77 @@ class NuxByteSourceTest {
         files2.close()
         assertEquals(listOf(true, false), asking2)
     }
+
+    @Test
+    fun bytesEnforcesInMemorySizeLimitForManifestAndOnDiskFiles() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val exactBytes = ByteArray(16) { it.toByte() }
+        val overDeclaredBytes = ByteArray(17) { it.toByte() }
+        val smallDeclaredBytes = ByteArray(4) { it.toByte() }
+        val smallDigest = sha256Hex(smallDeclaredBytes)
+        val pub = samplePublication(
+            experienceId = "exp_limits",
+            assets = listOf(
+                "assets/exact.bin" to exactBytes,
+                "assets/huge.mp4" to overDeclaredBytes,
+                "assets/grown.bin" to smallDeclaredBytes,
+            ),
+        )
+        var downloadAttempts = 0
+        val baseTransport = FakeHttpAssetTransport().apply {
+            register(
+                pub,
+                "plan".encodeToByteArray(),
+                "views".encodeToByteArray(),
+                mapOf(
+                    "assets/exact.bin" to exactBytes,
+                    "assets/huge.mp4" to overDeclaredBytes,
+                    "assets/grown.bin" to smallDeclaredBytes,
+                ),
+            )
+        }
+        val countingTransport = HttpTransport { request ->
+            downloadAttempts += 1
+            baseTransport.execute(request)
+        }
+        val filesRoot = File(tempDir, "files_limit")
+        val files = NuxFiles(filesRoot, countingTransport, ioDispatcher = dispatcher)
+        val askingEvents = CopyOnWriteArrayList<Boolean>()
+        val source = NuxByteSource(
+            publication = pub,
+            base = TEST_ASSET_BASE,
+            files = files,
+            onAskingChanged = { askingEvents.add(it) },
+            ioDispatcher = dispatcher,
+            maxBytes = 16L,
+        )
+
+        // Exact limit succeeds.
+        assertArrayEquals(exactBytes, source.bytes("assets/exact.bin"))
+        assertEquals(1, downloadAttempts)
+        assertEquals(listOf(true, false), askingEvents)
+
+        // Over-limit manifest size fails before asking or downloading.
+        val overManifest = runCatching { source.bytes("assets/huge.mp4") }.exceptionOrNull()
+        assertTrue(overManifest is NuxMachineByteSourceFault.TooLarge)
+        overManifest as NuxMachineByteSourceFault.TooLarge
+        assertEquals("assets/huge.mp4", overManifest.path)
+        assertEquals(17L, overManifest.sizeBytes)
+        assertEquals(16L, overManifest.maxBytes)
+        assertEquals(1, downloadAttempts)
+        assertEquals(listOf(true, false), askingEvents)
+
+        // Over-limit pre-existing on-disk file fails cleanly without unbounded read
+        // and still balances onAskingChanged(true -> false).
+        val cachedFile = File(File(filesRoot, "sha256"), smallDigest)
+        cachedFile.parentFile?.mkdirs()
+        cachedFile.writeBytes(ByteArray(32) { 7 })
+        val overDisk = runCatching { source.bytes("assets/grown.bin") }.exceptionOrNull()
+        assertTrue(overDisk is NuxMachineByteSourceFault.TooLarge)
+        overDisk as NuxMachineByteSourceFault.TooLarge
+        assertEquals("assets/grown.bin", overDisk.path)
+        assertEquals(32L, overDisk.sizeBytes)
+        assertEquals(16L, overDisk.maxBytes)
+        assertEquals(listOf(true, false, true, false), askingEvents)
+    }
 }

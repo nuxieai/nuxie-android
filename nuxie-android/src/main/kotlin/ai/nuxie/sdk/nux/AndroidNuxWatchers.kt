@@ -41,14 +41,14 @@ internal class AndroidNuxConnectionWatcher(
         }
         val stopped = AtomicBoolean(false)
         val lock = Any()
-        val availableNetworks = HashSet<Network>()
+        val validatedNetworks = HashSet<Network>()
         var lastOnline: Boolean? = null
 
         fun updateAndNotify(mutate: () -> Unit) {
             val changedTo: Boolean = synchronized(lock) {
                 if (stopped.get()) return
                 mutate()
-                val nowOnline = availableNetworks.isNotEmpty()
+                val nowOnline = validatedNetworks.isNotEmpty()
                 if (lastOnline == nowOnline) return
                 lastOnline = nowOnline
                 nowOnline
@@ -60,29 +60,39 @@ internal class AndroidNuxConnectionWatcher(
 
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                updateAndNotify { availableNetworks.add(network) }
+                val validated = isValidatedNetwork(manager, network)
+                updateAndNotify {
+                    if (validated) {
+                        validatedNetworks.add(network)
+                    } else {
+                        validatedNetworks.remove(network)
+                    }
+                }
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                val hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                val validated = hasValidatedInternet(networkCapabilities)
                 updateAndNotify {
-                    if (hasInternet) availableNetworks.add(network) else availableNetworks.remove(network)
+                    if (validated) {
+                        validatedNetworks.add(network)
+                    } else {
+                        validatedNetworks.remove(network)
+                    }
                 }
             }
 
             override fun onLost(network: Network) {
-                updateAndNotify { availableNetworks.remove(network) }
+                updateAndNotify { validatedNetworks.remove(network) }
             }
 
             override fun onUnavailable() {
-                updateAndNotify { availableNetworks.clear() }
+                updateAndNotify { validatedNetworks.clear() }
             }
         }
 
+        // Keep lastOnline null until the first callback reports so pre-registration
+        // connectivity recovery is not suppressed as a duplicate of initialOnline.
         val initialOnline = queryInitialOnline(manager)
-        synchronized(lock) {
-            lastOnline = initialOnline
-        }
 
         return try {
             val request = NetworkRequest.Builder()
@@ -111,12 +121,26 @@ internal class AndroidNuxConnectionWatcher(
     private fun queryInitialOnline(manager: ConnectivityManager): Boolean = try {
         val active = manager.activeNetwork
         val capabilities = active?.let { manager.getNetworkCapabilities(it) }
-        capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ?: false
+        hasValidatedInternet(capabilities)
     } catch (_: SecurityException) {
         true
     } catch (_: Throwable) {
         true
     }
+
+    @SuppressLint("MissingPermission")
+    private fun isValidatedNetwork(manager: ConnectivityManager, network: Network): Boolean = try {
+        hasValidatedInternet(manager.getNetworkCapabilities(network))
+    } catch (_: SecurityException) {
+        false
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun hasValidatedInternet(capabilities: NetworkCapabilities?): Boolean =
+        capabilities != null &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
 
     private companion object {
         private const val LOG_TAG = "NuxHost"
