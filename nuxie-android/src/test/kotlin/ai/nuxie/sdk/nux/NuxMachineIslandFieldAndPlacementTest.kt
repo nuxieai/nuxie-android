@@ -302,8 +302,12 @@ class NuxMachineIslandFieldAndPlacementTest {
         assertEquals(20f, holders[0].translationY, 0.01f)
         assertEquals(20f, holders[1].translationX, 0.01f) // 30 - 10
         assertEquals(30f, holders[1].translationY, 0.01f) // 50 - 20
-        assertEquals(5f, nestedField.translationX, 0.01f) // 35 - 30
-        assertEquals(10f, nestedField.translationY, 0.01f) // 60 - 50
+        val nestedWrapper = nestedField.parent as FrameLayout
+        assertSame(holders[1], nestedWrapper.parent)
+        assertEquals(5f, nestedWrapper.translationX, 0.01f) // 35 - 30
+        assertEquals(10f, nestedWrapper.translationY, 0.01f) // 60 - 50
+        assertEquals(0f, nestedField.translationX, 0.01f)
+        assertEquals(0f, nestedField.translationY, 0.01f)
         assertEquals(
             Gravity.LEFT or Gravity.TOP,
             (nestedField.layoutParams as FrameLayout.LayoutParams).gravity,
@@ -313,7 +317,7 @@ class NuxMachineIslandFieldAndPlacementTest {
             (holders[0].layoutParams as FrameLayout.LayoutParams).gravity,
         )
 
-        // P2 #6: Reflection (det < 0) sets negative scaleY; skew uses exact two-view SVD decomposition on API 23+!
+        // P2 #6 + P2 #5: Reflection (det < 0) sets negative scaleY; skew uses permanent wrapper without reparenting EditText!
         val reflectedView = View(context)
         applyViewPlacement(
             view = reflectedView,
@@ -329,31 +333,43 @@ class NuxMachineIslandFieldAndPlacementTest {
 
         val idSkewed = NuxMachineIslandId(NuxMachineShown(1, 1), "skew")
         val skewedField = NuxMachineIslandField(context, idSkewed) { _, done -> done() }
+        val nonSkewFrame = NuxMachineIslandFrame(
+            visible = true,
+            placeable = true,
+            frame = RectF(0f, 0f, 100f, 40f),
+            content = RectF(0f, 0f, 100f, 40f),
+            worldTransform = NuxMachineAffine2D.translation(10f, 20f),
+        )
         val skewTransform = NuxMachineAffine2D(a = 1f, b = 0f, c = 0.5f, d = 1f, tx = 10f, ty = 20f)
         val svd = skewTransform.decomposeSvd(100f, 40f)!!
         assertTrue(svd.hasSkew)
+        overlay.place(listOf(NuxMachinePlacedIsland(idSkewed, skewedField, nonSkewFrame)))
+        val permanentWrapper = skewedField.parent as FrameLayout
+        assertTrue(permanentWrapper !== overlay)
+        assertTrue(skewedField.focusAt())
+        assertTrue(skewedField.isFocused)
+
+        // Crossing skew threshold (0 -> 0.5 -> 0) keeps the SAME permanent wrapper and preserves focus!
         overlay.place(
             listOf(
                 NuxMachinePlacedIsland(
                     islandId = idSkewed,
                     field = skewedField,
-                    frame = NuxMachineIslandFrame(
-                        visible = true,
-                        placeable = true,
-                        frame = RectF(0f, 0f, 100f, 40f),
-                        content = RectF(0f, 0f, 100f, 40f),
-                        worldTransform = skewTransform,
-                    ),
+                    frame = nonSkewFrame.copy(worldTransform = skewTransform),
                 ),
             ),
         )
-        // Skewed island is wrapped in a FrameLayout carrying outer rotation + scale while field carries inner rotation!
-        val wrapper = skewedField.parent as FrameLayout
-        assertTrue(wrapper !== overlay)
-        assertEquals(svd.outerRotationDeg, wrapper.rotation, 0.01f)
-        assertEquals(svd.scaleX, wrapper.scaleX, 0.01f)
-        assertEquals(svd.scaleY, wrapper.scaleY, 0.01f)
+        assertSame(permanentWrapper, skewedField.parent)
+        assertTrue(skewedField.isFocused)
+        assertEquals(svd.outerRotationDeg, permanentWrapper.rotation, 0.01f)
+        assertEquals(svd.scaleX, permanentWrapper.scaleX, 0.01f)
+        assertEquals(svd.scaleY, permanentWrapper.scaleY, 0.01f)
         assertEquals(svd.innerRotationDeg, skewedField.rotation, 0.01f)
+
+        overlay.place(listOf(NuxMachinePlacedIsland(idSkewed, skewedField, nonSkewFrame)))
+        assertSame(permanentWrapper, skewedField.parent)
+        assertTrue(skewedField.isFocused)
+        assertEquals(0f, skewedField.rotation, 0.01f)
 
         // P2 #10: Updating zOrder reorders actual child views in overlay.
         val idA = NuxMachineIslandId(NuxMachineShown(1, 2), "a")
@@ -367,10 +383,10 @@ class NuxMachineIslandFieldAndPlacementTest {
             content = RectF(10f, 10f, 210f, 70f),
         )
         overlay.place(listOf(NuxMachinePlacedIsland(idA, fieldA, boxFrame), NuxMachinePlacedIsland(idB, fieldB, boxFrame)))
-        assertEquals(overlay.indexOfChild(fieldB), overlay.childCount - 1)
-        // Swap order -> fieldA must move to front (last child)!
+        assertEquals(overlay.indexOfChild(fieldB.parent as View), overlay.childCount - 1)
+        // Swap order -> fieldA's wrapper must move to front (last child)!
         overlay.place(listOf(NuxMachinePlacedIsland(idB, fieldB, boxFrame), NuxMachinePlacedIsland(idA, fieldA, boxFrame)))
-        assertEquals(overlay.indexOfChild(fieldA), overlay.childCount - 1)
+        assertEquals(overlay.indexOfChild(fieldA.parent as View), overlay.childCount - 1)
 
         // P2 #8 + #9: Tap coordinates set caret via focusAtPoint, and ACTION_DOWN captures MOVE/UP outside field bounds.
         fieldA.setText("hello world")
@@ -408,5 +424,17 @@ class NuxMachineIslandFieldAndPlacementTest {
         assertTrue("Captured field must continue receiving UP outside bounds", overlay.dispatchTouchEvent(upOutside))
         assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP), receivedActions)
         down.recycle(); moveOutside.recycle(); upOutside.recycle()
+
+        // P2 #4: Losing reach OR losing focus mid-gesture delivers ACTION_CANCEL and stops forwarding!
+        receivedActions.clear()
+        val down2 = MotionEvent.obtain(30L, 30L, MotionEvent.ACTION_DOWN, 50f, 30f, 0)
+        assertTrue(overlay.dispatchTouchEvent(down2))
+        overlay.reach = { false }
+        val moveAfterUnreachable = MotionEvent.obtain(30L, 40L, MotionEvent.ACTION_MOVE, 60f, 30f, 0)
+        val moveAfterCancel = MotionEvent.obtain(30L, 50L, MotionEvent.ACTION_MOVE, 70f, 30f, 0)
+        assertFalse(overlay.dispatchTouchEvent(moveAfterUnreachable))
+        assertFalse(overlay.dispatchTouchEvent(moveAfterCancel))
+        assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_CANCEL), receivedActions)
+        down2.recycle(); moveAfterUnreachable.recycle(); moveAfterCancel.recycle()
     }
 }
