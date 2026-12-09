@@ -52,6 +52,7 @@ internal class NuxHost(
     private val askWaitMillis: Long = DEFAULT_LAUNCH_ASK_WAIT_MILLIS,
     private val initialAppHere: () -> Boolean = { true },
     private val connectionWatcher: NuxConnectionWatcher = NuxConnectionWatcher.AlwaysOnline,
+    private val timeZoneWatcher: NuxTimeZoneWatcher? = null,
     private val actorDispatcher: CoroutineDispatcher = Dispatchers.Default.limitedParallelism(1),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clockMillis: () -> Long = { System.currentTimeMillis() },
@@ -160,6 +161,7 @@ internal class NuxHost(
     private var settling: Boolean = false
     private var settleAgain: Boolean = false
     private var connectionHandle: NuxConnectionHandle? = null
+    private var timeZoneHandle: NuxTimeZoneHandle? = null
     private var online: Boolean? = null
     private var tracks: NuxTracks? = null
 
@@ -178,6 +180,9 @@ internal class NuxHost(
             )
         }
         appHere = initialAppHere()
+        timeZoneHandle = timeZoneWatcher?.start { clock ->
+            actorScope.launch { tellEach(NuxMachineWorldWord.Clock(clock)) }
+        }
         list()
         settle()
     }
@@ -308,6 +313,8 @@ internal class NuxHost(
         rounds.dropAll()
         connectionHandle?.stop()
         connectionHandle = null
+        timeZoneHandle?.stop()
+        timeZoneHandle = null
         online = null
         services = null
         activeFiles.close()
