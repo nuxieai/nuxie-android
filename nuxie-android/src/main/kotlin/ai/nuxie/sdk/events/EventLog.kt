@@ -6,6 +6,7 @@ import ai.nuxie.sdk.journey.JourneyEventNames
 import ai.nuxie.sdk.logging.NuxieLog as Log
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
@@ -120,6 +121,7 @@ internal class EventLog(
             val done: CompletableDeferred<StableEventCaptureResult>,
             val journeyOrigin: JourneyEventOrigin? = null,
             val nuxCapture: NuxEventCapture? = null,
+            val enrichmentScope: ai.nuxie.sdk.identity.IdentityScope? = null,
         ) : Command
         data class CaptureDeliveredIdempotently(
             val name: String,
@@ -204,6 +206,7 @@ internal class EventLog(
                             command.activityIdentity,
                             command.journeyOrigin,
                             command.nuxCapture,
+                            command.enrichmentScope,
                         )
                     }.onFailure { Log.w(LOG_TAG, "Idempotent event capture failed", it) }
                         .getOrDefault(StableEventCaptureResult(false, null))
@@ -256,8 +259,13 @@ internal class EventLog(
                     }
                     command.nuxCapture?.let { capture ->
                         nuxCaptureSubscribers.forEach { subscriber ->
-                            runCatching { subscriber.onCaptured(command.event, capture) }
-                                .onFailure { Log.w(LOG_TAG, "Nux captured-event subscriber failed", it) }
+                            try {
+                                subscriber.onCaptured(command.event, capture)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (failure: Throwable) {
+                                Log.w(LOG_TAG, "Nux captured-event subscriber failed", failure)
+                            }
                         }
                     }
                     routeProgress.incrementAndGet()
@@ -550,7 +558,11 @@ internal class EventLog(
         commitAdmission = admission,
     )
 
-    /** Stable system event capture for Nux tracks, routing newly inserted events to Nux subscribers too. */
+    /**
+     * Stable event capture for Nux tracks: honors `beforeSend`, fences both
+     * context/session enrichment and durable persistence against [admission],
+     * and routes newly inserted events to Nux subscribers too.
+     */
     suspend fun captureNuxTrack(
         name: String,
         properties: Map<String, Any?>,
@@ -558,15 +570,18 @@ internal class EventLog(
         distinctId: String,
         occurredAtMillis: Long,
         person: Long,
+        identityScope: ai.nuxie.sdk.identity.IdentityScope? = null,
+        admission: StableEventCommitAdmission? = null,
     ): StableEventCaptureResult = captureStable(
         name,
         properties,
         eventId,
         distinctId,
-        applyBeforeSend = false,
+        applyBeforeSend = true,
         occurredAtMillis = occurredAtMillis,
-        commitAdmission = null,
+        commitAdmission = admission,
         nuxCapture = NuxEventCapture(person, occurredAtMillis),
+        enrichmentScope = identityScope,
     )
 
     private suspend fun captureStable(
@@ -579,6 +594,7 @@ internal class EventLog(
         commitAdmission: StableEventCommitAdmission?,
         journeyOrigin: JourneyEventOrigin? = null,
         nuxCapture: NuxEventCapture? = null,
+        enrichmentScope: ai.nuxie.sdk.identity.IdentityScope? = null,
     ): StableEventCaptureResult {
         if (name.isEmpty() || eventId.isEmpty() || distinctId.isEmpty()) {
             return StableEventCaptureResult(false, null)
@@ -597,6 +613,7 @@ internal class EventLog(
             done,
             journeyOrigin,
             nuxCapture,
+            enrichmentScope,
         )
         if (commands.trySend(command).isFailure) {
             return StableEventCaptureResult(false, null)
@@ -701,26 +718,16 @@ internal class EventLog(
         activityIdentity: ActivityIdentity,
         journeyOrigin: JourneyEventOrigin?,
         nuxCapture: NuxEventCapture?,
+        enrichmentScope: ai.nuxie.sdk.identity.IdentityScope?,
     ): StableEventCaptureResult {
         existingStableCapture(eventId)?.let { return it }
-        var sanitized = EventSanitizer.sanitizeDataTypes(commandProperties)
-        // Leg outputs are validated JSON. Keep their exact values through
-        // analytics sanitization; beforeSend still governs the full event.
-        if (name == JourneyEventNames.LEG_COMPLETED && commandProperties.containsKey("outputs")) {
-            sanitized = sanitized + ("outputs" to commandProperties["outputs"])
+        val original = if (enrichmentScope == null) {
+            buildStableOriginal(name, commandProperties, eventId, distinctId, occurredAtMillis)
+        } else {
+            identity.withCurrentScope(enrichmentScope) {
+                buildStableOriginal(name, commandProperties, eventId, distinctId, occurredAtMillis)
+            } ?: return StableEventCaptureResult(false, null)
         }
-        if (!sanitized.containsKey(SESSION_ID_PROPERTY)) {
-            sessionIdProvider?.invoke()?.let { sessionId ->
-                sanitized = sanitized + (SESSION_ID_PROPERTY to sessionId)
-            }
-        }
-        val original = NuxieEvent(
-            id = eventId,
-            name = name,
-            distinctId = distinctId,
-            properties = contextBuilder.buildEnrichedProperties(sanitized),
-            timestampMillis = occurredAtMillis ?: nowMillis(),
-        )
         val transformed = if (applyBeforeSend) {
             applyBeforeSendPreservingStableIdentity(original)
         } else {
@@ -767,6 +774,33 @@ internal class EventLog(
         } else {
             existingStableCapture(eventId) ?: StableEventCaptureResult(false, null)
         }
+    }
+
+    private fun buildStableOriginal(
+        name: String,
+        commandProperties: Map<String, Any?>,
+        eventId: String,
+        distinctId: String,
+        occurredAtMillis: Long?,
+    ): NuxieEvent {
+        var sanitized = EventSanitizer.sanitizeDataTypes(commandProperties)
+        // Leg outputs are validated JSON. Keep their exact values through
+        // analytics sanitization; beforeSend still governs the full event.
+        if (name == JourneyEventNames.LEG_COMPLETED && commandProperties.containsKey("outputs")) {
+            sanitized = sanitized + ("outputs" to commandProperties["outputs"])
+        }
+        if (!sanitized.containsKey(SESSION_ID_PROPERTY)) {
+            sessionIdProvider?.invoke()?.let { sessionId ->
+                sanitized = sanitized + (SESSION_ID_PROPERTY to sessionId)
+            }
+        }
+        return NuxieEvent(
+            id = eventId,
+            name = name,
+            distinctId = distinctId,
+            properties = contextBuilder.buildEnrichedProperties(sanitized),
+            timestampMillis = occurredAtMillis ?: nowMillis(),
+        )
     }
 
     private suspend fun existingStableCapture(eventId: String): StableEventCaptureResult? {

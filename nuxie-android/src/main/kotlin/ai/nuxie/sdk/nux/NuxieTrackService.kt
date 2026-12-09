@@ -2,6 +2,7 @@ package ai.nuxie.sdk.nux
 
 import ai.nuxie.sdk.events.EventLog
 import ai.nuxie.sdk.events.JsonValueConverter
+import ai.nuxie.sdk.events.StableEventCommitAdmission
 import ai.nuxie.sdk.identity.IdentityProvider
 import ai.nuxie.sdk.logging.NuxieLog
 import java.util.Locale
@@ -23,8 +24,8 @@ internal class NuxieTrackService(
 ) : NuxTrackService {
 
     override suspend fun capture(track: NuxTrack): Boolean {
-        val (distinctId, here) = identity.distinctIdAndPerson()
-        if (here != track.person) {
+        val scope = identity.captureScope()
+        if (scope.person != track.person) {
             NuxieLog.i(
                 LOG_TAG,
                 "Nux track not captured because its person is no longer on this device",
@@ -35,14 +36,23 @@ internal class NuxieTrackService(
         }
         val properties = parseProperties(track).toMutableMap()
         properties["experience_id"] = track.experienceId
-        return events.captureNuxTrack(
+        val admission = StableEventCommitAdmission { commit ->
+            identity.withCurrentScope(scope, commit)
+        }
+        val result = events.captureNuxTrack(
             name = track.name,
             properties = properties,
             eventId = track.eventId.toString().lowercase(Locale.ROOT),
-            distinctId = distinctId,
+            distinctId = scope.distinctId,
             occurredAtMillis = track.atMillis,
             person = track.person,
-        ).settled
+            identityScope = scope,
+            admission = admission,
+        )
+        if (result.settled) return true
+        // If the person departed while this track was queued in EventLog, treat
+        // it as settled/dropped so NuxTracks does not retry a departed person's track.
+        return identity.distinctIdAndPerson().second != track.person
     }
 
     private fun parseProperties(track: NuxTrack): Map<String, Any?> {

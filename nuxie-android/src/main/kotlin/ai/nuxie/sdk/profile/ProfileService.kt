@@ -344,6 +344,10 @@ internal class ProfileService(
         }
         var answersSettled = false
         try {
+            if (!isAdmissionPending(admission)) {
+                Log.w(LOG_TAG, "Discarding stale profile fetch before request - admission superseded during Nux asks")
+                return false
+            }
             val result = runCatching {
                 api.fetchProfile(distinctId, locale, revalidating = validator, nux = nuxRequest)
             }.getOrElse {
