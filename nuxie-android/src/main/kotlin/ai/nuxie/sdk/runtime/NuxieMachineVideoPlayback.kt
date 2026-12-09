@@ -378,6 +378,9 @@ internal class NuxieMachineVideoPlayback(
                 }
                 continue
             }
+            if (entry.decoderLease?.isRetiring() == true) {
+                continue
+            }
 
             if (entry.decoder == null &&
                 suspensionReasons.isEmpty() &&
@@ -666,9 +669,16 @@ internal class NuxieMachineVideoPlayback(
                 if (!entry.failed && video.state != 7 && video.state != 8) {
                     if (entry.interrupted) {
                         player.videoCommand(video.componentId, 6, 0.0, 4)
-                        dispatchActions(video.componentId, entry, player.videoStep(video.componentId, 0, entry.generation))
                     }
-                    entry.generation = player.videoReclaimDecoder(video.componentId, false)
+                    // Drain queued runtime commands (for example Play on an Ended
+                    // video or Dispose) BEFORE reclaiming, matching
+                    // restoreSuspendedDecoders().
+                    for (action in player.videoStep(video.componentId, 0, entry.generation)) {
+                        if (action.kind == 5) entry.failed = true
+                    }
+                    if (!entry.failed) {
+                        entry.generation = player.videoReclaimDecoder(video.componentId, false)
+                    }
                     entry.ready = false
                     entry.ended = false
                     entry.wantsPlay = false
@@ -695,7 +705,17 @@ internal class NuxieMachineVideoPlayback(
         val requests = videos.mapNotNull { video ->
             val entry = checkNotNull(entries[video.componentId])
             val cost = resolveDecodeCost(video, entry)
-            if (entry.failed || video.state == 7 || video.state == 8 || video.assetId in failedAssets || cost <= 0L) {
+            // Never request a fresh pool claim while a retiring decoder/lease is
+            // still attached; wait until the next tick detaches it after async
+            // release finishes so a mid-tick release cannot bind a new claim to a
+            // spent lease.
+            if (entry.failed ||
+                entry.decoderLease?.isRetiring() == true ||
+                video.state == 7 ||
+                video.state == 8 ||
+                video.assetId in failedAssets ||
+                cost <= 0L
+            ) {
                 null
             } else {
                 val canDecode = suspensionReasons.isEmpty() && video.componentId in visibleOccurrences
@@ -718,7 +738,7 @@ internal class NuxieMachineVideoPlayback(
             for (video in videos) {
                 if (video.state == 7 || video.state == 8) continue
                 val entry = entries[video.componentId] ?: continue
-                if (entry.failed) continue
+                if (entry.failed || entry.decoderLease?.isRetiring() == true) continue
                 val blocked = video.componentId !in admitted
                 val hasMedia = sourcesByAssetId[video.assetId]?.file != null
                 if (blocked && (entry.decoder != null || (!entry.resourceBlocked && hasMedia))) {
