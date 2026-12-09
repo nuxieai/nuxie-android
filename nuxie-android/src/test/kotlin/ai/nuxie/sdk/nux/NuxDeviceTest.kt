@@ -898,4 +898,99 @@ class NuxDeviceTest {
         assertTrue("Constructor must rethrow initial configuration failure", thrown is IllegalStateException)
         assertTrue("Created session must be closed when initial configuration throws", createdClosed)
     }
+
+    @Test
+    fun handBackWaitsForActiveLaneEntryEvenWhenIntermediateWaiterIsCancelledByEnd() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val deliveryEntered = CompletableDeferred<Unit>()
+        val releaseDelivery = CompletableDeferred<Unit>()
+        val deliveryFinished = AtomicBoolean(false)
+        val edgeClosedBeforeDeliveryFinished = AtomicBoolean(false)
+        val sessionClosedBeforeDeliveryFinished = AtomicBoolean(false)
+        val edgeClosed = AtomicBoolean(false)
+
+        val session = FakeNuxMachineSession().apply {
+            openRecord = true
+            askPayload = nuxAskBytes(hasCopy = true, payload = byteArrayOf(0x33))
+        }
+        val wrappedSession = object : NuxMachineSession by session {
+            override fun close() {
+                if (!deliveryFinished.get()) {
+                    sessionClosedBeforeDeliveryFinished.set(true)
+                }
+                session.close()
+            }
+        }
+        val device = NuxDevice(
+            kept = kept,
+            viewsSha256 = viewsSha,
+            openSession = { wrappedSession },
+            transport = FakeNuxTransport(),
+            disk = disk,
+            tracks = null,
+            refusal = NuxRefusal(),
+            askWaitMillis = 1_000L,
+            appHere = { true },
+            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+            rounds = null,
+            actorDispatcher = dispatcher,
+        )
+
+        val presenter = object : NuxRecordPresenter by FakeNuxRecordPresenter() {
+            override suspend fun <T> server(
+                admitted: () -> Boolean,
+                block: (NuxMachineSession, Long) -> T,
+            ): NuxPresenterDelivery<T> {
+                // Simulate an active non-cancellable presenter delivery A currently running on the lane.
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    deliveryEntered.complete(Unit)
+                    releaseDelivery.await()
+                    deliveryFinished.set(true)
+                }
+                return NuxPresenterDelivery.Delivered(block(wrappedSession, 1_000L))
+            }
+        }
+        device.free(presenter)
+        device.lend(presenter) { s ->
+            object : NuxRecordEdge {
+                override suspend fun <T> server(
+                    nowMillis: Long,
+                    admitted: () -> Boolean,
+                    block: (NuxMachineSession) -> T,
+                ): NuxEdgeDelivery<T> = NuxEdgeDelivery.Delivered(block(s))
+
+                override suspend fun close() {
+                    if (!deliveryFinished.get()) {
+                        edgeClosedBeforeDeliveryFinished.set(true)
+                    }
+                    edgeClosed.set(true)
+                }
+            }
+        }
+
+        // Start lane entry A (suspended inside presenter.server).
+        val askJob = launch(dispatcher) { device.askingWithCopy() }
+        runCurrent()
+        deliveryEntered.await()
+
+        // Enqueue intermediate lane entry B (allowAfterEnd = false) behind A, then immediately
+        // call recordOver(presenter) (handingBack, allowAfterEnd = true) and end() (cancelling B!).
+        device.world(NuxMachineWorldWord.Clock(NuxClock()))
+        device.recordOver(presenter)
+        device.end()
+        runCurrent()
+
+        assertFalse("edge.close() must NOT run while lane entry A is still active", edgeClosed.get())
+        assertFalse("session.close() must NOT run while lane entry A is still active", session.closed)
+
+        // Now finish delivery A -> handingBack must run and cleanly close edge & session.
+        releaseDelivery.complete(Unit)
+        advanceUntilIdle()
+        askJob.cancel()
+
+        assertFalse("edge must never close before delivery A finishes", edgeClosedBeforeDeliveryFinished.get())
+        assertFalse("session must never close before delivery A finishes", sessionClosedBeforeDeliveryFinished.get())
+        assertTrue("edge must close once delivery A finishes", edgeClosed.get())
+        assertTrue("session must close once delivery A finishes", session.closed)
+    }
 }
