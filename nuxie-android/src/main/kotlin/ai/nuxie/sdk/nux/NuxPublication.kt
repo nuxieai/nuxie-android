@@ -1,0 +1,256 @@
+package ai.nuxie.sdk.nux
+
+import ai.nuxie.sdk.logging.NuxieLog
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.doubleOrNull
+import kotlin.math.floor
+
+/**
+ * One published Nux Experience as the profile lists it under `nuxExperiences`:
+ * which Experience version it is, and the stored files it runs from (the plan,
+ * the views and each asset — pictures, fonts, and videos), each named by its
+ * key under the profile's asset base URL and checked by the SHA-256 and length
+ * of its exact bytes.
+ *
+ * A [NuxExperienceRunner] reads them; with none set, the profile only carries them.
+ */
+internal data class NuxPublication(
+    val schema: String,
+    val experienceId: String,
+    val experienceVersionId: String,
+    val versionNumber: Int,
+    val environment: String,
+    val appPlatformId: String,
+    val buildId: String,
+    val plan: File,
+    val views: File,
+    val assets: List<Asset>,
+) {
+    /**
+     * A stored file: its key under the asset base URL, and the SHA-256
+     * (64 lowercase hex digits) and length of its exact bytes.
+     */
+    data class File(
+        val key: String,
+        val sha256: String,
+        val sizeBytes: Long,
+    )
+
+    /**
+     * An asset the views name by [path]. [path] is the one join between this
+     * list and the views blob's own asset list (including `kind == "video"` with
+     * `video/mp4`, `video/quicktime`, or `video/webm`).
+     */
+    data class Asset(
+        val path: String,
+        val kind: String,
+        val key: String,
+        val sha256: String,
+        val sizeBytes: Long,
+        val contentType: String,
+    )
+
+    companion object {
+        const val SUPPORTED_SCHEMA = "nuxie.nux-publication.v1"
+        private val SUPPORTED_ENVIRONMENTS = setOf("test", "live")
+        private val PUBLICATION_KEYS = setOf(
+            "schema", "experienceId", "experienceVersionId", "versionNumber", "environment",
+            "appPlatformId", "buildId", "plan", "views", "assets",
+        )
+        private val FILE_KEYS = setOf("key", "sha256", "sizeBytes")
+        private val ASSET_KEYS = setOf("path", "kind", "key", "sha256", "sizeBytes", "contentType")
+
+        /**
+         * Reads the profile's `nuxExperiences` value.
+         *
+         * The Experience path must never depend on Nux being well formed, so
+         * this never throws. An absent key gives no entries. A value that is not
+         * a list gives no entries and is logged. Each entry this SDK cannot read
+         * is dropped alone and logged; the entries around it are kept in order.
+         */
+        fun decodeEach(element: JsonElement?): List<NuxPublication> {
+            if (element == null) return emptyList()
+            val list = element as? JsonArray
+            if (list == null) {
+                NuxieLog.w("Nuxie", "Profile nuxExperiences is not a list; no Nux Experience is read from this profile")
+                return emptyList()
+            }
+            val decoded = ArrayList<NuxPublication>(list.size)
+            for ((index, entry) in list.withIndex()) {
+                try {
+                    decoded.add(decode(entry))
+                } catch (error: IllegalArgumentException) {
+                    NuxieLog.w(
+                        "Nuxie",
+                        "Profile nuxExperiences entry dropped",
+                        error,
+                        NuxieLog.status("index", index),
+                    )
+                }
+            }
+            return decoded
+        }
+
+        fun decode(element: JsonElement): NuxPublication {
+            val obj = NuxJsonCodec.exactObject(element, PUBLICATION_KEYS)
+            val schema = NuxJsonCodec.nonEmptyString(obj["schema"], "schema")
+            require(schema == SUPPORTED_SCHEMA) { "Unknown Nux publication schema: $schema" }
+            val experienceId = NuxJsonCodec.nonEmptyString(obj["experienceId"], "experienceId")
+            val experienceVersionId = NuxJsonCodec.nonEmptyString(obj["experienceVersionId"], "experienceVersionId")
+            val versionLong = NuxJsonCodec.wholeLong(obj["versionNumber"], "versionNumber", min = 1L, max = Int.MAX_VALUE.toLong())
+            val environment = NuxJsonCodec.nonEmptyString(obj["environment"], "environment")
+            require(environment in SUPPORTED_ENVIRONMENTS) { "environment must be one of ${SUPPORTED_ENVIRONMENTS.sorted()}" }
+            val appPlatformId = NuxJsonCodec.nonEmptyString(obj["appPlatformId"], "appPlatformId")
+            val buildId = NuxJsonCodec.nonEmptyString(obj["buildId"], "buildId")
+            val plan = decodeFile(obj["plan"])
+            val views = decodeFile(obj["views"])
+            val rawAssets = obj["assets"] as? JsonArray ?: throw IllegalArgumentException("assets must be a list")
+            val assets = rawAssets.map(::decodeAsset)
+            return NuxPublication(
+                schema = schema,
+                experienceId = experienceId,
+                experienceVersionId = experienceVersionId,
+                versionNumber = versionLong.toInt(),
+                environment = environment,
+                appPlatformId = appPlatformId,
+                buildId = buildId,
+                plan = plan,
+                views = views,
+                assets = assets,
+            )
+        }
+
+        private fun decodeFile(element: JsonElement?): File {
+            val obj = NuxJsonCodec.exactObject(element, FILE_KEYS)
+            return File(
+                key = NuxJsonCodec.nonEmptyString(obj["key"], "key"),
+                sha256 = NuxJsonCodec.sha256(obj["sha256"], "sha256"),
+                sizeBytes = NuxJsonCodec.wholeLong(obj["sizeBytes"], "sizeBytes"),
+            )
+        }
+
+        private fun decodeAsset(element: JsonElement): Asset {
+            val obj = NuxJsonCodec.exactObject(element, ASSET_KEYS)
+            return Asset(
+                path = NuxJsonCodec.nonEmptyString(obj["path"], "path"),
+                kind = NuxJsonCodec.nonEmptyString(obj["kind"], "kind"),
+                key = NuxJsonCodec.nonEmptyString(obj["key"], "key"),
+                sha256 = NuxJsonCodec.sha256(obj["sha256"], "sha256"),
+                sizeBytes = NuxJsonCodec.wholeLong(obj["sizeBytes"], "sizeBytes"),
+                contentType = NuxJsonCodec.nonEmptyString(obj["contentType"], "contentType"),
+            )
+        }
+    }
+}
+
+/** Shared strict JSON/Base64 helpers for [NuxPublication], [NuxProfileAnswer], and [NuxHTTPReply]. */
+internal object NuxJsonCodec {
+    private const val MAX_SAFE_INTEGER = 9_007_199_254_740_991L
+    private val SHA256_REGEX = Regex("^[a-f0-9]{64}$")
+    private val BASE64_TABLE = IntArray(128) { -1 }.apply {
+        for (c in 'A'..'Z') this[c.code] = c - 'A'
+        for (c in 'a'..'z') this[c.code] = c - 'a' + 26
+        for (c in '0'..'9') this[c.code] = c - '0' + 52
+        this['+'.code] = 62
+        this['/'.code] = 63
+    }
+
+    fun exactObject(element: JsonElement?, expectedKeys: Set<String>): JsonObject {
+        val obj = element as? JsonObject ?: throw IllegalArgumentException("Expected JSON object")
+        require(obj.keys == expectedKeys) { "Expected exactly the keys ${expectedKeys.sorted()}" }
+        return obj
+    }
+
+    fun nonEmptyString(element: JsonElement?, field: String): String {
+        val primitive = element as? JsonPrimitive
+        require(primitive != null && primitive.isString && primitive.content.isNotEmpty()) {
+            "$field must be a non-empty string"
+        }
+        return primitive.content
+    }
+
+    fun sha256(element: JsonElement?, field: String): String {
+        val value = nonEmptyString(element, field)
+        require(SHA256_REGEX.matches(value)) { "$field must be 64 lowercase hex digits" }
+        return value
+    }
+
+    fun wholeLong(
+        element: JsonElement?,
+        field: String,
+        min: Long = 0L,
+        max: Long = MAX_SAFE_INTEGER,
+    ): Long {
+        val primitive = element as? JsonPrimitive
+        val number = primitive?.takeUnless { it.isString }?.doubleOrNull
+        require(number != null && number.isFinite() && number == floor(number)) {
+            "$field must be a whole number"
+        }
+        val value = number.toLong()
+        require(value in min..max) { "$field must be within $min..$max" }
+        return value
+    }
+
+    /**
+     * Pure-Kotlin RFC 4648 standard Base64 decoder (works identically on Android
+     * API 23+ and pure JVM unit tests without `java.util.Base64` or `android.util.Base64`).
+     * Returns `null` if [input] is malformed.
+     */
+    fun decodeBase64OrNull(input: String): ByteArray? {
+        val cleaned = input.filterNot { it == '\r' || it == '\n' }
+        if (cleaned.isEmpty()) return ByteArray(0)
+        if (cleaned.length % 4 != 0) return null
+
+        val padCount = when {
+            cleaned.endsWith("==") -> 2
+            cleaned.endsWith("=") -> 1
+            else -> 0
+        }
+        val outputLength = (cleaned.length / 4) * 3 - padCount
+        val out = ByteArray(outputLength)
+        var outIndex = 0
+        var i = 0
+        while (i < cleaned.length) {
+            val c0 = decodeChar(cleaned[i])
+            val c1 = decodeChar(cleaned[i + 1])
+            if (c0 < 0 || c1 < 0) return null
+            val isLastQuad = i + 4 == cleaned.length
+            val ch2 = cleaned[i + 2]
+            val ch3 = cleaned[i + 3]
+
+            val c2: Int
+            val c3: Int
+            if (isLastQuad && padCount == 2) {
+                if (ch2 != '=' || ch3 != '=') return null
+                // Non-zero trailing padding bits are invalid.
+                if ((c1 and 0x0F) != 0) return null
+                c2 = 0
+                c3 = 0
+            } else if (isLastQuad && padCount == 1) {
+                if (ch3 != '=') return null
+                c2 = decodeChar(ch2)
+                if (c2 < 0 || (c2 and 0x03) != 0) return null
+                c3 = 0
+            } else {
+                c2 = decodeChar(ch2)
+                c3 = decodeChar(ch3)
+                if (c2 < 0 || c3 < 0) return null
+            }
+
+            val triple = (c0 shl 18) or (c1 shl 12) or (c2 shl 6) or c3
+            if (outIndex < outputLength) out[outIndex++] = ((triple shr 16) and 0xFF).toByte()
+            if (outIndex < outputLength) out[outIndex++] = ((triple shr 8) and 0xFF).toByte()
+            if (outIndex < outputLength) out[outIndex++] = (triple and 0xFF).toByte()
+            i += 4
+        }
+        return out
+    }
+
+    private fun decodeChar(ch: Char): Int {
+        val code = ch.code
+        return if (code < BASE64_TABLE.size) BASE64_TABLE[code] else -1
+    }
+}

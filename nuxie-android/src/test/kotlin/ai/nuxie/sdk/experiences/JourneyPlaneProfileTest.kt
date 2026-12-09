@@ -135,6 +135,50 @@ class JourneyPlaneProfileTest {
         }
     }
 
+    @Test fun `profile decodes valid nuxExperiences and nuxAnswers alongside Journeys`() {
+        val shaA = "a".repeat(64)
+        val shaB = "b".repeat(64)
+        val shaC = "c".repeat(64)
+        val publication = buildJsonObject {
+            put("schema", "nuxie.nux-publication.v1")
+            put("experienceId", "exp_nux_1")
+            put("experienceVersionId", "ver_1")
+            put("versionNumber", 2)
+            put("environment", "live")
+            put("appPlatformId", "app_platform_android")
+            put("buildId", "build_1")
+            putJsonObject("plan") { put("key", "nux/plan.bin"); put("sha256", shaA); put("sizeBytes", 12) }
+            putJsonObject("views") { put("key", "nux/views.bin"); put("sha256", shaB); put("sizeBytes", 34) }
+            putJsonArray("assets") {
+                addJsonObject {
+                    put("path", "assets/clip.mp4")
+                    put("kind", "video")
+                    put("key", "nux/assets/clip.mp4")
+                    put("sha256", shaC)
+                    put("sizeBytes", 2048)
+                    put("contentType", "video/mp4")
+                }
+            }
+        }
+        val answer = buildJsonObject {
+            put("experienceId", "exp_nux_1")
+            put("planSha256", shaA)
+            put("body", "aGVsbG8=")
+        }
+        val root = JsonObject(
+            fixture() + mapOf(
+                "nuxExperiences" to JsonArray(listOf(publication)),
+                "nuxAnswers" to JsonArray(listOf(answer)),
+            ),
+        )
+        val profile = JourneyPlaneProfile.decode(root.toString().encodeToByteArray())
+        assertEquals(1, profile.nuxExperiences.size)
+        assertEquals("exp_nux_1", profile.nuxExperiences.single().experienceId)
+        assertEquals("video", profile.nuxExperiences.single().assets.single().kind)
+        assertEquals(1, profile.nuxAnswers.size)
+        assertArrayEquals("hello".encodeToByteArray(), profile.nuxAnswers.single().body)
+    }
+
     @Test fun `every other unknown root key is still refused`() {
         val root = fixture()
         for (key in listOf("nuxExperience", "NuxExperiences", "nuxKept", "plans")) {
