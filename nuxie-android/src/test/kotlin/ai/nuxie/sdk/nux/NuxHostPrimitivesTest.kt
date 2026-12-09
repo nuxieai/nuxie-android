@@ -274,6 +274,96 @@ class NuxHostPrimitivesTest {
         assertEquals("retry must reuse deterministic eventId", seen[1].eventId, seen[2].eventId)
     }
 
+    @Test
+    fun nuxProfileRoundsTakeOnCancelledCoroutineDoesNotConsumeHeldAnswer() = runBlocking {
+        val rounds = NuxProfileRounds()
+        val kept = NuxDisk.Kept(person = 11L, experience = "exp_cancel", plan = "a".repeat(64))
+        val roundId = rounds.begin(11L)
+        val asks = NuxProfileAsks(round = roundId, person = 11L, open = true, copies = emptyList())
+        rounds.answered(
+            answers = listOf(NuxProfileAnswer("exp_cancel", "a".repeat(64), "held-bytes".encodeToByteArray())),
+            to = asks,
+        )
+        val ask = rounds.ask(kept)
+
+        val cancelledJob = kotlinx.coroutines.Job().apply { cancel() }
+        val caught = runCatching {
+            kotlinx.coroutines.withContext(cancelledJob) {
+                rounds.take(ask)
+            }
+        }.exceptionOrNull()
+        assertTrue("take on cancelled coroutine must throw CancellationException", caught is kotlinx.coroutines.CancellationException)
+
+        // Held answer must still be intact for an active take!
+        val taken = rounds.take(ask)
+        assertNotNull("Cancelled take must not destroy held answer", taken)
+        assertArrayEquals("held-bytes".encodeToByteArray(), taken!!.body)
+    }
+
+    @Test
+    fun nuxTracksCancellationReleasesRemainingTracksInBatchForRetry() = runBlocking {
+        val install = UUID.fromString("22222222-3333-4444-8555-666666666666")
+        val t1Started = CompletableDeferred<Unit>()
+        val t1Gate = CompletableDeferred<Unit>()
+        val captured = CopyOnWriteArrayList<String>()
+        val cancelOnFirst = java.util.concurrent.atomic.AtomicBoolean(true)
+
+        val service = object : NuxTrackService {
+            override suspend fun capture(track: NuxTrack): Boolean {
+                if (track.name == "first" && cancelOnFirst.compareAndSet(true, false)) {
+                    t1Started.complete(Unit)
+                    t1Gate.await()
+                }
+                captured.add(track.name)
+                return true
+            }
+        }
+        val cancelScope = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default,
+        )
+        val tracks = NuxTracks(service = service, install = install, scope = cancelScope)
+        val t1 = NuxMachineTrack("first", "{}", record = 1L, generation = 1L, counter = 1L, atMillis = 1000L)
+        val t2 = NuxMachineTrack("second", "{}", record = 1L, generation = 1L, counter = 2L, atMillis = 2000L)
+
+        tracks.hand(listOf(t1, t2), experience = "exp_batch", person = 3L)
+        t1Started.await()
+        // Cancel the in-flight batch while t1 is suspended (before t2 even starts).
+        cancelScope.coroutineContext[kotlinx.coroutines.Job]?.children?.forEach { it.cancel() }
+        tracks.drain()
+
+        assertFalse(tracks.captured(listOf(t1), "exp_batch"))
+        assertFalse(tracks.captured(listOf(t2), "exp_batch"))
+
+        // Retry handing [t1, t2]: BOTH t1 and t2 must be released from handed and captured now!
+        val settled = CompletableDeferred<Boolean>()
+        tracks.hand(listOf(t1, t2), experience = "exp_batch", person = 3L) { settled.complete(it) }
+        assertTrue(settled.await())
+        assertEquals(listOf("first", "second"), captured)
+    }
+
+    @Test
+    fun nuxDiskFailedAtomicRenameThrowsAndPreservesExistingLiveFile() {
+        val dir = tempDir("nux-disk-atomic-")
+        val kept = NuxDisk.Kept(person = 1L, experience = "exp_atomic", plan = "c".repeat(64))
+        val workingDisk = NuxDisk(dir)
+        workingDisk.write("good-live-state".encodeToByteArray(), kept)
+
+        val failingDisk = NuxDisk(dir, renameAtomically = { _, _ -> false })
+        val error = runCatching {
+            failingDisk.write("corrupt-or-new-state".encodeToByteArray(), kept)
+        }.exceptionOrNull()
+        assertTrue("Failed atomic rename must throw IOException", error is java.io.IOException)
+        assertArrayEquals(
+            "Existing live disk file must remain completely untouched when rename fails",
+            "good-live-state".encodeToByteArray(),
+            workingDisk.read(kept),
+        )
+        assertTrue(
+            "Temp files must be cleaned up after failed rename",
+            dir.list().orEmpty().none { it.endsWith(".tmp") },
+        )
+    }
+
     private fun utcMillis(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int): Long =
         GregorianCalendar(TimeZone.getTimeZone("UTC")).apply {
             clear()

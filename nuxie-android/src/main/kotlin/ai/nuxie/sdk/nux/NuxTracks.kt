@@ -52,18 +52,19 @@ internal class NuxTracks(
             val fresh = made.filter { handed.add(it.eventId) }
             if (fresh.isEmpty() && settled == null) return
             val previous = tail
-            tail = scope.launch {
+            val pendingIds = fresh.mapTo(LinkedHashSet(fresh.size)) { it.eventId }
+            val job = scope.launch {
                 previous?.join()
                 for (track in fresh) {
                     val ok = try {
                         service.capture(track)
                     } catch (cancelled: CancellationException) {
-                        synchronized(lock) { handed.remove(track.eventId) }
                         throw cancelled
                     } catch (_: Throwable) {
                         false
                     }
                     synchronized(lock) {
+                        pendingIds.remove(track.eventId)
                         if (ok) {
                             done.add(track.eventId)
                         } else {
@@ -73,6 +74,18 @@ internal class NuxTracks(
                 }
                 settled?.invoke(allCaptured(ids))
             }
+            job.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    synchronized(lock) {
+                        for (remainingId in pendingIds) {
+                            if (remainingId !in done) {
+                                handed.remove(remainingId)
+                            }
+                        }
+                    }
+                }
+            }
+            tail = job
         }
     }
 

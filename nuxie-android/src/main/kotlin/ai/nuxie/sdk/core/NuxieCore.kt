@@ -600,6 +600,7 @@ internal class NuxieCore(
                     purchases = purchases,
                     identity = identity,
                     activityProvider = { presentations.purchaseActivity() ?: lifecycleCoordinator.purchaseActivity() },
+                    testStore = testStore,
                 ),
                 tracks = NuxieTrackService(eventLog, identity),
                 transport = NuxieNuxTransport(api, identity, nuxInstall),

@@ -1,6 +1,7 @@
 package ai.nuxie.sdk.nux
 
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.UUID
@@ -19,6 +20,7 @@ import kotlinx.serialization.json.jsonObject
  */
 internal class NuxDisk(
     private val directory: File,
+    private val renameAtomically: (File, File) -> Boolean = { source, dest -> source.renameTo(dest) },
 ) {
     /** Identity of one persisted disk file: local person key, Experience ID, and plan SHA-256. */
     data class Kept(
@@ -139,9 +141,12 @@ internal class NuxDisk(
         }
         val temp = File(directory, "${target.name}.${UUID.randomUUID()}$TEMP_SUFFIX")
         try {
-            temp.writeBytes(bytes)
-            if (!temp.renameTo(target)) {
-                target.writeBytes(bytes)
+            FileOutputStream(temp).use { stream ->
+                stream.write(bytes)
+                stream.fd.sync()
+            }
+            if (!renameAtomically(temp, target)) {
+                throw IOException("Failed to atomically replace Nux disk file: ${target.path}")
             }
         } finally {
             if (temp.exists()) temp.delete()

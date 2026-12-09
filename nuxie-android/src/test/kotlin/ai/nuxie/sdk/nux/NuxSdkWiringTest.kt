@@ -767,7 +767,7 @@ class NuxSdkWiringTest {
     }
 
     @Test
-    fun eventLogNuxCaptureSubscriberRethrowsCancellationException() = runBlocking {
+    fun eventLogNuxCaptureSubscriberCancellationKeepsWorkerAliveAndScopeCancelCompletesBarriers() = runBlocking {
         val context = RuntimeEnvironment.getApplication()
         File(context.filesDir, "nuxie/identity.json").delete()
         val identity = IdentityService(context)
@@ -782,23 +782,305 @@ class NuxSdkWiringTest {
             scope = scope,
         )
         val firstInvoked = kotlinx.coroutines.CompletableDeferred<Unit>()
-        val secondInvoked = java.util.concurrent.atomic.AtomicBoolean(false)
+        val secondInvoked = java.util.concurrent.atomic.AtomicInteger(0)
         eventLog.subscribeNuxCaptured { _, _ ->
             firstInvoked.complete(Unit)
-            throw kotlinx.coroutines.CancellationException("stop route worker")
+            throw kotlinx.coroutines.CancellationException("subscriber-local cancel")
         }
         eventLog.subscribeNuxCaptured { _, _ ->
-            secondInvoked.set(true)
+            secondInvoked.incrementAndGet()
         }
 
         try {
-            eventLog.capture("trigger_cancel")
+            eventLog.capture("trigger_local_cancel")
             firstInvoked.await()
-            kotlinx.coroutines.delay(50L)
-            assertFalse("CancellationException must not be swallowed to continue to next subscriber", secondInvoked.get())
+            kotlinx.coroutines.withTimeout(2_000L) {
+                eventLog.awaitBarrier()
+            }
+            assertEquals(
+                "Subscriber-local CancellationException must not kill routeWorker or block subsequent subscribers",
+                1,
+                secondInvoked.get(),
+            )
+            kotlinx.coroutines.withTimeout(2_000L) {
+                eventLog.closeWorkers()
+            }
         } finally {
             scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
             store.close()
         }
+
+        // Part 2: cancelling the worker's own scope rethrows CancellationException,
+        // closes routeCommands, and completes any buffered RouteCommand.Barrier cleanly!
+        val dbDir2 = tempDir("nux-cancel-scope-")
+        val store2 = SQLiteEventStore(context, databaseFile = File(dbDir2, "events.db"))
+        val cancelScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+        val eventLog2 = EventLog(
+            store = store2,
+            contextBuilder = NuxieContextBuilder(context, NuxieEnvironment.DEVELOPMENT, ai.nuxie.sdk.LogLevel.WARN, identity),
+            identity = identity,
+            beforeSend = null,
+            scope = cancelScope,
+        )
+        val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val hold = kotlinx.coroutines.CompletableDeferred<Unit>()
+        eventLog2.subscribeNuxCaptured { _, _ ->
+            entered.complete(Unit)
+            hold.await()
+        }
+        try {
+            eventLog2.capture("trigger_scope_cancel")
+            entered.await()
+            val barrierJob = async(kotlinx.coroutines.Dispatchers.Default) { eventLog2.awaitBarrier() }
+            kotlinx.coroutines.delay(30L)
+            cancelScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            kotlinx.coroutines.withTimeout(2_000L) {
+                barrierJob.await()
+            }
+        } finally {
+            cancelScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            store2.close()
+        }
+    }
+
+    @Test
+    fun nuxieStoreServiceEnforcesExpectedOwnerDistinctIdCatchesFailuresAndIsolatesTestStore(): Unit = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        File(context.filesDir, "nuxie/identity.json").delete()
+        val storageDir = tempDir("nux-store-wiring-")
+        val billingConnected = java.util.concurrent.atomic.AtomicInteger(0)
+        val grantRequests = CopyOnWriteArrayList<JsonObject>()
+        val transport = HttpTransport { request ->
+            if (request.url.path.endsWith("/purchase")) {
+                grantRequests.add(Json.parseToJsonElement(request.body.decodeToString()).jsonObject)
+                HttpTransport.Response(200, """{"status":"ok","features":[]}""".encodeToByteArray())
+            } else {
+                HttpTransport.Response(200, """{"status":"ok"}""".encodeToByteArray())
+            }
+        }
+        val begunServices = kotlinx.coroutines.CompletableDeferred<NuxExperienceServices>()
+        val runner = object : NuxExperienceRunner {
+            override suspend fun begin(services: NuxExperienceServices) { begunServices.complete(services) }
+            override fun personIs(person: Long) {}
+            override suspend fun profile(publications: List<NuxPublication>, assetBase: URI, person: Long, admission: Long) {}
+            override suspend fun withdraw(admission: Long, reason: NuxWithdrawal) {}
+            override fun presence(here: Boolean) {}
+            override suspend fun offer(event: NuxEvent) {}
+            override suspend fun end() {}
+        }
+        val config = NuxieConfiguration("pk_test_store_isolation").apply {
+            environment = NuxieEnvironment.DEVELOPMENT
+            testStoreEnabled = true
+        }
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            transport = transport,
+            registerLifecycle = false,
+            requestInitialProfileRefresh = false,
+            eventDatabaseFile = File(storageDir, "events.db"),
+            profileCacheDirectory = File(storageDir, "profiles"),
+            nuxExperiences = runner,
+            nuxStorageDirectory = storageDir,
+            billingClientFactory = ai.nuxie.sdk.billing.BillingClientAdapterFactory { listener ->
+                billingConnected.incrementAndGet()
+                InertBillingClientAdapter.factory.create(listener)
+            },
+        )
+        Nuxie.setup(context, config)
+        val core = requireNotNull(Nuxie.core)
+        val services = begunServices.await()
+
+        // Test Store mode: product lookup NEVER touches Play Billing!
+        val product = services.store.product("pro_monthly")
+        assertNotNull(product)
+        assertEquals("pro_monthly", product!!.id)
+        assertFalse(product.owned)
+        assertEquals("Test Store mode must never contact PlayBillingClient", 0, billingConnected.get())
+
+        // Departed person check + cross-user admission fence via expectedOwnerDistinctId.
+        val currentPerson = requireNotNull(core.identity.distinctIdAndPerson().second)
+        val pub = NuxPublication(
+            schema = NuxPublication.SUPPORTED_SCHEMA,
+            experienceId = "exp_ts",
+            experienceVersionId = "ver_1",
+            versionNumber = 1,
+            environment = "test",
+            appPlatformId = "plat_android",
+            buildId = "b1",
+            plan = NuxPublication.File("p.bin", "a".repeat(64), 4L),
+            views = NuxPublication.File("v.bin", "b".repeat(64), 4L),
+            assets = emptyList(),
+        )
+        assertEquals(NuxPurchaseStatus.FAILED, services.store.purchase("pro_monthly", currentPerson + 99L, pub))
+        assertEquals(NuxPurchaseStatus.FAILED, services.store.restore(currentPerson + 99L))
+        assertEquals("Test Store mode must still never contact PlayBillingClient", 0, billingConnected.get())
+
+        // Helper gateway that fails loudly if Play Billing is touched in Test Store mode.
+        val unusedGateway = object : ai.nuxie.sdk.billing.PlayBillingGateway {
+            override suspend fun launch(
+                activity: android.app.Activity,
+                request: ai.nuxie.sdk.billing.CheckoutRequest,
+            ): com.android.billingclient.api.BillingResult = error("Play Billing must not be called")
+            override suspend fun queryActive(productType: String): ai.nuxie.sdk.billing.ActivePurchasesResult =
+                error("Play Billing must not be called")
+            override suspend fun acknowledge(purchaseToken: String): com.android.billingclient.api.BillingResult =
+                error("Play Billing must not be called")
+            override suspend fun consume(purchaseToken: String): com.android.billingclient.api.BillingResult =
+                error("Play Billing must not be called")
+        }
+
+        // Direct NuxieStoreService test with TestStore + expectedOwnerDistinctId + throwing delegate:
+        val testStore = ai.nuxie.sdk.billing.NuxieTestStore(
+            choices = object : ai.nuxie.sdk.billing.TestStoreChoices {
+                override suspend fun purchase(product: ai.nuxie.sdk.billing.StoreProduct) =
+                    ai.nuxie.sdk.billing.TestStorePurchaseChoice.PURCHASED
+                override suspend fun restore() =
+                    ai.nuxie.sdk.billing.TestStoreRestoreChoice.RESTORED
+            },
+            granting = { _, _, _ -> kotlinx.serialization.json.buildJsonObject {} },
+        )
+        val activity = org.robolectric.Robolectric.buildActivity(android.app.Activity::class.java).create().get()
+        val throwingDelegate = object : ai.nuxie.sdk.billing.NuxiePurchaseDelegate {
+            override suspend fun purchase(product: ai.nuxie.sdk.billing.StoreProduct): ai.nuxie.sdk.billing.PurchaseResult {
+                throw IllegalStateException("delegate crashed on purchase")
+            }
+            override suspend fun restorePurchases(): ai.nuxie.sdk.billing.RestoreResult {
+                throw IllegalStateException("delegate crashed on restore")
+            }
+        }
+        val delegateScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+        val delegatePurchases = ai.nuxie.sdk.billing.PurchaseService(
+            billing = ai.nuxie.sdk.billing.PlayBillingConnection(
+                factory = InertBillingClientAdapter.factory,
+                scope = delegateScope,
+                onPurchasesUpdated = {},
+                onConnected = {},
+            ),
+            evidenceStore = ai.nuxie.sdk.billing.FilePurchaseEvidenceStore(File(storageDir, "ev-delegate")),
+            synchronizer = ai.nuxie.sdk.billing.NuxieApiPurchaseSynchronizer(core.api),
+            features = core.features,
+            distinctId = core.identity::distinctId,
+            customerKind = core.identity::customerKind,
+            identity = core.identity,
+            emit = { _, _ -> },
+            settings = ai.nuxie.sdk.billing.PurchaseSettings(
+                delegate = throwingDelegate,
+                handlingMode = ai.nuxie.sdk.billing.PurchaseHandlingMode.APP_MANAGED,
+            ),
+            scope = delegateScope,
+            api = core.api,
+            purchaseStorageScope = "test-delegate",
+        )
+        val failingPlayStoreService = NuxieStoreService(
+            productDetailsQuery = ai.nuxie.sdk.billing.ProductDetailsQuery {
+                ai.nuxie.sdk.billing.ProductDetailsQueryResult.Success(
+                    listOf(
+                        ai.nuxie.sdk.billing.PlayProductDetails(
+                            productId = "pro_once",
+                            productType = com.android.billingclient.api.BillingClient.ProductType.INAPP,
+                            rawProduct = null,
+                            subscriptionOffers = emptyList(),
+                        ),
+                    ),
+                )
+            },
+            billingGateway = unusedGateway,
+            purchases = delegatePurchases,
+            identity = core.identity,
+            activityProvider = { activity },
+        )
+        // Ordinary exceptions from purchases.purchase / restorePurchases must map to FAILED, not escape!
+        assertEquals(NuxPurchaseStatus.FAILED, failingPlayStoreService.purchase("pro_once", currentPerson, pub))
+        assertEquals(NuxPurchaseStatus.FAILED, failingPlayStoreService.restore(currentPerson))
+
+        // Test Store purchase grants ownership and reports owned=true without touching Play Billing!
+        val testStorePurchases = ai.nuxie.sdk.billing.PurchaseService(
+            billing = ai.nuxie.sdk.billing.PlayBillingConnection(
+                factory = InertBillingClientAdapter.factory,
+                scope = delegateScope,
+                onPurchasesUpdated = {},
+                onConnected = {},
+            ),
+            evidenceStore = ai.nuxie.sdk.billing.FilePurchaseEvidenceStore(File(storageDir, "ev-ts")),
+            synchronizer = ai.nuxie.sdk.billing.NuxieApiPurchaseSynchronizer(core.api),
+            features = core.features,
+            distinctId = core.identity::distinctId,
+            customerKind = core.identity::customerKind,
+            identity = core.identity,
+            emit = { _, _ -> },
+            settings = ai.nuxie.sdk.billing.PurchaseSettings(null, ai.nuxie.sdk.billing.PurchaseHandlingMode.NUXIE_MANAGED),
+            scope = delegateScope,
+            api = core.api,
+            purchaseStorageScope = "test-store-isolated",
+            testStore = testStore,
+        )
+        val isolatedQueryCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val isolatedService = NuxieStoreService(
+            productDetailsQuery = ai.nuxie.sdk.billing.ProductDetailsQuery {
+                isolatedQueryCalls.incrementAndGet()
+                error("Play Billing must never be queried in Test Store mode")
+            },
+            billingGateway = unusedGateway,
+            purchases = testStorePurchases,
+            identity = core.identity,
+            activityProvider = { activity },
+            testStore = testStore,
+        )
+        assertEquals(false, isolatedService.product("pro_ts")?.owned)
+        assertEquals(NuxPurchaseStatus.COMPLETED, isolatedService.purchase("pro_ts", currentPerson, pub))
+        assertEquals(true, isolatedService.product("pro_ts")?.owned)
+        assertEquals(0, isolatedQueryCalls.get())
+
+        // Cross-user admission race: switching distinctId right after identity.distinctIdAndPerson()
+        // causes PurchaseService to reject because expectedOwnerDistinctId no longer matches!
+        val racingIdentity = object : ai.nuxie.sdk.identity.IdentityProvider {
+            override fun distinctId(): String = "user-B"
+            override fun anonymousId(): String = "anon"
+            override fun rawDistinctId(): String = "user-B"
+            override val isIdentified: Boolean = true
+            override fun distinctIdAndPerson(): Pair<String, Long?> = "user-A" to currentPerson
+            override fun customerKind(distinctId: String) = ai.nuxie.sdk.identity.CustomerKind.IDENTIFIED
+            override fun captureScope() = ai.nuxie.sdk.identity.IdentityScope("user-A", currentPerson, 1L)
+            override fun <T> withCurrentScope(scope: ai.nuxie.sdk.identity.IdentityScope, block: () -> T): T? = block()
+        }
+        val racingPurchases = ai.nuxie.sdk.billing.PurchaseService(
+            billing = ai.nuxie.sdk.billing.PlayBillingConnection(
+                factory = InertBillingClientAdapter.factory,
+                scope = delegateScope,
+                onPurchasesUpdated = {},
+                onConnected = {},
+            ),
+            evidenceStore = ai.nuxie.sdk.billing.FilePurchaseEvidenceStore(File(storageDir, "ev-race")),
+            synchronizer = ai.nuxie.sdk.billing.NuxieApiPurchaseSynchronizer(core.api),
+            features = core.features,
+            distinctId = { "user-B" }, // Live customer already switched to user-B!
+            customerKind = { ai.nuxie.sdk.identity.CustomerKind.IDENTIFIED },
+            identity = racingIdentity,
+            emit = { _, _ -> },
+            settings = ai.nuxie.sdk.billing.PurchaseSettings(null, ai.nuxie.sdk.billing.PurchaseHandlingMode.NUXIE_MANAGED),
+            scope = delegateScope,
+            api = core.api,
+            purchaseStorageScope = "test-race",
+            testStore = testStore,
+        )
+        val racingService = NuxieStoreService(
+            productDetailsQuery = ai.nuxie.sdk.billing.ProductDetailsQuery { error("unused") },
+            billingGateway = unusedGateway,
+            purchases = racingPurchases,
+            identity = racingIdentity,
+            activityProvider = { activity },
+            testStore = testStore,
+        )
+        assertEquals(
+            "Stale user-A purchase must fail when live customer already switched to user-B",
+            NuxPurchaseStatus.FAILED,
+            racingService.purchase("pro_race", currentPerson, pub),
+        )
+        assertFalse("user-B must NOT receive user-A's purchase", testStore.isOwned("user-B", "pro_race"))
+        assertEquals(
+            "Stale user-A restore must fail when live customer already switched to user-B",
+            NuxPurchaseStatus.FAILED,
+            racingService.restore(currentPerson),
+        )
+        delegateScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
     }
 }

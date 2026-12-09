@@ -3,6 +3,7 @@ package ai.nuxie.sdk.nux
 import ai.nuxie.sdk.billing.ActivePurchasesResult
 import ai.nuxie.sdk.billing.BillingUnavailableException
 import ai.nuxie.sdk.billing.PlayBillingGateway
+import ai.nuxie.sdk.billing.PlayOneTimePurchaseOffer
 import ai.nuxie.sdk.billing.PlayPricingPhase
 import ai.nuxie.sdk.billing.PlayProductDetails
 import ai.nuxie.sdk.billing.PlayPurchase
@@ -324,5 +325,81 @@ class NuxStoreTest {
         assertEquals(NuxMachineFailure.Code.TIMEOUT, (reply as NuxMachineReply.Failure).failure.code)
         assertEquals("timeout", reply.failure.reason)
         assertEquals(1, fetchCount.get())
+    }
+
+    @Test
+    fun selectSubscriptionOfferSkipsIgnoredOfferTagsAndSelectsBestEligibleOffer() {
+        val ignoredOffer = PlaySubscriptionOffer(
+            basePlanId = "annual",
+            offerId = "summer-promo",
+            offerToken = "ignored-token",
+            offerTags = listOf("summer-ignore-offer"),
+            pricingPhases = listOf(
+                PlayPricingPhase(0L, "P30D", 1, PlayRecurrenceMode.FINITE),
+                PlayPricingPhase(9_990_000L, "P1Y", 0, PlayRecurrenceMode.INFINITE),
+            ),
+        )
+        val eligibleOffer = PlaySubscriptionOffer(
+            basePlanId = "annual",
+            offerId = "welcome",
+            offerToken = "welcome-token",
+            offerTags = listOf("welcome"),
+            pricingPhases = listOf(
+                PlayPricingPhase(0L, "P7D", 1, PlayRecurrenceMode.FINITE),
+                PlayPricingPhase(9_990_000L, "P1Y", 0, PlayRecurrenceMode.INFINITE),
+            ),
+        )
+        val basePlan = PlaySubscriptionOffer(
+            basePlanId = "annual",
+            offerId = null,
+            offerToken = "base-token",
+            offerTags = emptyList(),
+            pricingPhases = listOf(
+                PlayPricingPhase(9_990_000L, "P1Y", 0, PlayRecurrenceMode.INFINITE),
+            ),
+        )
+        val details = PlayProductDetails(
+            productId = "play-pro",
+            productType = BillingClient.ProductType.SUBS,
+            rawProduct = null,
+            subscriptionOffers = listOf(ignoredOffer, eligibleOffer, basePlan),
+        )
+
+        val selected = requireNotNull(NuxieStoreService.selectSubscriptionOffer(details, "annual"))
+        assertEquals("welcome", selected.offerId)
+        assertEquals("welcome-token", selected.offerToken)
+
+        // When only an ignored offer and the base plan exist, fall back to the base plan.
+        val onlyIgnoredAndBase = details.copy(subscriptionOffers = listOf(ignoredOffer, basePlan))
+        val fallback = requireNotNull(NuxieStoreService.selectSubscriptionOffer(onlyIgnoredAndBase, "annual"))
+        assertNull(fallback.offerId)
+        assertEquals("base-token", fallback.offerToken)
+    }
+
+    @Test
+    fun selectOneTimeOfferPreservesDiscountedInAppOfferIdAndPurchaseOption() {
+        val standardOffer = PlayOneTimePurchaseOffer(
+            purchaseOptionId = "std-opt",
+            offerId = null,
+            offerToken = "std-token",
+        )
+        val discountedOffer = PlayOneTimePurchaseOffer(
+            purchaseOptionId = "promo-opt",
+            offerId = "spring_discount",
+            offerToken = "discount-token",
+        )
+        val details = PlayProductDetails(
+            productId = "lifetime_pro",
+            productType = BillingClient.ProductType.INAPP,
+            rawProduct = null,
+            subscriptionOffers = emptyList(),
+            oneTimePurchaseOfferToken = "discount-token",
+            oneTimePurchaseOffers = listOf(standardOffer, discountedOffer),
+        )
+
+        val selected = requireNotNull(NuxieStoreService.selectOneTimeOffer(details))
+        assertEquals("spring_discount", selected.offerId)
+        assertEquals("promo-opt", selected.purchaseOptionId)
+        assertEquals("discount-token", selected.offerToken)
     }
 }
