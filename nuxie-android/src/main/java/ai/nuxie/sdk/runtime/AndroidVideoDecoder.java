@@ -162,7 +162,7 @@ final class AndroidVideoDecoder {
     return new Clock(sample.generation, Math.min(seconds, duration),
                      sample.rate, playing && !ended && sample.rate > 0);
   }
-  private final HandlerThread thread = new HandlerThread("NuxieVideo");
+  private final HandlerThread thread;
   private final Handler handler;
   private final int maxFrameBytes;
   private volatile boolean ready, playing, ended, closed;
@@ -254,9 +254,25 @@ final class AndroidVideoDecoder {
     this.application = application.getApplicationContext();
     this.generation = generation;
     this.maxFrameBytes = maxFrameBytes;
+    this.thread = new HandlerThread("NuxieVideo");
     thread.start();
     handler = new Handler(thread.getLooper());
     handler.post(() -> open(source));
+  }
+
+  AndroidVideoDecoder(AudioManager audio, MediaPlayer player, long generation,
+                      int audioPolicy, boolean ready, boolean wantsPlay, boolean playing) {
+    this.audio = audio;
+    this.application = null;
+    this.thread = null;
+    this.handler = null;
+    this.maxFrameBytes = 64 * 1024 * 1024;
+    this.audioPolicy = audioPolicy;
+    this.generation = generation;
+    this.player = player;
+    this.ready = ready;
+    this.wantsPlay = wantsPlay;
+    this.playing = playing;
   }
   private void open(java.io.File source) {
     try {
@@ -576,89 +592,104 @@ final class AndroidVideoDecoder {
     final int[] batchKinds = kinds.clone();
     final double[] batchValues = values.clone();
     final long[] batchTokens = tokens.clone();
-    handler.post(() -> {
-      if (closed || failure != null)
-        return;
-      boolean audioBlockedInBatch = false;
-      try {
-        for (int i = 0; i < batchKinds.length; i++) {
-          int action = batchKinds[i];
-          double value = batchValues[i];
-          long token = batchTokens[i];
-          switch (action) {
-          case 0:
-            if (audioBlockedInBatch)
-              break;
-            wantsPlay = true;
-            if (ready && !seeking && !interrupted) {
-              if (acquireFocus()) {
-                playBlockedGeneration.set(-1L);
-                player.setPlaybackParams(new PlaybackParams().setSpeed(rate));
-                player.start();
-                playing = true;
-              } else {
-                audioBlockedInBatch = true;
-              }
-            }
+    handler.post(() -> applyActionBatch(batchKinds, batchValues, batchTokens, null));
+  }
+
+  void applyActionBatch(int[] batchKinds, double[] batchValues, long[] batchTokens,
+                        Runnable afterEachAction) {
+    if (closed || failure != null)
+      return;
+    boolean audioBlockedInBatch = false;
+    long blockedGenerationInBatch = -1L;
+    try {
+      for (int i = 0; i < batchKinds.length; i++) {
+        int action = batchKinds[i];
+        double value = batchValues[i];
+        long token = batchTokens[i];
+        switch (action) {
+        case 0:
+          if (audioBlockedInBatch)
             break;
-          case 1:
+          wantsPlay = true;
+          if (ready && !seeking && !interrupted) {
+            if (acquireFocus(false)) {
+              playBlockedGeneration.set(-1L);
+              player.setPlaybackParams(new PlaybackParams().setSpeed(rate));
+              player.start();
+              playing = true;
+            } else {
+              audioBlockedInBatch = true;
+              blockedGenerationInBatch = generation;
+            }
+          }
+          break;
+        case 1:
+          wantsPlay = false;
+          if (ready)
+            player.pause();
+          playing = false;
+          // Retain the focus request during transient loss so Android can
+          // deliver AUDIOFOCUS_GAIN. Runtime intent decides whether to resume.
+          if (!interrupted) releaseFocus();
+          break;
+        case 2:
+          synchronized (this) {
+            if (latest != null)
+              latest.close();
+            latest = null;
+          }
+          ended = false;
+          if (seeking || !ready) {
+            queuedSeek = value;
+            queuedGeneration = token;
+            if (!ready)
+              generation = token;
+          } else
+            beginSeek(value, token);
+          if (audioBlockedInBatch) {
+            blockedGenerationInBatch = token;
+          }
+          break;
+        case 3:
+          rate = (float)value;
+          if (ready && playing)
+            player.setPlaybackParams(new PlaybackParams().setSpeed(rate));
+          break;
+        case 4:
+          volume = (float)value;
+          if (volume == 0)
+            releaseFocus();
+          if (!wantsPlay || acquireFocus(false))
+            player.setVolume(volume, volume);
+          else {
             wantsPlay = false;
             if (ready)
               player.pause();
             playing = false;
-            // Retain the focus request during transient loss so Android can
-            // deliver AUDIOFOCUS_GAIN. Runtime intent decides whether to resume.
-            if (!interrupted) releaseFocus();
-            break;
-          case 2:
-            synchronized (this) {
-              if (latest != null)
-                latest.close();
-              latest = null;
-            }
-            ended = false;
-            if (seeking || !ready) {
-              queuedSeek = value;
-              queuedGeneration = token;
-              if (!ready)
-                generation = token;
-            } else
-              beginSeek(value, token);
-            if (audioBlockedInBatch) {
-              playBlockedGeneration.set(token);
-            }
-            break;
-          case 3:
-            rate = (float)value;
-            if (ready && playing)
-              player.setPlaybackParams(new PlaybackParams().setSpeed(rate));
-            break;
-          case 4:
-            volume = (float)value;
-            if (volume == 0)
-              releaseFocus();
-            if (!wantsPlay || acquireFocus())
-              player.setVolume(volume, volume);
-            else {
-              wantsPlay = false;
-              if (ready)
-                player.pause();
-              playing = false;
-              audioBlockedInBatch = true;
-            }
-            break;
-          default:
-            throw new IllegalArgumentException("unknown video command");
+            audioBlockedInBatch = true;
+            blockedGenerationInBatch = generation;
           }
+          break;
+        default:
+          throw new IllegalArgumentException("unknown video command");
         }
-        notifyStateChanged();
-      } catch (Exception e) {
-        fail(e.toString());
+        if (afterEachAction != null)
+          afterEachAction.run();
       }
-    });
+      if (audioBlockedInBatch) {
+        playBlockedGeneration.set(blockedGenerationInBatch);
+      }
+      notifyStateChanged();
+    } catch (Exception e) {
+      fail(e.toString());
+    }
   }
   @SuppressWarnings("deprecation")
   private boolean acquireFocus() {
+    return acquireFocus(true);
+  }
+  @SuppressWarnings("deprecation")
+  private boolean acquireFocus(boolean publishBlocked) {
     if (volume == 0 || audioPolicy == 1 || ownsFocus)
       return true;
     int kind = audioPolicy == 2
@@ -669,7 +700,9 @@ final class AndroidVideoDecoder {
                 AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
     if (!ownsFocus) {
       wantsPlay = false;
-      playBlockedGeneration.set(generation);
+      if (publishBlocked) {
+        playBlockedGeneration.set(generation);
+      }
     }
     return ownsFocus;
   }
