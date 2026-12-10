@@ -23,6 +23,8 @@ class NuxieMachineVideoPlaybackTest {
         val reclaims = mutableListOf<Pair<Long, Boolean>>()
         val clocks = mutableListOf<Pair<Long, NuxieVideoClock>>()
         var readinessDecision: (component: Long) -> Int = { 3 }
+        var enforceRuntimeReadyGate: Boolean = false
+        val runtimeReadyComponents = mutableSetOf<Long>()
         var onStep: ((component: Long, observation: Int, generation: Long, value: Double) -> List<NuxieVideoAction>)? = null
 
         override fun videoReadiness(
@@ -57,11 +59,19 @@ class NuxieMachineVideoPlaybackTest {
             value: Double,
         ): List<NuxieVideoAction> {
             steps.add(Triple(component, observation, generation))
+            if (enforceRuntimeReadyGate && observation == 1) {
+                // Mirror real nuxie-runtime playback.rs:580-587 opened_inner():
+                // returns [] when runtime occurrence is already ready until reclaimed.
+                if (!runtimeReadyComponents.add(component)) {
+                    return emptyList()
+                }
+            }
             return onStep?.invoke(component, observation, generation, value) ?: emptyList()
         }
 
         override fun videoReclaimDecoder(player: Long, component: Long, blocked: Boolean): Long {
             reclaims.add(component to blocked)
+            runtimeReadyComponents.remove(component)
             var nextGen = 0L
             videos = videos.map { occ ->
                 if (occ.componentId == component) {
@@ -1833,6 +1843,95 @@ class NuxieMachineVideoPlaybackTest {
         assertTrue(playback.tick(0.080))
         assertEquals(4, decoders.size)
         assertEquals(clipAReplacement, decoders[3].first)
+
+        playback.close()
+    }
+
+    @Test
+    fun updateSourceReclaimsRuntimeStateSoReplacementReceivesPropsAndPreservesRetiringLeaseOnTimeout() {
+        val native = FakeRuntimeNative().apply {
+            enforceRuntimeReadyGate = true
+            onStep = { _, observation, generation, _ ->
+                if (observation == 1) {
+                    listOf(
+                        NuxieVideoAction(kind = 4, value = 0.6, generation = generation),
+                        NuxieVideoAction(kind = 3, value = 1.25, generation = generation),
+                        NuxieVideoAction(kind = 0, value = 0.0, generation = generation),
+                    )
+                } else {
+                    emptyList()
+                }
+            }
+        }
+        val clipA = tempClip("reclaim-a.mp4")
+        val clipB = tempClip("reclaim-b.mp4")
+        val clipC = tempClip("reclaim-c.mp4")
+        val decoders = mutableListOf<Pair<File, FakeDecoder>>()
+        val sharedPool = pool(maxPlayers = 2)
+        native.videos = listOf(
+            occurrence(componentId = 10L, assetId = 0L, generation = 1L, wantsPlay = true).copy(
+                sourceKey = "assets/clip.mp4",
+            ),
+        )
+        val playback = NuxieMachineVideoPlayback(
+            player = NuxieRuntimePlayer(1L, native),
+            sources = listOf(
+                NuxieMachineVideoSource(assetId = 0L, path = "assets/clip.mp4", file = clipA, contentType = "video/mp4"),
+            ),
+            initialViewport = VideoViewport(0f, 0f, 390f, 844f),
+            decoderPool = sharedPool,
+            decoderFactory = { file, gen, _ ->
+                FakeDecoder(gen).apply { isReady = true }.also { decoders.add(file to it) }
+            },
+            decodeCostReader = { 64L * 32L * 30L },
+        )
+
+        // (a) Initial load reaches Ready and receives reactive props; runtime now has ready == true.
+        assertTrue(playback.tick(0.016))
+        assertEquals(1, decoders.size)
+        assertEquals(
+            listOf(Triple(4, 0.6, 1L), Triple(3, 1.25, 1L), Triple(0, 0.0, 1L)),
+            decoders[0].second.receivedActions,
+        )
+
+        // Clean replacement via updateSource() MUST call videoReclaimDecoder(10L, false) to clear
+        // runtime ready state and advance generation so replacement decoder receives Rate/Volume/Play!
+        playback.updateSource("assets/clip.mp4", file = clipB, fetchFailed = false)
+        assertEquals(listOf(10L to false), native.reclaims)
+        assertTrue(playback.tick(0.032))
+        assertEquals(2, decoders.size)
+        assertEquals(clipB, decoders[1].first)
+        assertEquals(2L, decoders[1].second.generationValue)
+        assertEquals(
+            listOf(Triple(4, 0.6, 2L), Triple(3, 1.25, 2L), Triple(0, 0.0, 2L)),
+            decoders[1].second.receivedActions,
+        )
+
+        // (b) Teardown timeout during updateSource(): MUST keep retiring DecoderLease intact
+        // so admit() never opens a second concurrent decoder until async release finishes!
+        decoders[1].second.throwOnClose = true
+        playback.updateSource("assets/clip.mp4", file = clipC, fetchFailed = false)
+        assertEquals(1, sharedPool.claimCount(playback.decoderOwner))
+
+        // Tick while retiring decoder has NOT finished releasing: MUST NOT open a 3rd decoder!
+        playback.tick(0.048)
+        assertEquals(
+            "Retiring decoder lease must prevent double-admission during teardown timeout",
+            2,
+            decoders.size,
+        )
+
+        // Once async release finishes, next tick detaches spent lease, reclaims runtime,
+        // and opens a single replacement decoder on clipC with fresh props!
+        decoders[1].second.completeAsyncRelease()
+        assertTrue(playback.tick(0.064))
+        assertEquals(3, decoders.size)
+        assertEquals(clipC, decoders[2].first)
+        assertEquals(3L, decoders[2].second.generationValue)
+        assertEquals(
+            listOf(Triple(4, 0.6, 3L), Triple(3, 1.25, 3L), Triple(0, 0.0, 3L)),
+            decoders[2].second.receivedActions,
+        )
 
         playback.close()
     }
