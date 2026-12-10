@@ -38,16 +38,47 @@ static void *resolve_nux_capi_ext_symbol(const char *name) {
   return sym;
 }
 
+#if defined(NUX_PLAYER_PRESS_TAP) && defined(NUX_PLAYER_SWIPE_DIRECTION_RIGHT)
+typedef struct NuxPlayerStepInfo NuxPlayerStepInfoExt;
+#define NUX_STEP_INFO_BASE_PTR(ext) (&(ext))
+#define NUX_STEP_INFO_BASE(ext) (ext)
+#define NUX_STEP_INFO_TAKEN_POINTER_COUNT(ext) ((ext).taken_pointer_count)
+#define NUX_STEP_INFO_SWIPE_COUNT(ext) ((ext).swipe_count)
+#define NUX_STEP_INFO_PRESS_COUNT(ext) ((ext).press_count)
+
+_Static_assert(offsetof(NuxPlayerStepInfoExt, swipe_count) ==
+                   offsetof(NuxPlayerStepInfoExt, taken_pointer_count) + sizeof(size_t),
+               "Stage 8 NuxPlayerStepInfo::swipe_count layout mismatch");
+_Static_assert(offsetof(NuxPlayerStepInfoExt, press_count) ==
+                   offsetof(NuxPlayerStepInfoExt, swipe_count) + sizeof(size_t),
+               "Stage 8 NuxPlayerStepInfo::press_count layout mismatch");
+_Static_assert(sizeof(NuxExtPlayerPress) == sizeof(struct NuxPlayerPress),
+               "NuxExtPlayerPress size must match Stage 8 NuxPlayerPress");
+_Static_assert(sizeof(NuxExtPlayerSwipe) == sizeof(struct NuxPlayerSwipe),
+               "NuxExtPlayerSwipe size must match Stage 8 NuxPlayerSwipe");
+#else
 typedef struct NuxPlayerStepInfoExt {
   struct NuxPlayerStepInfo base;
   size_t taken_pointer_count;
   size_t swipe_count;
   size_t press_count;
 } NuxPlayerStepInfoExt;
+#define NUX_STEP_INFO_BASE_PTR(ext) (&(ext).base)
+#define NUX_STEP_INFO_BASE(ext) ((ext).base)
+#define NUX_STEP_INFO_TAKEN_POINTER_COUNT(ext) ((ext).taken_pointer_count)
+#define NUX_STEP_INFO_SWIPE_COUNT(ext) ((ext).swipe_count)
+#define NUX_STEP_INFO_PRESS_COUNT(ext) ((ext).press_count)
 
 _Static_assert(offsetof(NuxPlayerStepInfoExt, taken_pointer_count) ==
                    sizeof(struct NuxPlayerStepInfo),
-               "NuxPlayerStepInfoExt must append directly to NuxPlayerStepInfo");
+               "NuxPlayerStepInfoExt must append directly to pre-Stage-8 NuxPlayerStepInfo");
+_Static_assert(offsetof(NuxPlayerStepInfoExt, swipe_count) ==
+                   offsetof(NuxPlayerStepInfoExt, taken_pointer_count) + sizeof(size_t),
+               "NuxPlayerStepInfoExt::swipe_count layout mismatch");
+_Static_assert(offsetof(NuxPlayerStepInfoExt, press_count) ==
+                   offsetof(NuxPlayerStepInfoExt, swipe_count) + sizeof(size_t),
+               "NuxPlayerStepInfoExt::press_count layout mismatch");
+#endif
 
 // Native diagnostics use the same Kotlin policy as every other SDK log.
 #if defined(__ANDROID__)
@@ -1298,6 +1329,196 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileNewEmpty(
   memcpy(&fn, &sym, sizeof(sym));
   NuxStatus status = fn((float)width, (float)height, NULL, &file);
   return status == NUX_STATUS_OK ? as_handle(file) : 0;
+}
+
+static jint call_file_register_bytes(
+    JNIEnv *env,
+    jlong file_handle,
+    jbyteArray name_utf8,
+    jbyteArray bytes,
+    const char *symbol_name) {
+  if (file_handle == 0 || name_utf8 == NULL || bytes == NULL) {
+    return (jint)NUX_STATUS_NULL_ARGUMENT;
+  }
+  typedef NuxStatus (*RegisterBytesFn)(
+      struct NuxFile *, struct NuxStringView, const uint8_t *, size_t);
+  RegisterBytesFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol(symbol_name);
+  if (sym == NULL) return (jint)NUX_STATUS_RUNTIME_ERROR;
+  memcpy(&fn, &sym, sizeof(sym));
+
+  jsize name_len = (*env)->GetArrayLength(env, name_utf8);
+  jbyte *name_data = (*env)->GetByteArrayElements(env, name_utf8, NULL);
+  if (name_data == NULL) return (jint)NUX_STATUS_RUNTIME_ERROR;
+
+  jsize data_len = (*env)->GetArrayLength(env, bytes);
+  jbyte *data = (*env)->GetByteArrayElements(env, bytes, NULL);
+  if (data == NULL) {
+    (*env)->ReleaseByteArrayElements(env, name_utf8, name_data, JNI_ABORT);
+    return (jint)NUX_STATUS_RUNTIME_ERROR;
+  }
+
+  struct NuxStringView name_view = { (const char *)name_data, (size_t)name_len };
+  NuxStatus status = fn(
+      (struct NuxFile *)from_handle(file_handle),
+      name_view,
+      (const uint8_t *)data,
+      (size_t)data_len);
+
+  (*env)->ReleaseByteArrayElements(env, bytes, data, JNI_ABORT);
+  (*env)->ReleaseByteArrayElements(env, name_utf8, name_data, JNI_ABORT);
+  return (jint)status;
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileRegisterFont(
+    JNIEnv *env, jobject self, jlong file, jbyteArray name_utf8, jbyteArray bytes) {
+  (void)self;
+  return call_file_register_bytes(env, file, name_utf8, bytes, "nux_file_register_font");
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileRegisterImage(
+    JNIEnv *env,
+    jobject self,
+    jlong file,
+    jbyteArray name_utf8,
+    jbyteArray bytes,
+    jfloat width,
+    jfloat height) {
+  (void)self;
+  if (file == 0 || name_utf8 == NULL || bytes == NULL) {
+    return (jint)NUX_STATUS_NULL_ARGUMENT;
+  }
+  typedef NuxStatus (*RegisterImageFn)(
+      struct NuxFile *, struct NuxStringView, const uint8_t *, size_t, float, float);
+  RegisterImageFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_file_register_image");
+  if (sym == NULL) return (jint)NUX_STATUS_RUNTIME_ERROR;
+  memcpy(&fn, &sym, sizeof(sym));
+
+  jsize name_len = (*env)->GetArrayLength(env, name_utf8);
+  jbyte *name_data = (*env)->GetByteArrayElements(env, name_utf8, NULL);
+  if (name_data == NULL) return (jint)NUX_STATUS_RUNTIME_ERROR;
+
+  jsize data_len = (*env)->GetArrayLength(env, bytes);
+  jbyte *data = (*env)->GetByteArrayElements(env, bytes, NULL);
+  if (data == NULL) {
+    (*env)->ReleaseByteArrayElements(env, name_utf8, name_data, JNI_ABORT);
+    return (jint)NUX_STATUS_RUNTIME_ERROR;
+  }
+
+  struct NuxStringView name_view = { (const char *)name_data, (size_t)name_len };
+  NuxStatus status = fn(
+      (struct NuxFile *)from_handle(file),
+      name_view,
+      (const uint8_t *)data,
+      (size_t)data_len,
+      (float)width,
+      (float)height);
+
+  (*env)->ReleaseByteArrayElements(env, bytes, data, JNI_ABORT);
+  (*env)->ReleaseByteArrayElements(env, name_utf8, name_data, JNI_ABORT);
+  return (jint)status;
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileRegisterVideo(
+    JNIEnv *env,
+    jobject self,
+    jlong file,
+    jbyteArray name_utf8,
+    jbyteArray bytes_or_null,
+    jbyteArray source_key_utf8,
+    jbyteArray content_type_utf8,
+    jfloat width,
+    jfloat height) {
+  (void)self;
+  if (file == 0 || name_utf8 == NULL || source_key_utf8 == NULL || content_type_utf8 == NULL) {
+    return (jint)NUX_STATUS_NULL_ARGUMENT;
+  }
+  typedef NuxStatus (*RegisterVideoFn)(
+      struct NuxFile *,
+      struct NuxStringView,
+      const uint8_t *,
+      size_t,
+      struct NuxStringView,
+      struct NuxStringView,
+      float,
+      float);
+  RegisterVideoFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_file_register_video");
+  if (sym == NULL) return (jint)NUX_STATUS_RUNTIME_ERROR;
+  memcpy(&fn, &sym, sizeof(sym));
+
+  jsize name_len = (*env)->GetArrayLength(env, name_utf8);
+  jbyte *name_data = (*env)->GetByteArrayElements(env, name_utf8, NULL);
+  if (name_data == NULL) return (jint)NUX_STATUS_RUNTIME_ERROR;
+
+  jsize key_len = (*env)->GetArrayLength(env, source_key_utf8);
+  jbyte *key_data = (*env)->GetByteArrayElements(env, source_key_utf8, NULL);
+  if (key_data == NULL) {
+    (*env)->ReleaseByteArrayElements(env, name_utf8, name_data, JNI_ABORT);
+    return (jint)NUX_STATUS_RUNTIME_ERROR;
+  }
+
+  jsize ct_len = (*env)->GetArrayLength(env, content_type_utf8);
+  jbyte *ct_data = (*env)->GetByteArrayElements(env, content_type_utf8, NULL);
+  if (ct_data == NULL) {
+    (*env)->ReleaseByteArrayElements(env, source_key_utf8, key_data, JNI_ABORT);
+    (*env)->ReleaseByteArrayElements(env, name_utf8, name_data, JNI_ABORT);
+    return (jint)NUX_STATUS_RUNTIME_ERROR;
+  }
+
+  jsize data_len = 0;
+  jbyte *data = NULL;
+  if (bytes_or_null != NULL) {
+    data_len = (*env)->GetArrayLength(env, bytes_or_null);
+    if (data_len > 0) {
+      data = (*env)->GetByteArrayElements(env, bytes_or_null, NULL);
+      if (data == NULL) {
+        (*env)->ReleaseByteArrayElements(env, content_type_utf8, ct_data, JNI_ABORT);
+        (*env)->ReleaseByteArrayElements(env, source_key_utf8, key_data, JNI_ABORT);
+        (*env)->ReleaseByteArrayElements(env, name_utf8, name_data, JNI_ABORT);
+        return (jint)NUX_STATUS_RUNTIME_ERROR;
+      }
+    }
+  }
+
+  struct NuxStringView name_view = { (const char *)name_data, (size_t)name_len };
+  struct NuxStringView key_view = { (const char *)key_data, (size_t)key_len };
+  struct NuxStringView ct_view = { (const char *)ct_data, (size_t)ct_len };
+  NuxStatus status = fn(
+      (struct NuxFile *)from_handle(file),
+      name_view,
+      (const uint8_t *)data,
+      (size_t)data_len,
+      key_view,
+      ct_view,
+      (float)width,
+      (float)height);
+
+  if (data != NULL) {
+    (*env)->ReleaseByteArrayElements(env, bytes_or_null, data, JNI_ABORT);
+  }
+  (*env)->ReleaseByteArrayElements(env, content_type_utf8, ct_data, JNI_ABORT);
+  (*env)->ReleaseByteArrayElements(env, source_key_utf8, key_data, JNI_ABORT);
+  (*env)->ReleaseByteArrayElements(env, name_utf8, name_data, JNI_ABORT);
+  return (jint)status;
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileRegisterScript(
+    JNIEnv *env, jobject self, jlong file, jbyteArray name_utf8, jbyteArray bytes) {
+  (void)self;
+  return call_file_register_bytes(env, file, name_utf8, bytes, "nux_file_register_script");
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileRegisterShader(
+    JNIEnv *env, jobject self, jlong file, jbyteArray name_utf8, jbyteArray bytes) {
+  (void)self;
+  return call_file_register_bytes(env, file, name_utf8, bytes, "nux_file_register_shader");
 }
 
 JNIEXPORT void JNICALL
@@ -3176,9 +3397,9 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
 
   NuxPlayerStepInfoExt info_ext;
   memset(&info_ext, 0, sizeof(info_ext));
-  info_ext.base.struct_size = (uint32_t)sizeof(info_ext);
-  accessor_status = nux_player_step_result_info(step_result, &info_ext.base);
-  struct NuxPlayerStepInfo info = info_ext.base;
+  NUX_STEP_INFO_BASE_PTR(info_ext)->struct_size = (uint32_t)sizeof(info_ext);
+  accessor_status = nux_player_step_result_info(step_result, NUX_STEP_INFO_BASE_PTR(info_ext));
+  struct NuxPlayerStepInfo info = NUX_STEP_INFO_BASE(info_ext);
   if (accessor_status != NUX_STATUS_OK) {
     reported_status = accessor_status;
     failed = 1;
@@ -3188,7 +3409,8 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
       info.pointer_result_count > INT32_MAX ||
       info.event_count > INT32_MAX || info.host_command_count > INT32_MAX ||
       info.view_model_change_count > INT32_MAX ||
-      info_ext.press_count > INT32_MAX || info_ext.swipe_count > INT32_MAX) {
+      NUX_STEP_INFO_PRESS_COUNT(info_ext) > INT32_MAX ||
+      NUX_STEP_INFO_SWIPE_COUNT(info_ext) > INT32_MAX) {
     failed = 1;
     goto typed_step_cleanup;
   }
@@ -3647,16 +3869,16 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
     typedef NuxStatus (*StepSwipeFn)(const struct NuxPlayerStepResult *, size_t, NuxExtPlayerSwipe *);
     StepPressFn press_fn = NULL;
     StepSwipeFn swipe_fn = NULL;
-    if (info_ext.press_count > 0) {
+    if (NUX_STEP_INFO_PRESS_COUNT(info_ext) > 0) {
       void *sym = resolve_nux_capi_ext_symbol("nux_player_step_result_press");
       if (sym != NULL) memcpy(&press_fn, &sym, sizeof(sym));
     }
-    if (info_ext.swipe_count > 0) {
+    if (NUX_STEP_INFO_SWIPE_COUNT(info_ext) > 0) {
       void *sym = resolve_nux_capi_ext_symbol("nux_player_step_result_swipe");
       if (sym != NULL) memcpy(&swipe_fn, &sym, sizeof(sym));
     }
-    jsize press_total = (press_fn != NULL) ? (jsize)info_ext.press_count : 0;
-    jsize swipe_total = (swipe_fn != NULL) ? (jsize)info_ext.swipe_count : 0;
+    jsize press_total = (press_fn != NULL) ? (jsize)NUX_STEP_INFO_PRESS_COUNT(info_ext) : 0;
+    jsize swipe_total = (swipe_fn != NULL) ? (jsize)NUX_STEP_INFO_SWIPE_COUNT(info_ext) : 0;
     presses = (*env)->NewObjectArray(env, press_total, press_class, NULL);
     swipes = (*env)->NewObjectArray(env, swipe_total, swipe_class, NULL);
     if (clear_jni_exception(env) || presses == NULL || swipes == NULL) {

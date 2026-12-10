@@ -69,6 +69,11 @@ internal interface NuxMachinePresenterEdge : NuxRecordEdge {
     suspend fun hostFault(fault: NuxMachineHostFault, nowMillis: Long)
     suspend fun readPlan(): String? = null
     fun navigateWould(address: String): Boolean = false
+    suspend fun renderFrame(
+        nowMillis: Long,
+        elapsedSeconds: Double,
+        monotonicSeconds: Double,
+    ): Boolean = false
 }
 
 /**
@@ -97,6 +102,7 @@ internal interface NuxMachineSegmentHost {
     fun updatePresented(presented: List<NuxMachinePresented>) {}
     fun updateReachable(reachable: NuxMachineShown?) {}
     fun updateAssets(assets: NuxMachineAssets) {}
+    fun updateContentHeight(shown: NuxMachineShown, contentHeightDp: Float?) {}
     fun currentPlaces(shown: List<NuxMachineShown>): List<Pair<NuxMachineShown, NuxMachineScreenPlace?>> =
         emptyList()
 
@@ -576,12 +582,41 @@ internal class NuxMachineSheetPresenter(
 
     /**
      * Runs one frame-boundary catch-up turn in the delivery lane (draining due
-     * wakes, presence notices, environment updates, and screen place changes).
+     * wakes, presence notices, environment updates, and screen place changes)
+     * and steps/presents any open native pages. Returns `true` while the engine
+     * needs another frame.
      */
-    suspend fun onFrameTick() {
-        if (activeEdge() == null || isLaneStopped()) return
-        runInLane(fallback = {}) {
-            runDelivery { _, _ -> Unit }
+    suspend fun onFrameTick(
+        elapsedSeconds: Double = 0.0,
+        monotonicSeconds: Double = machineNow() / 1000.0,
+    ): Boolean {
+        if (activeEdge() == null || isLaneStopped()) return false
+        return runInLane(fallback = { false }) {
+            runDelivery { currentEdge, now ->
+                currentEdge.renderFrame(now, elapsedSeconds, monotonicSeconds)
+            } ?: false
+        }
+    }
+
+    /**
+     * Enqueues an asynchronous edge continuation (such as a store reply, server
+     * offline settlement, or completed asset fetch) onto the presenter's
+     * serialized lane on [mainDispatcher] and drains emitted reports immediately
+     * afterward so native players are reconciled on the presenter thread and
+     * reports are never left sitting in [reports].
+     */
+    internal fun scheduleEdgeTurn(work: suspend () -> Unit) {
+        if (isEnded() || isLaneStopped()) return
+        postToLane {
+            if (isEnded() || isLaneStopped() || activeEdge() == null) return@postToLane
+            try {
+                work()
+            } finally {
+                if (!isEnded()) {
+                    takeReports()
+                }
+            }
+            readPlan()
         }
     }
 

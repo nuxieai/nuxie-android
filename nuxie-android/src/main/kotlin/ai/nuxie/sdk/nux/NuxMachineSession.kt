@@ -157,5 +157,8 @@ internal sealed class NuxMachineError(message: String) : Exception(message) {
     class UnknownCall(message: String = "Unknown Nux machine call") : NuxMachineError(message)
     class NoRecord(message: String = "No Nux machine record open") : NuxMachineError(message)
     class BytesRefused(message: String = "Nux machine refused answer bytes") : NuxMachineError(message)
-    class Fault(message: String) : NuxMachineError(message)
+    class Fault(
+        message: String,
+        val rows: List<ai.nuxie.sdk.runtime.NuxieMachineEffectRow> = emptyList(),
+    ) : NuxMachineError(message)
 }

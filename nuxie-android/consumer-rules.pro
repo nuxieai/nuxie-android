@@ -57,3 +57,52 @@
     public void run();
     public void close();
 }
+
+# Image decoding callback and return value resolved by method name through JNI.
+-keep interface ai.nuxie.sdk.runtime.NuxImageDecoder {
+    public ai.nuxie.sdk.runtime.DecodedImage decode(byte[], int, long);
+}
+-keepclassmembers class * implements ai.nuxie.sdk.runtime.NuxImageDecoder {
+    public ai.nuxie.sdk.runtime.DecodedImage decode(byte[], int, long);
+}
+-keep class ai.nuxie.sdk.runtime.DecodedImage { *; }
+
+# Runtime step outcomes, events, commands, presses, swipes, and view-model records
+# are constructed by class name and constructor descriptor through JNI.
+-keep class ai.nuxie.sdk.runtime.NativePlayerStepOutcome { *; }
+-keep class ai.nuxie.sdk.runtime.NativePlayerPress { *; }
+-keep class ai.nuxie.sdk.runtime.NativePlayerSwipe { *; }
+-keep class ai.nuxie.sdk.runtime.NativeRuntimeEvent { *; }
+-keep class ai.nuxie.sdk.runtime.NativeRuntimeEventProperty { *; }
+-keep class ai.nuxie.sdk.runtime.NativeHostCommand { *; }
+-keep class ai.nuxie.sdk.runtime.NativeHostField { *; }
+-keep class ai.nuxie.sdk.runtime.NativeHostValue { *; }
+-keep class ai.nuxie.sdk.runtime.NativeViewModelSchema { *; }
+-keep class ai.nuxie.sdk.runtime.NativeViewModelProperty { *; }
+-keep class ai.nuxie.sdk.runtime.NativeViewModelAuthoredInstance { *; }
+-keep class ai.nuxie.sdk.runtime.NativeViewModelCatalog { *; }
+-keep class ai.nuxie.sdk.runtime.NativeViewModelChange { *; }
+-keep class ai.nuxie.sdk.runtime.NativeViewModelSnapshot { *; }
+-keep class ai.nuxie.sdk.runtime.NativeViewModelSnapshotInstance { *; }
+-keep class ai.nuxie.sdk.runtime.NativeViewModelSnapshotValue { *; }
+
+# Nux machine JNI bridge, JNI-constructed records, and clock callback (UNIV-8360).
+-keep class ai.nuxie.sdk.runtime.NuxMachineNativeBridge {
+    native <methods>;
+}
+-keep class ai.nuxie.sdk.runtime.NativeMachineSceneObject { *; }
+-keep class ai.nuxie.sdk.runtime.NativeMachineStartEvent { *; }
+-keep class ai.nuxie.sdk.runtime.NativeMachineTrack { *; }
+-keep class ai.nuxie.sdk.runtime.NativeMachineEffect { *; }
+-keep class ai.nuxie.sdk.runtime.NativeMachineArgument { *; }
+-keep class ai.nuxie.sdk.runtime.NativeMachinePresented { *; }
+-keep class ai.nuxie.sdk.runtime.NativeMachineDetent { *; }
+-keep class ai.nuxie.sdk.runtime.NativeMachineSceneAsset { *; }
+-keep class ai.nuxie.sdk.runtime.NativeMachineRowStep { *; }
+-keep class ai.nuxie.sdk.runtime.NativeMachineIsland { *; }
+-keep interface ai.nuxie.sdk.runtime.NativeMachineClockCallback {
+    public long nextTimeOfDay(long, int, int);
+}
+-keepclassmembers class * implements ai.nuxie.sdk.runtime.NativeMachineClockCallback {
+    public long nextTimeOfDay(long, int, int);
+}

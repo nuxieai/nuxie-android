@@ -23,6 +23,7 @@ internal sealed class NuxMachineDetent {
     data object Large : NuxMachineDetent()
     data class Fraction(val value: Double) : NuxMachineDetent()
     data class Points(val value: Double) : NuxMachineDetent()
+    data object FitContent : NuxMachineDetent()
 }
 
 /** Native swipe gesture reported to the machine. */
