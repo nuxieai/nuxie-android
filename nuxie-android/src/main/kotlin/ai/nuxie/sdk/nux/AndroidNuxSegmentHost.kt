@@ -105,6 +105,7 @@ internal class AndroidNuxPageView(
     private var recoveryRunnable: Runnable? = null
     private var waitingStartedUptimeMillis: Long? = null
     private val pageBackgroundColor = backgroundColor
+    internal val pageContentView: View? = contentView
 
     val isLoadingVisible: Boolean
         get() = loadingView.visibility == View.VISIBLE
@@ -192,6 +193,7 @@ internal class AndroidNuxPageView(
         waitingStartedUptimeMillis = null
         cancelRecoveryDelay()
         islandsView.focusedField?.blur()
+        (pageContentView as? AndroidNuxPageSurfaceView)?.dispose()
         loadingView.close()
         removeRecovery()
     }
@@ -523,12 +525,29 @@ internal class AndroidNuxSegmentDialog(
 
     private val pageContainer = SheetDragContainer(hostActivity)
     private var backInvokedCallback: Any? = null
+    private var measuredContentHeightPx: Int? = null
 
     internal val sheetContentContainer: ViewGroup
         get() = pageContainer
 
     val isModalInPresentation: Boolean
         get() = modalReasons.isNotEmpty()
+
+    /** Whether this sheet rests at its measured content height (`NuxMachineDetent.FitContent`). */
+    val fitsContent: Boolean
+        get() = isSheet && bottom.detents.contains(NuxMachineDetent.FitContent)
+
+    /**
+     * Updates the measured content height (in px) for a fit-content sheet and
+     * re-applies window layout when it changes.
+     */
+    fun updateMeasuredContentHeightPx(heightPx: Int?) {
+        if (heightPx == null || heightPx <= 0 || heightPx == measuredContentHeightPx) return
+        measuredContentHeightPx = heightPx
+        if (fitsContent) {
+            applyWindowLayout()
+        }
+    }
 
     init {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -723,6 +742,7 @@ internal class AndroidNuxSegmentDialog(
                 detents = bottom.detents,
                 maxSheetHeightPx = maxHeightPx,
                 density = metrics.density,
+                contentHeightPx = measuredContentHeightPx,
             )
             win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, targetHeight)
             win.setGravity(Gravity.BOTTOM)
@@ -745,6 +765,7 @@ internal class AndroidNuxSegmentDialog(
             detents: List<NuxMachineDetent>,
             maxSheetHeightPx: Int,
             density: Float,
+            contentHeightPx: Int? = null,
         ): Int {
             val safeMax = maxSheetHeightPx.coerceAtLeast(1)
             val safeDensity = if (density.isFinite() && density > 0f) density else 1f
@@ -759,6 +780,10 @@ internal class AndroidNuxSegmentDialog(
                 is NuxMachineDetent.Points -> {
                     val pts = if (first.value.isFinite()) first.value.coerceAtLeast(0.0) else 0.0
                     (pts * safeDensity).roundToInt()
+                }
+                NuxMachineDetent.FitContent -> {
+                    val measured = contentHeightPx
+                    if (measured != null && measured > 0) minOf(measured, safeMax) else safeMax
                 }
             }
             return rawPx.coerceIn(1, safeMax)
@@ -991,6 +1016,18 @@ internal class AndroidNuxSegmentHost(
             colorSchemeMode = colorSchemeMode,
             reducesMotion = reducesMotion,
         )
+
+    override fun updateContentHeight(shown: NuxMachineShown, contentHeightDp: Float?) {
+        if (contentHeightDp == null || !contentHeightDp.isFinite() || contentHeightDp <= 0f) return
+        val context = activityRef ?: appContext
+        val density = context.resources.displayMetrics.density.takeIf { it.isFinite() && it > 0f } ?: 1f
+        val heightPx = (contentHeightDp * density).roundToInt().coerceAtLeast(1)
+        for (dialog in segments.values) {
+            if (dialog.segmentId == shown || dialog.pages.lastOrNull()?.shown == shown) {
+                dialog.updateMeasuredContentHeightPx(heightPx)
+            }
+        }
+    }
 
     override fun requestFrame() {
         onRequestFrame()

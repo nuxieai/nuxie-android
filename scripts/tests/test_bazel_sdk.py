@@ -455,8 +455,32 @@ class HelperAfter { }
         paths = list((ROOT / "nuxie-android/src/test").rglob("*.kt")) + list((ROOT / "nuxie-android/src/test").rglob("*.java"))
         selected = suite.classes(paths)
         self.assertNotIn("ai.nuxie.sdk.hostrender.HostRenderSmokeTest", selected)
+        self.assertNotIn("ai.nuxie.sdk.runtime.NuxMachineNativeHostTest", selected)
+        self.assertIn("ai.nuxie.sdk.runtime.NuxMachineNativeSessionTest", selected)
+        self.assertIn("ai.nuxie.sdk.nux.NuxMachineEdgeTest", selected)
         self.assertIn("ai.nuxie.sdk.hostrender.HostRenderOptionsTest", selected)
         self.assertIn("ai.nuxie.sdk.NuxieListenerJavaInteropTest", selected)
+
+    def test_bazel_jni_shims_compile_machine_bridge_and_consumer_rules_cover_jni_lookups(self):
+        import re
+        build_bazel = (ROOT / "BUILD.bazel").read_text()
+        self.assertGreaterEqual(
+            build_bazel.count('"nuxie-android/src/main/cpp/nuxie_machine_jni.c"'),
+            2,
+            "Both Android and host Bazel JNI shim targets must compile nuxie_machine_jni.c",
+        )
+        rules = (ROOT / "nuxie-android/consumer-rules.pro").read_text()
+        for shim_name in ("nuxie_runtime_android.c", "nuxie_machine_jni.c", "nuxie_executor_jni.c"):
+            shim_source = (ROOT / "nuxie-android/src/main/cpp" / shim_name).read_text()
+            for internal_name in sorted(set(re.findall(r'FindClass\s*\(\s*[^,]+,\s*"(ai/nuxie/sdk/[^"]+)"', shim_source))):
+                dotted = internal_name.replace("/", ".")
+                self.assertIn(
+                    dotted,
+                    rules,
+                    f"consumer-rules.pro is missing a -keep rule for JNI FindClass {dotted} from {shim_name}",
+                )
+        for required_member in ("nextTimeOfDay", "NuxMachineNativeBridge", "NuxImageDecoder", "DecodedImage"):
+            self.assertIn(required_member, rules)
 
     def test_local_runtime_header_and_libraries_are_verified_together(self):
         tree = self.directory / "prebuilt"

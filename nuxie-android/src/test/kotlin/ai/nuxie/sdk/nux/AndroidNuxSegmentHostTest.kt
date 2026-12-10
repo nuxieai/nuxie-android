@@ -702,4 +702,59 @@ class AndroidNuxSegmentHostTest {
         host.onReleased()
         controller.destroy()
     }
+
+    @Test
+    fun fitContentDetentResolvesMeasuredContentHeightAndUpdatesSheetLayout() {
+        // Pure detent height resolution (unmeasured fallback, measured fit, and clamping).
+        assertEquals(
+            1000,
+            AndroidNuxSegmentDialog.resolveDetentHeightPx(
+                detents = listOf(NuxMachineDetent.FitContent),
+                maxSheetHeightPx = 1000,
+                density = 2f,
+                contentHeightPx = null,
+            ),
+        )
+        assertEquals(
+            420,
+            AndroidNuxSegmentDialog.resolveDetentHeightPx(
+                detents = listOf(NuxMachineDetent.FitContent),
+                maxSheetHeightPx = 1000,
+                density = 2f,
+                contentHeightPx = 420,
+            ),
+        )
+        assertEquals(
+            1000,
+            AndroidNuxSegmentDialog.resolveDetentHeightPx(
+                detents = listOf(NuxMachineDetent.FitContent),
+                maxSheetHeightPx = 1000,
+                density = 2f,
+                contentHeightPx = 1400,
+            ),
+        )
+
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val host = AndroidNuxSegmentHost(activity = activity)
+        val fitSheet = NuxMachinePresented(
+            shown = NuxMachineShown(1L, 41L),
+            route = "fit_sheet",
+            presentation = NuxMachinePresentation.SHEET,
+            detents = listOf(NuxMachineDetent.FitContent),
+            swipeDown = NuxMachineSwipeWould.CLOSES,
+        )
+        host.present(listOf(fitSheet), over = null) {}
+        val dialog = host.segmentDialog(fitSheet.shown)!!
+        assertTrue(dialog.fitsContent)
+        val density = activity.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+        val maxHeight = activity.resources.displayMetrics.heightPixels.coerceAtLeast(1)
+        val targetDp = (maxHeight / density) * 0.4f
+        host.updateContentHeight(fitSheet.shown, targetDp)
+        val expectedPx = (targetDp * density).toInt().coerceIn(1, maxHeight)
+        assertEquals(expectedPx, dialog.window!!.attributes.height)
+
+        host.onReleased()
+        controller.destroy()
+    }
 }

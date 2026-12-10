@@ -18,6 +18,7 @@ import java.util.TimeZone
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -270,6 +271,92 @@ class NuxMachineNativeSessionTest {
         assertTrue(runCatching { NuxMachineNativeSession.checkStatus(NUX_MACHINE_NO_RECORD, "wake") }.exceptionOrNull() is NuxMachineError.NoRecord)
         assertTrue(runCatching { NuxMachineNativeSession.checkStatus(NUX_MACHINE_FAULTED, "step") }.exceptionOrNull() is NuxMachineError.Fault)
     }
+
+    @Test
+    fun fitContentDetentKind4DecodesToFitContent() {
+        val api = RecordingMachineNativeApi()
+        api.presentedResult = arrayOf(
+            NativeMachinePresented(
+                journey = 2L,
+                instance = 11L,
+                route = "fit_sheet",
+                presentation = 1,
+                detents = arrayOf(
+                    NativeMachineDetent(4, 0.0),
+                    NativeMachineDetent(0, 0.0),
+                    NativeMachineDetent(2, 320.0),
+                ),
+                swipePolicyKind = 0,
+                swipeControl = null,
+                swipeDownWould = 2,
+                swipeBackWould = -1,
+                pageJourney = 2L,
+                pageInstance = 11L,
+            ),
+        )
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), api)
+        val presented = session.readPresented().single()
+        assertEquals(
+            listOf(
+                NuxMachineDetent.FitContent,
+                NuxMachineDetent.Medium,
+                NuxMachineDetent.Points(320.0),
+            ),
+            presented.detents,
+        )
+        session.close()
+    }
+
+    @Test
+    fun faultedDeliveryDrainsPrecedingAndTerminalEffectRows() {
+        val api = RecordingMachineNativeApi()
+        api.wakeStatusResult = NUX_MACHINE_FAULTED
+        api.effectsResult = arrayOf(
+            NativeMachineEffect(
+                kind = NUX_MACHINE_ROW_DISMISS,
+                route = null,
+                instance = 0L,
+                presentation = 0,
+                hasReason = true,
+                reason = "before_fault",
+                callRecord = 0L,
+                callGeneration = 0,
+                callCounter = 0L,
+                externName = null,
+                awaited = false,
+                place = 0,
+                hasMoment = false,
+                momentMillis = 0L,
+                endOrNoteCode = 0,
+                arguments = emptyArray(),
+            ),
+            NativeMachineEffect(
+                kind = NUX_MACHINE_ROW_END,
+                route = null,
+                instance = 0L,
+                presentation = 0,
+                hasReason = true,
+                reason = "step.boom",
+                callRecord = 0L,
+                callGeneration = 0,
+                callCounter = 0L,
+                externName = null,
+                awaited = false,
+                place = 0,
+                hasMoment = false,
+                momentMillis = 0L,
+                endOrNoteCode = 2,
+                arguments = emptyArray(),
+            ),
+        )
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), api)
+        val fault = runCatching { session.wake(5000L) }.exceptionOrNull() as? NuxMachineError.Fault
+        assertNotNull("Expected NuxMachineError.Fault with drained rows", fault)
+        assertEquals(2, fault!!.rows.size)
+        assertEquals(NuxieMachineEffectRow.Dismiss("before_fault"), fault.rows[0])
+        assertEquals(NuxieMachineEffectRow.End(ending = null, faultCode = "step.boom"), fault.rows[1])
+        session.close()
+    }
 }
 
 internal class RecordingMachineNativeApi : NuxMachineNativeApi {
@@ -290,6 +377,13 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
     var diskBytes: ByteArray = byteArrayOf(0x0A, 0x0B)
     var tracksResult: Array<NativeMachineTrack> = emptyArray()
     var nextScenePressStatus: Int = NUX_MACHINE_OK
+    var wakeStatusResult: Int = NUX_MACHINE_OK
+    var callArrivalStatus: Int = NUX_MACHINE_OK
+    var callArrivalBytes: ByteArray = byteArrayOf(7, 7)
+    var replyStatusResult: Int = NUX_MACHINE_OK
+    var onStartWith: (() -> Int)? = null
+    var onNavigateWould: ((String) -> Pair<Boolean, Int>)? = null
+    var onReply: ((NuxMachineCallID, Boolean, Int) -> Int)? = null
     var onScenePress: ((Long, Long, Int, Long, Long) -> Array<NativeMachineEffect>?)? = null
     var onSceneSwipe: ((Long, Long, Int) -> Array<NativeMachineEffect>?)? = null
 
@@ -306,6 +400,7 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
     var lastControlText: String? = null
     var attachDriverCount: Int = 0
     var replyCallIds = mutableListOf<NuxMachineCallID>()
+    var replyFailureCodes = mutableListOf<Int?>()
     var freeCount: Int = 0
 
     override fun sessionOpen(
@@ -383,7 +478,7 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
         nowMillis: Long,
         declinedOut: Array<String?>,
         droppedOut: Array<String?>,
-    ): Int = NUX_MACHINE_OK
+    ): Int = onStartWith?.invoke() ?: NUX_MACHINE_OK
 
     override fun declinedReason(handle: Long, statusOut: IntArray): Int {
         statusOut[0] = NUX_MACHINE_OK
@@ -408,13 +503,21 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
         failureMessageUtf8: ByteArray?,
         nowMillis: Long,
     ): Int {
-        replyCallIds.add(NuxMachineCallID(record, generation, counter))
-        return NUX_MACHINE_OK
+        val cid = NuxMachineCallID(record, generation, counter)
+        replyCallIds.add(cid)
+        replyFailureCodes.add(if (hasFailure) failureCode else null)
+        return onReply?.invoke(cid, hasFailure, failureCode) ?: replyStatusResult
     }
 
-    override fun wake(handle: Long, nowMillis: Long): Int = NUX_MACHINE_OK
+    override fun wake(handle: Long, nowMillis: Long): Int = wakeStatusResult
     override fun copy(handle: Long, bytes: ByteArray, nowMillis: Long): Int = NUX_MACHINE_OK
     override fun navigateWould(handle: Long, addressUtf8: ByteArray, statusOut: IntArray): Boolean {
+        val hook = onNavigateWould
+        if (hook != null) {
+            val (takes, status) = hook(addressUtf8.decodeToString())
+            statusOut[0] = status
+            return takes
+        }
         statusOut[0] = NUX_MACHINE_OK
         return true
     }
@@ -477,8 +580,8 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
         counter: Long,
         statusOut: IntArray,
     ): ByteArray {
-        statusOut[0] = NUX_MACHINE_OK
-        return byteArrayOf(7, 7)
+        statusOut[0] = callArrivalStatus
+        return if (callArrivalStatus == NUX_MACHINE_OK) callArrivalBytes else ByteArray(0)
     }
 
     override fun asked(

@@ -501,6 +501,8 @@ internal object NuxMachineNativeAvailability {
     val isAvailable: Boolean get() = NuxMachineNativeBridge.isAvailable
     val isSceneWriterTableComplete: Boolean get() = NuxMachineNativeBridge.isSceneWriterTableComplete
     val supportsScenePress: Boolean get() = NuxMachineNativeBridge.supportsScenePress
+    val isRuntimeReady: Boolean
+        get() = isAvailable && isSceneWriterTableComplete && NuxieRuntime.shared.isAvailable
 }
 
 /** Result of `nux_machine_start_with`. */
@@ -521,9 +523,52 @@ internal class NuxMachineNativeSession internal constructor(
 
     private var handle: Long = handle
     private val toldRef = AtomicReference(NuxMachineTold())
+    private var capturingDeliveryEffects: Boolean = false
+    private val capturedDeliveryEffects = mutableListOf<NuxieMachineEffectRow>()
 
     override val told: NuxMachineTold
         get() = toldRef.get()
+
+    /**
+     * Runs [block] while recording only the effect rows produced by mutating
+     * deliveries executed inside [block], never replaying stale rows left by an
+     * earlier delivery after read-only queries (`recordOpen`, `callArrival`, etc.).
+     */
+    internal fun <T> captureDeliveryEffects(block: () -> T): Pair<T, List<NuxieMachineEffectRow>> {
+        capturedDeliveryEffects.clear()
+        capturingDeliveryEffects = true
+        return try {
+            val value = block()
+            value to capturedDeliveryEffects.toList()
+        } catch (fault: NuxMachineError.Fault) {
+            if (capturedDeliveryEffects.isNotEmpty()) {
+                throw NuxMachineError.Fault(
+                    message = fault.message ?: "Machine faulted",
+                    rows = capturedDeliveryEffects.toList() + fault.rows,
+                )
+            }
+            throw fault
+        } finally {
+            capturingDeliveryEffects = false
+            capturedDeliveryEffects.clear()
+        }
+    }
+
+    private fun finishDeliveryStatus(status: Int, op: String): List<NuxieMachineEffectRow> {
+        if (status == NUX_MACHINE_OK || status == NUX_MACHINE_TOO_MUCH_UNSAID) {
+            val rows = readEffects()
+            if (capturingDeliveryEffects) {
+                capturedDeliveryEffects.addAll(rows)
+            }
+            return rows
+        }
+        if (status == NUX_MACHINE_FAULTED) {
+            val left = runCatching { readEffects() }.getOrElse { emptyList() }
+            throw NuxMachineError.Fault("Machine faulted during $op", rows = left)
+        }
+        checkStatus(status, op)
+        return emptyList()
+    }
 
     private fun requireHandle(): Long {
         val current = handle
@@ -559,26 +604,45 @@ internal class NuxMachineNativeSession internal constructor(
     }
 
     override fun setClock(clock: NuxClock, nowMillis: Long) {
+        setClockWithEffects(clock, nowMillis)
+    }
+
+    internal fun setClockWithEffects(clock: NuxClock, nowMillis: Long): List<NuxieMachineEffectRow> {
         val callback = object : NativeMachineClockCallback {
             override fun nextTimeOfDay(afterMillis: Long, hour: Int, minute: Int): Long =
                 clock.next(afterMillis, hour, minute) ?: Long.MIN_VALUE
         }
-        checkDeliveryStatus(api.setClock(requireHandle(), callback, nowMillis), "setClock")
+        return finishDeliveryStatus(api.setClock(requireHandle(), callback, nowMillis), "setClock")
     }
 
     override fun setOnline(online: Boolean, nowMillis: Long) {
-        checkDeliveryStatus(api.setOnline(requireHandle(), online, nowMillis), "setOnline")
+        setOnlineWithEffects(online, nowMillis)
+    }
+
+    internal fun setOnlineWithEffects(online: Boolean, nowMillis: Long): List<NuxieMachineEffectRow> {
+        val rows = finishDeliveryStatus(api.setOnline(requireHandle(), online, nowMillis), "setOnline")
         updateTold { it.copy(online = online) }
+        return rows
     }
 
     override fun setClear(clear: Boolean, nowMillis: Long) {
-        checkDeliveryStatus(api.setClear(requireHandle(), clear, nowMillis), "setClear")
+        setClearWithEffects(clear, nowMillis)
+    }
+
+    internal fun setClearWithEffects(clear: Boolean, nowMillis: Long): List<NuxieMachineEffectRow> {
+        val rows = finishDeliveryStatus(api.setClear(requireHandle(), clear, nowMillis), "setClear")
         updateTold { it.copy(clear = clear) }
+        return rows
     }
 
     override fun setPresence(here: Boolean, nowMillis: Long) {
-        checkDeliveryStatus(api.setPresence(requireHandle(), here, nowMillis), "setPresence")
+        setPresenceWithEffects(here, nowMillis)
+    }
+
+    internal fun setPresenceWithEffects(here: Boolean, nowMillis: Long): List<NuxieMachineEffectRow> {
+        val rows = finishDeliveryStatus(api.setPresence(requireHandle(), here, nowMillis), "setPresence")
         updateTold { it.copy(here = here) }
+        return rows
     }
 
     fun setEnvironment(environment: NuxMachineEnvironment, nowMillis: Long): List<NuxieMachineEffectRow> {
@@ -592,8 +656,7 @@ internal class NuxMachineNativeSession internal constructor(
             reduceMotion = environment.reduceMotion,
             nowMillis = nowMillis,
         )
-        checkDeliveryStatus(status, "setEnvironment")
-        return readEffects()
+        return finishDeliveryStatus(status, "setEnvironment")
     }
 
     fun setPlace(instance: Long, place: NuxMachineScreenPlace, nowMillis: Long): List<NuxieMachineEffectRow> {
@@ -608,8 +671,7 @@ internal class NuxMachineNativeSession internal constructor(
             height = place.height.toDouble(),
             nowMillis = nowMillis,
         )
-        checkDeliveryStatus(status, "setPlace")
-        return readEffects()
+        return finishDeliveryStatus(status, "setPlace")
     }
 
     fun setNow(nowMillis: Long) {
@@ -666,34 +728,27 @@ internal class NuxMachineNativeSession internal constructor(
                 isWrong = isWrong,
             )
         }
-        checkDeliveryStatus(status, "startWith")
+        val rows = finishDeliveryStatus(status, "startWith")
         return NuxMachineStartOutcome.Started(
-            rows = readEffects(),
+            rows = rows,
             dropped = droppedOut[0].orEmpty(),
         )
     }
 
-    fun copy(bytes: ByteArray, nowMillis: Long): List<NuxieMachineEffectRow> {
-        checkDeliveryStatus(api.copy(requireHandle(), bytes, nowMillis), "copy")
-        return readEffects()
-    }
+    fun copy(bytes: ByteArray, nowMillis: Long): List<NuxieMachineEffectRow> =
+        finishDeliveryStatus(api.copy(requireHandle(), bytes, nowMillis), "copy")
 
-    fun wake(nowMillis: Long): List<NuxieMachineEffectRow> {
-        checkDeliveryStatus(api.wake(requireHandle(), nowMillis), "wake")
-        return readEffects()
-    }
+    fun wake(nowMillis: Long): List<NuxieMachineEffectRow> =
+        finishDeliveryStatus(api.wake(requireHandle(), nowMillis), "wake")
 
-    fun closed(instance: Long, nowMillis: Long): List<NuxieMachineEffectRow> {
-        checkDeliveryStatus(api.closed(requireHandle(), instance, nowMillis), "closed")
-        return readEffects()
-    }
+    fun closed(instance: Long, nowMillis: Long): List<NuxieMachineEffectRow> =
+        finishDeliveryStatus(api.closed(requireHandle(), instance, nowMillis), "closed")
 
     fun hostFault(fault: NuxMachineHostFault): List<NuxieMachineEffectRow> {
         val code = when (fault) {
             NuxMachineHostFault.FIRST_FRAME_DEADLINE -> 0
         }
-        checkDeliveryStatus(api.hostFault(requireHandle(), code), "hostFault")
-        return readEffects()
+        return finishDeliveryStatus(api.hostFault(requireHandle(), code), "hostFault")
     }
 
     fun reply(call: NuxMachineCallID, reply: NuxMachineReply, nowMillis: Long): List<NuxieMachineEffectRow> {
@@ -723,8 +778,7 @@ internal class NuxMachineNativeSession internal constructor(
             }
             is NuxMachineReply.Answer -> sendValueReply(call, reply.fields, nowMillis)
         }
-        checkDeliveryStatus(status, "reply")
-        return readEffects()
+        return finishDeliveryStatus(status, "reply")
     }
 
     private fun sendValueReply(
@@ -785,9 +839,11 @@ internal class NuxMachineNativeSession internal constructor(
     fun swipe(index: Int, gesture: NuxMachineSwipeGesture, nowMillis: Long): Pair<NuxMachineSwipeWould, List<NuxieMachineEffectRow>> {
         val status = intArrayOf(NUX_MACHINE_OK)
         val raw = api.swipe(requireHandle(), index, gesture.nativeValue(), nowMillis, status)
-        checkDeliveryStatus(status[0], "swipe")
         val would = raw.toSwipeWouldOrNull() ?: NuxMachineSwipeWould.STAYS
-        val rows = if (would == NuxMachineSwipeWould.STAYS) emptyList() else readEffects()
+        if (status[0] == NUX_MACHINE_OK && would == NuxMachineSwipeWould.STAYS) {
+            return would to emptyList()
+        }
+        val rows = finishDeliveryStatus(status[0], "swipe")
         return would to rows
     }
 
@@ -801,8 +857,11 @@ internal class NuxMachineNativeSession internal constructor(
     fun navigate(address: String, nowMillis: Long): Pair<Boolean, List<NuxieMachineEffectRow>> {
         val status = intArrayOf(NUX_MACHINE_OK)
         val taken = api.navigate(requireHandle(), address.encodeToByteArray(), nowMillis, status)
-        checkDeliveryStatus(status[0], "navigate")
-        return taken to (if (taken) readEffects() else emptyList())
+        if (status[0] == NUX_MACHINE_OK && !taken) {
+            return false to emptyList()
+        }
+        val rows = finishDeliveryStatus(status[0], "navigate")
+        return taken to rows
     }
 
     override fun askIfCurrent(): ByteArray? {
@@ -814,7 +873,13 @@ internal class NuxMachineNativeSession internal constructor(
     }
 
     override fun answer(bytes: ByteArray) {
-        checkDeliveryStatus(api.answer(requireHandle(), bytes), "answer")
+        val status = api.answer(requireHandle(), bytes)
+        if (status == NUX_MACHINE_OK || status == NUX_MACHINE_TOO_MUCH_UNSAID) return
+        if (status == NUX_MACHINE_FAULTED) {
+            val left = runCatching { readEffects() }.getOrElse { emptyList() }
+            throw NuxMachineError.Fault("Machine faulted during answer", rows = left)
+        }
+        checkStatus(status, "answer")
     }
 
     override fun reached() {
@@ -840,7 +905,13 @@ internal class NuxMachineNativeSession internal constructor(
     }
 
     override fun taken(bytes: ByteArray) {
-        checkDeliveryStatus(api.taken(requireHandle(), bytes), "taken")
+        val status = api.taken(requireHandle(), bytes)
+        if (status == NUX_MACHINE_OK || status == NUX_MACHINE_TOO_MUCH_UNSAID) return
+        if (status == NUX_MACHINE_FAULTED) {
+            val left = runCatching { readEffects() }.getOrElse { emptyList() }
+            throw NuxMachineError.Fault("Machine faulted during taken", rows = left)
+        }
+        checkStatus(status, "taken")
     }
 
     override fun callAsks(): List<NuxMachineCallAsk> {
@@ -881,13 +952,19 @@ internal class NuxMachineNativeSession internal constructor(
             answeredOut = answeredOut,
         )
         if (status == NUX_MACHINE_UNKNOWN_CALL) return NuxMachineAskedResult.UNKNOWN
-        checkDeliveryStatus(status, "asked")
-        return when (answeredOut[0]) {
+        val result = when (answeredOut[0]) {
             NUX_MACHINE_ASKED_REPLIED -> NuxMachineAskedResult.REPLIED
             NUX_MACHINE_ASKED_WAITS -> NuxMachineAskedResult.WAITS
             NUX_MACHINE_ASKED_OFFLINE -> NuxMachineAskedResult.OFFLINE
             else -> NuxMachineAskedResult.UNKNOWN
         }
+        if (status == NUX_MACHINE_OK &&
+            (result == NuxMachineAskedResult.WAITS || result == NuxMachineAskedResult.OFFLINE)
+        ) {
+            return result
+        }
+        finishDeliveryStatus(status, "asked")
+        return result
     }
 
     override fun replyOffline(call: NuxMachineCallID, nowMillis: Long) {
@@ -907,13 +984,13 @@ internal class NuxMachineNativeSession internal constructor(
             nowMillis = nowMillis,
         )
         if (status == NUX_MACHINE_UNKNOWN_CALL) return
-        checkDeliveryStatus(status, "replyOffline")
+        finishDeliveryStatus(status, "replyOffline")
     }
 
     override fun hostFault(nowMillis: Long) {
         val status = api.hostFault(requireHandle(), 0)
         if (status == NUX_MACHINE_NO_RECORD || status == NUX_MACHINE_ENDED) return
-        checkDeliveryStatus(status, "hostFault")
+        finishDeliveryStatus(status, "hostFault")
     }
 
     override fun tracks(): List<NuxMachineTrack> {
@@ -1025,8 +1102,7 @@ internal class NuxMachineNativeSession internal constructor(
             nowMillis = nowMillis,
         )
         if (status == NUX_MACHINE_UNKNOWN_INSTANCE) return emptyList()
-        checkDeliveryStatus(status, "scenePress")
-        return readEffects()
+        return finishDeliveryStatus(status, "scenePress")
     }
 
     /** Delivers a committed DragSource swipe from `nux_player_step_result_swipe` (`nux_machine_scene_swipe`). */
@@ -1052,8 +1128,7 @@ internal class NuxMachineNativeSession internal constructor(
             nowMillis = nowMillis,
         )
         if (status == NUX_MACHINE_UNKNOWN_INSTANCE) return emptyList()
-        checkDeliveryStatus(status, "sceneSwipe")
-        return readEffects()
+        return finishDeliveryStatus(status, "sceneSwipe")
     }
 
     fun sceneControl(
@@ -1088,8 +1163,7 @@ internal class NuxMachineNativeSession internal constructor(
             textUtf8 = textBytes,
             nowMillis = nowMillis,
         )
-        checkDeliveryStatus(status, "sceneControl")
-        return readEffects()
+        return finishDeliveryStatus(status, "sceneControl")
     }
 
     override fun close() {

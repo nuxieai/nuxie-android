@@ -291,12 +291,14 @@ internal data class NuxiePlayerSwipe(
 )
 
 internal sealed class NuxieMachineSceneAsset {
-    data class Picture(val ordinal: Int, val path: String) : NuxieMachineSceneAsset()
-    data class Font(val ordinal: Int, val path: String) : NuxieMachineSceneAsset()
-    data class PlatformFont(val ordinal: Int, val italic: Boolean) : NuxieMachineSceneAsset()
-    data class Video(val ordinal: Int, val path: String) : NuxieMachineSceneAsset()
-    data class Script(val ordinal: Int, val path: String) : NuxieMachineSceneAsset()
-    data class Shader(val ordinal: Int, val path: String) : NuxieMachineSceneAsset()
+    abstract val ordinal: Int
+
+    data class Picture(override val ordinal: Int, val path: String) : NuxieMachineSceneAsset()
+    data class Font(override val ordinal: Int, val path: String) : NuxieMachineSceneAsset()
+    data class PlatformFont(override val ordinal: Int, val italic: Boolean) : NuxieMachineSceneAsset()
+    data class Video(override val ordinal: Int, val path: String) : NuxieMachineSceneAsset()
+    data class Script(override val ordinal: Int, val path: String) : NuxieMachineSceneAsset()
+    data class Shader(override val ordinal: Int, val path: String) : NuxieMachineSceneAsset()
 }
 
 internal sealed class NuxieMachineEffectRow {
@@ -373,6 +375,7 @@ internal fun NativeMachinePresented.toPresented(): NuxMachinePresented = NuxMach
             1 -> NuxMachineDetent.Large
             2 -> NuxMachineDetent.Points(detent.value)
             3 -> NuxMachineDetent.Fraction(detent.value / 100.0)
+            4 -> NuxMachineDetent.FitContent
             else -> null
         }
     },

@@ -99,6 +99,35 @@ internal object NuxieRuntimeBridge {
     /** Construct an empty CSS-mode surface file without `.riv` scene bytes (Stage 8). */
     external fun nativeFileNewEmpty(renderer: Long, width: Float, height: Float): Long
 
+    /** Register a font asset on an empty CSS-mode surface file in machine ordinal order (Stage 8). */
+    external fun nativeFileRegisterFont(file: Long, nameUtf8: ByteArray, bytes: ByteArray): Int
+
+    /** Register an image asset on an empty CSS-mode surface file in machine ordinal order (Stage 8). */
+    external fun nativeFileRegisterImage(
+        file: Long,
+        nameUtf8: ByteArray,
+        bytes: ByteArray,
+        width: Float,
+        height: Float,
+    ): Int
+
+    /** Register a video asset on an empty CSS-mode surface file in machine ordinal order (Stage 8). */
+    external fun nativeFileRegisterVideo(
+        file: Long,
+        nameUtf8: ByteArray,
+        bytesOrNull: ByteArray?,
+        sourceKeyUtf8: ByteArray,
+        contentTypeUtf8: ByteArray,
+        width: Float,
+        height: Float,
+    ): Int
+
+    /** Register a script asset on an empty CSS-mode surface file in machine ordinal order (Stage 8). */
+    external fun nativeFileRegisterScript(file: Long, nameUtf8: ByteArray, bytes: ByteArray): Int
+
+    /** Register a shader asset on an empty CSS-mode surface file in machine ordinal order (Stage 8). */
+    external fun nativeFileRegisterShader(file: Long, nameUtf8: ByteArray, bytes: ByteArray): Int
+
     /** Script-inert import followed by an exact copy of the authored catalog. */
     private external fun nativeFileInspectAssets(bytes: ByteArray): Array<NativeExpectedFileAsset>?
 

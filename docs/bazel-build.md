@@ -32,8 +32,10 @@ scripts/bazel/sdk.sh prepare --output build/maven-repository
 ```
 
 `test` runs the ordinary SDK JVM tests and both lint rule suites. The live host
-render smoke suite remains separate. Test-only harnesses and fixture inputs are
-declared runfiles and are absent from the AAR and sources JAR.
+render smoke suite (`HostRenderSmokeTest`) and live native Nux machine contract
+suite (`NuxMachineNativeHostTest`, run via Gradle `:nuxie-android:machineContractTest`)
+remain separate. Test-only harnesses and fixture inputs are declared runfiles
+and are absent from the AAR and sources JAR.
 Production Java resources retain their original classpath paths, including the
 pinned timezone bundle and Unicode license. Preparation compares their compiled
 bytes to the source files and verifies the AAR still supports Android API 23.

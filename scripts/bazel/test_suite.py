@@ -32,6 +32,12 @@ def test_owners(source):
                 break
 
 
+EXCLUDED_HOST_TESTS = frozenset({
+    "HostRenderSmokeTest",
+    "NuxMachineNativeHostTest",
+})
+
+
 def classes(paths):
     result = set()
     for path in paths:
@@ -43,7 +49,7 @@ def classes(paths):
             raise ValueError(f"JUnit input has no package: {path}")
         # A helper can be top-level in a test file without owning any test methods.
         for name in test_owners(source):
-            if name == "HostRenderSmokeTest":
+            if name in EXCLUDED_HOST_TESTS:
                 continue
             result.add(package.group(1) + "." + name)
     if not result:

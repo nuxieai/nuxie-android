@@ -284,6 +284,39 @@ internal class NuxieRuntimeFile(
         "install rule groups",
     )
 
+    fun registerFont(name: String, bytes: ByteArray) = requireNativeSuccess(
+        native.registerFileFont(owned.require(), name, bytes),
+        "register file font '$name'",
+    )
+
+    fun registerImage(name: String, bytes: ByteArray, width: Float = 0f, height: Float = 0f) =
+        requireNativeSuccess(
+            native.registerFileImage(owned.require(), name, bytes, width, height),
+            "register file image '$name'",
+        )
+
+    fun registerVideo(
+        name: String,
+        bytes: ByteArray? = null,
+        sourceKey: String = name,
+        contentType: String = "",
+        width: Float = 0f,
+        height: Float = 0f,
+    ) = requireNativeSuccess(
+        native.registerFileVideo(owned.require(), name, bytes, sourceKey, contentType, width, height),
+        "register file video '$name'",
+    )
+
+    fun registerScript(name: String, bytes: ByteArray) = requireNativeSuccess(
+        native.registerFileScript(owned.require(), name, bytes),
+        "register file script '$name'",
+    )
+
+    fun registerShader(name: String, bytes: ByteArray) = requireNativeSuccess(
+        native.registerFileShader(owned.require(), name, bytes),
+        "register file shader '$name'",
+    )
+
     fun newArtboard(name: String? = null): NuxieRuntimeArtboard? {
         val file = owned.require()
         val handle = if (name == null) {

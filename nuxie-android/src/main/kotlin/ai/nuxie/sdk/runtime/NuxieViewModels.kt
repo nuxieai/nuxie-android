@@ -427,6 +427,33 @@ internal interface NuxieTypedRuntimeNative : NuxieSemanticNative {
     fun newEmptyFile(rendererHandle: Long, width: Float, height: Float): Long =
         error("newEmptyFile is not implemented")
 
+    fun registerFileFont(fileHandle: Long, name: String, bytes: ByteArray): Int =
+        error("registerFileFont is not implemented")
+
+    fun registerFileImage(
+        fileHandle: Long,
+        name: String,
+        bytes: ByteArray,
+        width: Float,
+        height: Float,
+    ): Int = error("registerFileImage is not implemented")
+
+    fun registerFileVideo(
+        fileHandle: Long,
+        name: String,
+        bytes: ByteArray?,
+        sourceKey: String,
+        contentType: String,
+        width: Float,
+        height: Float,
+    ): Int = error("registerFileVideo is not implemented")
+
+    fun registerFileScript(fileHandle: Long, name: String, bytes: ByteArray): Int =
+        error("registerFileScript is not implemented")
+
+    fun registerFileShader(fileHandle: Long, name: String, bytes: ByteArray): Int =
+        error("registerFileShader is not implemented")
+
     fun videoSetCaptions(player: Long, component: Long, language: String, cues: List<NuxieVideoCaptionCue>): Int = error("videoSetCaptions is not implemented")
     fun videoCaption(player: Long, component: Long): NuxieVideoCaption = error("videoCaption is not implemented")
     fun videoClock(player: Long, component: Long, monotonicSeconds: Double, clock: NuxieVideoClock): Int = error("videoClock is not implemented")
@@ -620,6 +647,47 @@ internal object JniNuxieTypedRuntimeNative : NuxieTypedRuntimeNative {
 
     override fun newEmptyFile(rendererHandle: Long, width: Float, height: Float): Long =
         NuxieRuntimeBridge.nativeFileNewEmpty(rendererHandle, width, height)
+
+    override fun registerFileFont(fileHandle: Long, name: String, bytes: ByteArray): Int =
+        NuxieRuntimeBridge.nativeFileRegisterFont(fileHandle, name.encodeToByteArray(), bytes)
+
+    override fun registerFileImage(
+        fileHandle: Long,
+        name: String,
+        bytes: ByteArray,
+        width: Float,
+        height: Float,
+    ): Int = NuxieRuntimeBridge.nativeFileRegisterImage(
+        fileHandle,
+        name.encodeToByteArray(),
+        bytes,
+        width,
+        height,
+    )
+
+    override fun registerFileVideo(
+        fileHandle: Long,
+        name: String,
+        bytes: ByteArray?,
+        sourceKey: String,
+        contentType: String,
+        width: Float,
+        height: Float,
+    ): Int = NuxieRuntimeBridge.nativeFileRegisterVideo(
+        fileHandle,
+        name.encodeToByteArray(),
+        bytes,
+        sourceKey.encodeToByteArray(),
+        contentType.encodeToByteArray(),
+        width,
+        height,
+    )
+
+    override fun registerFileScript(fileHandle: Long, name: String, bytes: ByteArray): Int =
+        NuxieRuntimeBridge.nativeFileRegisterScript(fileHandle, name.encodeToByteArray(), bytes)
+
+    override fun registerFileShader(fileHandle: Long, name: String, bytes: ByteArray): Int =
+        NuxieRuntimeBridge.nativeFileRegisterShader(fileHandle, name.encodeToByteArray(), bytes)
 
     override fun videoSetCaptions(player: Long, component: Long, language: String, cues: List<NuxieVideoCaptionCue>): Int {
         require(cues.size <= 100_000)

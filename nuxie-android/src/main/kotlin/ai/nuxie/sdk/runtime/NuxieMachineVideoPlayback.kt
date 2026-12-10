@@ -243,7 +243,8 @@ internal class NuxieMachineVideoPlayback(
 
     internal val decoderOwner: UUID = UUID.randomUUID()
 
-    private val sourcesByAssetId: Map<Long, NuxieMachineVideoSource> = sources.associateBy { it.assetId }
+    private val sourcesByAssetId: MutableMap<Long, NuxieMachineVideoSource> =
+        sources.associateByTo(LinkedHashMap()) { it.assetId }
     private val entries = mutableMapOf<Long, Entry>()
     private val decodeCosts = mutableMapOf<Long, Long>()
     private val failedAssets = mutableSetOf<Long>()
@@ -273,6 +274,25 @@ internal class NuxieMachineVideoPlayback(
     fun setViewport(value: VideoViewport) {
         if (closed) return
         viewport = value
+    }
+
+    /** Supplies late-arriving optional video file bytes/failure after first paint. */
+    fun updateSource(path: String, file: File?, fetchFailed: Boolean) {
+        if (closed) return
+        var updated = false
+        for ((assetId, source) in sourcesByAssetId.entries.toList()) {
+            if (source.path != path) continue
+            sourcesByAssetId[assetId] = source.copy(file = file ?: source.file, fetchFailed = fetchFailed)
+            if (fetchFailed) {
+                failedAssets.add(assetId)
+            } else {
+                failedAssets.remove(assetId)
+            }
+            updated = true
+        }
+        if (updated) {
+            onNeedsFrame()
+        }
     }
 
     /**
@@ -560,6 +580,8 @@ internal class NuxieMachineVideoPlayback(
     internal fun entryResourceBlockedForTesting(componentId: Long): Boolean = entries[componentId]?.resourceBlocked == true
 
     internal fun entryFailedForTesting(componentId: Long): Boolean = entries[componentId]?.failed == true
+
+    internal fun sourceFileForTesting(assetId: Long): File? = sourcesByAssetId[assetId]?.file
 
     private fun reconcile(videos: List<NuxieVideoOccurrence>): List<NuxieVideoOccurrence> {
         val live = videos.map { it.componentId }.toSet()
