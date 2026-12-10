@@ -22,7 +22,16 @@ class NuxieMachineVideoPlaybackTest {
         val steps = mutableListOf<Triple<Long, Int, Long>>() // (component, observation, generation)
         val reclaims = mutableListOf<Pair<Long, Boolean>>()
         val clocks = mutableListOf<Pair<Long, NuxieVideoClock>>()
+        var readinessDecision: (component: Long) -> Int = { 3 }
         var onStep: ((component: Long, observation: Int, generation: Long, value: Double) -> List<NuxieVideoAction>)? = null
+
+        override fun videoReadiness(
+            player: Long,
+            component: Long,
+            elapsed: Double,
+            timeout: Double,
+            optional: Boolean,
+        ): Int = readinessDecision(component)
 
         override fun videoOccurrences(player: Long): List<NuxieVideoOccurrence> {
             if (throwOnVideos) throw IllegalStateException("runtime closed")
@@ -90,6 +99,9 @@ class NuxieMachineVideoPlaybackTest {
         var throwOnClose: Boolean = false
         var releaseDuringThrowingClose: Boolean = false
         var closedCount: Int = 0
+        var requestPausedFirstFrameCount: Int = 0
+        var seekOnPausedFirstFrame: Boolean = false
+        val audioPolicyUpdates = mutableListOf<Int>()
         val receivedActions = mutableListOf<Triple<Int, Double, Long>>()
         var clockSample: AndroidVideoDecoder.Clock? = null
         private var stateListener: Runnable? = null
@@ -170,6 +182,15 @@ class NuxieMachineVideoPlaybackTest {
         }
         override fun clock(): AndroidVideoDecoder.Clock? = clockSample
         override fun takeFrame(): AndroidVideoDecoder.Frame? = null
+        override fun setAudioPolicy(audioPolicy: Int) {
+            audioPolicyUpdates.add(audioPolicy)
+        }
+        override fun requestPausedFirstFrame() {
+            requestPausedFirstFrameCount++
+            if (seekOnPausedFirstFrame) {
+                seekingValue = true
+            }
+        }
 
         override fun whenReleased(callback: Runnable) {
             if (released) callback.run() else releaseCallbacks.add(callback)
@@ -234,12 +255,13 @@ class NuxieMachineVideoPlaybackTest {
         generation: Long = 1L,
         state: Int = 0,
         priority: Int = 0,
+        wantsPlay: Boolean = true,
     ) = NuxieVideoOccurrence(
         componentId = componentId,
         assetId = assetId,
         generation = generation,
         state = state,
-        wantsPlay = true,
+        wantsPlay = wantsPlay,
         audioPolicy = 0,
         sourceKey = "assets/clip.mp4",
         contentType = "video/mp4",
@@ -1616,6 +1638,201 @@ class NuxieMachineVideoPlaybackTest {
         assertEquals(1, sharedPool.claimCount(playback.decoderOwner))
         assertFalse(playback.entryFailedForTesting(10L))
         assertTrue(native.steps.none { it.second == 6 })
+
+        playback.close()
+    }
+
+    @Test
+    fun omittedPosterRequestsPausedFrameZeroAndSettlesWhileExplicitPosterHoldsUntilPlayOrSeekAndHandlesDynamicToggle() {
+        val native = FakeRuntimeNative()
+        native.videos = listOf(occurrence(componentId = 10L, assetId = 0L, generation = 1L, wantsPlay = false))
+        // Start with explicit poster authored (videoReadiness -> 2).
+        var hasPoster = true
+        native.readinessDecision = { if (hasPoster) 2 else 3 }
+
+        val clip = tempClip("poster-hold.mp4")
+        val decoders = mutableListOf<FakeDecoder>()
+        val sharedPool = pool(maxPlayers = 2)
+        val playback = NuxieMachineVideoPlayback(
+            player = NuxieRuntimePlayer(1L, native),
+            sources = listOf(NuxieMachineVideoSource(assetId = 0L, path = "assets/clip.mp4", file = clip, contentType = "video/mp4")),
+            initialViewport = VideoViewport(0f, 0f, 390f, 844f),
+            decoderPool = sharedPool,
+            decoderFactory = { _, gen, _ ->
+                FakeDecoder(gen).apply {
+                    isReady = true
+                    seekOnPausedFirstFrame = true
+                }.also(decoders::add)
+            },
+            decodeCostReader = { 64L * 32L * 30L },
+        )
+
+        // Tick 1: explicit poster is present -> holds explicit poster and does NOT decode frame 0.
+        assertFalse(playback.tick(0.016))
+        assertEquals(1, decoders.size)
+        assertEquals(true, playback.entryHoldsExplicitPosterForTesting(10L))
+        assertEquals(0, decoders[0].requestPausedFirstFrameCount)
+
+        // Dynamically clear explicit poster while still paused -> must immediately request frame 0!
+        hasPoster = false
+        assertTrue("omitted poster must keep ticking while frame-0 decode seeks", playback.tick(0.032))
+        assertEquals(false, playback.entryHoldsExplicitPosterForTesting(10L))
+        assertEquals(1, decoders[0].requestPausedFirstFrameCount)
+        assertTrue(decoders[0].seekingValue)
+
+        // Frame-0 seek completes -> settles idle (returns false) and does not re-request frame 0.
+        decoders[0].seekingValue = false
+        assertFalse(playback.tick(0.048))
+        assertEquals(true, playback.entryPausedFirstFrameSettledForTesting(10L))
+        assertEquals(1, decoders[0].requestPausedFirstFrameCount)
+
+        // Dynamically re-attaching an explicit poster resets pausedFirstFrameSettled so clearing it again works,
+        // and starting a seek clears holdsExplicitPoster immediately.
+        hasPoster = true
+        assertFalse(playback.tick(0.064))
+        assertEquals(true, playback.entryHoldsExplicitPosterForTesting(10L))
+        assertEquals(false, playback.entryPausedFirstFrameSettledForTesting(10L))
+
+        // Seek action clears explicit poster hold so seek target frames present.
+        playback.applyActionsForTesting(10L, listOf(NuxieVideoAction(kind = 2, value = 1.5, generation = 2L)))
+        assertEquals(false, playback.entryHoldsExplicitPosterForTesting(10L))
+
+        playback.close()
+    }
+
+    @Test
+    fun barePlayOnEndedVideoAutomaticallyRewindsToZeroAndReplays() {
+        val native = FakeRuntimeNative()
+        native.videos = listOf(occurrence(componentId = 10L, assetId = 0L, generation = 1L, wantsPlay = true))
+        val clip = tempClip("ended-rewind.mp4")
+        val decoders = mutableListOf<FakeDecoder>()
+        val playback = NuxieMachineVideoPlayback(
+            player = NuxieRuntimePlayer(1L, native),
+            sources = listOf(NuxieMachineVideoSource(assetId = 0L, path = "assets/clip.mp4", file = clip, contentType = "video/mp4")),
+            initialViewport = VideoViewport(0f, 0f, 390f, 844f),
+            decoderPool = pool(maxPlayers = 2),
+            decoderFactory = { _, gen, _ -> FakeDecoder(gen).apply { isReady = true }.also(decoders::add) },
+            decodeCostReader = { 64L * 32L * 30L },
+        )
+
+        playback.tick(0.016)
+        val decoder = decoders.single()
+        decoder.isEnded = true
+        // Tick observes ended (observation 3).
+        playback.tick(0.032)
+        assertTrue(native.steps.any { it.second == 3 })
+
+        // Now runtime emits a bare Play (kind = 0) with no Seek: playback must inject Seek(0.0) before Play!
+        decoder.receivedActions.clear()
+        playback.applyActionsForTesting(10L, listOf(NuxieVideoAction(kind = 0, value = 0.0, generation = 1L)))
+        assertEquals(
+            listOf(
+                Triple(2, 0.0, 1L),
+                Triple(0, 0.0, 1L),
+            ),
+            decoder.receivedActions,
+        )
+        assertFalse(decoder.isEnded)
+        assertTrue(decoder.isPlaying)
+
+        playback.close()
+    }
+
+    @Test
+    fun dynamicSourceReplacementAndEmptySourceDisposeOldDecoderResetToZeroPreservePropsAndNeverFault() {
+        val native = FakeRuntimeNative()
+        val clipA = tempClip("source-a.mp4")
+        val clipB = tempClip("source-b.mp4")
+        val decoders = mutableListOf<Pair<File, FakeDecoder>>()
+        val sharedPool = pool(maxPlayers = 2)
+
+        native.videos = listOf(
+            occurrence(componentId = 10L, assetId = 0L, generation = 1L, wantsPlay = true).copy(
+                sourceKey = "assets/a.mp4",
+                audioPolicy = AndroidVideoDecoder.AUDIO_POLICY_DUCK,
+            ),
+        )
+        // Runtime re-emits active reactive props (Volume 0.4, Rate 1.5, Play) whenever a decoder reaches Ready (obs 1).
+        native.onStep = { _, observation, generation, _ ->
+            if (observation == 1) {
+                listOf(
+                    NuxieVideoAction(kind = 4, value = 0.4, generation = generation),
+                    NuxieVideoAction(kind = 3, value = 1.5, generation = generation),
+                    NuxieVideoAction(kind = 0, value = 0.0, generation = generation),
+                )
+            } else {
+                emptyList()
+            }
+        }
+
+        val playback = NuxieMachineVideoPlayback(
+            player = NuxieRuntimePlayer(1L, native),
+            sources = listOf(
+                NuxieMachineVideoSource(assetId = 0L, path = "assets/a.mp4", file = clipA, contentType = "video/mp4"),
+                NuxieMachineVideoSource(assetId = 1L, path = "assets/b.mp4", file = clipB, contentType = "video/mp4"),
+            ),
+            initialViewport = VideoViewport(0f, 0f, 390f, 844f),
+            decoderPool = sharedPool,
+            decoderFactory = { file, gen, _ ->
+                FakeDecoder(gen).apply { isReady = true }.also { decoders.add(file to it) }
+            },
+            decodeCostReader = { 64L * 32L * 30L },
+        )
+
+        // Open source A and apply reactive props.
+        assertTrue(playback.tick(0.016))
+        assertEquals(1, decoders.size)
+        assertEquals(clipA, decoders[0].first)
+        assertEquals(
+            listOf(Triple(4, 0.4, 1L), Triple(3, 1.5, 1L), Triple(0, 0.0, 1L)),
+            decoders[0].second.receivedActions,
+        )
+
+        // Dynamically switch source from A -> B: old decoder disposed, new decoder opens for B,
+        // reactive props (volume/rate/play) re-applied cleanly on Ready.
+        native.videos = listOf(
+            occurrence(componentId = 10L, assetId = 1L, generation = 2L, wantsPlay = true).copy(
+                sourceKey = "assets/b.mp4",
+                audioPolicy = AndroidVideoDecoder.AUDIO_POLICY_DUCK,
+            ),
+        )
+        assertTrue(playback.tick(0.032))
+        assertEquals(1, decoders[0].second.closedCount)
+        assertEquals(2, decoders.size)
+        assertEquals(clipB, decoders[1].first)
+        assertEquals(
+            listOf(Triple(4, 0.4, 2L), Triple(3, 1.5, 2L), Triple(0, 0.0, 2L)),
+            decoders[1].second.receivedActions,
+        )
+
+        // Dynamically clear source to empty `""`: disposes decoder B, withdraws pool claim,
+        // settles idle (`false`), and NEVER reports failure observation 6!
+        native.videos = listOf(
+            occurrence(componentId = 10L, assetId = 0xFFFF_FFFFL, generation = 3L, wantsPlay = false).copy(
+                sourceKey = "",
+            ),
+        )
+        assertFalse(playback.tick(0.048))
+        assertEquals(1, decoders[1].second.closedCount)
+        assertNull(playback.entryDecoderForTesting(10L))
+        assertFalse(playback.entryFailedForTesting(10L))
+        assertEquals(0, sharedPool.claimCount(playback.decoderOwner))
+        assertTrue("empty source must never emit failure observation 6", native.steps.none { it.second == 6 })
+
+        // Dynamic replacement of the same asset's file via updateSource() disposes old decoder and reloads cleanly.
+        native.videos = listOf(
+            occurrence(componentId = 10L, assetId = 0L, generation = 4L, wantsPlay = true).copy(
+                sourceKey = "assets/a.mp4",
+            ),
+        )
+        assertTrue(playback.tick(0.064))
+        assertEquals(3, decoders.size)
+        val clipAReplacement = tempClip("source-a-v2.mp4")
+        playback.updateSource("assets/a.mp4", file = clipAReplacement, fetchFailed = false)
+        assertEquals(1, decoders[2].second.closedCount)
+        assertTrue(playback.tick(0.080))
+        assertEquals(4, decoders.size)
+        assertEquals(clipAReplacement, decoders[3].first)
 
         playback.close()
     }

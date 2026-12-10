@@ -1301,7 +1301,7 @@ internal class NuxMachineEdge(
     ): Boolean {
         val requiredNonVideoPaths = assets.mapNotNull { asset ->
             when (asset) {
-                is NuxieMachineSceneAsset.Picture -> asset.path
+                is NuxieMachineSceneAsset.Picture -> asset.path.takeIf { it.isNotEmpty() }
                 is NuxieMachineSceneAsset.Font -> asset.path
                 is NuxieMachineSceneAsset.Script -> asset.path
                 is NuxieMachineSceneAsset.Shader -> asset.path
@@ -1309,7 +1309,10 @@ internal class NuxMachineEdge(
                 is NuxieMachineSceneAsset.Video -> null
             }
         }.distinct()
-        val videoPaths = assets.filterIsInstance<NuxieMachineSceneAsset.Video>().map { it.path }.distinct()
+        val videoPaths = assets.filterIsInstance<NuxieMachineSceneAsset.Video>()
+            .map { it.path }
+            .filter { it.isNotEmpty() }
+            .distinct()
 
         for (path in requiredNonVideoPaths) {
             if (path !in suppliedBytes && path !in failedAssets && fetchingAssets.add(path)) {
@@ -1478,9 +1481,11 @@ internal class NuxMachineEdge(
                     if (bytes != null) external[asset.ordinal] = bytes
                 }
                 is NuxieMachineSceneAsset.Picture -> {
-                    val bytes = suppliedBytes[asset.path]
-                        ?: throw NuxMachineEdgeFault("edge.unsupplied-asset", "Missing picture ${asset.path}")
-                    external[asset.ordinal] = bytes
+                    if (asset.path.isNotEmpty()) {
+                        val bytes = suppliedBytes[asset.path]
+                            ?: throw NuxMachineEdgeFault("edge.unsupplied-asset", "Missing picture ${asset.path}")
+                        external[asset.ordinal] = bytes
+                    }
                 }
                 is NuxieMachineSceneAsset.Font -> {
                     val bytes = suppliedBytes[asset.path]
@@ -1498,8 +1503,9 @@ internal class NuxMachineEdge(
                     external[asset.ordinal] = bytes
                 }
                 is NuxieMachineSceneAsset.Video -> {
-                    val directFile = suppliedFiles[asset.path]
-                    val materializedFile = directFile ?: suppliedBytes[asset.path]?.let { bytes ->
+                    val isEmptyPath = asset.path.isEmpty()
+                    val directFile = if (isEmptyPath) null else suppliedFiles[asset.path]
+                    val materializedFile = directFile ?: if (isEmptyPath) null else suppliedBytes[asset.path]?.let { bytes ->
                         val dir = videoCacheDirectory
                         val temp = if (dir != null) {
                             dir.mkdirs()
@@ -1517,8 +1523,8 @@ internal class NuxMachineEdge(
                             path = asset.path,
                             file = materializedFile,
                             contentType = guessVideoMimeType(asset.path),
-                            fetchFailed = asset.path in failedAssets,
-                            fetchPending = materializedFile == null && asset.path !in failedAssets,
+                            fetchFailed = !isEmptyPath && asset.path in failedAssets,
+                            fetchPending = !isEmptyPath && materializedFile == null && asset.path !in failedAssets,
                         ),
                     )
                 }
@@ -1643,9 +1649,13 @@ internal class NuxMachineEdge(
                     file.registerFont(asset.path, bytes)
                 }
                 is NuxieMachineSceneAsset.Picture -> {
-                    val bytes = external[asset.ordinal]
-                        ?: throw NuxMachineEdgeFault("edge.unsupplied-asset", "Missing picture ${asset.path}")
-                    file.registerImage(asset.path, bytes, 0f, 0f)
+                    if (asset.path.isEmpty()) {
+                        file.registerImage("", ByteArray(0), 0f, 0f)
+                    } else {
+                        val bytes = external[asset.ordinal]
+                            ?: throw NuxMachineEdgeFault("edge.unsupplied-asset", "Missing picture ${asset.path}")
+                        file.registerImage(asset.path, bytes, 0f, 0f)
+                    }
                 }
                 is NuxieMachineSceneAsset.Script -> {
                     val bytes = external[asset.ordinal]

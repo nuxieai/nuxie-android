@@ -2204,4 +2204,50 @@ class NuxMachineEdgeTest {
         edge.close()
         renderer.close()
     }
+
+    @Test
+    fun emptyVideoAndPosterAssetPathsOpenPageCleanlyWithoutFetchingOrFaulting() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val shown = NuxMachineShown(1L, 127L)
+        val machineApi = RecordingMachineNativeApi().apply {
+            presentedResult = arrayOf(presented(shown.journey, shown.instance, "empty_media"))
+            sceneAssetsResult = arrayOf(
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_PICTURE, ""),
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_VIDEO, ""),
+            )
+        }
+        val fetchedPaths = mutableListOf<String>()
+        val reports = mutableListOf<NuxMachineEdgeReport>()
+        val runtimeNative = FakeTypedRuntimeNative()
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), machineApi)
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray {
+                    fetchedPaths.add(path)
+                    throw AssertionError("Empty media path '$path' must never trigger a network/file fetch")
+                }
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = { _, _ -> },
+            onReport = { reports.add(it) },
+            runtime = NuxieRuntime(runtimeNative),
+            dispatcher = dispatcher,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1000L)
+        advanceUntilIdle()
+
+        assertEquals(1, edge.openPageCount)
+        assertEquals(emptyList<String>(), fetchedPaths)
+        assertTrue(reports.none { it is NuxMachineEdgeReport.Fault })
+        assertFalse(edge.renderFrame(nowMillis = 1016L, elapsedSeconds = 0.016, monotonicSeconds = 1.016))
+
+        edge.close()
+    }
 }
