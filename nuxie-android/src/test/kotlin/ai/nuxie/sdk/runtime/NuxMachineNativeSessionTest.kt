@@ -766,12 +766,18 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
     }
 }
 
-internal fun inertMachineVideoDecoder(): NuxieMachineVideoDecoder = object : NuxieMachineVideoDecoder {
-    override fun generation(): Long = 1L
+internal fun inertMachineVideoDecoder(): NuxieMachineVideoDecoder =
+    activeMachineVideoDecoder(generation = 1L, isPlaying = { false })
+
+internal fun activeMachineVideoDecoder(
+    generation: Long = 1L,
+    isPlaying: () -> Boolean,
+): NuxieMachineVideoDecoder = object : NuxieMachineVideoDecoder {
+    override fun generation(): Long = generation
     override fun isSeeking(): Boolean = false
     override fun action(kind: Int, value: Double, generation: Long) = Unit
     override fun ready(): Boolean = true
-    override fun playing(): Boolean = false
+    override fun playing(): Boolean = isPlaying()
     override fun ended(): Boolean = false
     override fun failure(): String? = null
     override fun duration(): Double = 10.0

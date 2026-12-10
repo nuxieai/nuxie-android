@@ -2824,6 +2824,25 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerLayoutSize(
   return output;
 }
 
+JNIEXPORT jfloat JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerContentHeight(
+    JNIEnv *env, jobject self, jlong player) {
+  (void)env;
+  (void)self;
+  if (player == 0) return NAN;
+  typedef NuxStatus (*ContentHeightFn)(const struct NuxPlayer *, float *);
+  ContentHeightFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_player_content_height");
+  if (sym == NULL) return NAN;
+  memcpy(&fn, &sym, sizeof(sym));
+  float height = 0.0f;
+  NuxStatus status = fn((const struct NuxPlayer *)from_handle(player), &height);
+  if (status != NUX_STATUS_OK || !isfinite(height) || height <= 0.0f) {
+    return NAN;
+  }
+  return (jfloat)height;
+}
+
 JNIEXPORT jobject JNICALL
 Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerTextInputGeometry(
     JNIEnv *env, jobject self, jlong player, jlong snapshot, jlong node_id,

@@ -812,6 +812,10 @@ internal class NuxieRuntimePlayer internal constructor(
         return size[0] to size[1]
     }
 
+    /** Read the top expanded Screen's intrinsic content height in dp (`nux_player_content_height`). */
+    fun contentHeight(): Float? =
+        native.playerContentHeight(requireHandle())?.takeIf { it.isFinite() && it > 0f }
+
     fun videoSetCaptions(component: Long, language: String, cues: List<NuxieVideoCaptionCue>) {
         require(component >= 0)
         val status = native.videoSetCaptions(requireHandle(), component, language, cues)

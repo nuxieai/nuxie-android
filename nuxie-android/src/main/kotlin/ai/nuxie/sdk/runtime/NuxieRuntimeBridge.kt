@@ -308,6 +308,9 @@ internal object NuxieRuntimeBridge {
 
     external fun nativePlayerLayoutSize(player: Long, statusOut: IntArray): FloatArray?
 
+    /** Read the top expanded Screen's intrinsic content height in dp (`nux_player_content_height`). */
+    external fun nativePlayerContentHeight(player: Long): Float
+
     external fun nativePlayerFree(player: Long)
 
     /** nux_player_step: advance by elapsed seconds; returns a status code. */
