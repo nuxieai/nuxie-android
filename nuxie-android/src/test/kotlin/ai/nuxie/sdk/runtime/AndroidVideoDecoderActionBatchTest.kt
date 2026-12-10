@@ -4,6 +4,11 @@ import android.content.Context
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.PlaybackParams
+import android.os.Handler
+import android.os.Looper
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -25,6 +30,7 @@ class AndroidVideoDecoderActionBatchTest {
         var seekCount = 0
         var lastSeekMs = -1L
         var lastVolume = -1f
+        var onSeek: (() -> Unit)? = null
 
         override fun start() {
             startCount++
@@ -45,11 +51,13 @@ class AndroidVideoDecoderActionBatchTest {
         override fun seekTo(msec: Long, mode: Int) {
             seekCount++
             lastSeekMs = msec
+            onSeek?.invoke()
         }
 
         override fun seekTo(msec: Int) {
             seekCount++
             lastSeekMs = msec.toLong()
+            onSeek?.invoke()
         }
     }
 
@@ -284,5 +292,202 @@ class AndroidVideoDecoderActionBatchTest {
         assertEquals(1, player.seekCount)
         assertEquals(0L, player.lastSeekMs)
         assertEquals(0, player.startCount)
+    }
+
+    @Test
+    fun upgradingPolicyFromAmbientOrMixToDuckOrExclusiveWhilePlayingAcquiresFocusAndInterruptedSwitchKeepsFocus() {
+        val audioManager = RuntimeEnvironment.getApplication()
+            .getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val shadowAudio = Shadows.shadowOf(audioManager)
+        shadowAudio.setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+
+        val player = StubMediaPlayer()
+        val decoder = AndroidVideoDecoder(
+            audioManager,
+            player,
+            1L,
+            AndroidVideoDecoder.AUDIO_POLICY_AMBIENT,
+            true,
+            false,
+            false,
+        )
+
+        // Start playing audibly under ambient -> ownsFocus is false.
+        decoder.applyActionBatch(intArrayOf(4, 0), doubleArrayOf(1.0, 0.0), longArrayOf(1L, 1L), null)
+        assertTrue(decoder.playing())
+        assertFalse(decoder.ownsAudioFocusForTesting())
+
+        // Upgrade ambient -> duck while playing audibly: MUST acquire duck focus immediately!
+        decoder.applyAudioPolicy(AndroidVideoDecoder.AUDIO_POLICY_DUCK)
+        assertTrue(decoder.playing())
+        assertTrue(decoder.ownsAudioFocusForTesting())
+        assertEquals(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK, decoder.ownedFocusKindForTesting())
+
+        // Switch duck -> exclusive while transiently interrupted: MUST NOT drop focus!
+        val abandonedBefore = shadowAudio.lastAbandonedAudioFocusListener
+        decoder.setInterruptedForTesting(true)
+        decoder.applyAudioPolicy(AndroidVideoDecoder.AUDIO_POLICY_EXCLUSIVE)
+        assertTrue("interrupted policy switch must retain focus so AUDIOFOCUS_GAIN is not dropped", decoder.ownsAudioFocusForTesting())
+        assertEquals(abandonedBefore, shadowAudio.lastAbandonedAudioFocusListener)
+
+        // Now clear interruption and upgrade duck -> exclusive with focus DENIED -> must pause & publish PlayBlocked.
+        decoder.setInterruptedForTesting(false)
+        shadowAudio.setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+        decoder.applyAudioPolicy(AndroidVideoDecoder.AUDIO_POLICY_EXCLUSIVE)
+        assertFalse("denied policy upgrade must pause playback", decoder.playing())
+        assertFalse(decoder.ownsAudioFocusForTesting())
+        assertEquals(1, player.pauseCount)
+        assertEquals(1L, decoder.takePlayBlockedGeneration())
+    }
+
+    @Test
+    fun asyncBarePlayOnEndedDecoderKeepsIsSeekingTrueBeforeHandlerRunsAndPreventsDuplicateEnded() {
+        val mainLooper = Looper.getMainLooper()
+        val shadowLooper = Shadows.shadowOf(mainLooper)
+        val audioManager = RuntimeEnvironment.getApplication()
+            .getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val player = StubMediaPlayer()
+        val decoder = AndroidVideoDecoder(
+            audioManager,
+            player,
+            Handler(mainLooper),
+            1L,
+            AndroidVideoDecoder.AUDIO_POLICY_AMBIENT,
+            true,
+            false,
+            false,
+        )
+        decoder.setEndedForTesting(true)
+
+        // Pause Looper so handler.post() queues without executing yet.
+        shadowLooper.pause()
+        val emittedSteps = mutableListOf<Triple<Long, Int, Long>>()
+        val fakeNative = object : NuxieTypedRuntimeNative {
+            val occ = NuxieVideoOccurrence(
+                componentId = 10L,
+                assetId = 0L,
+                generation = 1L,
+                state = 0,
+                wantsPlay = true,
+                audioPolicy = AndroidVideoDecoder.AUDIO_POLICY_AMBIENT,
+                sourceKey = "assets/clip.mp4",
+                contentType = "video/mp4",
+                embedded = false,
+                priority = 0,
+                sourceArtboardIndex = 0L,
+                sourceComponentId = 10L,
+            )
+            override fun videoOccurrences(player: Long) = listOf(occ)
+            override fun videoIsVisible(player: Long, component: Long, viewport: VideoViewport) = true
+            override fun videoReadiness(player: Long, component: Long, elapsed: Double, timeout: Double, optional: Boolean) = 3
+            override fun videoCommand(player: Long, component: Long, kind: Int, value: Double, reason: Int) = 0
+            override fun videoClock(player: Long, component: Long, monotonicSeconds: Double, clock: NuxieVideoClock) = 0
+            override fun videoStep(player: Long, component: Long, observation: Int, generation: Long, value: Double): List<NuxieVideoAction> {
+                emittedSteps.add(Triple(component, observation, generation))
+                return emptyList()
+            }
+        }
+        val clip = Files.createTempFile("async-replay-", ".mp4").toFile().apply {
+            writeBytes(byteArrayOf(0, 0, 0, 1))
+            deleteOnExit()
+        }
+        val adapter = AndroidMachineVideoDecoder(decoder)
+        val playback = NuxieMachineVideoPlayback(
+            player = NuxieRuntimePlayer(1L, fakeNative),
+            sources = listOf(NuxieMachineVideoSource(0L, "assets/clip.mp4", clip, "video/mp4")),
+            initialViewport = VideoViewport(0f, 0f, 390f, 844f),
+            decoderPool = ExperienceVideoDecoderPool(
+                budget = { NuxieVideoDecoderBudget(2, 2, 0, 3840L * 2160L * 61L, 0L) },
+                allocator = { reqs, _ -> reqs.map { NuxieVideoAllocation.PlatformManaged } },
+            ),
+            decoderFactory = { _, _, _ -> adapter },
+            decodeCostReader = { 64L * 32L * 30L },
+        )
+
+        // Tick 1 opens decoder and observes Ready (1); Tick 2 observes Ended (3).
+        playback.tick(0.016)
+        playback.tick(0.032)
+        assertEquals(1, emittedSteps.count { it.second == 3 })
+
+        // Dispatch bare Play on ended video -> posts async Seek(0) + Play onto paused Handler!
+        playback.applyActionsForTesting(10L, listOf(NuxieVideoAction(kind = 0, value = 0.0, generation = 1L)))
+        assertTrue(
+            "isSeeking() must be synchronously true BEFORE Handler runs applyActionBatch",
+            decoder.isSeeking(),
+        )
+
+        // Tick BEFORE Handler runs: must NOT re-emit duplicate Ended (obs 3)!
+        emittedSteps.clear()
+        playback.tick(0.048)
+        assertTrue("No duplicate Ended observation may be emitted while async replay is queued", emittedSteps.none { it.second == 3 })
+
+        // Drain Handler: beginSeek(0) runs and isSeeking() stays true seamlessly.
+        shadowLooper.idle()
+        assertEquals(1, player.seekCount)
+        assertEquals(0L, player.lastSeekMs)
+        assertTrue(decoder.isSeeking())
+        assertFalse(decoder.ended())
+    }
+
+    @Test
+    fun publishPresentedFrameWhilePausedNotifiesStateListenerWhilePlayingDoesNot() {
+        val audioManager = RuntimeEnvironment.getApplication()
+            .getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val pausedDecoder = AndroidVideoDecoder(
+            audioManager,
+            StubMediaPlayer(),
+            1L,
+            AndroidVideoDecoder.AUDIO_POLICY_AMBIENT,
+            true,
+            false,
+            false,
+        )
+        val pausedNotifications = AtomicInteger(0)
+        pausedDecoder.setStateListener { pausedNotifications.incrementAndGet() }
+        pausedDecoder.publishPresentedFrame(null)
+        assertEquals("Late paused frame presentation must wake stateListener", 1, pausedNotifications.get())
+
+        val playingDecoder = AndroidVideoDecoder(
+            audioManager,
+            StubMediaPlayer(),
+            1L,
+            AndroidVideoDecoder.AUDIO_POLICY_AMBIENT,
+            true,
+            true,
+            true,
+        )
+        val playingNotifications = AtomicInteger(0)
+        playingDecoder.setStateListener { playingNotifications.incrementAndGet() }
+        playingDecoder.publishPresentedFrame(null)
+        assertEquals("Playing frame presentation need not fire redundant state notifications", 0, playingNotifications.get())
+    }
+
+    @Test
+    fun requestPausedFirstFrameKeepsPendingFlagTrueUntilAfterBeginSeekSetsSeeking() {
+        val audioManager = RuntimeEnvironment.getApplication()
+            .getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val player = StubMediaPlayer()
+        val decoder = AndroidVideoDecoder(
+            audioManager,
+            player,
+            1L,
+            AndroidVideoDecoder.AUDIO_POLICY_AMBIENT,
+            true,
+            false,
+            false,
+        )
+        val observedPendingDuringSeek = AtomicBoolean(false)
+        val observedSeekingDuringSeek = AtomicBoolean(false)
+        player.onSeek = {
+            observedPendingDuringSeek.set(decoder.pausedFirstFramePendingForTesting())
+            observedSeekingDuringSeek.set(decoder.isSeeking())
+        }
+
+        decoder.requestPausedFirstFrame()
+
+        assertTrue("pausedFirstFramePending must stay true until beginSeek has set seeking=true", observedPendingDuringSeek.get())
+        assertTrue("isSeeking() must stay true during beginSeek", observedSeekingDuringSeek.get())
+        assertFalse("pausedFirstFramePending must clear in finally after beginSeek", decoder.pausedFirstFramePendingForTesting())
+        assertTrue("isSeeking() must remain true after beginSeek completes", decoder.isSeeking())
     }
 }

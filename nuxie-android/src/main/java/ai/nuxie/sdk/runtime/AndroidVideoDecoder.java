@@ -20,6 +20,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -201,6 +202,7 @@ final class AndroidVideoDecoder {
   private volatile long generation;
   private volatile boolean seeking;
   private volatile boolean pausedFirstFramePending;
+  private final AtomicInteger pendingSeekActions = new AtomicInteger(0);
   private boolean wantsPlay;
   private volatile double queuedSeek = -1;
   private long queuedGeneration;
@@ -287,10 +289,15 @@ final class AndroidVideoDecoder {
 
   AndroidVideoDecoder(AudioManager audio, MediaPlayer player, long generation,
                       int audioPolicy, boolean ready, boolean wantsPlay, boolean playing) {
+    this(audio, player, null, generation, audioPolicy, ready, wantsPlay, playing);
+  }
+
+  AndroidVideoDecoder(AudioManager audio, MediaPlayer player, Handler handler, long generation,
+                      int audioPolicy, boolean ready, boolean wantsPlay, boolean playing) {
     this.audio = audio;
     this.application = null;
     this.thread = null;
-    this.handler = null;
+    this.handler = handler;
     this.maxFrameBytes = 64 * 1024 * 1024;
     this.audioPolicy = audioPolicy;
     this.generation = generation;
@@ -611,14 +618,20 @@ final class AndroidVideoDecoder {
         frame.close();
         throw new IllegalStateException("decoded video buffers cannot be sampled by the GPU");
       }
-      synchronized (this) {
-        if (latest != null)
-          latest.close();
-        latest = frame;
-      }
+      publishPresentedFrame(frame);
     } catch (Exception e) {
       image.close();
       fail(e.toString());
+    }
+  }
+  void publishPresentedFrame(Frame frame) {
+    synchronized (this) {
+      if (latest != null)
+        latest.close();
+      latest = frame;
+    }
+    if (!playing) {
+      notifyStateChanged();
     }
   }
   public void action(int action, double value, long token) {
@@ -635,7 +648,34 @@ final class AndroidVideoDecoder {
     final int[] batchKinds = kinds.clone();
     final double[] batchValues = values.clone();
     final long[] batchTokens = tokens.clone();
-    handler.post(() -> applyActionBatch(batchKinds, batchValues, batchTokens, null));
+    final boolean tracksSeek = batchContainsSeekOrEndedReplay(batchKinds);
+    if (tracksSeek) {
+      pendingSeekActions.incrementAndGet();
+    }
+    Runnable work = () -> {
+      try {
+        applyActionBatch(batchKinds, batchValues, batchTokens, null);
+      } finally {
+        if (tracksSeek) {
+          pendingSeekActions.decrementAndGet();
+        }
+      }
+    };
+    if (handler != null) {
+      if (!handler.post(work) && tracksSeek) {
+        pendingSeekActions.decrementAndGet();
+      }
+    } else {
+      work.run();
+    }
+  }
+
+  private boolean batchContainsSeekOrEndedReplay(int[] kinds) {
+    for (int kind : kinds) {
+      if (kind == 2 || (kind == 0 && ended))
+        return true;
+    }
+    return false;
   }
 
   void applyActionBatch(int[] batchKinds, double[] batchValues, long[] batchTokens,
@@ -754,13 +794,15 @@ final class AndroidVideoDecoder {
     int targetKind = focusRequestKindForPolicy(audioPolicy, volume);
     if (targetKind == 0) {
       releaseFocus();
-    } else if (ownsFocus && ownedFocusKind != targetKind) {
-      releaseFocus();
-      if (wantsPlay && ready && !seeking && !interrupted && !acquireFocus(true)) {
-        if (ready)
+    } else if (wantsPlay && ready && !seeking && !interrupted) {
+      if (!ownsFocus || ownedFocusKind != targetKind) {
+        if (!acquireFocus(true)) {
           player.pause();
-        playing = false;
+          playing = false;
+        }
       }
+    } else if (ownsFocus && ownedFocusKind != targetKind && !interrupted) {
+      releaseFocus();
     }
     notifyStateChanged();
   }
@@ -774,24 +816,27 @@ final class AndroidVideoDecoder {
       return;
     pausedFirstFramePending = true;
     if (handler != null) {
-      handler.post(this::applyRequestPausedFirstFrame);
+      if (!handler.post(this::applyRequestPausedFirstFrame)) {
+        pausedFirstFramePending = false;
+      }
     } else {
       applyRequestPausedFirstFrame();
     }
   }
 
   void applyRequestPausedFirstFrame() {
-    pausedFirstFramePending = false;
-    if (closed || failure != null || !ready || seeking || playing || wantsPlay)
-      return;
-    synchronized (this) {
-      if (latest != null)
-        return;
-    }
     try {
+      if (closed || failure != null || !ready || seeking || playing || wantsPlay)
+        return;
+      synchronized (this) {
+        if (latest != null)
+          return;
+      }
       beginSeek(0.0, generation);
     } catch (Exception e) {
       fail(e.toString());
+    } finally {
+      pausedFirstFramePending = false;
     }
   }
 
@@ -836,6 +881,8 @@ final class AndroidVideoDecoder {
   boolean ownsAudioFocusForTesting() { return ownsFocus; }
   int ownedFocusKindForTesting() { return ownedFocusKind; }
   void setEndedForTesting(boolean value) { ended = value; }
+  void setInterruptedForTesting(boolean value) { interrupted = value; }
+  boolean pausedFirstFramePendingForTesting() { return pausedFirstFramePending; }
   public boolean interrupted() { return interrupted; }
   public boolean takeInterruptionEnded() { return interruptionEnded.getAndSet(false); }
   public boolean takePermanentLoss() { return permanentLoss.getAndSet(false); }
@@ -877,7 +924,9 @@ final class AndroidVideoDecoder {
     notifyStateChanged();
   }
   public long generation() { return generation; }
-  public boolean isSeeking() { return seeking || queuedSeek >= 0 || pausedFirstFramePending; }
+  public boolean isSeeking() {
+    return seeking || queuedSeek >= 0 || pausedFirstFramePending || pendingSeekActions.get() > 0;
+  }
   public boolean ready() { return ready; }
   public boolean playing() { return playing; }
   public boolean ended() { return ended; }

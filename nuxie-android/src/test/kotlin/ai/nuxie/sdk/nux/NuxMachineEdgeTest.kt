@@ -92,6 +92,7 @@ class NuxMachineEdgeTest {
         var closedFiles = 0
         var closedPlayers = 0
         val emptySurfaceOps = mutableListOf<String>()
+        val registeredMediaDimensions = mutableListOf<String>()
         val playerCloseThreads = mutableListOf<String>()
         val stepElapsedCalls = mutableListOf<Float>()
         val steppedPlayerHandles = mutableListOf<Long>()
@@ -160,7 +161,12 @@ class NuxMachineEdgeTest {
             width: Float,
             height: Float,
         ): Int {
+            // Mirror real nuxie-runtime file.rs:3675-3683 validation rules (UNIV-8370).
+            if (name.isEmpty()) return 1
+            if (!width.isFinite() || !height.isFinite() || width < 0f || height < 0f) return 2
+            if (bytes.isEmpty() && (width == 0f || height == 0f)) return 2
             emptySurfaceOps.add("image:$name:${bytes.size}")
+            registeredMediaDimensions.add("image:$name:${width.toInt()}x${height.toInt()}")
             return 0
         }
 
@@ -173,7 +179,13 @@ class NuxMachineEdgeTest {
             width: Float,
             height: Float,
         ): Int {
+            // Mirror real nuxie-runtime file.rs:3800-3809 validation rules (UNIV-8370).
+            if (name.isEmpty()) return 1
+            if (!width.isFinite() || !height.isFinite() || width < 0f || height < 0f) return 2
+            val hasBytes = bytes != null && bytes.isNotEmpty()
+            if (!hasBytes && sourceKey.isEmpty() && (width == 0f || height == 0f)) return 2
             emptySurfaceOps.add("video:$name:$sourceKey:$contentType")
+            registeredMediaDimensions.add("video:$name:${width.toInt()}x${height.toInt()}")
             return 0
         }
 
@@ -2246,6 +2258,22 @@ class NuxMachineEdgeTest {
         assertEquals(1, edge.openPageCount)
         assertEquals(emptyList<String>(), fetchedPaths)
         assertTrue(reports.none { it is NuxMachineEdgeReport.Fault })
+        assertTrue(
+            "Empty picture must register non-empty placeholder name with empty bytes: ${runtimeNative.emptySurfaceOps}",
+            "image:__nux_empty_picture_0:0" in runtimeNative.emptySurfaceOps,
+        )
+        assertTrue(
+            "Empty picture must pass 1x1 dimensions: ${runtimeNative.registeredMediaDimensions}",
+            "image:__nux_empty_picture_0:1x1" in runtimeNative.registeredMediaDimensions,
+        )
+        assertTrue(
+            "Empty video must register non-empty placeholder name with empty sourceKey: ${runtimeNative.emptySurfaceOps}",
+            "video:__nux_empty_video_1::" in runtimeNative.emptySurfaceOps,
+        )
+        assertTrue(
+            "Empty video must pass 1x1 dimensions: ${runtimeNative.registeredMediaDimensions}",
+            "video:__nux_empty_video_1:1x1" in runtimeNative.registeredMediaDimensions,
+        )
         assertFalse(edge.renderFrame(nowMillis = 1016L, elapsedSeconds = 0.016, monotonicSeconds = 1.016))
 
         edge.close()

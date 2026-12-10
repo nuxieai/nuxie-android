@@ -252,6 +252,7 @@ internal class NuxieMachineVideoPlayback(
         var retiredForSuspension = false
         var pausedFirstFrameRequested = false
         var pausedFirstFrameSettled = false
+        var pendingSourceReset = false
 
         val holdsExplicitPoster: Boolean
             get() = hasExplicitPoster && !playbackOrSeekStarted
@@ -328,17 +329,31 @@ internal class NuxieMachineVideoPlayback(
                 for (componentId in affectedIds) {
                     val existing = entries[componentId] ?: continue
                     val retiredCleanly = runCatching { retire(componentId, existing) }.isSuccess
-                    if (retiredCleanly) {
-                        decoderPool.withdraw(decoderOwner, setOf(componentId))
-                    } else {
+                    if (!retiredCleanly) {
+                        // Preserve [existing] and its retiring DecoderLease guard until
+                        // async release finishes so admit() cannot open a second decoder
+                        // concurrently (UNIV-8370 P2 #5).
                         decoderPool.withdrawDemandOnly(decoderOwner, setOf(componentId))
+                        existing.pendingSourceReset = true
+                        continue
                     }
+                    decoderPool.withdraw(decoderOwner, setOf(componentId))
+                    if (existing.interrupted) {
+                        runCatching { player.videoCommand(componentId, 6, 0.0, 4) }
+                    }
+                    // Notify runtime via videoReclaimDecoder(blocked = false) so runtime
+                    // clears its `ready` flag and advances generation; otherwise real
+                    // nuxie-runtime returns [] on Ready (obs 1) and never re-emits
+                    // Rate/Volume/Play to the replacement decoder (UNIV-8370 P2 #5).
+                    val nextGeneration = runCatching {
+                        player.videoReclaimDecoder(componentId, false)
+                    }.getOrDefault(existing.generation)
                     entries[componentId] = Entry(
                         assetId = existing.assetId,
-                        generation = existing.generation,
+                        generation = nextGeneration,
                         sourceKey = existing.sourceKey,
                         audioPolicy = existing.audioPolicy,
-                        playbackOrSeekStarted = false,
+                        playbackOrSeekStarted = existing.wantsPlay,
                         hasExplicitPoster = resolveExplicitPoster(componentId),
                         emptySource = existing.emptySource,
                     )
@@ -763,37 +778,38 @@ internal class NuxieMachineVideoPlayback(
         for (video in videos) {
             val empty = isEmptySource(video)
             val existing = entries[video.componentId]
-            val sourceChanged = existing != null && (
-                existing.emptySource != empty ||
-                    existing.assetId != video.assetId ||
-                    existing.sourceKey != video.sourceKey
-                )
-            if (sourceChanged && existing != null) {
-                // Live component switched dynamic sources or cleared to `""`:
-                // retire old decoder, reset playback to 0, refresh poster/frame-0
-                // behavior, and preserve runtime reactive props (UNIV-8051).
-                try {
-                    retire(video.componentId, existing)
-                    decoderPool.withdraw(decoderOwner, setOf(video.componentId))
-                    entries[video.componentId] = Entry(
-                        assetId = video.assetId,
-                        generation = video.generation,
-                        sourceKey = video.sourceKey,
-                        audioPolicy = video.audioPolicy,
-                        playbackOrSeekStarted = video.wantsPlay,
-                        hasExplicitPoster = resolveExplicitPoster(video.componentId),
-                        emptySource = empty,
-                    )
-                    if (!empty) {
-                        for (reason in suspensionReasons) {
-                            runCatching { player.videoCommand(video.componentId, 6, 1.0, reason.runtimeBit) }
+            if (existing != null) {
+                val sourceChanged =
+                    existing.emptySource != empty ||
+                        existing.assetId != video.assetId ||
+                        existing.sourceKey != video.sourceKey
+                if (sourceChanged) {
+                    // Live component switched dynamic sources or cleared to `""`:
+                    // retire old decoder, reset playback to 0, refresh poster/frame-0
+                    // behavior, and preserve runtime reactive props (UNIV-8051).
+                    try {
+                        retire(video.componentId, existing)
+                        decoderPool.withdraw(decoderOwner, setOf(video.componentId))
+                        entries[video.componentId] = Entry(
+                            assetId = video.assetId,
+                            generation = video.generation,
+                            sourceKey = video.sourceKey,
+                            audioPolicy = video.audioPolicy,
+                            playbackOrSeekStarted = video.wantsPlay,
+                            hasExplicitPoster = resolveExplicitPoster(video.componentId),
+                            emptySource = empty,
+                        )
+                        if (!empty) {
+                            for (reason in suspensionReasons) {
+                                runCatching { player.videoCommand(video.componentId, 6, 1.0, reason.runtimeBit) }
+                            }
                         }
+                    } catch (error: Throwable) {
+                        decoderPool.withdrawDemandOnly(decoderOwner, setOf(video.componentId))
+                        if (failure == null) failure = error else failure.addSuppressed(error)
                     }
-                } catch (error: Throwable) {
-                    decoderPool.withdrawDemandOnly(decoderOwner, setOf(video.componentId))
-                    if (failure == null) failure = error else failure.addSuppressed(error)
                 }
-            } else if (existing == null) {
+            } else {
                 entries[video.componentId] = Entry(
                     assetId = video.assetId,
                     generation = video.generation,
@@ -868,6 +884,11 @@ internal class NuxieMachineVideoPlayback(
                 // fresh decoder with a fresh lease instead of reusing a spent one.
                 entry.decoder = null
                 entry.decoderLease = null
+                val hadPendingSourceReset = entry.pendingSourceReset
+                entry.pendingSourceReset = false
+                if (hadPendingSourceReset) {
+                    entry.failed = false
+                }
                 if (!entry.failed && video.state != 7 && video.state != 8) {
                     if (entry.interrupted) {
                         player.videoCommand(video.componentId, 6, 0.0, 4)
@@ -887,6 +908,12 @@ internal class NuxieMachineVideoPlayback(
                     entry.seeking = false
                     entry.interrupted = false
                     entry.resourceBlocked = false
+                    entry.pausedFirstFrameRequested = false
+                    entry.pausedFirstFrameSettled = false
+                    if (hadPendingSourceReset) {
+                        entry.playbackOrSeekStarted = video.wantsPlay
+                        entry.hasExplicitPoster = resolveExplicitPoster(video.componentId)
+                    }
                 }
             }
             if (entry.failed || entry.emptySource || isEmptySource(video) || video.state == 7 || video.state == 8) continue

@@ -1650,7 +1650,10 @@ internal class NuxMachineEdge(
                 }
                 is NuxieMachineSceneAsset.Picture -> {
                     if (asset.path.isEmpty()) {
-                        file.registerImage("", ByteArray(0), 0f, 0f)
+                        // Real nuxie-runtime rejects empty names and empty bytes with 0x0
+                        // dimensions; register a 1x1 placeholder with empty bytes so
+                        // render_image() stays None and has_poster() stays false (UNIV-8370).
+                        file.registerImage("__nux_empty_picture_${asset.ordinal}", ByteArray(0), 1f, 1f)
                     } else {
                         val bytes = external[asset.ordinal]
                             ?: throw NuxMachineEdgeFault("edge.unsupplied-asset", "Missing picture ${asset.path}")
@@ -1668,14 +1671,28 @@ internal class NuxMachineEdge(
                     file.registerShader(asset.path, bytes)
                 }
                 is NuxieMachineSceneAsset.Video -> {
-                    file.registerVideo(
-                        name = asset.path,
-                        bytes = null,
-                        sourceKey = asset.path,
-                        contentType = guessVideoMimeType(asset.path),
-                        width = 0f,
-                        height = 0f,
-                    )
+                    if (asset.path.isEmpty()) {
+                        // Preserve exact ordinal with a non-empty placeholder name and 1x1
+                        // dimensions while keeping sourceKey = "" and bytes = null so
+                        // isEmptySource() skips decoding cleanly (UNIV-8370).
+                        file.registerVideo(
+                            name = "__nux_empty_video_${asset.ordinal}",
+                            bytes = null,
+                            sourceKey = "",
+                            contentType = "",
+                            width = 1f,
+                            height = 1f,
+                        )
+                    } else {
+                        file.registerVideo(
+                            name = asset.path,
+                            bytes = null,
+                            sourceKey = asset.path,
+                            contentType = guessVideoMimeType(asset.path),
+                            width = 0f,
+                            height = 0f,
+                        )
+                    }
                 }
             }
         }
