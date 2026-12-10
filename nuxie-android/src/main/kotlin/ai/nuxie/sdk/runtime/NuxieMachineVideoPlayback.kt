@@ -64,6 +64,8 @@ internal interface NuxieMachineVideoDecoder : AutoCloseable {
     fun takePlayBlocked(): Boolean = takePlayBlockedGeneration() >= 0L
     fun clock(): AndroidVideoDecoder.Clock?
     fun takeFrame(): AndroidVideoDecoder.Frame?
+    fun setAudioPolicy(audioPolicy: Int) {}
+    fun requestPausedFirstFrame() {}
     fun setStateListener(listener: Runnable?) {}
     fun whenReleased(callback: Runnable)
     override fun close()
@@ -97,6 +99,8 @@ internal class AndroidMachineVideoDecoder(
     override fun takePlayBlockedGeneration(): Long = delegate.takePlayBlockedGeneration()
     override fun clock(): AndroidVideoDecoder.Clock? = delegate.clock()
     override fun takeFrame(): AndroidVideoDecoder.Frame? = delegate.takeFrame()
+    override fun setAudioPolicy(audioPolicy: Int) = delegate.setAudioPolicy(audioPolicy)
+    override fun requestPausedFirstFrame() = delegate.requestPausedFirstFrame()
     override fun setStateListener(listener: Runnable?) = delegate.setStateListener(listener)
     override fun whenReleased(callback: Runnable) = delegate.whenReleased(callback)
     override fun close() = delegate.close()
@@ -114,6 +118,7 @@ internal class NuxieMachineVideoPlayback(
     private val decoderPool: ExperienceVideoDecoderPool = ExperienceVideoDecoderPool.shared,
     private val decoderFactory: (file: File, generation: Long, audioPolicy: Int) -> NuxieMachineVideoDecoder,
     private val decodeCostReader: (File) -> Long = ExperienceVideoDecodeCost::read,
+    private val explicitPosterResolver: ((componentId: Long) -> Boolean)? = null,
     private val postAdmitHook: (() -> Unit)? = null,
     private val onNeedsFrame: () -> Unit = {},
 ) : AutoCloseable {
@@ -229,6 +234,11 @@ internal class NuxieMachineVideoPlayback(
     internal class Entry(
         val assetId: Long,
         var generation: Long,
+        val sourceKey: String = "",
+        var audioPolicy: Int = 0,
+        var playbackOrSeekStarted: Boolean = false,
+        var hasExplicitPoster: Boolean = false,
+        val emptySource: Boolean = false,
     ) {
         var decoder: NuxieMachineVideoDecoder? = null
         var decoderLease: DecoderLease? = null
@@ -240,6 +250,14 @@ internal class NuxieMachineVideoPlayback(
         var interrupted = false
         var resourceBlocked = false
         var retiredForSuspension = false
+        var pausedFirstFrameRequested = false
+        var pausedFirstFrameSettled = false
+
+        val holdsExplicitPoster: Boolean
+            get() = hasExplicitPoster && !playbackOrSeekStarted
+
+        val needsPausedFirstFrame: Boolean
+            get() = !emptySource && !hasExplicitPoster && !playbackOrSeekStarted && !pausedFirstFrameSettled
     }
 
     internal val decoderOwner: UUID = UUID.randomUUID()
@@ -280,12 +298,18 @@ internal class NuxieMachineVideoPlayback(
         viewport = value
     }
 
-    /** Supplies late-arriving optional video file bytes/failure after first paint. */
+    /**
+     * Supplies late-arriving or dynamically replaced video file bytes/failure after first paint.
+     * When [file] replaces a previously loaded file for the same [path], active decoders for
+     * that asset are retired cleanly so playback resets to `0` and refreshes poster/frame-0
+     * state while preserving runtime reactive props (UNIV-8051).
+     */
     fun updateSource(path: String, file: File?, fetchFailed: Boolean) {
-        if (closed) return
+        if (closed || path.isEmpty()) return
         var updated = false
         for ((assetId, source) in sourcesByAssetId.entries.toList()) {
             if (source.path != path) continue
+            val fileReplaced = file != null && source.file != null && file != source.file
             sourcesByAssetId[assetId] = source.copy(
                 file = file ?: source.file,
                 fetchFailed = fetchFailed,
@@ -298,6 +322,30 @@ internal class NuxieMachineVideoPlayback(
                 failedAssets.add(assetId)
             } else {
                 failedAssets.remove(assetId)
+            }
+            if (fileReplaced) {
+                val affectedIds = entries.filterValues { it.assetId == assetId }.keys.toList()
+                for (componentId in affectedIds) {
+                    val existing = entries[componentId] ?: continue
+                    val retiredCleanly = runCatching { retire(componentId, existing) }.isSuccess
+                    if (retiredCleanly) {
+                        decoderPool.withdraw(decoderOwner, setOf(componentId))
+                    } else {
+                        decoderPool.withdrawDemandOnly(decoderOwner, setOf(componentId))
+                    }
+                    entries[componentId] = Entry(
+                        assetId = existing.assetId,
+                        generation = existing.generation,
+                        sourceKey = existing.sourceKey,
+                        audioPolicy = existing.audioPolicy,
+                        playbackOrSeekStarted = false,
+                        hasExplicitPoster = resolveExplicitPoster(componentId),
+                        emptySource = existing.emptySource,
+                    )
+                    for (reason in suspensionReasons) {
+                        runCatching { player.videoCommand(componentId, 6, 1.0, reason.runtimeBit) }
+                    }
+                }
             }
             updated = true
         }
@@ -403,6 +451,14 @@ internal class NuxieMachineVideoPlayback(
             if (closed) return false
             val entry = entries[video.componentId] ?: continue
             entry.generation = maxOf(entry.generation, video.generation)
+            if (isEmptySource(video)) {
+                // Empty dynamic video URL `""` renders empty without faulting or claiming a decoder (UNIV-8051).
+                if (entry.decoder != null) {
+                    runCatching { retire(video.componentId, entry) }
+                    decoderPool.withdraw(decoderOwner, setOf(video.componentId))
+                }
+                continue
+            }
             if (entry.failed || video.state == 7 || video.state == 8) {
                 if (entry.decoder != null) {
                     runCatching { retire(video.componentId, entry) }
@@ -522,6 +578,14 @@ internal class NuxieMachineVideoPlayback(
                 continue
             }
 
+            if (entry.audioPolicy != video.audioPolicy) {
+                entry.audioPolicy = video.audioPolicy
+                entry.decoder?.setAudioPolicy(video.audioPolicy)
+            }
+            if (!entry.playbackOrSeekStarted) {
+                refreshExplicitPosterState(video.componentId, entry)
+            }
+
             val liveDecoder = entry.decoder
             val clock = liveDecoder?.clock()
             runCatching {
@@ -536,38 +600,62 @@ internal class NuxieMachineVideoPlayback(
                 )
             }
 
-            liveDecoder?.takeFrame()?.let { frame ->
-                try {
-                    presentFrame(
-                        video.componentId,
-                        NuxieVideoHardwareBufferFrame(
-                            frame.generation,
-                            frame.seconds,
-                            frame.buffer,
-                            frame.cropLeft,
-                            frame.cropTop,
-                            frame.cropRight,
-                            frame.cropBottom,
-                            frame.rotationDegrees,
-                            frame.displayWidth,
-                            frame.displayHeight,
-                            frame.colorMatrix,
-                            frame.colorRange,
-                        ),
-                    )
-                    deliveredFrames++
-                } finally {
-                    frame.close()
+            val pendingFrame = liveDecoder?.takeFrame()
+            if (pendingFrame != null) {
+                if (entry.holdsExplicitPoster) {
+                    // Explicit `poster=` is active while paused before play or seek;
+                    // discard decoded frames so the authored poster stays visible (UNIV-8051).
+                    pendingFrame.close()
+                } else {
+                    try {
+                        presentFrame(
+                            video.componentId,
+                            NuxieVideoHardwareBufferFrame(
+                                pendingFrame.generation,
+                                pendingFrame.seconds,
+                                pendingFrame.buffer,
+                                pendingFrame.cropLeft,
+                                pendingFrame.cropTop,
+                                pendingFrame.cropRight,
+                                pendingFrame.cropBottom,
+                                pendingFrame.rotationDegrees,
+                                pendingFrame.displayWidth,
+                                pendingFrame.displayHeight,
+                                pendingFrame.colorMatrix,
+                                pendingFrame.colorRange,
+                            ),
+                        )
+                        deliveredFrames++
+                        if (!entry.playbackOrSeekStarted) {
+                            entry.pausedFirstFrameSettled = true
+                        }
+                    } finally {
+                        pendingFrame.close()
+                    }
+                }
+            } else if (liveDecoder != null &&
+                entry.ready &&
+                !entry.seeking &&
+                suspensionReasons.isEmpty() &&
+                entry.needsPausedFirstFrame
+            ) {
+                if (!entry.pausedFirstFrameRequested) {
+                    entry.pausedFirstFrameRequested = true
+                    liveDecoder.requestPausedFirstFrame()
+                } else if (!liveDecoder.isSeeking()) {
+                    entry.pausedFirstFrameSettled = true
                 }
             }
 
             // Keep ticking while unsuspended and the decoder is loading, seeking,
-            // playing, or has an in-flight async play/seek command posted to its worker.
+            // decoding omitted-poster frame 0, playing, or has an in-flight async
+            // play/seek command posted to its worker.
             if (suspensionReasons.isEmpty() && liveDecoder != null) {
                 val active = !entry.ready ||
                     liveDecoder.playing() ||
                     liveDecoder.isSeeking() ||
                     entry.seeking ||
+                    (entry.needsPausedFirstFrame && (!entry.pausedFirstFrameRequested || liveDecoder.isSeeking())) ||
                     (entry.wantsPlay && !entry.ended && !entry.interrupted)
                 if (active) keepTicking = true
             }
@@ -600,6 +688,53 @@ internal class NuxieMachineVideoPlayback(
         deliveredFrames++
     }
 
+    internal fun entryHoldsExplicitPosterForTesting(componentId: Long): Boolean? =
+        entries[componentId]?.holdsExplicitPoster
+
+    internal fun entryPausedFirstFrameSettledForTesting(componentId: Long): Boolean? =
+        entries[componentId]?.pausedFirstFrameSettled
+
+    private fun resolveExplicitPoster(componentId: Long): Boolean {
+        explicitPosterResolver?.let { return it(componentId) }
+        // Pure read-only query (`elapsed >= timeout`, `optional = false`):
+        // returns `2` (`Readiness::Poster`) when the runtime occurrence has an
+        // authored poster image and `3` (`Readiness::Unavailable`) when `poster=`
+        // was omitted (UNIV-8051).
+        val decision = runCatching {
+            player.videoReadiness(componentId, 1.0, 0.0, false)
+        }.getOrDefault(3)
+        return decision == 2
+    }
+
+    private fun refreshExplicitPosterState(componentId: Long, entry: Entry) {
+        if (entry.playbackOrSeekStarted) return
+        val resolved = resolveExplicitPoster(componentId)
+        val previous = entry.hasExplicitPoster
+        entry.hasExplicitPoster = resolved
+        if (resolved && !previous) {
+            // Explicit poster dynamically attached while paused: allow frame 0
+            // to decode cleanly if the poster is later cleared (UNIV-8369).
+            entry.pausedFirstFrameRequested = false
+            entry.pausedFirstFrameSettled = false
+        }
+    }
+
+    private fun isEmptySource(video: NuxieVideoOccurrence): Boolean {
+        if (video.sourceKey.isEmpty() || video.assetId < 0L || video.assetId == EMPTY_ASSET_ID) {
+            return true
+        }
+        val source = sourcesByAssetId[video.assetId]
+        return source != null && source.path.isEmpty() && source.file == null && !source.fetchPending
+    }
+
+    private fun isAtEnd(entry: Entry, decoder: NuxieMachineVideoDecoder?): Boolean {
+        if (entry.ended || decoder?.ended() == true) return true
+        if (decoder == null || !decoder.ready()) return false
+        val duration = decoder.duration()
+        val seconds = decoder.clock()?.seconds ?: return false
+        return duration > 0.0 && seconds.isFinite() && seconds >= duration - 0.001
+    }
+
     private fun reconcile(videos: List<NuxieVideoOccurrence>): List<NuxieVideoOccurrence> {
         val live = videos.map { it.componentId }.toSet()
         require(live.size == videos.size) { "Duplicate video occurrence identity" }
@@ -626,26 +761,52 @@ internal class NuxieMachineVideoPlayback(
             decoderPool.withdrawDemandOnly(decoderOwner, timedOutRemoved)
         }
         for (video in videos) {
+            val empty = isEmptySource(video)
             val existing = entries[video.componentId]
-            if (existing != null && existing.assetId != video.assetId) {
-                // Live component rebound to a different asset: retire old decoder
-                // and replace Entry state so media, ready/failed flags, and cost
-                // are cleanly rebuilt for the new asset.
+            val sourceChanged = existing != null && (
+                existing.emptySource != empty ||
+                    existing.assetId != video.assetId ||
+                    existing.sourceKey != video.sourceKey
+                )
+            if (sourceChanged && existing != null) {
+                // Live component switched dynamic sources or cleared to `""`:
+                // retire old decoder, reset playback to 0, refresh poster/frame-0
+                // behavior, and preserve runtime reactive props (UNIV-8051).
                 try {
                     retire(video.componentId, existing)
                     decoderPool.withdraw(decoderOwner, setOf(video.componentId))
-                    entries[video.componentId] = Entry(video.assetId, video.generation)
-                    for (reason in suspensionReasons) {
-                        runCatching { player.videoCommand(video.componentId, 6, 1.0, reason.runtimeBit) }
+                    entries[video.componentId] = Entry(
+                        assetId = video.assetId,
+                        generation = video.generation,
+                        sourceKey = video.sourceKey,
+                        audioPolicy = video.audioPolicy,
+                        playbackOrSeekStarted = video.wantsPlay,
+                        hasExplicitPoster = resolveExplicitPoster(video.componentId),
+                        emptySource = empty,
+                    )
+                    if (!empty) {
+                        for (reason in suspensionReasons) {
+                            runCatching { player.videoCommand(video.componentId, 6, 1.0, reason.runtimeBit) }
+                        }
                     }
                 } catch (error: Throwable) {
                     decoderPool.withdrawDemandOnly(decoderOwner, setOf(video.componentId))
                     if (failure == null) failure = error else failure.addSuppressed(error)
                 }
             } else if (existing == null) {
-                entries[video.componentId] = Entry(video.assetId, video.generation)
-                for (reason in suspensionReasons) {
-                    runCatching { player.videoCommand(video.componentId, 6, 1.0, reason.runtimeBit) }
+                entries[video.componentId] = Entry(
+                    assetId = video.assetId,
+                    generation = video.generation,
+                    sourceKey = video.sourceKey,
+                    audioPolicy = video.audioPolicy,
+                    playbackOrSeekStarted = video.wantsPlay,
+                    hasExplicitPoster = resolveExplicitPoster(video.componentId),
+                    emptySource = empty,
+                )
+                if (!empty) {
+                    for (reason in suspensionReasons) {
+                        runCatching { player.videoCommand(video.componentId, 6, 1.0, reason.runtimeBit) }
+                    }
                 }
             }
         }
@@ -678,6 +839,8 @@ internal class NuxieMachineVideoPlayback(
             entry.interrupted = false
             entry.resourceBlocked = false
             entry.retiredForSuspension = false
+            entry.pausedFirstFrameRequested = false
+            entry.pausedFirstFrameSettled = false
         }
         return if (restoredAny) player.videos() else videos
     }
@@ -726,7 +889,7 @@ internal class NuxieMachineVideoPlayback(
                     entry.resourceBlocked = false
                 }
             }
-            if (entry.failed || video.state == 7 || video.state == 8) continue
+            if (entry.failed || entry.emptySource || isEmptySource(video) || video.state == 7 || video.state == 8) continue
             val decoder = entry.decoder
             if (decoder != null && entry.decoderLease?.isRetiring() != true) {
                 val blockedGen = decoder.takePlayBlockedGeneration()
@@ -749,6 +912,8 @@ internal class NuxieMachineVideoPlayback(
             // release finishes so a mid-tick release cannot bind a new claim to a
             // spent lease.
             if (entry.failed ||
+                entry.emptySource ||
+                isEmptySource(video) ||
                 entry.decoderLease?.isRetiring() == true ||
                 video.state == 7 ||
                 video.state == 8 ||
@@ -775,9 +940,9 @@ internal class NuxieMachineVideoPlayback(
             // 1) Always close & reclaim denied decoders BEFORE admitting replacements.
             var retiredSameOwnerClaim = false
             for (video in videos) {
-                if (video.state == 7 || video.state == 8) continue
+                if (isEmptySource(video) || video.state == 7 || video.state == 8) continue
                 val entry = entries[video.componentId] ?: continue
-                if (entry.failed || entry.decoderLease?.isRetiring() == true) continue
+                if (entry.failed || entry.emptySource || entry.decoderLease?.isRetiring() == true) continue
                 val blocked = video.componentId !in admitted
                 val hasMedia = sourcesByAssetId[video.assetId]?.file != null
                 if (blocked && (entry.decoder != null || (!entry.resourceBlocked && hasMedia))) {
@@ -795,6 +960,8 @@ internal class NuxieMachineVideoPlayback(
                     entry.wantsPlay = false
                     entry.seeking = false
                     entry.interrupted = false
+                    entry.pausedFirstFrameRequested = false
+                    entry.pausedFirstFrameSettled = false
                 }
             }
 
@@ -826,7 +993,7 @@ internal class NuxieMachineVideoPlayback(
     }
 
     private fun resolveDecodeCost(video: NuxieVideoOccurrence, entry: Entry): Long {
-        if (entry.failed || video.state == 7 || video.state == 8) return 0L
+        if (entry.failed || entry.emptySource || isEmptySource(video) || video.state == 7 || video.state == 8) return 0L
         if (video.assetId in failedAssets) {
             markOccurrenceFailed(video, entry, markAssetFailed = true)
             return 0L
@@ -935,19 +1102,43 @@ internal class NuxieMachineVideoPlayback(
 
         if (decoderBatch.isNotEmpty()) {
             val decoder = entry.decoder
+            val effectiveBatch = ArrayList<NuxieVideoAction>(decoderBatch.size + 1)
+            var hasSeekInBatch = false
             for (action in decoderBatch) {
                 when (action.kind) {
-                    0 -> entry.wantsPlay = true
-                    1 -> entry.wantsPlay = false
+                    0 -> {
+                        val wasAtEnd = !hasSeekInBatch && !entry.seeking && isAtEnd(entry, decoder)
+                        entry.wantsPlay = true
+                        entry.playbackOrSeekStarted = true
+                        entry.pausedFirstFrameRequested = false
+                        if (wasAtEnd) {
+                            // Unpausing / bare play on an ended video automatically rewinds
+                            // to 0 and replays cleanly (UNIV-8051).
+                            entry.ended = false
+                            entry.seeking = true
+                            hasSeekInBatch = true
+                            effectiveBatch.add(NuxieVideoAction(kind = 2, value = 0.0, generation = entry.generation))
+                        }
+                        effectiveBatch.add(action)
+                    }
+                    1 -> {
+                        entry.wantsPlay = false
+                        effectiveBatch.add(action)
+                    }
                     2 -> {
+                        hasSeekInBatch = true
                         entry.generation = action.generation
                         entry.ended = false
                         entry.seeking = true
+                        entry.playbackOrSeekStarted = true
+                        entry.pausedFirstFrameRequested = false
+                        effectiveBatch.add(action)
                     }
+                    else -> effectiveBatch.add(action)
                 }
             }
             if (decoder != null) {
-                val syncBlockedGen = decoder.actionBatch(decoderBatch)
+                val syncBlockedGen = decoder.actionBatch(effectiveBatch)
                 // Only synchronous decoders return >= 0 here; async decoders
                 // report PlayBlocked via takePlayBlockedGeneration() on the
                 // next tick so a stale worker failure cannot cancel a fresh retry.
@@ -1087,6 +1278,7 @@ internal class NuxieMachineVideoPlayback(
     }
 
     companion object {
+        private const val EMPTY_ASSET_ID = 0xFFFF_FFFFL
         private const val MAX_FRAME_BYTES = 64 * 1024 * 1024
         private const val MAX_PLAY_BLOCKED_SYNC_RETRIES = 4
         private val SUPPORTED_CONTENT_TYPES = setOf("video/mp4", "video/quicktime", "video/webm")

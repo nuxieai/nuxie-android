@@ -173,11 +173,34 @@ final class AndroidVideoDecoder {
   private Frame latest;
   private MediaPlayer player;
   private ImageReader reader;
+  static final int AUDIO_POLICY_AMBIENT = 0;
+  static final int AUDIO_POLICY_MIX = 1;
+  static final int AUDIO_POLICY_DUCK = 2;
+  static final int AUDIO_POLICY_EXCLUSIVE = 3;
+
+  /**
+   * Maps wire audio policy (`Video.audioPolicy` 60010) to the Android
+   * AudioManager focus request kind, or `0` when no audio focus should be
+   * requested (`ambient` / `mix`, muted, or `volume <= 0`).
+   */
+  static int focusRequestKindForPolicy(int audioPolicy, float volume) {
+    if (!(volume > 0f))
+      return 0;
+    if (audioPolicy == AUDIO_POLICY_DUCK)
+      return AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK;
+    if (audioPolicy == AUDIO_POLICY_EXCLUSIVE)
+      return AudioManager.AUDIOFOCUS_GAIN_TRANSIENT;
+    return 0;
+  }
+
   /** An image that arrived during a seek, held until the seek commits. */
   private Image latchedDuringSeek;
+  /** An initial frame that arrived during prepareAsync before onPrepared. */
+  private Image latchedBeforeReady;
   private int rotationDegrees, displayWidth, displayHeight, colorMatrix, colorRange;
   private volatile long generation;
   private volatile boolean seeking;
+  private volatile boolean pausedFirstFramePending;
   private boolean wantsPlay;
   private volatile double queuedSeek = -1;
   private long queuedGeneration;
@@ -188,7 +211,7 @@ final class AndroidVideoDecoder {
   private final BroadcastReceiver routeReceiver = new BroadcastReceiver() {
     @Override public void onReceive(Context context, Intent intent) {
       if (!AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction()) ||
-          closed || volume == 0 || !wantsPlay) return;
+          closed || !(volume > 0f) || !wantsPlay) return;
       invalidateClock();
       wantsPlay = false;
       playing = false;
@@ -201,8 +224,9 @@ final class AndroidVideoDecoder {
       notifyStateChanged();
     }
   };
-  private final int audioPolicy;
+  private int audioPolicy;
   private boolean ownsFocus;
+  private int ownedFocusKind;
   private volatile boolean interrupted;
   private final AtomicBoolean interruptionEnded = new AtomicBoolean();
   private final AtomicBoolean permanentLoss = new AtomicBoolean();
@@ -236,6 +260,7 @@ final class AndroidVideoDecoder {
           permanentLoss.set(true);
           interrupted = false;
           ownsFocus = false;
+          ownedFocusKind = 0;
           wantsPlay = false;
         } else
           interrupted = true;
@@ -310,10 +335,18 @@ final class AndroidVideoDecoder {
         duration = p.getDuration() / 1000.0;
         ready = true;
         if (queuedSeek >= 0) {
+          if (latchedBeforeReady != null) {
+            latchedBeforeReady.close();
+            latchedBeforeReady = null;
+          }
           double target = queuedSeek;
           long token = queuedGeneration;
           queuedSeek = -1;
           beginSeek(target, token);
+        } else if (latchedBeforeReady != null) {
+          Image initial = latchedBeforeReady;
+          latchedBeforeReady = null;
+          present(initial);
         }
         notifyStateChanged();
       });
@@ -538,6 +571,16 @@ final class AndroidVideoDecoder {
         image = null;
         return;
       }
+      if (!ready) {
+        // Some codecs decode frame 0 during prepareAsync before onPrepared.
+        // Hold it until ready = true so omitted-poster paused videos can
+        // display frame 0 immediately without dropping it (UNIV-8051).
+        if (latchedBeforeReady != null)
+          latchedBeforeReady.close();
+        latchedBeforeReady = image;
+        image = null;
+        return;
+      }
       Image latestImage = image;
       image = null;
       present(latestImage);
@@ -612,7 +655,16 @@ final class AndroidVideoDecoder {
             break;
           wantsPlay = true;
           if (ready && !seeking && !interrupted) {
-            if (acquireFocus(false)) {
+            if (ended) {
+              // Unpausing / bare play on an ended video rewinds to 0 and replays (UNIV-8051).
+              ended = false;
+              synchronized (this) {
+                if (latest != null)
+                  latest.close();
+                latest = null;
+              }
+              beginSeek(0.0, generation);
+            } else if (acquireFocus(false)) {
               playBlockedGeneration.set(-1L);
               player.setPlaybackParams(new PlaybackParams().setSpeed(rate));
               player.start();
@@ -656,12 +708,13 @@ final class AndroidVideoDecoder {
             player.setPlaybackParams(new PlaybackParams().setSpeed(rate));
           break;
         case 4:
-          volume = (float)value;
-          if (volume == 0)
+          volume = (Double.isFinite(value) && value > 0.0) ? (float)value : 0f;
+          if (!(volume > 0f)) {
             releaseFocus();
-          if (!wantsPlay || acquireFocus(false))
+            player.setVolume(0f, 0f);
+          } else if (!wantsPlay || acquireFocus(false)) {
             player.setVolume(volume, volume);
-          else {
+          } else {
             wantsPlay = false;
             if (ready)
               player.pause();
@@ -684,20 +737,84 @@ final class AndroidVideoDecoder {
       fail(e.toString());
     }
   }
+  public void setAudioPolicy(int policy) {
+    if (closed)
+      return;
+    if (handler != null) {
+      handler.post(() -> applyAudioPolicy(policy));
+    } else {
+      applyAudioPolicy(policy);
+    }
+  }
+
+  void applyAudioPolicy(int policy) {
+    if (closed || failure != null)
+      return;
+    audioPolicy = policy;
+    int targetKind = focusRequestKindForPolicy(audioPolicy, volume);
+    if (targetKind == 0) {
+      releaseFocus();
+    } else if (ownsFocus && ownedFocusKind != targetKind) {
+      releaseFocus();
+      if (wantsPlay && ready && !seeking && !interrupted && !acquireFocus(true)) {
+        if (ready)
+          player.pause();
+        playing = false;
+      }
+    }
+    notifyStateChanged();
+  }
+
+  /**
+   * Decodes frame 0 while paused when `poster=` is omitted and `prepareAsync()`
+   * did not already push an initial frame to `ImageReader` (UNIV-8051).
+   */
+  public void requestPausedFirstFrame() {
+    if (closed || failure != null)
+      return;
+    pausedFirstFramePending = true;
+    if (handler != null) {
+      handler.post(this::applyRequestPausedFirstFrame);
+    } else {
+      applyRequestPausedFirstFrame();
+    }
+  }
+
+  void applyRequestPausedFirstFrame() {
+    pausedFirstFramePending = false;
+    if (closed || failure != null || !ready || seeking || playing || wantsPlay)
+      return;
+    synchronized (this) {
+      if (latest != null)
+        return;
+    }
+    try {
+      beginSeek(0.0, generation);
+    } catch (Exception e) {
+      fail(e.toString());
+    }
+  }
+
   @SuppressWarnings("deprecation")
   private boolean acquireFocus() {
     return acquireFocus(true);
   }
   @SuppressWarnings("deprecation")
   private boolean acquireFocus(boolean publishBlocked) {
-    if (volume == 0 || audioPolicy == 1 || ownsFocus)
+    int kind = focusRequestKindForPolicy(audioPolicy, volume);
+    if (kind == 0) {
+      releaseFocus();
       return true;
-    int kind = audioPolicy == 2
-                   ? AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
-                   : AudioManager.AUDIOFOCUS_GAIN_TRANSIENT;
-    ownsFocus = audio.requestAudioFocus(focusListener,
+    }
+    if (ownsFocus && ownedFocusKind == kind)
+      return true;
+    if (ownsFocus)
+      releaseFocus();
+    ownsFocus = audio != null &&
+                audio.requestAudioFocus(focusListener,
                                         AudioManager.STREAM_MUSIC, kind) ==
                 AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+    ownedFocusKind = ownsFocus ? kind : 0;
     if (!ownsFocus) {
       wantsPlay = false;
       if (publishBlocked) {
@@ -709,10 +826,16 @@ final class AndroidVideoDecoder {
   @SuppressWarnings("deprecation")
   private void releaseFocus() {
     if (ownsFocus) {
-      audio.abandonAudioFocus(focusListener);
+      if (audio != null) {
+        audio.abandonAudioFocus(focusListener);
+      }
       ownsFocus = false;
+      ownedFocusKind = 0;
     }
   }
+  boolean ownsAudioFocusForTesting() { return ownsFocus; }
+  int ownedFocusKindForTesting() { return ownedFocusKind; }
+  void setEndedForTesting(boolean value) { ended = value; }
   public boolean interrupted() { return interrupted; }
   public boolean takeInterruptionEnded() { return interruptionEnded.getAndSet(false); }
   public boolean takePermanentLoss() { return permanentLoss.getAndSet(false); }
@@ -725,6 +848,10 @@ final class AndroidVideoDecoder {
     if (latchedDuringSeek != null) {
       latchedDuringSeek.close();
       latchedDuringSeek = null;
+    }
+    if (latchedBeforeReady != null) {
+      latchedBeforeReady.close();
+      latchedBeforeReady = null;
     }
     generation = token;
     // MediaPlayer can finish a paused seek to duration without producing an
@@ -750,7 +877,7 @@ final class AndroidVideoDecoder {
     notifyStateChanged();
   }
   public long generation() { return generation; }
-  public boolean isSeeking() { return seeking || queuedSeek >= 0; }
+  public boolean isSeeking() { return seeking || queuedSeek >= 0 || pausedFirstFramePending; }
   public boolean ready() { return ready; }
   public boolean playing() { return playing; }
   public boolean ended() { return ended; }
@@ -856,6 +983,7 @@ final class AndroidVideoDecoder {
         () -> { if (player != null) { player.release(); player = null; } },
         () -> {
           if (latchedDuringSeek != null) { latchedDuringSeek.close(); latchedDuringSeek = null; }
+          if (latchedBeforeReady != null) { latchedBeforeReady.close(); latchedBeforeReady = null; }
         },
         // The runtime closes each frame as soon as it has presented it.
         () -> { if (reader != null) { reader.close(); reader = null; } });
