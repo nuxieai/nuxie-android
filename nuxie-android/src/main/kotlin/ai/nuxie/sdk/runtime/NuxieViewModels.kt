@@ -518,6 +518,8 @@ internal interface NuxieTypedRuntimeNative : NuxieSemanticNative {
     fun playerLayoutSize(playerHandle: Long): NativeCallResult<FloatArray> =
         error("playerLayoutSize is not implemented")
 
+    fun playerContentHeight(playerHandle: Long): Float? = null
+
     fun freePlayer(handle: Long): Unit = error("freePlayer is not implemented")
 
     fun newAndroidVulkanRenderer(pixelWidth: Int, pixelHeight: Int): Long =
@@ -894,6 +896,9 @@ internal object JniNuxieTypedRuntimeNative : NuxieTypedRuntimeNative {
         val size = NuxieRuntimeBridge.nativePlayerLayoutSize(playerHandle, status)
         return NativeCallResult(status.single(), size)
     }
+
+    override fun playerContentHeight(playerHandle: Long): Float? =
+        NuxieRuntimeBridge.nativePlayerContentHeight(playerHandle).takeIf { it.isFinite() && it > 0f }
 
     override fun freePlayer(handle: Long) {
         NuxieRuntimeBridge.nativePlayerFree(handle)

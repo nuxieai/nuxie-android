@@ -18,6 +18,7 @@ internal data class NuxieMachineVideoSource(
     val file: File? = null,
     val contentType: String = "",
     val fetchFailed: Boolean = false,
+    val fetchPending: Boolean = false,
 )
 
 /**
@@ -282,7 +283,14 @@ internal class NuxieMachineVideoPlayback(
         var updated = false
         for ((assetId, source) in sourcesByAssetId.entries.toList()) {
             if (source.path != path) continue
-            sourcesByAssetId[assetId] = source.copy(file = file ?: source.file, fetchFailed = fetchFailed)
+            sourcesByAssetId[assetId] = source.copy(
+                file = file ?: source.file,
+                fetchFailed = fetchFailed,
+                fetchPending = false,
+            )
+            if (file != null) {
+                decodeCosts.remove(assetId)
+            }
             if (fetchFailed) {
                 failedAssets.add(assetId)
             } else {
@@ -408,11 +416,11 @@ internal class NuxieMachineVideoPlayback(
                 video.componentId in admitted
             ) {
                 val source = sourcesByAssetId[video.assetId]
-                val file = source?.file
-                if (source == null || file == null || source.fetchFailed || !isSupportedMedia(source)) {
+                if (source == null || source.fetchFailed || !isSupportedMedia(source) || (source.file == null && !source.fetchPending)) {
                     markOccurrenceFailed(video, entry, markAssetFailed = true)
                     continue
                 }
+                val file = source.file ?: continue
                 try {
                     val created = decoderFactory(file, video.generation, video.audioPolicy)
                     created.setStateListener(Runnable {
@@ -582,6 +590,8 @@ internal class NuxieMachineVideoPlayback(
     internal fun entryFailedForTesting(componentId: Long): Boolean = entries[componentId]?.failed == true
 
     internal fun sourceFileForTesting(assetId: Long): File? = sourcesByAssetId[assetId]?.file
+
+    internal fun suspensionReasonsForTesting(): Set<NuxieMachineVideoSuspensionReason> = suspensionReasons.toSet()
 
     private fun reconcile(videos: List<NuxieVideoOccurrence>): List<NuxieVideoOccurrence> {
         val live = videos.map { it.componentId }.toSet()
@@ -815,11 +825,14 @@ internal class NuxieMachineVideoPlayback(
             return 0L
         }
         val source = sourcesByAssetId[video.assetId]
-        val file = source?.file
-        if (source == null || source.fetchFailed || file == null || !isSupportedMedia(source)) {
+        if (source == null || source.fetchFailed || !isSupportedMedia(source) || (source.file == null && !source.fetchPending)) {
             markOccurrenceFailed(video, entry, markAssetFailed = true)
             return 0L
         }
+        // Keep optional videos pending while their background download is still in flight;
+        // once `updateSource()` supplies the file, the next tick computes decode cost and
+        // admits the decoder cleanly (UNIV-8360 r3 P1 #1).
+        val file = source.file ?: return 0L
         decodeCosts[video.assetId]?.let { return it }
         return try {
             val cost = decodeCostReader(file)

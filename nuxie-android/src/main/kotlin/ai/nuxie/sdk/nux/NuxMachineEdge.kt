@@ -1,7 +1,5 @@
 package ai.nuxie.sdk.nux
 
-import ai.nuxie.sdk.experiences.SystemFontCache
-import ai.nuxie.sdk.experiences.SystemFontRequirement
 import ai.nuxie.sdk.runtime.NuxMachineNativeAvailability
 import ai.nuxie.sdk.runtime.NuxMachineNativeSession
 import ai.nuxie.sdk.runtime.NuxMachineNativeSessionFactory
@@ -119,6 +117,12 @@ internal class NuxMachineEdge(
         var pixelWidth: Int,
         var pixelHeight: Int,
         var density: Float,
+        var pendingPresentation: Boolean = false,
+    )
+
+    private data class SettleResult(
+        val settledAny: Boolean,
+        val keepGoing: Boolean,
     )
 
     private val sessionLock = Any()
@@ -127,6 +131,7 @@ internal class NuxMachineEdge(
     private val workScope = CoroutineScope(SupervisorJob() + workDispatcher)
     private val pages = LinkedHashMap<NuxMachineShown, PageRuntime>()
     private val surfaces = LinkedHashMap<NuxMachineShown, SurfaceAttachment>()
+    private val detachedSurfaces = HashSet<NuxMachineShown>()
     private val pendingPointers = LinkedHashMap<NuxMachineShown, MutableList<NuxiePlayerPointerEvent>>()
     private val knownPlaces = LinkedHashMap<NuxMachineShown, NuxMachineScreenPlace>()
     private val unansweredCalls = LinkedHashSet<NuxMachineCallID>()
@@ -137,6 +142,7 @@ internal class NuxMachineEdge(
     private val fetchingAssets = LinkedHashSet<String>()
 
     private var ownedRenderer: NuxieAndroidVulkanRenderer? = null
+    private var isAppHere: Boolean = true
     private var closed = false
     private var faulted: NuxMachineEdgeFault? = null
     private var lastAssetsState: NuxMachineAssets? = null
@@ -208,6 +214,7 @@ internal class NuxMachineEdge(
 
     override suspend fun presence(here: Boolean, nowMillis: Long) = inTurn {
         try {
+            isAppHere = here
             val rows = session.setPresenceWithEffects(here, nowMillis)
             for (page in pages.values) {
                 page.videoPlayback?.setSuspended(NuxieMachineVideoSuspensionReason.BACKGROUND, !here)
@@ -373,10 +380,30 @@ internal class NuxMachineEdge(
         pixelHeight: Int,
         density: Float,
     ) = inTurn {
+        val window = runtime.acquireWindow(surface) ?: return@inTurn
+        attachWindowLocked(shown, window, pixelWidth, pixelHeight, density)
+    }
+
+    internal suspend fun attachWindow(
+        shown: NuxMachineShown,
+        window: NuxieRuntimeWindow,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        density: Float,
+    ) = inTurn {
+        attachWindowLocked(shown, window, pixelWidth, pixelHeight, density)
+    }
+
+    private fun attachWindowLocked(
+        shown: NuxMachineShown,
+        window: NuxieRuntimeWindow,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        density: Float,
+    ) {
         val safeWidth = pixelWidth.coerceAtLeast(1)
         val safeHeight = pixelHeight.coerceAtLeast(1)
         val safeDensity = if (density.isFinite() && density > 0f) density else 1f
-        val window = runtime.acquireWindow(surface) ?: return@inTurn
         surfaces.remove(shown)?.let { previous ->
             val active = activeRenderer(safeWidth, safeHeight)
             runCatching { active?.detachSurface(previous.window) }
@@ -388,6 +415,7 @@ internal class NuxMachineEdge(
             pixelHeight = safeHeight,
             density = safeDensity,
         )
+        detachedSurfaces.remove(shown)
         pages[shown]?.let { page ->
             val widthDp = safeWidth / safeDensity
             val heightDp = safeHeight / safeDensity
@@ -395,6 +423,7 @@ internal class NuxMachineEdge(
                 runCatching { page.player.setLayoutSize(widthDp, heightDp) }
                 page.videoPlayback?.setViewport(VideoViewport(0f, 0f, widthDp, heightDp))
             }
+            runCatching { session.readPresented() }.getOrNull()?.let(::syncVideoSuspension)
         }
         onNeedsFrame()
     }
@@ -425,29 +454,47 @@ internal class NuxMachineEdge(
         onNeedsFrame()
     }
 
-    /** Detaches and closes [shown]'s bound [NuxieRuntimeWindow] on the presenter lane. */
+    /**
+     * Detaches and closes [shown]'s bound [NuxieRuntimeWindow] on the presenter lane
+     * and suspends any active video playback with [NuxieMachineVideoSuspensionReason.HIDDEN]
+     * while the surface is absent (UNIV-8360 r3 P2 #11).
+     */
     suspend fun detachSurface(shown: NuxMachineShown) = withContext(presenterDispatcher) {
         synchronized(sessionLock) {
-            val attachment = surfaces.remove(shown) ?: return@withContext
-            val active = rendererProvider() ?: ownedRenderer
-            runCatching { active?.detachSurface(attachment.window) }
-            runCatching { attachment.window.close() }
+            val attachment = surfaces.remove(shown)
+            if (attachment != null) {
+                val active = rendererProvider() ?: ownedRenderer
+                runCatching { active?.detachSurface(attachment.window) }
+                runCatching { attachment.window.close() }
+            }
+            if (shown in pages) {
+                detachedSurfaces.add(shown)
+                pages[shown]?.videoPlayback?.setSuspended(NuxieMachineVideoSuspensionReason.HIDDEN, true)
+            }
         }
     }
 
-    /** Buffers touch/pointer events for [shown] and asks the frame loop for a tick. */
+    /**
+     * Buffers touch/pointer events for [shown] and asks the frame loop for a tick.
+     * Drops touches arriving before [shown] has an open native player (for example
+     * while waiting on required assets) or after it closes (UNIV-8360 r3 P1 #4).
+     */
     fun queuePointers(shown: NuxMachineShown, pointers: List<NuxiePlayerPointerEvent>) {
         if (pointers.isEmpty()) return
-        synchronized(pointerLock) {
-            pendingPointers.getOrPut(shown) { mutableListOf() }.addAll(pointers)
+        synchronized(sessionLock) {
+            if (closed || faulted != null || shown !in pages) return
+            synchronized(pointerLock) {
+                pendingPointers.getOrPut(shown) { mutableListOf() }.addAll(pointers)
+            }
         }
         onNeedsFrame()
     }
 
     /**
      * Steps every open page with its queued pointers, forwards committed swipes
-     * and tap presses, settles held writes, renders & presents every page with an
-     * attached [Surface], and reports fit-content height updates.
+     * and tap presses, settles held writes, ticks active video playback, renders
+     * & presents every page with an attached [Surface], and reports fit-content
+     * height updates for sheet segments.
      */
     override suspend fun renderFrame(
         nowMillis: Long,
@@ -455,31 +502,85 @@ internal class NuxMachineEdge(
         monotonicSeconds: Double,
     ): Boolean = inTurnResult(false) {
         if (pages.isEmpty()) return@inTurnResult false
-        val drainedPointers = drainQueuedPointers()
         var keepGoing = false
         val hostRows = mutableListOf<NuxMachineHostRow>()
         var mutated = false
+        val deferredRender = HashSet<NuxMachineShown>()
         try {
             val openSnapshot = pages.entries.map { it.key to it.value }
             for ((shown, page) in openSnapshot) {
                 if (faulted != null) break
-                if (pages[shown] !== page) continue
-                val pagePointers = drainedPointers[shown].orEmpty()
-                session.setNow(nowMillis)
-                val attachment = surfaces[shown]
-                val renderer = activeRenderer(
-                    attachment?.pixelWidth ?: DEFAULT_SURFACE_WIDTH.toInt(),
-                    attachment?.pixelHeight ?: DEFAULT_SURFACE_HEIGHT.toInt(),
-                )
-                if (renderer != null) {
-                    page.videoPlayback?.tick(renderer, monotonicSeconds)
-                } else {
-                    page.videoPlayback?.tick(monotonicSeconds)
+                if (pages[shown] !== page || !isShownLive(shown)) {
+                    dropQueuedPointers(shown)
+                    continue
                 }
-                val outcome = page.player.stepTyped(
+                val attachment = surfaces[shown]
+                val renderer = if (attachment != null) {
+                    activeRenderer(attachment.pixelWidth, attachment.pixelHeight)
+                } else {
+                    rendererProvider() ?: ownedRenderer
+                }
+                if (attachment != null && renderer != null) {
+                    if (renderer.isPresentingAnotherWindow(attachment.window)) {
+                        // Another window owns an in-flight frame on this shared renderer.
+                        // Leave this page's pointers queued and retry on the next tick.
+                        deferredRender.add(shown)
+                        keepGoing = true
+                        continue
+                    }
+                    if (attachment.pendingPresentation) {
+                        val polled = renderer.renderAndPresent(
+                            player = page.player,
+                            window = attachment.window,
+                            clearColor = page.canvasArgb,
+                            layoutScaleFactor = attachment.density,
+                            pixelWidth = attachment.pixelWidth,
+                            pixelHeight = attachment.pixelHeight,
+                        )
+                        when {
+                            polled < 0 -> {
+                                attachment.pendingPresentation = false
+                                stopWithFault(
+                                    NuxMachineEdgeFault(
+                                        code = "engine.render",
+                                        detail = "Presentation failed with status ${-polled}",
+                                    ),
+                                    persistDisk = true,
+                                )
+                                break
+                            }
+                            polled == 4 -> {
+                                // Prior GPU submission still pending; keep queued pointers intact.
+                                deferredRender.add(shown)
+                                keepGoing = true
+                                continue
+                            }
+                            polled == 0 || polled == 3 -> {
+                                // Surface retired (REATTACH) or deferred; retry next frame without
+                                // losing queued pointers.
+                                attachment.pendingPresentation = false
+                                deferredRender.add(shown)
+                                keepGoing = true
+                                continue
+                            }
+                            else -> {
+                                // 1 (PRESENTED) or 2 (SUBOPTIMAL): prior frame delivered.
+                                attachment.pendingPresentation = false
+                            }
+                        }
+                    }
+                }
+
+                val pagePointers = drainQueuedPointers(shown)
+                session.setNow(nowMillis)
+                val outcome = stepPlayerWithFaultCheck(
+                    page = page,
                     pointers = pagePointers,
                     elapsedSeconds = elapsedSeconds,
-                )
+                    nowMillis = nowMillis,
+                    hostRows = hostRows,
+                    doing = "renderFrame(${shown.instance})",
+                ) ?: break
                 if (outcome.keepGoing) keepGoing = true
                 if (pagePointers.isNotEmpty() || outcome.presses.isNotEmpty() || outcome.swipes.isNotEmpty()) {
                     mutated = true
@@ -489,46 +590,104 @@ internal class NuxMachineEdge(
                     mutated = true
                     applyEffectRows(initialRows, nowMillis, hostRows)
                 }
+                if (faulted != null) break
                 if (outcome.swipes.isNotEmpty()) {
                     forwardSwipes(outcome.swipes, shown, nowMillis, hostRows)
                 }
+                if (faulted != null) break
                 if (outcome.presses.isNotEmpty()) {
                     forwardPresses(outcome.presses, shown, nowMillis, hostRows)
                 }
-                if (settleHeldWrites(nowMillis, hostRows)) {
-                    mutated = true
-                }
+                if (faulted != null) break
+                val settled = settleHeldWrites(nowMillis, hostRows)
+                if (settled.settledAny) mutated = true
+                if (settled.keepGoing) keepGoing = true
             }
 
             if (faulted == null) {
-                if (mutated || hostRows.isNotEmpty()) {
-                    val updatedShown = session.readPresented()
-                    reconcilePagesAndAssets(updatedShown, hostRows)
+                val latestShown = session.readPresented()
+                val presentedChanged = latestShown.asSequence().filter { it.isPage }.map { it.shown }.toList() != pages.keys.toList()
+                if (mutated || hostRows.isNotEmpty() || presentedChanged) {
+                    reconcilePagesAndAssets(latestShown, hostRows)
                     if (faulted == null && persistAndReportTracks()) {
                         flushPendingAsyncDispatches()
-                        onReport(NuxMachineEdgeReport.Delivered(shown = updatedShown, rows = hostRows))
+                        onReport(NuxMachineEdgeReport.Delivered(shown = latestShown, rows = hostRows))
                     }
                 }
-                for ((shown, page) in pages.entries.toList()) {
-                    if (faulted != null) break
-                    if (page.presented.detents.contains(NuxMachineDetent.FitContent)) {
-                        val measuredHeight = runCatching { page.player.layoutSize().second }.getOrNull()
+                if (faulted == null) {
+                    // Tick video playback after scene/settling steps and propagate its
+                    // active flag so the frame loop stays alive while videos play (UNIV-8360 r3 P1 #2).
+                    for ((shown, page) in pages.entries.toList()) {
+                        if (faulted != null) break
+                        if (shown in deferredRender) continue
+                        val playback = page.videoPlayback ?: continue
+                        val attachment = surfaces[shown]
+                        val renderer = activeRenderer(
+                            attachment?.pixelWidth ?: DEFAULT_SURFACE_WIDTH.toInt(),
+                            attachment?.pixelHeight ?: DEFAULT_SURFACE_HEIGHT.toInt(),
+                        )
+                        val videoActive = if (renderer != null) {
+                            playback.tick(renderer, monotonicSeconds)
+                        } else {
+                            playback.tick(monotonicSeconds)
+                        }
+                        if (videoActive) keepGoing = true
+                    }
+
+                    // Measure fit-content height from each sheet segment's visible top page
+                    // using nux_player_content_height (UNIV-8360 r3 P2 #5).
+                    for (segment in NuxMachineSheetState.cut(latestShown)) {
+                        val bottom = segment.first()
+                        if (bottom.presentation != NuxMachinePresentation.SHEET) continue
+                        if (!bottom.detents.contains(NuxMachineDetent.FitContent)) continue
+                        val topPage = pages[segment.last().shown] ?: continue
+                        val measuredHeight = runCatching { topPage.player.contentHeight() }.getOrNull()
                         if (measuredHeight != null && measuredHeight.isFinite() && measuredHeight > 0f) {
-                            onContentHeightMeasured(shown, measuredHeight)
+                            onContentHeightMeasured(bottom.shown, measuredHeight)
                         }
                     }
-                    val attachment = surfaces[shown] ?: continue
-                    val renderer = activeRenderer(attachment.pixelWidth, attachment.pixelHeight) ?: continue
-                    val disposition = renderer.renderAndPresent(
-                        player = page.player,
-                        window = attachment.window,
-                        clearColor = page.canvasArgb,
-                        layoutScaleFactor = attachment.density,
-                        pixelWidth = attachment.pixelWidth,
-                        pixelHeight = attachment.pixelHeight,
-                    )
-                    if (disposition == 4) {
-                        keepGoing = true
+
+                    for ((shown, page) in pages.entries.toList()) {
+                        if (faulted != null) break
+                        if (shown in deferredRender) continue
+                        val attachment = surfaces[shown] ?: continue
+                        val renderer = activeRenderer(attachment.pixelWidth, attachment.pixelHeight) ?: continue
+                        if (renderer.isPresentingAnotherWindow(attachment.window)) {
+                            keepGoing = true
+                            continue
+                        }
+                        val disposition = renderer.renderAndPresent(
+                            player = page.player,
+                            window = attachment.window,
+                            clearColor = page.canvasArgb,
+                            layoutScaleFactor = attachment.density,
+                            pixelWidth = attachment.pixelWidth,
+                            pixelHeight = attachment.pixelHeight,
+                        )
+                        when {
+                            disposition < 0 -> {
+                                attachment.pendingPresentation = false
+                                stopWithFault(
+                                    NuxMachineEdgeFault(
+                                        code = "engine.render",
+                                        detail = "Presentation failed with status ${-disposition}",
+                                    ),
+                                    persistDisk = true,
+                                )
+                                break
+                            }
+                            disposition == 4 -> {
+                                attachment.pendingPresentation = true
+                                keepGoing = true
+                            }
+                            disposition == 0 || disposition == 3 -> {
+                                attachment.pendingPresentation = false
+                                keepGoing = true
+                            }
+                            else -> {
+                                attachment.pendingPresentation = false
+                            }
+                        }
                     }
                 }
             }
@@ -555,42 +714,65 @@ internal class NuxMachineEdge(
         monotonicSeconds: Double = nowMillis / 1000.0,
     ): NuxiePlayerStepOutcome? = inTurnResult(null) {
         val page = pages[shown] ?: return@inTurnResult null
+        if (!isShownLive(shown)) return@inTurnResult null
         try {
+            val hostRows = mutableListOf<NuxMachineHostRow>()
             session.setNow(nowMillis)
-            val attachment = surfaces[shown]
-            val renderer = activeRenderer(
-                attachment?.pixelWidth ?: DEFAULT_SURFACE_WIDTH.toInt(),
-                attachment?.pixelHeight ?: DEFAULT_SURFACE_HEIGHT.toInt(),
-            )
-            if (renderer != null) {
-                page.videoPlayback?.tick(renderer, monotonicSeconds)
-            } else {
-                page.videoPlayback?.tick(monotonicSeconds)
-            }
-
-            val outcome = page.player.stepTyped(
+            val outcome = stepPlayerWithFaultCheck(
+                page = page,
                 pointers = pointers,
                 elapsedSeconds = elapsedSeconds,
-            )
-            val hostRows = mutableListOf<NuxMachineHostRow>()
+                nowMillis = nowMillis,
+                hostRows = hostRows,
+                doing = "stepPage(${shown.instance})",
+            ) ?: return@inTurnResult null
             val initialRows = session.readEffects()
             applyEffectRows(initialRows, nowMillis, hostRows)
 
             // Forward committed CSS DragSource swipes one by one, applying each call's rows immediately.
-            forwardSwipes(outcome.swipes, shown, nowMillis, hostRows)
+            if (faulted == null) {
+                forwardSwipes(outcome.swipes, shown, nowMillis, hostRows)
+            }
 
             // Forward tap presses from nux_player_step_result_press to nux_machine_scene_press (UNIV-8200).
-            forwardPresses(outcome.presses, shown, nowMillis, hostRows)
+            if (faulted == null) {
+                forwardPresses(outcome.presses, shown, nowMillis, hostRows)
+            }
 
             // Settle held writes with zero-time steps so resulting writes land in this frame.
-            settleHeldWrites(nowMillis, hostRows)
+            val settled = if (faulted == null) {
+                settleHeldWrites(nowMillis, hostRows)
+            } else {
+                SettleResult(settledAny = false, keepGoing = false)
+            }
 
+            var videoActive = false
             if (faulted == null) {
                 val updatedShown = session.readPresented()
                 reconcilePagesAndAssets(updatedShown, hostRows)
+                if (faulted == null) {
+                    val livePage = pages[shown]
+                    if (livePage === page) {
+                        val attachment = surfaces[shown]
+                        val renderer = activeRenderer(
+                            attachment?.pixelWidth ?: DEFAULT_SURFACE_WIDTH.toInt(),
+                            attachment?.pixelHeight ?: DEFAULT_SURFACE_HEIGHT.toInt(),
+                        )
+                        videoActive = livePage.videoPlayback?.let { playback ->
+                            if (renderer != null) {
+                                playback.tick(renderer, monotonicSeconds)
+                            } else {
+                                playback.tick(monotonicSeconds)
+                            }
+                        } ?: false
+                    }
+                }
                 if (faulted == null && persistAndReportTracks()) {
                     flushPendingAsyncDispatches()
                     onReport(NuxMachineEdgeReport.Delivered(shown = updatedShown, rows = hostRows))
+                    if (outcome.keepGoing || settled.keepGoing || videoActive) {
+                        onNeedsFrame()
+                    }
                 }
             }
             outcome
@@ -615,13 +797,16 @@ internal class NuxMachineEdge(
         try {
             val hostRows = mutableListOf<NuxMachineHostRow>()
             forwardPresses(presses, shown, nowMillis, hostRows)
-            settleHeldWrites(nowMillis, hostRows)
+            val settled = settleHeldWrites(nowMillis, hostRows)
             if (faulted == null) {
                 val updatedShown = session.readPresented()
                 reconcilePagesAndAssets(updatedShown, hostRows)
                 if (faulted == null && persistAndReportTracks()) {
                     flushPendingAsyncDispatches()
                     onReport(NuxMachineEdgeReport.Delivered(shown = updatedShown, rows = hostRows))
+                    if (settled.keepGoing) {
+                        onNeedsFrame()
+                    }
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -643,13 +828,16 @@ internal class NuxMachineEdge(
             val rows = session.sceneControl(shown, field, event, text, nowMillis)
             val hostRows = mutableListOf<NuxMachineHostRow>()
             applyEffectRows(rows, nowMillis, hostRows)
-            settleHeldWrites(nowMillis, hostRows)
+            val settled = settleHeldWrites(nowMillis, hostRows)
             if (faulted == null) {
                 val updatedShown = session.readPresented()
                 reconcilePagesAndAssets(updatedShown, hostRows)
                 if (faulted == null && persistAndReportTracks()) {
                     flushPendingAsyncDispatches()
                     onReport(NuxMachineEdgeReport.Delivered(shown = updatedShown, rows = hostRows))
+                    if (settled.keepGoing) {
+                        onNeedsFrame()
+                    }
                 }
             }
             NuxMachineControlDid.DELIVERED
@@ -670,6 +858,7 @@ internal class NuxMachineEdge(
                 unansweredCalls.clear()
                 knownPlaces.clear()
                 fetchingAssets.clear()
+                detachedSurfaces.clear()
                 closeAllPagesAndSurfaces()
                 closeOwnedRenderer()
             }
@@ -705,16 +894,46 @@ internal class NuxMachineEdge(
         }
     }
 
-    private fun drainQueuedPointers(): Map<NuxMachineShown, List<NuxiePlayerPointerEvent>> =
+    private fun drainQueuedPointers(shown: NuxMachineShown): List<NuxiePlayerPointerEvent> =
         synchronized(pointerLock) {
-            if (pendingPointers.isEmpty()) return emptyMap()
-            val copy = LinkedHashMap<NuxMachineShown, List<NuxiePlayerPointerEvent>>(pendingPointers.size)
-            for ((k, v) in pendingPointers) {
-                copy[k] = v.toList()
-            }
-            pendingPointers.clear()
-            copy
+            pendingPointers.remove(shown)?.toList().orEmpty()
         }
+
+    private fun dropQueuedPointers(shown: NuxMachineShown) {
+        synchronized(pointerLock) {
+            pendingPointers.remove(shown)
+        }
+    }
+
+    private fun isShownLive(shown: NuxMachineShown): Boolean =
+        session.readPresented().any { it.isPage && it.shown == shown }
+
+    private fun stepPlayerWithFaultCheck(
+        page: PageRuntime,
+        pointers: List<NuxiePlayerPointerEvent>,
+        elapsedSeconds: Double,
+        nowMillis: Long,
+        hostRows: MutableList<NuxMachineHostRow>,
+        doing: String,
+    ): NuxiePlayerStepOutcome? {
+        return try {
+            page.player.stepTyped(
+                pointers = pointers,
+                elapsedSeconds = elapsedSeconds,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            val rows = runCatching { session.readEffects() }.getOrElse { emptyList() }
+            if (rows.isNotEmpty()) {
+                applyEffectRows(rows, nowMillis, hostRows)
+            }
+            if (faulted == null) {
+                stopWithFault(toFault(error, doing), persistDisk = true)
+            }
+            null
+        }
+    }
 
     private fun finishDelivery(rows: List<NuxieMachineEffectRow>, nowMillis: Long) {
         val hostRows = mutableListOf<NuxMachineHostRow>()
@@ -878,6 +1097,7 @@ internal class NuxMachineEdge(
     ) {
         for (swipe in swipes) {
             if (faulted != null) return
+            if (!isShownLive(shown)) return
             val rows = session.sceneSwipe(shown, swipe.sceneObject, swipe.direction, nowMillis)
             applyEffectRows(rows, nowMillis, hostRows)
         }
@@ -892,6 +1112,7 @@ internal class NuxMachineEdge(
         for (press in presses) {
             if (press.kind != NuxiePlayerPressKind.TAP) continue
             if (faulted != null) return
+            if (!isShownLive(shown)) return
             val rows = session.scenePress(shown, press.sceneObject, nowMillis)
             applyEffectRows(rows, nowMillis, hostRows)
         }
@@ -900,26 +1121,51 @@ internal class NuxMachineEdge(
     private fun settleHeldWrites(
         nowMillis: Long,
         hostRows: MutableList<NuxMachineHostRow>,
-    ): Boolean {
+    ): SettleResult {
         var settledAny = false
+        var keepGoing = false
         var passes = 0
         while (faulted == null && passes < MAX_SETTLE_PASSES) {
+            val liveIds = session.readPresented()
+                .asSequence()
+                .filter { it.isPage }
+                .map { it.shown }
+                .toHashSet()
             val dirty = pages.entries
-                .filter { (shown, _) -> session.sceneHoldsWrites(shown) }
+                .filter { (shown, _) -> shown in liveIds && session.sceneHoldsWrites(shown) }
                 .map { (shown, page) -> shown to page }
             if (dirty.isEmpty()) break
             settledAny = true
             passes++
             session.setNow(nowMillis)
             for ((shown, page) in dirty) {
-                if (pages[shown] !== page) continue
-                page.player.stepTyped(elapsedSeconds = 0.0)
+                if (faulted != null) return SettleResult(settledAny, keepGoing)
+                if (pages[shown] !== page || !isShownLive(shown)) continue
+                val outcome = stepPlayerWithFaultCheck(
+                    page = page,
+                    pointers = emptyList(),
+                    elapsedSeconds = 0.0,
+                    nowMillis = nowMillis,
+                    hostRows = hostRows,
+                    doing = "settle(${shown.instance})",
+                ) ?: return SettleResult(settledAny, keepGoing)
+                if (outcome.keepGoing) keepGoing = true
                 val rows = session.readEffects()
                 applyEffectRows(rows, nowMillis, hostRows)
-                if (faulted != null) return settledAny
+                if (faulted != null) return SettleResult(settledAny, keepGoing)
             }
         }
-        return settledAny
+        if (faulted == null && passes >= MAX_SETTLE_PASSES) {
+            val liveIds = session.readPresented()
+                .asSequence()
+                .filter { it.isPage }
+                .map { it.shown }
+                .toHashSet()
+            if (pages.keys.any { it in liveIds && session.sceneHoldsWrites(it) }) {
+                keepGoing = true
+            }
+        }
+        return SettleResult(settledAny, keepGoing)
     }
 
     private fun reconcilePagesAndAssets(
@@ -931,19 +1177,32 @@ internal class NuxMachineEdge(
         for (id in toClose) {
             pages.remove(id)?.close()
             knownPlaces.remove(id)
+            detachedSurfaces.remove(id)
+            dropQueuedPointers(id)
         }
         for ((id, presented) in activePagesById) {
             pages[id]?.presented = presented
         }
         val missingPages = shown.filter { it.isPage && it.shown !in pages }
-        if (missingPages.isEmpty()) return
+        if (missingPages.isNotEmpty()) {
+            val assets = session.sceneAssets()
+            if (checkAssetsAndStartDownloads(assets, hostRows)) {
+                for (presented in missingPages) {
+                    if (faulted != null) return
+                    openPage(presented, assets)
+                }
+            }
+        }
+        syncVideoSuspension(shown)
+    }
 
-        val assets = session.sceneAssets()
-        if (!checkAssetsAndStartDownloads(assets, hostRows)) return
-
-        for (presented in missingPages) {
-            if (faulted != null) return
-            openPage(presented, assets)
+    private fun syncVideoSuspension(shown: List<NuxMachinePresented>) {
+        val topShown = shown.lastOrNull { it.isPage }?.shown
+        for ((id, page) in pages) {
+            val playback = page.videoPlayback ?: continue
+            val hidden = (topShown != null && id != topShown) || id in detachedSurfaces
+            playback.setSuspended(NuxieMachineVideoSuspensionReason.HIDDEN, hidden)
+            playback.setSuspended(NuxieMachineVideoSuspensionReason.BACKGROUND, !isAppHere)
         }
     }
 
@@ -1175,6 +1434,7 @@ internal class NuxMachineEdge(
                             file = materializedFile,
                             contentType = guessVideoMimeType(asset.path),
                             fetchFailed = asset.path in failedAssets,
+                            fetchPending = materializedFile == null && asset.path !in failedAssets,
                         ),
                     )
                 }
@@ -1361,6 +1621,8 @@ internal class NuxMachineEdge(
         unansweredCalls.clear()
         knownPlaces.clear()
         fetchingAssets.clear()
+        detachedSurfaces.clear()
+        synchronized(pointerLock) { pendingPointers.clear() }
         closeAllPagesAndSurfaces()
         closeOwnedRenderer()
         onReport(NuxMachineEdgeReport.Fault(fault))
@@ -1638,13 +1900,6 @@ internal object NuxDefaultRunnerFactory {
         }
     }
 
-    private fun defaultPlatformFontBytes(): (italic: Boolean) -> ByteArray? = { _ ->
-        runCatching {
-            val lease = SystemFontCache.shared.prepare(
-                SystemFontRequirement(uniqueName = "System", weight = 400, style = "normal"),
-            )
-            SystemFontCache.shared.didImport(listOf(lease))
-            lease.candidate.bytes
-        }.getOrNull()
-    }
+    private fun defaultPlatformFontBytes(): (italic: Boolean) -> ByteArray? =
+        AndroidNuxPlatformFonts.shared::load
 }

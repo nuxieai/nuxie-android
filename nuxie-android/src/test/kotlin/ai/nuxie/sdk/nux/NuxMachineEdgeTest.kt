@@ -1,6 +1,7 @@
 package ai.nuxie.sdk.nux
 
 import ai.nuxie.sdk.runtime.ExpectedFileAsset
+import ai.nuxie.sdk.runtime.ExperienceVideoDecoderPool
 import ai.nuxie.sdk.runtime.FileAssetKind
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ASSET_FONT
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ASSET_PICTURE
@@ -23,6 +24,7 @@ import ai.nuxie.sdk.runtime.NUX_PLAYER_PRESS_CHANGE
 import ai.nuxie.sdk.runtime.NUX_PLAYER_PRESS_TAP
 import ai.nuxie.sdk.runtime.NativeCallResult
 import ai.nuxie.sdk.runtime.NativeFocusInput
+import ai.nuxie.sdk.runtime.NativeMachineDetent
 import ai.nuxie.sdk.runtime.NativeMachineEffect
 import ai.nuxie.sdk.runtime.NativeMachinePresented
 import ai.nuxie.sdk.runtime.NativeMachineSceneAsset
@@ -38,11 +40,21 @@ import ai.nuxie.sdk.runtime.NuxMachineNativeSession
 import ai.nuxie.sdk.runtime.NuxieFocusState
 import ai.nuxie.sdk.runtime.NuxieMachineVideoPlayback
 import ai.nuxie.sdk.runtime.NuxieMachineVideoSource
+import ai.nuxie.sdk.runtime.NuxieMachineVideoSuspensionReason
+import ai.nuxie.sdk.runtime.NuxiePlayerPointerEvent
+import ai.nuxie.sdk.runtime.NuxiePlayerPointerKind
 import ai.nuxie.sdk.runtime.NuxieRuntime
+import ai.nuxie.sdk.runtime.NuxieRuntimeWindow
 import ai.nuxie.sdk.runtime.NuxieTypedRuntimeNative
+import ai.nuxie.sdk.runtime.NuxieVideoAction
+import ai.nuxie.sdk.runtime.NuxieVideoAllocation
+import ai.nuxie.sdk.runtime.NuxieVideoClock
+import ai.nuxie.sdk.runtime.NuxieVideoDecoderBudget
+import ai.nuxie.sdk.runtime.NuxieVideoDecoderRequest
 import ai.nuxie.sdk.runtime.NuxieVideoOccurrence
 import ai.nuxie.sdk.runtime.RecordingMachineNativeApi
 import ai.nuxie.sdk.runtime.VideoViewport
+import ai.nuxie.sdk.runtime.activeMachineVideoDecoder
 import ai.nuxie.sdk.runtime.inertMachineVideoDecoder
 import java.io.File
 import java.nio.file.Files
@@ -82,12 +94,35 @@ class NuxMachineEdgeTest {
         val emptySurfaceOps = mutableListOf<String>()
         val playerCloseThreads = mutableListOf<String>()
         val stepElapsedCalls = mutableListOf<Float>()
+        val steppedPlayerHandles = mutableListOf<Long>()
+        val stepPointerBatches = mutableListOf<List<NativePlayerPointer>>()
         val stepOutcomes = ArrayDeque<NativePlayerStepOutcome>()
+        var onStepPlayer: ((Long, List<NativePlayerPointer>, Float) -> NativeCallResult<NativePlayerStepOutcome>?)? = null
+        val renderDispositions = ArrayDeque<Int>()
+        val renderCalls = mutableListOf<Long>()
+        val contentHeights = LinkedHashMap<Long, Float>()
+        var layoutSizeResult = floatArrayOf(390f, 844f)
+        var nextPlayerHandle = 400L
         var expectedAssets: List<ExpectedFileAsset> = emptyList()
         var videoOccurrencesResult: List<NuxieVideoOccurrence> = emptyList()
 
         override fun newAndroidVulkanRenderer(pixelWidth: Int, pixelHeight: Int): Long = 10L
         override fun freeRenderer(handle: Long) = Unit
+        override fun attachRendererSurface(rendererHandle: Long, windowHandle: Long): Int = 0
+        override fun detachRendererSurface(rendererHandle: Long): Int = 0
+        override fun resizeRenderer(handle: Long, pixelWidth: Int, pixelHeight: Int): Int = 0
+        override fun releaseWindow(handle: Long) = Unit
+
+        override fun renderAndPresent(
+            rendererHandle: Long,
+            playerHandle: Long,
+            windowHandle: Long,
+            clearColor: Int,
+            layoutScaleFactor: Float,
+        ): Int {
+            renderCalls.add(playerHandle)
+            return if (renderDispositions.isNotEmpty()) renderDispositions.removeFirst() else 1
+        }
 
         override fun inspectFileAssets(bytes: ByteArray): List<ExpectedFileAsset> {
             inspectCalls++
@@ -169,7 +204,7 @@ class NuxMachineEdgeTest {
         override fun freeArtboard(handle: Long) = Unit
         override fun newDefaultPlayer(artboardHandle: Long): Long {
             emptySurfaceOps.add("newPlayer")
-            return 400L
+            return nextPlayerHandle++
         }
 
         override fun freePlayer(handle: Long) {
@@ -187,7 +222,36 @@ class NuxMachineEdgeTest {
         }
 
         override fun setPlayerLayoutSize(playerHandle: Long, width: Float, height: Float): Int = 0
+        override fun playerLayoutSize(playerHandle: Long): NativeCallResult<FloatArray> =
+            NativeCallResult(0, layoutSizeResult)
+        override fun playerContentHeight(playerHandle: Long): Float? = contentHeights[playerHandle]
         override fun videoOccurrences(player: Long): List<NuxieVideoOccurrence> = videoOccurrencesResult
+        override fun videoIsVisible(player: Long, component: Long, viewport: VideoViewport): Boolean = true
+        override fun videoStep(
+            player: Long,
+            component: Long,
+            observation: Int,
+            generation: Long,
+            value: Double,
+        ): List<NuxieVideoAction> = emptyList()
+        override fun videoClock(
+            player: Long,
+            component: Long,
+            monotonicSeconds: Double,
+            clock: NuxieVideoClock,
+        ): Int = 0
+        override fun videoCommand(
+            player: Long,
+            component: Long,
+            kind: Int,
+            value: Double,
+            reason: Int,
+        ): Int = 0
+        override fun videoReclaimDecoder(player: Long, component: Long, blocked: Boolean): Long = 2L
+        override fun videoAllocateDecoders(
+            requests: List<NuxieVideoDecoderRequest>,
+            budget: NuxieVideoDecoderBudget,
+        ): List<NuxieVideoAllocation> = requests.map { NuxieVideoAllocation.PlatformManaged }
 
         override fun stepPlayer(
             playerHandle: Long,
@@ -199,6 +263,9 @@ class NuxMachineEdgeTest {
             focusInputs: List<NativeFocusInput>,
         ): NativeCallResult<NativePlayerStepOutcome> {
             stepElapsedCalls.add(elapsedSeconds)
+            steppedPlayerHandles.add(playerHandle)
+            stepPointerBatches.add(pointers.toList())
+            onStepPlayer?.invoke(playerHandle, pointers, elapsedSeconds)?.let { return it }
             val outcome = if (stepOutcomes.isNotEmpty()) {
                 stepOutcomes.removeFirst()
             } else {
@@ -214,12 +281,18 @@ class NuxMachineEdgeTest {
         }
     }
 
-    private fun presented(journey: Long, instance: Long, route: String) = NativeMachinePresented(
+    private fun presented(
+        journey: Long,
+        instance: Long,
+        route: String,
+        presentation: Int = 2,
+        detents: Array<NativeMachineDetent> = emptyArray(),
+    ) = NativeMachinePresented(
         journey = journey,
         instance = instance,
         route = route,
-        presentation = 2,
-        detents = emptyArray(),
+        presentation = presentation,
+        detents = detents,
         swipePolicyKind = 0,
         swipeControl = null,
         swipeDownWould = 0,
@@ -1048,5 +1121,648 @@ class NuxMachineEdgeTest {
             deliveryDispatcher.close()
             deliveryExec.shutdownNow()
         }
+    }
+
+    @Test
+    fun renderFrameKeepsFrameLoopAliveWhileVideoPlaybackIsActive() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clip = Files.createTempFile("nux-active-video-", ".mp4").toFile().apply {
+            writeBytes(byteArrayOf(0, 0, 0, 1))
+            deleteOnExit()
+        }
+        val machineApi = RecordingMachineNativeApi().apply {
+            presentedResult = arrayOf(presented(1L, 100L, "video_home"))
+            sceneAssetsResult = arrayOf(NativeMachineSceneAsset(NUX_MACHINE_ASSET_VIDEO, "assets/clip.mp4"))
+        }
+        val runtimeNative = FakeTypedRuntimeNative().apply {
+            videoOccurrencesResult = listOf(
+                NuxieVideoOccurrence(
+                    componentId = 7L,
+                    assetId = 0L,
+                    generation = 1L,
+                    state = 0,
+                    wantsPlay = true,
+                    audioPolicy = 0,
+                    sourceKey = "assets/clip.mp4",
+                    contentType = "video/mp4",
+                    embedded = false,
+                    priority = 0,
+                    sourceArtboardIndex = 0L,
+                    sourceComponentId = 7L,
+                ),
+            )
+        }
+        var decoderPlaying = true
+        val videoFileGate = CompletableDeferred<File>()
+        val activePool = ExperienceVideoDecoderPool(
+            budget = {
+                NuxieVideoDecoderBudget(
+                    maxPlayers = 2,
+                    managedPlayers = 2,
+                    hardwarePlayers = 0,
+                    managedPixelsPerSecond = 3840L * 2160L * 61L,
+                    softwarePixelsPerSecond = 0L,
+                )
+            },
+            allocator = { reqs, _ -> reqs.map { NuxieVideoAllocation.PlatformManaged } },
+        )
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), machineApi)
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = videoFileGate.await().readBytes()
+                override suspend fun file(path: String): File? = videoFileGate.await()
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = { _, _ -> },
+            onReport = {},
+            runtime = NuxieRuntime(runtimeNative),
+            videoPlaybackFactory = { player, sources, viewport, needsFrame ->
+                NuxieMachineVideoPlayback(
+                    player = player,
+                    sources = sources,
+                    initialViewport = viewport,
+                    decoderPool = activePool,
+                    decoderFactory = { _, gen, _ ->
+                        activeMachineVideoDecoder(generation = gen, isPlaying = { decoderPlaying })
+                    },
+                    decodeCostReader = { 64L * 32L * 30L },
+                    onNeedsFrame = needsFrame,
+                )
+            },
+            dispatcher = dispatcher,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1000L)
+        assertEquals(1, edge.openPageCount)
+        val playback = edge.pageRuntime(NuxMachineShown(1L, 100L))!!.videoPlayback!!
+
+        // First frame runs BEFORE optional video download finishes (UNIV-8360 r3 P1 #1):
+        // must keep the video pending (not failed) until the file arrives.
+        assertFalse(edge.renderFrame(nowMillis = 1008L, elapsedSeconds = 0.008, monotonicSeconds = 1.008))
+        assertFalse("Pending optional video must not fail on first frame", playback.entryFailedForTesting(7L))
+
+        // Optional video finishes downloading and updates the live playback source.
+        videoFileGate.complete(clip)
+        advanceUntilIdle()
+
+        // Scene step returns keepGoing = false, while video decoder is playing ->
+        // renderFrame MUST return true to keep the choreographer frame loop alive (UNIV-8360 r3 P1 #2).
+        assertTrue(
+            "Active video playback must keep renderFrame returning true",
+            edge.renderFrame(nowMillis = 1016L, elapsedSeconds = 0.016, monotonicSeconds = 1.016),
+        )
+        assertFalse(playback.entryFailedForTesting(7L))
+
+        // Once video pauses, renderFrame settles to idle (false).
+        decoderPlaying = false
+        assertFalse(
+            "Paused video with quiet scene must return false",
+            edge.renderFrame(nowMillis = 1032L, elapsedSeconds = 0.016, monotonicSeconds = 1.032),
+        )
+        edge.close()
+    }
+
+    @Test
+    fun renderFramePollsPendingVulkanPresentationBeforeSteppingAndPreservesQueuedPointers() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val shown = NuxMachineShown(1L, 101L)
+        val machineApi = RecordingMachineNativeApi().apply {
+            presentedResult = arrayOf(presented(shown.journey, shown.instance, "home"))
+        }
+        val runtimeNative = FakeTypedRuntimeNative().apply {
+            // Frame 1 render -> 4 (PENDING)
+            // Frame 2 poll   -> 4 (still PENDING: must NOT step or drop pointers!)
+            // Frame 3 poll   -> 1 (PRESENTED: now drain pointers, step, and submit fresh frame -> 1)
+            renderDispositions.addLast(4)
+            renderDispositions.addLast(4)
+            renderDispositions.addLast(1)
+            renderDispositions.addLast(1)
+        }
+        val runtime = NuxieRuntime(runtimeNative)
+        val renderer = runtime.newAndroidVulkanRenderer(390, 844)!!
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), machineApi)
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = { _, _ -> },
+            onReport = {},
+            runtime = runtime,
+            rendererProvider = { renderer },
+            dispatcher = dispatcher,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1000L)
+        edge.attachWindow(shown, NuxieRuntimeWindow(77L, runtimeNative), 780, 1688, 2f)
+
+        // Frame 1: steps once and submits a frame that returns 4 (PENDING).
+        assertTrue(edge.renderFrame(nowMillis = 1016L, elapsedSeconds = 0.016, monotonicSeconds = 1.016))
+        assertEquals(1, runtimeNative.steppedPlayerHandles.size)
+        assertEquals(1, runtimeNative.renderCalls.size)
+
+        // User taps while prior Vulkan submission is pending.
+        val tapDown = NuxiePlayerPointerEvent(
+            kind = NuxiePlayerPointerKind.DOWN,
+            x = 120f,
+            y = 240f,
+            pointerId = 0,
+            timestampSeconds = 1.02f,
+        )
+        edge.queuePointers(shown, listOf(tapDown))
+
+        // Frame 2: polls renderAndPresent -> still 4 (PENDING). Must NOT step or consume the tap!
+        assertTrue(edge.renderFrame(nowMillis = 1032L, elapsedSeconds = 0.016, monotonicSeconds = 1.032))
+        assertEquals(1, runtimeNative.steppedPlayerHandles.size)
+        assertEquals(2, runtimeNative.renderCalls.size)
+
+        // Frame 3: polls renderAndPresent -> 1 (PRESENTED), then delivers preserved tap to stepTyped
+        // and submits a fresh renderAndPresent (total 4 render calls: 1 submit + 2 polls + 1 fresh submit).
+        assertFalse(edge.renderFrame(nowMillis = 1048L, elapsedSeconds = 0.016, monotonicSeconds = 1.048))
+        assertEquals(2, runtimeNative.steppedPlayerHandles.size)
+        assertEquals(1, runtimeNative.stepPointerBatches.last().size)
+        assertEquals(120f, runtimeNative.stepPointerBatches.last().single().x, 0.01f)
+        assertEquals(4, runtimeNative.renderCalls.size)
+
+        edge.close()
+        renderer.close()
+    }
+
+    @Test
+    fun queuePointersDropsTouchesBeforePageOpensOnRequiredAssets() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val shown = NuxMachineShown(1L, 102L)
+        val gate = CompletableDeferred<ByteArray>()
+        val machineApi = RecordingMachineNativeApi().apply {
+            presentedResult = arrayOf(presented(shown.journey, shown.instance, "gated"))
+            sceneAssetsResult = arrayOf(NativeMachineSceneAsset(NUX_MACHINE_ASSET_PICTURE, "assets/hero.png"))
+        }
+        val runtimeNative = FakeTypedRuntimeNative()
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), machineApi)
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = gate.await()
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = { _, _ -> },
+            onReport = {},
+            runtime = NuxieRuntime(runtimeNative),
+            dispatcher = dispatcher,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1000L)
+        assertEquals(0, edge.openPageCount)
+
+        // Tap arrives while loading overlay is showing (page player not opened yet): must be dropped!
+        edge.queuePointers(
+            shown,
+            listOf(
+                NuxiePlayerPointerEvent(
+                    kind = NuxiePlayerPointerKind.DOWN,
+                    x = 50f,
+                    y = 60f,
+                    pointerId = 0,
+                    timestampSeconds = 1.01f,
+                ),
+            ),
+        )
+
+        // Asset finishes downloading and opens the page.
+        gate.complete(byteArrayOf(1, 2, 3, 4))
+        advanceUntilIdle()
+        assertEquals(1, edge.openPageCount)
+
+        // First frame on the newly opened page MUST NOT receive the stale pre-open tap.
+        edge.renderFrame(nowMillis = 1050L, elapsedSeconds = 0.016, monotonicSeconds = 1.050)
+        assertEquals(1, runtimeNative.stepPointerBatches.size)
+        assertTrue(
+            "Pre-open touches must be dropped and never delivered after assets finish",
+            runtimeNative.stepPointerBatches.single().isEmpty(),
+        )
+        edge.close()
+    }
+
+    @Test
+    fun renderFrameMeasuresFitContentHeightFromTopPageOfSheetSegmentUsingContentHeight() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val bottomShown = NuxMachineShown(1L, 103L)
+        val topShown = NuxMachineShown(1L, 104L)
+        val machineApi = RecordingMachineNativeApi().apply {
+            presentedResult = arrayOf(
+                presented(
+                    journey = bottomShown.journey,
+                    instance = bottomShown.instance,
+                    route = "sheet_root",
+                    presentation = 1, // SHEET
+                    detents = arrayOf(NativeMachineDetent(kind = 4, value = 0.0)), // FitContent
+                ),
+                presented(
+                    journey = topShown.journey,
+                    instance = topShown.instance,
+                    route = "sheet_pushed_top",
+                    presentation = 0, // PUSH into the same sheet segment
+                    detents = emptyArray(),
+                ),
+            )
+        }
+        val runtimeNative = FakeTypedRuntimeNative().apply {
+            layoutSizeResult = floatArrayOf(390f, 999f) // Decoy layout height that must NOT be used
+            contentHeights[400L] = 220f // Bottom page content height
+            contentHeights[401L] = 512f // Visible top page content height
+        }
+        val measured = mutableListOf<Pair<NuxMachineShown, Float?>>()
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), machineApi)
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = { _, _ -> },
+            onReport = {},
+            runtime = NuxieRuntime(runtimeNative),
+            onContentHeightMeasured = { id, height -> measured.add(id to height) },
+            dispatcher = dispatcher,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1000L)
+        assertEquals(2, edge.openPageCount)
+
+        edge.renderFrame(nowMillis = 1016L, elapsedSeconds = 0.016, monotonicSeconds = 1.016)
+
+        // Must measure top page's contentHeight (512f) and report against the sheet segment's bottom shown.
+        assertEquals(listOf(bottomShown to 512f), measured)
+        edge.close()
+    }
+
+    @Test
+    fun renderFrameSkipsPageClosedByEarlierStepWithoutReplayingEffects() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val pageA = NuxMachineShown(1L, 105L)
+        val pageB = NuxMachineShown(1L, 106L)
+        val machineApi = RecordingMachineNativeApi().apply {
+            presentedResult = arrayOf(
+                presented(pageA.journey, pageA.instance, "page_a"),
+                presented(pageB.journey, pageB.instance, "page_b"),
+            )
+        }
+        val dismissEffect = NativeMachineEffect(
+            kind = NUX_MACHINE_ROW_DISMISS,
+            route = null,
+            instance = 0L,
+            presentation = 0,
+            hasReason = true,
+            reason = "closed_b",
+            callRecord = 0L,
+            callGeneration = 0,
+            callCounter = 0L,
+            externName = null,
+            awaited = false,
+            place = 0,
+            hasMoment = false,
+            momentMillis = 0L,
+            endOrNoteCode = 0,
+            arguments = emptyArray(),
+        )
+        val runtimeNative = FakeTypedRuntimeNative().apply {
+            onStepPlayer = { handle, _, _ ->
+                if (handle == 400L) {
+                    // Page A's step closes page B in the session and leaves a Dismiss effect.
+                    machineApi.presentedResult = arrayOf(presented(pageA.journey, pageA.instance, "page_a"))
+                    machineApi.effectsResult = arrayOf(dismissEffect)
+                }
+                null
+            }
+        }
+        val reports = mutableListOf<NuxMachineEdgeReport>()
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), machineApi)
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = { _, _ -> },
+            onReport = { reports.add(it) },
+            runtime = NuxieRuntime(runtimeNative),
+            dispatcher = dispatcher,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1000L)
+        assertEquals(2, edge.openPageCount)
+
+        edge.renderFrame(nowMillis = 1016L, elapsedSeconds = 0.016, monotonicSeconds = 1.016)
+
+        // Page B (handle 401L) must NEVER be stepped after page A closed it in the same frame!
+        assertEquals(listOf(400L), runtimeNative.steppedPlayerHandles)
+        val delivered = reports.last() as NuxMachineEdgeReport.Delivered
+        assertEquals(
+            "Page A's dismiss row must be applied exactly once, never replayed by closed page B",
+            listOf(NuxMachineHostRow.Dismiss("closed_b")),
+            delivered.rows,
+        )
+        assertEquals(1, edge.openPageCount)
+        edge.close()
+    }
+
+    @Test
+    fun stepPlayerExceptionReadsTrailingSessionFaultRowsAndPersistsDiskAndTracks() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val shown = NuxMachineShown(1L, 107L)
+        val machineApi = RecordingMachineNativeApi().apply {
+            presentedResult = arrayOf(presented(shown.journey, shown.instance, "home"))
+        }
+        val runtimeNative = FakeTypedRuntimeNative().apply {
+            onStepPlayer = { _, _, _ ->
+                // Simulate native step failing with a non-OK status after the driver faulted the session.
+                machineApi.diskBytes = byteArrayOf(0x55, 0x66)
+                machineApi.tracksResult = arrayOf(NativeMachineTrack(1L, 0, 1L, 1500L, "step_fault_track", "{}"))
+                machineApi.effectsResult = arrayOf(
+                    NativeMachineEffect(
+                        kind = NUX_MACHINE_ROW_END,
+                        route = null,
+                        instance = 0L,
+                        presentation = 0,
+                        hasReason = true,
+                        reason = "driver.fault",
+                        callRecord = 0L,
+                        callGeneration = 0,
+                        callCounter = 0L,
+                        externName = null,
+                        awaited = false,
+                        place = 0,
+                        hasMoment = false,
+                        momentMillis = 0L,
+                        endOrNoteCode = 2,
+                        arguments = emptyArray(),
+                    ),
+                )
+                NativeCallResult(status = 5, value = null)
+            }
+        }
+        val persistedDisks = mutableListOf<ByteArray>()
+        val queuedTracks = mutableListOf<List<NuxMachineTrack>>()
+        val reports = mutableListOf<NuxMachineEdgeReport>()
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), machineApi)
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+            },
+            keepDisk = { persistedDisks.add(it); true },
+            tracked = { queuedTracks.add(it) },
+            serverCall = { _, _ -> },
+            onReport = { reports.add(it) },
+            runtime = NuxieRuntime(runtimeNative),
+            dispatcher = dispatcher,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1000L)
+        assertEquals(1, persistedDisks.size)
+
+        assertFalse(edge.renderFrame(nowMillis = 1500L, elapsedSeconds = 0.016, monotonicSeconds = 1.5))
+
+        assertEquals(0, edge.openPageCount)
+        assertEquals(2, persistedDisks.size)
+        assertEquals(listOf(0x55.toByte(), 0x66.toByte()), persistedDisks.last().toList())
+        assertEquals(listOf("step_fault_track"), queuedTracks.last().map { it.name })
+        val faultReport = reports.last() as NuxMachineEdgeReport.Fault
+        assertEquals("machine.fault", faultReport.fault.code)
+        assertEquals("driver.fault", faultReport.fault.detail)
+        edge.close()
+    }
+
+    @Test
+    fun renderFrameFaultsOnNegativeRenderDispositionAndRetriesOnReattach() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val shown = NuxMachineShown(1L, 108L)
+        val machineApi = RecordingMachineNativeApi().apply {
+            presentedResult = arrayOf(presented(shown.journey, shown.instance, "home"))
+        }
+        val runtimeNative = FakeTypedRuntimeNative().apply {
+            // Frame 1: native returns 3 (REATTACH) -> NuxieAndroidVulkanRenderer maps to 0 -> must keepGoing = true!
+            // Frame 2: native returns 1 (PRESENTED) -> succeeds!
+            // Frame 3: native returns -7 (hard error) -> must fault edge with engine.render & persist disk!
+            renderDispositions.addLast(3)
+            renderDispositions.addLast(1)
+            renderDispositions.addLast(-7)
+        }
+        val runtime = NuxieRuntime(runtimeNative)
+        val renderer = runtime.newAndroidVulkanRenderer(390, 844)!!
+        val persistedDisks = mutableListOf<ByteArray>()
+        val reports = mutableListOf<NuxMachineEdgeReport>()
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), machineApi)
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+            },
+            keepDisk = { persistedDisks.add(it); true },
+            tracked = {},
+            serverCall = { _, _ -> },
+            onReport = { reports.add(it) },
+            runtime = runtime,
+            rendererProvider = { renderer },
+            dispatcher = dispatcher,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1000L)
+        edge.attachWindow(shown, NuxieRuntimeWindow(88L, runtimeNative), 780, 1688, 2f)
+
+        // Frame 1: REATTACH (disposition 3 -> renderer returns 0) must keep loop alive to retry next frame.
+        assertTrue(edge.renderFrame(nowMillis = 1016L, elapsedSeconds = 0.016, monotonicSeconds = 1.016))
+        assertEquals(1, edge.openPageCount)
+
+        // Frame 2: retry succeeds cleanly.
+        assertFalse(edge.renderFrame(nowMillis = 1032L, elapsedSeconds = 0.016, monotonicSeconds = 1.032))
+        assertEquals(1, edge.openPageCount)
+
+        // Frame 3: negative disposition faults the edge and persists disk.
+        val diskCountBeforeFault = persistedDisks.size
+        assertFalse(edge.renderFrame(nowMillis = 1048L, elapsedSeconds = 0.016, monotonicSeconds = 1.048))
+        assertEquals(0, edge.openPageCount)
+        assertEquals(diskCountBeforeFault + 1, persistedDisks.size)
+        val faultReport = reports.last() as NuxMachineEdgeReport.Fault
+        assertEquals("engine.render", faultReport.fault.code)
+        assertTrue(faultReport.fault.detail.contains("7"))
+
+        edge.close()
+        renderer.close()
+    }
+
+    @Test
+    fun renderFramePropagatesKeepGoingFromSettleStepAndMaxSettlePasses() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val shown = NuxMachineShown(1L, 109L)
+        val machineApi = RecordingMachineNativeApi().apply {
+            presentedResult = arrayOf(presented(shown.journey, shown.instance, "home"))
+        }
+        val runtimeNative = FakeTypedRuntimeNative()
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), machineApi)
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = { _, _ -> },
+            onReport = {},
+            runtime = NuxieRuntime(runtimeNative),
+            dispatcher = dispatcher,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1000L)
+
+        // Case 1: main step returns keepGoing = false, settle zero-time step returns keepGoing = true.
+        machineApi.holdsWritesQueue.addLast(true)
+        machineApi.holdsWritesQueue.addLast(false)
+        runtimeNative.stepOutcomes.addLast(
+            NativePlayerStepOutcome(
+                keepGoing = false,
+                pointerHits = intArrayOf(),
+                events = emptyArray(),
+                hostCommands = emptyArray(),
+                viewModelChanges = emptyArray(),
+            ),
+        )
+        runtimeNative.stepOutcomes.addLast(
+            NativePlayerStepOutcome(
+                keepGoing = true,
+                pointerHits = intArrayOf(),
+                events = emptyArray(),
+                hostCommands = emptyArray(),
+                viewModelChanges = emptyArray(),
+            ),
+        )
+        assertTrue(
+            "Zero-time settle step keepGoing=true must keep renderFrame alive",
+            edge.renderFrame(nowMillis = 1016L, elapsedSeconds = 0.016, monotonicSeconds = 1.016),
+        )
+
+        // Case 2: all steps return keepGoing = false, but sceneHoldsWrites remains true past MAX_SETTLE_PASSES (16).
+        repeat(20) { machineApi.holdsWritesQueue.addLast(true) }
+        assertTrue(
+            "Remaining unsettled held writes past MAX_SETTLE_PASSES must keep renderFrame alive",
+            edge.renderFrame(nowMillis = 1032L, elapsedSeconds = 0.016, monotonicSeconds = 1.032),
+        )
+        edge.close()
+    }
+
+    @Test
+    fun presentingCoveringPageSuspendsCoveredVideoWithHiddenAndPoppingResumesIt() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clip = Files.createTempFile("nux-cover-video-", ".mp4").toFile().apply {
+            writeBytes(byteArrayOf(0, 0, 0, 1))
+            deleteOnExit()
+        }
+        val pageA = NuxMachineShown(1L, 110L)
+        val pageB = NuxMachineShown(1L, 111L)
+        val machineApi = RecordingMachineNativeApi().apply {
+            presentedResult = arrayOf(presented(pageA.journey, pageA.instance, "video_page"))
+            sceneAssetsResult = arrayOf(NativeMachineSceneAsset(NUX_MACHINE_ASSET_VIDEO, "assets/clip.mp4"))
+        }
+        val runtimeNative = FakeTypedRuntimeNative()
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), machineApi)
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = clip.readBytes()
+                override suspend fun file(path: String): File? = clip
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = { _, _ -> },
+            onReport = {},
+            runtime = NuxieRuntime(runtimeNative),
+            videoPlaybackFactory = { player, sources, viewport, needsFrame ->
+                NuxieMachineVideoPlayback(
+                    player = player,
+                    sources = sources,
+                    initialViewport = viewport,
+                    decoderFactory = { _, _, _ -> inertMachineVideoDecoder() },
+                    decodeCostReader = { 64L * 32L * 30L },
+                    onNeedsFrame = needsFrame,
+                )
+            },
+            dispatcher = dispatcher,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1000L)
+        advanceUntilIdle()
+        val playbackA = edge.pageRuntime(pageA)!!.videoPlayback!!
+        assertEquals(emptySet<NuxieMachineVideoSuspensionReason>(), playbackA.suspensionReasonsForTesting())
+
+        // Present page B over page A: page A becomes covered -> HIDDEN must be set on A, clear on B.
+        machineApi.presentedResult = arrayOf(
+            presented(pageA.journey, pageA.instance, "video_page"),
+            presented(pageB.journey, pageB.instance, "overlay_page"),
+        )
+        edge.wake(nowMillis = 2000L)
+        advanceUntilIdle()
+        val playbackB = edge.pageRuntime(pageB)!!.videoPlayback!!
+        assertEquals(setOf(NuxieMachineVideoSuspensionReason.HIDDEN), playbackA.suspensionReasonsForTesting())
+        assertEquals(emptySet<NuxieMachineVideoSuspensionReason>(), playbackB.suspensionReasonsForTesting())
+
+        // Pop page B back to page A: HIDDEN must be cleared on A so video playback resumes.
+        machineApi.presentedResult = arrayOf(presented(pageA.journey, pageA.instance, "video_page"))
+        edge.wake(nowMillis = 3000L)
+        advanceUntilIdle()
+        assertEquals(emptySet<NuxieMachineVideoSuspensionReason>(), playbackA.suspensionReasonsForTesting())
+
+        // Direct surface detachment (e.g. view hidden/detached during push) must also set HIDDEN,
+        // and reattaching the surface must clear it once page A is visible at the top again.
+        edge.attachWindow(pageA, NuxieRuntimeWindow(901L, runtimeNative), 390, 844, 1f)
+        assertEquals(emptySet<NuxieMachineVideoSuspensionReason>(), playbackA.suspensionReasonsForTesting())
+        edge.detachSurface(pageA)
+        assertEquals(setOf(NuxieMachineVideoSuspensionReason.HIDDEN), playbackA.suspensionReasonsForTesting())
+        edge.attachWindow(pageA, NuxieRuntimeWindow(902L, runtimeNative), 390, 844, 1f)
+        assertEquals(emptySet<NuxieMachineVideoSuspensionReason>(), playbackA.suspensionReasonsForTesting())
+
+        edge.close()
     }
 }

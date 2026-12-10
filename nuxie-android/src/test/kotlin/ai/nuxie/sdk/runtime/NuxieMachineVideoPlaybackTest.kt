@@ -1566,4 +1566,57 @@ class NuxieMachineVideoPlaybackTest {
 
         playback.close()
     }
+
+    @Test
+    fun keepsPendingOptionalVideoAliveUntilUpdateSourceSuppliesFile() {
+        val native = FakeRuntimeNative()
+        native.videos = listOf(occurrence(componentId = 10L, assetId = 0L, generation = 1L))
+
+        val decoders = mutableListOf<FakeDecoder>()
+        val sharedPool = pool(maxPlayers = 2)
+        var needsFrameCount = 0
+        val playback = NuxieMachineVideoPlayback(
+            player = NuxieRuntimePlayer(1L, native),
+            sources = listOf(
+                NuxieMachineVideoSource(
+                    assetId = 0L,
+                    path = "assets/clip.mp4",
+                    file = null,
+                    contentType = "video/mp4",
+                    fetchFailed = false,
+                    fetchPending = true,
+                ),
+            ),
+            initialViewport = VideoViewport(0f, 0f, 390f, 844f),
+            decoderPool = sharedPool,
+            decoderFactory = { _, gen, _ -> FakeDecoder(gen).also(decoders::add) },
+            decodeCostReader = { 64L * 32L * 30L },
+            onNeedsFrame = { needsFrameCount++ },
+        )
+
+        // First frame runs before optional video download completes: must stay pending,
+        // NOT mark the occurrence/asset failed, and NOT claim a decoder yet.
+        assertFalse(playback.tick(0.016))
+        assertEquals(0, decoders.size)
+        assertFalse(playback.entryFailedForTesting(10L))
+        assertTrue(
+            "pending download must not report failure observation 6: ${native.steps}",
+            native.steps.none { it.second == 6 },
+        )
+        assertEquals(0, sharedPool.claimCount(playback.decoderOwner))
+
+        // Background download completes and supplies the file.
+        val clip = tempClip("late-optional.mp4")
+        playback.updateSource("assets/clip.mp4", file = clip, fetchFailed = false)
+        assertEquals(1, needsFrameCount)
+
+        // Next tick computes decode cost, admits, and opens the decoder cleanly.
+        assertTrue(playback.tick(0.033))
+        assertEquals(1, decoders.size)
+        assertEquals(1, sharedPool.claimCount(playback.decoderOwner))
+        assertFalse(playback.entryFailedForTesting(10L))
+        assertTrue(native.steps.none { it.second == 6 })
+
+        playback.close()
+    }
 }
