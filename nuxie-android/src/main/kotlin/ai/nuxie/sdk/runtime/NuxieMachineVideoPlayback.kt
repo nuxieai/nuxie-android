@@ -258,6 +258,9 @@ internal class NuxieMachineVideoPlayback(
     private var disposalComplete = false
     private var deliveredFrames = 0L
 
+    internal val deliveredFrameCount: Long
+        get() = deliveredFrames
+
     val stats: NuxieMachineVideoStats
         get() = NuxieMachineVideoStats(
             activeDecoderCount = entries.values.count { it.decoder != null },
@@ -592,6 +595,10 @@ internal class NuxieMachineVideoPlayback(
     internal fun sourceFileForTesting(assetId: Long): File? = sourcesByAssetId[assetId]?.file
 
     internal fun suspensionReasonsForTesting(): Set<NuxieMachineVideoSuspensionReason> = suspensionReasons.toSet()
+
+    internal fun recordDeliveredFrameForTesting() {
+        deliveredFrames++
+    }
 
     private fun reconcile(videos: List<NuxieVideoOccurrence>): List<NuxieVideoOccurrence> {
         val live = videos.map { it.componentId }.toSet()

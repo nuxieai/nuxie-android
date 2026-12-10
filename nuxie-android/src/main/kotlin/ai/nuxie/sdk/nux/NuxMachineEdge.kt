@@ -658,13 +658,15 @@ internal class NuxMachineEdge(
                             attachment?.pixelWidth ?: DEFAULT_SURFACE_WIDTH.toInt(),
                             attachment?.pixelHeight ?: DEFAULT_SURFACE_HEIGHT.toInt(),
                         )
+                        val wasVideoActive = page.videoActive
+                        val framesBefore = playback.deliveredFrameCount
                         val videoActive = if (renderer != null) {
                             playback.tick(renderer, monotonicSeconds)
                         } else {
                             playback.tick(monotonicSeconds)
                         }
                         page.videoActive = videoActive
-                        if (videoActive) {
+                        if (videoActive || wasVideoActive || playback.deliveredFrameCount != framesBefore) {
                             page.needsRender = true
                         }
                     }

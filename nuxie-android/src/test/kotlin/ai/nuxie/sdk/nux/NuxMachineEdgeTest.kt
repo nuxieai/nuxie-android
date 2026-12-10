@@ -2088,4 +2088,120 @@ class NuxMachineEdgeTest {
 
         edge.close()
     }
+
+    @Test
+    fun renderFrameDrawsFinalEndedAndPausedDeliveredVideoFramesThenStopsIdleLoop() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val shown = NuxMachineShown(1L, 126L)
+        val clip = Files.createTempFile("nux-video-final-frame-", ".mp4").toFile().apply {
+            writeBytes(byteArrayOf(0, 0, 0, 1))
+            deleteOnExit()
+        }
+        val machineApi = RecordingMachineNativeApi().apply {
+            presentedResult = arrayOf(presented(shown.journey, shown.instance, "video_page"))
+            sceneAssetsResult = arrayOf(NativeMachineSceneAsset(NUX_MACHINE_ASSET_VIDEO, "assets/clip.mp4"))
+        }
+        val runtimeNative = FakeTypedRuntimeNative().apply {
+            videoOccurrencesResult = listOf(
+                NuxieVideoOccurrence(
+                    componentId = 70L,
+                    assetId = 0L,
+                    generation = 1L,
+                    state = 0,
+                    wantsPlay = true,
+                    audioPolicy = 0,
+                    sourceKey = "assets/clip.mp4",
+                    contentType = "video/mp4",
+                    embedded = false,
+                    priority = 0,
+                    sourceArtboardIndex = 0L,
+                    sourceComponentId = 70L,
+                ),
+            )
+        }
+        val runtime = NuxieRuntime(runtimeNative)
+        val renderer = runtime.newAndroidVulkanRenderer(390, 844)!!
+        val decoderPool = ExperienceVideoDecoderPool(
+            budget = {
+                NuxieVideoDecoderBudget(
+                    maxPlayers = 2,
+                    managedPlayers = 2,
+                    hardwarePlayers = 0,
+                    managedPixelsPerSecond = 3840L * 2160L * 61L,
+                    softwarePixelsPerSecond = 0L,
+                )
+            },
+            allocator = { reqs, _ -> reqs.map { NuxieVideoAllocation.PlatformManaged } },
+        )
+        var videoPlaying = true
+        var deliverPausedFrameOnNextTick = false
+        var createdPlayback: NuxieMachineVideoPlayback? = null
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), machineApi)
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = clip.readBytes()
+                override suspend fun file(path: String): File? = clip
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = { _, _ -> },
+            onReport = {},
+            runtime = runtime,
+            rendererProvider = { renderer },
+            videoPlaybackFactory = { player, sources, viewport, needsFrame ->
+                NuxieMachineVideoPlayback(
+                    player = player,
+                    sources = sources,
+                    initialViewport = viewport,
+                    decoderPool = decoderPool,
+                    decoderFactory = { _, gen, _ -> activeMachineVideoDecoder(gen) { videoPlaying } },
+                    decodeCostReader = { 64L * 32L * 30L },
+                    postAdmitHook = {
+                        if (deliverPausedFrameOnNextTick) {
+                            deliverPausedFrameOnNextTick = false
+                            createdPlayback?.recordDeliveredFrameForTesting()
+                        }
+                    },
+                    onNeedsFrame = needsFrame,
+                ).also { createdPlayback = it }
+            },
+            dispatcher = dispatcher,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1000L)
+        advanceUntilIdle()
+        edge.attachWindow(shown, NuxieRuntimeWindow(940L, runtimeNative), 780, 1688, 2f)
+
+        // Frame 1: video actively playing -> draws frame 1 and keeps loop alive.
+        assertTrue(edge.renderFrame(nowMillis = 1016L, elapsedSeconds = 0.016, monotonicSeconds = 1.016))
+        assertEquals(1, runtimeNative.renderCalls.size)
+
+        // Frame 2: video transitions to ended/paused (tick returns false while wasVideoActive == true).
+        // Must still draw the final frame once and then stop scheduling ticks (return false).
+        videoPlaying = false
+        assertFalse(edge.renderFrame(nowMillis = 1032L, elapsedSeconds = 0.016, monotonicSeconds = 1.032))
+        assertEquals(2, runtimeNative.renderCalls.size)
+
+        // Frame 3: idle tick with no new video frame -> must NOT draw again and return false.
+        assertFalse(edge.renderFrame(nowMillis = 1048L, elapsedSeconds = 0.016, monotonicSeconds = 1.048))
+        assertEquals(2, runtimeNative.renderCalls.size)
+
+        // Frame 4: paused frame-0 / seek target frame delivered while tick returns false and wasVideoActive == false.
+        // deliveredFrameCount increments -> Phase 4 MUST draw that frame once and return false.
+        deliverPausedFrameOnNextTick = true
+        assertFalse(edge.renderFrame(nowMillis = 1064L, elapsedSeconds = 0.016, monotonicSeconds = 1.064))
+        assertEquals(3, runtimeNative.renderCalls.size)
+
+        // Frame 5: subsequent idle tick -> zero extra draw and returns false.
+        assertFalse(edge.renderFrame(nowMillis = 1080L, elapsedSeconds = 0.016, monotonicSeconds = 1.080))
+        assertEquals(3, runtimeNative.renderCalls.size)
+
+        edge.close()
+        renderer.close()
+    }
 }
