@@ -43,6 +43,7 @@ import ai.nuxie.sdk.journey.JourneyEffectDispatcher
 import ai.nuxie.sdk.network.HttpTransport
 import ai.nuxie.sdk.network.HttpUrlConnectionTransport
 import ai.nuxie.sdk.network.NuxieApi
+import ai.nuxie.sdk.nux.NuxDefaultRunnerFactory
 import ai.nuxie.sdk.nux.NuxEvent
 import ai.nuxie.sdk.nux.NuxExperienceRunner
 import ai.nuxie.sdk.nux.NuxExperienceServices
@@ -182,6 +183,10 @@ internal class NuxieCore(
 
     private val appContext = context.applicationContext ?: context
     private val nuxExperiences: NuxExperienceRunner? = overrides.nuxExperiences
+        ?: NuxDefaultRunnerFactory.createIfAvailable(
+            appContext = appContext,
+            currentActivity = { presentations.purchaseActivity() ?: lifecycleCoordinator.purchaseActivity() },
+        )
     private val nuxDirectory: File? = if (nuxExperiences == null) {
         null
     } else {

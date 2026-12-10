@@ -18,6 +18,12 @@ import kotlinx.coroutines.withContext
  */
 internal interface NuxMachineByteSource {
     suspend fun bytes(path: String): ByteArray
+
+    /**
+     * Optional on-disk verified file lookup (used for `video` assets so large
+     * videos stream directly from disk without copying into a `ByteArray`).
+     */
+    suspend fun file(path: String): File? = null
 }
 
 /** Structured faults raised by a [NuxMachineByteSource]. */
@@ -55,6 +61,36 @@ internal class NuxByteSource(
 ) : NuxMachineByteSource {
     init {
         require(maxBytes >= 0L) { "maxBytes must be non-negative" }
+    }
+
+    override suspend fun file(path: String): File {
+        if (!isSafeRelativePath(path)) {
+            throw NuxMachineByteSourceFault.OutsideFolder(path)
+        }
+        val asset = publication.assets.firstOrNull { it.path == path }
+            ?: throw NuxMachineByteSourceFault.NoFile(path)
+        if (asset.kind == "video") {
+            val normalizedType = asset.contentType.lowercase(Locale.ROOT)
+            if (normalizedType !in SUPPORTED_VIDEO_CONTENT_TYPES) {
+                throw NuxMachineByteSourceFault.UnsupportedMediaType(
+                    path = path,
+                    contentType = asset.contentType,
+                )
+            }
+        }
+        onAskingChanged(true)
+        return try {
+            files.ensure(
+                key = asset.key,
+                sha256 = asset.sha256,
+                sizeBytes = asset.sizeBytes,
+                base = base,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } finally {
+            onAskingChanged(false)
+        }
     }
 
     override suspend fun bytes(path: String): ByteArray {

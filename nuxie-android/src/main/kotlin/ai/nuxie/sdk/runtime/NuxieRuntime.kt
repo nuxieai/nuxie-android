@@ -48,6 +48,21 @@ internal class NuxieRuntime(
             }
         }
 
+    /** Opens an empty CSS-mode surface file (zero-`.riv` `views.bin` v3 scenes). */
+    fun newEmptyFile(
+        renderer: NuxieAndroidVulkanRenderer?,
+        width: Float = 390f,
+        height: Float = 844f,
+    ): NuxieRuntimeFile? {
+        require(width.isFinite() && width > 0f && height.isFinite() && height > 0f) {
+            "Empty surface dimensions must be finite and positive"
+        }
+        val rendererHandle = renderer?.requireHandle() ?: 0L
+        return native.newEmptyFile(rendererHandle, width, height)
+            .takeUnless { it == 0L }
+            ?.let { NuxieRuntimeFile(it, native) }
+    }
+
     fun newAndroidVulkanRenderer(
         pixelWidth: Int,
         pixelHeight: Int,
@@ -277,6 +292,14 @@ internal class NuxieRuntimeFile(
             native.newNamedArtboard(file, name)
         }
         return handle
+            .takeUnless { it == 0L }
+            ?.let { NuxieRuntimeArtboard(it, native, ::viewModelCatalog) }
+    }
+
+    fun newArtboardAt(index: Int): NuxieRuntimeArtboard? {
+        require(index >= 0) { "Artboard index must be nonnegative" }
+        val file = owned.require()
+        return native.newArtboardAt(file, index)
             .takeUnless { it == 0L }
             ?.let { NuxieRuntimeArtboard(it, native, ::viewModelCatalog) }
     }
@@ -915,6 +938,8 @@ internal class NuxieRuntimePlayer internal constructor(
                 textGeometry = interaction.textGeometry,
                 focusResults = primary.focusResults + interaction.focusResults,
                 focusState = focusPlayer?.readFocusState(),
+                presses = primary.presses + interaction.presses,
+                swipes = primary.swipes + interaction.swipes,
             )
         } catch (error: Throwable) {
             // Native mutations cannot be rolled back after a partial composite step.

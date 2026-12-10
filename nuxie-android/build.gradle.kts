@@ -195,6 +195,8 @@ val compileHostRenderBridge by tasks.registering(Exec::class) {
   description = "Compiles the host JVM JNI adapter against scripting-enabled NUXIE_HOST_CAPI_LIB."
   inputs.file("src/main/cpp/nuxie_runtime_android.c")
   inputs.file("src/main/cpp/nuxie_executor_jni.c")
+  inputs.file("src/main/cpp/nuxie_machine_jni.c")
+  inputs.file("src/main/cpp/nuxie_machine_abi.h")
   inputs.file("src/main/cpp/nuxie_jni_attachment.c")
   inputs.file("src/main/cpp/nuxie_jni_attachment.h")
   inputs.file("src/main/cpp/nuxie_host_installs.h")
@@ -254,6 +256,7 @@ val compileHostRenderBridge by tasks.registering(Exec::class) {
       "-I${rootProject.file("runtime/prebuilt/include")}",
       file("src/main/cpp/nuxie_runtime_android.c"),
       file("src/main/cpp/nuxie_executor_jni.c"),
+      file("src/main/cpp/nuxie_machine_jni.c"),
       file("src/main/cpp/nuxie_jni_attachment.c"),
       capi,
       "-Wl,-rpath,${capi.parentFile}",
@@ -321,6 +324,79 @@ tasks.register<Test>("executorContractTest") {
   inputs.file(executorBridgeLibrary)
 }
 
+// Host JVM JNI qualification for `nuxie_machine_jni.c` against a real `nux-machine-capi`
+// staticlib (`.a`) or shared library (`.dylib`/`.so`) without needing an Android device.
+val hostMachineCapiLibrary = providers.systemProperty("nuxie.machine.capi.lib")
+  .orElse(providers.environmentVariable("NUXIE_HOST_MACHINE_CAPI_LIB"))
+val machineBridgeDirectory = layout.buildDirectory.dir("machine-contract/native")
+val machineBridgeLibrary = machineBridgeDirectory.map {
+  it.file("libnuxie_machine_android_host.$hostLibrarySuffix")
+}
+val compileMachineBridge by tasks.registering(Exec::class) {
+  group = "verification"
+  description = "Compiles the Nux machine host JNI bridge against NUXIE_HOST_MACHINE_CAPI_LIB."
+  inputs.files(
+    "src/main/cpp/nuxie_machine_jni.c",
+    "src/main/cpp/nuxie_machine_abi.h",
+    "src/main/cpp/nuxie_jni_attachment.c",
+    "src/main/cpp/nuxie_jni_attachment.h",
+    "src/main/cpp/nuxie_logging_policy.h",
+  )
+  hostMachineCapiLibrary.orNull?.let { inputs.file(it) }
+  hostCapiLibrary.orNull?.let { inputs.file(it) }
+  outputs.file(machineBridgeLibrary)
+  doFirst {
+    check(hostIsMac || hostIsLinux) { "Machine JNI qualification supports macOS and Linux." }
+    val machineLib = hostMachineCapiLibrary.orNull?.let(::file)?.canonicalFile
+      ?: throw GradleException(
+        "Set NUXIE_HOST_MACHINE_CAPI_LIB to libnux_machine_capi.a/.dylib/.so built from nux-machine-capi.",
+      )
+    check(machineLib.isFile) { "NUXIE_HOST_MACHINE_CAPI_LIB is not a file: $machineLib" }
+    val output = machineBridgeLibrary.get().asFile
+    output.parentFile.mkdirs()
+    val javaHome = file(System.getProperty("java.home"))
+    val platformInclude = if (hostIsMac) "darwin" else "linux"
+    commandLine(buildList<Any> {
+      add(if (hostIsMac) "clang" else "cc")
+      add(if (hostIsMac) "-dynamiclib" else "-shared")
+      addAll(listOf(
+        "-fPIC", "-O2", "-pthread",
+        "-I${javaHome.resolve("include")}",
+        "-I${javaHome.resolve("include/$platformInclude")}",
+        file("src/main/cpp/nuxie_machine_jni.c"),
+        file("src/main/cpp/nuxie_jni_attachment.c"),
+      ))
+      if (machineLib.extension == "a") {
+        if (hostIsMac) {
+          addAll(listOf("-Wl,-force_load", machineLib))
+        } else {
+          addAll(listOf("-Wl,--whole-archive", machineLib, "-Wl,--no-whole-archive"))
+        }
+      }
+      if (hostIsLinux) addAll(listOf("-ldl", "-Wl,-z,defs"))
+      addAll(listOf("-o", output))
+    })
+  }
+}
+
+tasks.register<Test>("machineContractTest") {
+  group = "verification"
+  description = "Runs real native Nux machine JNI contracts with -Xcheck:jni."
+  dependsOn(compileMachineBridge, "compileDebugUnitTestKotlin", "compileDebugUnitTestJavaWithJavac",
+    "processDebugUnitTestJavaRes")
+  testClassesDirs = tasks.named<Test>("testDebugUnitTest").get().testClassesDirs
+  classpath = tasks.named<Test>("testDebugUnitTest").get().classpath
+  filter.includeTestsMatching("ai.nuxie.sdk.runtime.NuxMachineNativeHostTest")
+  maxParallelForks = 1
+  forkEvery = 1
+  environment("NUXIE_HOST_CAPI_LIB", "")
+  systemProperty("nuxie.machine.jni.lib", machineBridgeLibrary.get().asFile.absolutePath)
+  hostMachineCapiLibrary.orNull?.let { systemProperty("nuxie.machine.capi.lib", file(it).absolutePath) }
+  hostCapiLibrary.orNull?.let { systemProperty("nuxie.runtime.capi.lib", file(it).absolutePath) }
+  jvmArgs("-Xcheck:jni")
+  inputs.file(machineBridgeLibrary)
+}
+
 tasks.register<JavaExec>("hostRenderHarness") {
   group = "host render"
   description = "Renders a published Experience to deterministic headless Vulkan CPU frames."
@@ -346,9 +422,11 @@ tasks.withType<Test>().matching {
 }.configureEach {
   filter.excludeTestsMatching("ai.nuxie.sdk.hostrender.HostRenderSmokeTest")
   filter.excludeTestsMatching("ai.nuxie.sdk.runtime.RuntimeExecutorHostTest")
+  filter.excludeTestsMatching("ai.nuxie.sdk.runtime.NuxMachineNativeHostTest")
   // Host runtime selection is process-wide. Keep ordinary unit tests isolated
   // from a developer shell that happens to configure the live host harness.
   environment("NUXIE_HOST_CAPI_LIB", "")
+  environment("NUXIE_HOST_MACHINE_CAPI_LIB", "")
   // A failed test prints its assertion's message, not only its class and line,
   // since the repository check keeps no test reports.
   testLogging {

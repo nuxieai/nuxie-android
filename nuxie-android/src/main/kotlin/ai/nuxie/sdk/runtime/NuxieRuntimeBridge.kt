@@ -96,6 +96,9 @@ internal object NuxieRuntimeBridge {
     /** Factory-first import over verified release bytes -> file handle (0 = failure). */
     external fun nativeFileNew(renderer: Long, bytes: ByteArray): Long
 
+    /** Construct an empty CSS-mode surface file without `.riv` scene bytes (Stage 8). */
+    external fun nativeFileNewEmpty(renderer: Long, width: Float, height: Float): Long
+
     /** Script-inert import followed by an exact copy of the authored catalog. */
     private external fun nativeFileInspectAssets(bytes: ByteArray): Array<NativeExpectedFileAsset>?
 
@@ -184,6 +187,9 @@ internal object NuxieRuntimeBridge {
 
     /** nux_artboard_instance_new at index 0 (the default artboard). */
     external fun nativeArtboardInstanceNewDefault(file: Long): Long
+
+    /** nux_artboard_instance_new at [index] (used by Nux Machine scene artboard index). */
+    external fun nativeArtboardInstanceNewAt(file: Long, index: Int): Long
 
     external fun nativeArtboardInstanceFree(artboard: Long)
 

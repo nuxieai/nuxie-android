@@ -424,6 +424,9 @@ internal interface NuxieTypedRuntimeNative : NuxieSemanticNative {
         videoEnabled: Boolean = false,
     ): Long = error("newFile is not implemented")
 
+    fun newEmptyFile(rendererHandle: Long, width: Float, height: Float): Long =
+        error("newEmptyFile is not implemented")
+
     fun videoSetCaptions(player: Long, component: Long, language: String, cues: List<NuxieVideoCaptionCue>): Int = error("videoSetCaptions is not implemented")
     fun videoCaption(player: Long, component: Long): NuxieVideoCaption = error("videoCaption is not implemented")
     fun videoClock(player: Long, component: Long, monotonicSeconds: Double, clock: NuxieVideoClock): Int = error("videoClock is not implemented")
@@ -443,6 +446,9 @@ internal interface NuxieTypedRuntimeNative : NuxieSemanticNative {
 
     fun newDefaultArtboard(fileHandle: Long): Long =
         error("newDefaultArtboard is not implemented")
+
+    fun newArtboardAt(fileHandle: Long, index: Int): Long =
+        error("newArtboardAt is not implemented")
 
     fun newNamedArtboard(fileHandle: Long, name: String): Long =
         error("newNamedArtboard is not implemented")
@@ -612,6 +618,9 @@ internal object JniNuxieTypedRuntimeNative : NuxieTypedRuntimeNative {
         videoEnabled,
     )
 
+    override fun newEmptyFile(rendererHandle: Long, width: Float, height: Float): Long =
+        NuxieRuntimeBridge.nativeFileNewEmpty(rendererHandle, width, height)
+
     override fun videoSetCaptions(player: Long, component: Long, language: String, cues: List<NuxieVideoCaptionCue>): Int {
         require(cues.size <= 100_000)
         val languageBytes = language.toByteArray(Charsets.UTF_8)
@@ -709,6 +718,9 @@ internal object JniNuxieTypedRuntimeNative : NuxieTypedRuntimeNative {
 
     override fun newDefaultArtboard(fileHandle: Long): Long =
         NuxieRuntimeBridge.nativeArtboardInstanceNewDefault(fileHandle)
+
+    override fun newArtboardAt(fileHandle: Long, index: Int): Long =
+        NuxieRuntimeBridge.nativeArtboardInstanceNewAt(fileHandle, index)
 
     override fun newNamedArtboard(fileHandle: Long, name: String): Long =
         NuxieRuntimeBridge.nativeArtboardInstanceNewNamed(fileHandle, name)
