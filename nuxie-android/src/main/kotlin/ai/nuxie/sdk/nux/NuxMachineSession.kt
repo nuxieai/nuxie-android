@@ -87,8 +87,17 @@ internal fun interface NuxMachineSessionFactory {
     fun open(plan: ByteArray, views: ByteArray): NuxMachineSession
 }
 
-/** Identifier of one outgoing mutation call on a Nux machine session. */
-internal data class NuxMachineCallID(val value: Long)
+/** Identifier of one outgoing mutation call on a Nux machine session (`NuxMachineCallId`). */
+internal data class NuxMachineCallID(
+    val record: Long,
+    val generation: Int = 0,
+    val counter: Long = 0L,
+) {
+    constructor(value: Long) : this(record = 0L, generation = 0, counter = value)
+
+    val value: Long
+        get() = counter
+}
 
 /** One outgoing mutation call ask queued by a Nux machine session. */
 internal class NuxMachineCallAsk(

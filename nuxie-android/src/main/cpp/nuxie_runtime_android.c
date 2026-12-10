@@ -9,8 +9,8 @@
 
 #if defined(__ANDROID__)
 #include <android/native_window_jni.h>
-#include <dlfcn.h>
 #endif
+#include <dlfcn.h>
 #include <jni.h>
 #include <pthread.h>
 #include <limits.h>
@@ -26,6 +26,28 @@
 #include "nuxie_logging_policy.h"
 #include "nuxie_host_installs.h"
 #include "nuxie_jni_attachment.h"
+#include "nuxie_machine_abi.h"
+
+static void *resolve_nux_capi_ext_symbol(const char *name) {
+  void *sym = dlsym(RTLD_DEFAULT, name);
+  if (sym != NULL) return sym;
+#if defined(__ANDROID__)
+  void *capi = dlopen("libnux_capi.so", RTLD_NOLOAD | RTLD_LAZY);
+  if (capi != NULL) sym = dlsym(capi, name);
+#endif
+  return sym;
+}
+
+typedef struct NuxPlayerStepInfoExt {
+  struct NuxPlayerStepInfo base;
+  size_t taken_pointer_count;
+  size_t swipe_count;
+  size_t press_count;
+} NuxPlayerStepInfoExt;
+
+_Static_assert(offsetof(NuxPlayerStepInfoExt, taken_pointer_count) ==
+                   sizeof(struct NuxPlayerStepInfo),
+               "NuxPlayerStepInfoExt must append directly to NuxPlayerStepInfo");
 
 // Native diagnostics use the same Kotlin policy as every other SDK log.
 #if defined(__ANDROID__)
@@ -1249,6 +1271,35 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileNew(
   return status == NUX_STATUS_OK ? as_handle(file) : 0;
 }
 
+JNIEXPORT jlong JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileNewEmpty(
+    JNIEnv *env, jobject self, jlong renderer, jfloat width, jfloat height) {
+  (void)env;
+  (void)self;
+  if (!isfinite(width) || !isfinite(height) || width <= 0.0f || height <= 0.0f) return 0;
+  struct NuxFile *file = NULL;
+  if (renderer != 0) {
+    typedef NuxStatus (*EmptyVulkanFn)(struct NuxAndroidVulkanRenderer *, float, float,
+                                       struct NuxFile **, struct NuxCapiResult **);
+    EmptyVulkanFn fn = NULL;
+    void *sym = resolve_nux_capi_ext_symbol("nux_file_new_empty_android_vulkan");
+    if (sym == NULL) return 0;
+    memcpy(&fn, &sym, sizeof(sym));
+    struct NuxCapiResult *result = NULL;
+    NuxStatus status = fn((struct NuxAndroidVulkanRenderer *)from_handle(renderer),
+                          (float)width, (float)height, &file, &result);
+    log_and_free_result("file_new_empty_android_vulkan", status, result);
+    return status == NUX_STATUS_OK ? as_handle(file) : 0;
+  }
+  typedef NuxStatus (*EmptyFn)(float, float, const struct NuxRenderCallbacks *, struct NuxFile **);
+  EmptyFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_file_new_empty");
+  if (sym == NULL) return 0;
+  memcpy(&fn, &sym, sizeof(sym));
+  NuxStatus status = fn((float)width, (float)height, NULL, &file);
+  return status == NUX_STATUS_OK ? as_handle(file) : 0;
+}
+
 JNIEXPORT void JNICALL
 Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileFree(
     JNIEnv *env, jobject self, jlong file) {
@@ -1585,6 +1636,18 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeArtboardInstanceNewDefault(
   struct NuxArtboardInstance *instance = NULL;
   NuxStatus status = nux_artboard_instance_new(
       (const struct NuxFile *)from_handle(file), 0, &instance);
+  return status == NUX_STATUS_OK ? as_handle(instance) : 0;
+}
+
+JNIEXPORT jlong JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeArtboardInstanceNewAt(
+    JNIEnv *env, jobject self, jlong file, jint index) {
+  (void)env;
+  (void)self;
+  if (file == 0 || index < 0) return 0;
+  struct NuxArtboardInstance *instance = NULL;
+  NuxStatus status = nux_artboard_instance_new(
+      (const struct NuxFile *)from_handle(file), (size_t)index, &instance);
   return status == NUX_STATUS_OK ? as_handle(instance) : 0;
 }
 
@@ -2890,12 +2953,18 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
   jclass host_value_class = NULL;
   jclass host_field_class = NULL;
   jclass change_class = NULL;
+  jclass press_class = NULL;
+  jclass swipe_class = NULL;
+  jclass scene_obj_class = NULL;
+  jclass byte_array_class = NULL;
   jclass outcome_class = NULL;
   jintArray pointer_hits = NULL;
   jobjectArray events = NULL;
   jobjectArray host_commands = NULL;
   jobject text_geometry = NULL;
   jobjectArray changes = NULL;
+  jobjectArray presses = NULL;
+  jobjectArray swipes = NULL;
   jobject outcome = NULL;
   int failed = 0;
 
@@ -3105,10 +3174,11 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
     goto typed_step_cleanup;
   }
 
-  struct NuxPlayerStepInfo info;
-  memset(&info, 0, sizeof(info));
-  info.struct_size = (uint32_t)sizeof(info);
-  accessor_status = nux_player_step_result_info(step_result, &info);
+  NuxPlayerStepInfoExt info_ext;
+  memset(&info_ext, 0, sizeof(info_ext));
+  info_ext.base.struct_size = (uint32_t)sizeof(info_ext);
+  accessor_status = nux_player_step_result_info(step_result, &info_ext.base);
+  struct NuxPlayerStepInfo info = info_ext.base;
   if (accessor_status != NUX_STATUS_OK) {
     reported_status = accessor_status;
     failed = 1;
@@ -3117,7 +3187,8 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
   if (info.focus_input_result_count > INT32_MAX ||
       info.pointer_result_count > INT32_MAX ||
       info.event_count > INT32_MAX || info.host_command_count > INT32_MAX ||
-      info.view_model_change_count > INT32_MAX) {
+      info.view_model_change_count > INT32_MAX ||
+      info_ext.press_count > INT32_MAX || info_ext.swipe_count > INT32_MAX) {
     failed = 1;
     goto typed_step_cleanup;
   }
@@ -3155,6 +3226,26 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
   change_class = (*env)->FindClass(
       env, "ai/nuxie/sdk/runtime/NativeViewModelChange");
   if (clear_jni_exception(env) || change_class == NULL) {
+    failed = 1;
+    goto typed_step_cleanup;
+  }
+  press_class = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativePlayerPress");
+  if (clear_jni_exception(env) || press_class == NULL) {
+    failed = 1;
+    goto typed_step_cleanup;
+  }
+  swipe_class = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativePlayerSwipe");
+  if (clear_jni_exception(env) || swipe_class == NULL) {
+    failed = 1;
+    goto typed_step_cleanup;
+  }
+  scene_obj_class = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativeMachineSceneObject");
+  if (clear_jni_exception(env) || scene_obj_class == NULL) {
+    failed = 1;
+    goto typed_step_cleanup;
+  }
+  byte_array_class = (*env)->FindClass(env, "[B");
+  if (clear_jni_exception(env) || byte_array_class == NULL) {
     failed = 1;
     goto typed_step_cleanup;
   }
@@ -3206,12 +3297,27 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
     failed = 1;
     goto typed_step_cleanup;
   }
+  jmethodID press_constructor = (*env)->GetMethodID(
+      env, press_class, "<init>",
+      "(ILai/nuxie/sdk/runtime/NativeMachineSceneObject;ZLjava/lang/String;)V");
+  jmethodID swipe_constructor = (*env)->GetMethodID(
+      env, swipe_class, "<init>",
+      "(ILai/nuxie/sdk/runtime/NativeMachineSceneObject;)V");
+  jmethodID scene_obj_constructor = (*env)->GetMethodID(
+      env, scene_obj_class, "<init>", "(IJJ[I[J[I[J[[B)V");
+  if (clear_jni_exception(env) || press_constructor == NULL ||
+      swipe_constructor == NULL || scene_obj_constructor == NULL) {
+    failed = 1;
+    goto typed_step_cleanup;
+  }
   jmethodID outcome_constructor = (*env)->GetMethodID(
       env, outcome_class, "<init>",
       "(Z[I[Lai/nuxie/sdk/runtime/NativeRuntimeEvent;"
       "[Lai/nuxie/sdk/runtime/NativeHostCommand;"
       "[Lai/nuxie/sdk/runtime/NativeViewModelChange;"
-      "Lai/nuxie/sdk/runtime/NativeTextGeometryCapture;[Z)V");
+      "Lai/nuxie/sdk/runtime/NativeTextGeometryCapture;[Z"
+      "[Lai/nuxie/sdk/runtime/NativePlayerPress;"
+      "[Lai/nuxie/sdk/runtime/NativePlayerSwipe;)V");
   if (clear_jni_exception(env) || outcome_constructor == NULL) {
     failed = 1;
     goto typed_step_cleanup;
@@ -3537,15 +3643,212 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
                                        step_result, text_run_names, &failed);
   }
   if (!failed) {
+    typedef NuxStatus (*StepPressFn)(const struct NuxPlayerStepResult *, size_t, NuxExtPlayerPress *);
+    typedef NuxStatus (*StepSwipeFn)(const struct NuxPlayerStepResult *, size_t, NuxExtPlayerSwipe *);
+    StepPressFn press_fn = NULL;
+    StepSwipeFn swipe_fn = NULL;
+    if (info_ext.press_count > 0) {
+      void *sym = resolve_nux_capi_ext_symbol("nux_player_step_result_press");
+      if (sym != NULL) memcpy(&press_fn, &sym, sizeof(sym));
+    }
+    if (info_ext.swipe_count > 0) {
+      void *sym = resolve_nux_capi_ext_symbol("nux_player_step_result_swipe");
+      if (sym != NULL) memcpy(&swipe_fn, &sym, sizeof(sym));
+    }
+    jsize press_total = (press_fn != NULL) ? (jsize)info_ext.press_count : 0;
+    jsize swipe_total = (swipe_fn != NULL) ? (jsize)info_ext.swipe_count : 0;
+    presses = (*env)->NewObjectArray(env, press_total, press_class, NULL);
+    swipes = (*env)->NewObjectArray(env, swipe_total, swipe_class, NULL);
+    if (clear_jni_exception(env) || presses == NULL || swipes == NULL) {
+      failed = 1;
+    }
+    for (jsize pi = 0; !failed && pi < press_total; pi++) {
+      NuxExtPlayerPress p;
+      memset(&p, 0, sizeof(p));
+      p.struct_size = (uint32_t)sizeof(p);
+      accessor_status = press_fn(step_result, (size_t)pi, &p);
+      if (accessor_status != NUX_STATUS_OK || p.path_len > INT32_MAX || p.row_key_count > INT32_MAX) {
+        reported_status = accessor_status != NUX_STATUS_OK ? accessor_status : NUX_STATUS_RUNTIME_ERROR;
+        failed = 1;
+        break;
+      }
+      jintArray pa = (*env)->NewIntArray(env, (jsize)p.path_len);
+      jlongArray pl = (*env)->NewLongArray(env, (jsize)p.path_len);
+      jintArray ra = (*env)->NewIntArray(env, (jsize)p.row_key_count);
+      jlongArray rh = (*env)->NewLongArray(env, (jsize)p.row_key_count);
+      jobjectArray rb = (*env)->NewObjectArray(env, (jsize)p.row_key_count, byte_array_class, NULL);
+      if (clear_jni_exception(env) || pa == NULL || pl == NULL || ra == NULL || rh == NULL || rb == NULL) {
+        failed = 1;
+      }
+      if (!failed && p.path_len > 0) {
+        jint *tmp_a = calloc(p.path_len, sizeof(jint));
+        jlong *tmp_l = calloc(p.path_len, sizeof(jlong));
+        if (tmp_a == NULL || tmp_l == NULL) {
+          failed = 1;
+        } else {
+          for (size_t k = 0; k < p.path_len; k++) {
+            tmp_a[k] = (jint)p.path[k].artboard_global_id;
+            tmp_l[k] = (jlong)p.path[k].local_id;
+          }
+          (*env)->SetIntArrayRegion(env, pa, 0, (jsize)p.path_len, tmp_a);
+          (*env)->SetLongArrayRegion(env, pl, 0, (jsize)p.path_len, tmp_l);
+          if (clear_jni_exception(env)) failed = 1;
+        }
+        free(tmp_a);
+        free(tmp_l);
+      }
+      if (!failed && p.row_key_count > 0) {
+        jint *tmp_a = calloc(p.row_key_count, sizeof(jint));
+        jlong *tmp_h = calloc(p.row_key_count, sizeof(jlong));
+        if (tmp_a == NULL || tmp_h == NULL) {
+          failed = 1;
+        } else {
+          for (size_t k = 0; k < p.row_key_count; k++) {
+            tmp_a[k] = (jint)p.row_keys[k].artboard_global_id;
+            tmp_h[k] = (jlong)p.row_keys[k].host_local_id;
+            struct NuxByteView bv = {p.row_keys[k].key.data, p.row_keys[k].key.len};
+            jbyteArray kb = new_byte_view(env, bv);
+            if (kb == NULL) { failed = 1; break; }
+            (*env)->SetObjectArrayElement(env, rb, (jsize)k, kb);
+            (*env)->DeleteLocalRef(env, kb);
+            if (clear_jni_exception(env)) { failed = 1; break; }
+          }
+          if (!failed) {
+            (*env)->SetIntArrayRegion(env, ra, 0, (jsize)p.row_key_count, tmp_a);
+            (*env)->SetLongArrayRegion(env, rh, 0, (jsize)p.row_key_count, tmp_h);
+            if (clear_jni_exception(env)) failed = 1;
+          }
+        }
+        free(tmp_a);
+        free(tmp_h);
+      }
+      jlong local_id = (p.object.kind == NUX_EXT_SCENE_COMMAND_OBJECT_ID) ? 0 : (jlong)p.object.value;
+      jlong created_id = (p.object.kind == NUX_EXT_SCENE_COMMAND_OBJECT_ID) ? (jlong)p.object.value : 0;
+      jobject sobj = (!failed)
+          ? (*env)->NewObject(env, scene_obj_class, scene_obj_constructor,
+                              (jint)p.object.kind, local_id, created_id, pa, pl, ra, rh, rb)
+          : NULL;
+      jstring ptext = NULL;
+      if (!failed && p.has_text) {
+        struct NuxStringView sv = {(const char *)p.text.ptr, p.text.len};
+        ptext = new_string_view(env, sv);
+        if (ptext == NULL) failed = 1;
+      }
+      jobject pobj = (!failed && sobj != NULL)
+          ? (*env)->NewObject(env, press_class, press_constructor, (jint)p.kind, sobj,
+                              p.has_text ? JNI_TRUE : JNI_FALSE, ptext)
+          : NULL;
+      if (!failed && pobj != NULL) {
+        (*env)->SetObjectArrayElement(env, presses, pi, pobj);
+        if (clear_jni_exception(env)) failed = 1;
+      } else {
+        failed = 1;
+      }
+      if (pobj != NULL) (*env)->DeleteLocalRef(env, pobj);
+      if (ptext != NULL) (*env)->DeleteLocalRef(env, ptext);
+      if (sobj != NULL) (*env)->DeleteLocalRef(env, sobj);
+      if (rb != NULL) (*env)->DeleteLocalRef(env, rb);
+      if (rh != NULL) (*env)->DeleteLocalRef(env, rh);
+      if (ra != NULL) (*env)->DeleteLocalRef(env, ra);
+      if (pl != NULL) (*env)->DeleteLocalRef(env, pl);
+      if (pa != NULL) (*env)->DeleteLocalRef(env, pa);
+    }
+    for (jsize si = 0; !failed && si < swipe_total; si++) {
+      NuxExtPlayerSwipe s;
+      memset(&s, 0, sizeof(s));
+      s.struct_size = (uint32_t)sizeof(s);
+      accessor_status = swipe_fn(step_result, (size_t)si, &s);
+      if (accessor_status != NUX_STATUS_OK || s.path_len > INT32_MAX || s.row_key_count > INT32_MAX) {
+        reported_status = accessor_status != NUX_STATUS_OK ? accessor_status : NUX_STATUS_RUNTIME_ERROR;
+        failed = 1;
+        break;
+      }
+      jintArray pa = (*env)->NewIntArray(env, (jsize)s.path_len);
+      jlongArray pl = (*env)->NewLongArray(env, (jsize)s.path_len);
+      jintArray ra = (*env)->NewIntArray(env, (jsize)s.row_key_count);
+      jlongArray rh = (*env)->NewLongArray(env, (jsize)s.row_key_count);
+      jobjectArray rb = (*env)->NewObjectArray(env, (jsize)s.row_key_count, byte_array_class, NULL);
+      if (clear_jni_exception(env) || pa == NULL || pl == NULL || ra == NULL || rh == NULL || rb == NULL) {
+        failed = 1;
+      }
+      if (!failed && s.path_len > 0) {
+        jint *tmp_a = calloc(s.path_len, sizeof(jint));
+        jlong *tmp_l = calloc(s.path_len, sizeof(jlong));
+        if (tmp_a == NULL || tmp_l == NULL) {
+          failed = 1;
+        } else {
+          for (size_t k = 0; k < s.path_len; k++) {
+            tmp_a[k] = (jint)s.path[k].artboard_global_id;
+            tmp_l[k] = (jlong)s.path[k].local_id;
+          }
+          (*env)->SetIntArrayRegion(env, pa, 0, (jsize)s.path_len, tmp_a);
+          (*env)->SetLongArrayRegion(env, pl, 0, (jsize)s.path_len, tmp_l);
+          if (clear_jni_exception(env)) failed = 1;
+        }
+        free(tmp_a);
+        free(tmp_l);
+      }
+      if (!failed && s.row_key_count > 0) {
+        jint *tmp_a = calloc(s.row_key_count, sizeof(jint));
+        jlong *tmp_h = calloc(s.row_key_count, sizeof(jlong));
+        if (tmp_a == NULL || tmp_h == NULL) {
+          failed = 1;
+        } else {
+          for (size_t k = 0; k < s.row_key_count; k++) {
+            tmp_a[k] = (jint)s.row_keys[k].artboard_global_id;
+            tmp_h[k] = (jlong)s.row_keys[k].host_local_id;
+            struct NuxByteView bv = {s.row_keys[k].key.data, s.row_keys[k].key.len};
+            jbyteArray kb = new_byte_view(env, bv);
+            if (kb == NULL) { failed = 1; break; }
+            (*env)->SetObjectArrayElement(env, rb, (jsize)k, kb);
+            (*env)->DeleteLocalRef(env, kb);
+            if (clear_jni_exception(env)) { failed = 1; break; }
+          }
+          if (!failed) {
+            (*env)->SetIntArrayRegion(env, ra, 0, (jsize)s.row_key_count, tmp_a);
+            (*env)->SetLongArrayRegion(env, rh, 0, (jsize)s.row_key_count, tmp_h);
+            if (clear_jni_exception(env)) failed = 1;
+          }
+        }
+        free(tmp_a);
+        free(tmp_h);
+      }
+      jlong local_id = (s.object.kind == NUX_EXT_SCENE_COMMAND_OBJECT_ID) ? 0 : (jlong)s.object.value;
+      jlong created_id = (s.object.kind == NUX_EXT_SCENE_COMMAND_OBJECT_ID) ? (jlong)s.object.value : 0;
+      jobject sobj = (!failed)
+          ? (*env)->NewObject(env, scene_obj_class, scene_obj_constructor,
+                              (jint)s.object.kind, local_id, created_id, pa, pl, ra, rh, rb)
+          : NULL;
+      jobject swobj = (!failed && sobj != NULL)
+          ? (*env)->NewObject(env, swipe_class, swipe_constructor, (jint)s.direction, sobj)
+          : NULL;
+      if (!failed && swobj != NULL) {
+        (*env)->SetObjectArrayElement(env, swipes, si, swobj);
+        if (clear_jni_exception(env)) failed = 1;
+      } else {
+        failed = 1;
+      }
+      if (swobj != NULL) (*env)->DeleteLocalRef(env, swobj);
+      if (sobj != NULL) (*env)->DeleteLocalRef(env, sobj);
+      if (rb != NULL) (*env)->DeleteLocalRef(env, rb);
+      if (rh != NULL) (*env)->DeleteLocalRef(env, rh);
+      if (ra != NULL) (*env)->DeleteLocalRef(env, ra);
+      if (pl != NULL) (*env)->DeleteLocalRef(env, pl);
+      if (pa != NULL) (*env)->DeleteLocalRef(env, pa);
+    }
+  }
+  if (!failed) {
     outcome = (*env)->NewObject(
         env, outcome_class, outcome_constructor,
         (jboolean)(info.keep_going ? JNI_TRUE : JNI_FALSE), pointer_hits,
-        events, host_commands, changes, text_geometry, focus_results);
+        events, host_commands, changes, text_geometry, focus_results, presses, swipes);
     if (clear_jni_exception(env) || outcome == NULL) failed = 1;
   }
 
 typed_step_cleanup:
   free_focus_inputs(&focus_inputs);
+  if (swipes != NULL) (*env)->DeleteLocalRef(env, swipes);
+  if (presses != NULL) (*env)->DeleteLocalRef(env, presses);
   if (focus_results != NULL) (*env)->DeleteLocalRef(env, focus_results);
   if (step_result != NULL) {
     NuxStatus free_status = nux_player_step_result_free(step_result);
@@ -3557,6 +3860,10 @@ typed_step_cleanup:
   if (events != NULL) (*env)->DeleteLocalRef(env, events);
   if (pointer_hits != NULL) (*env)->DeleteLocalRef(env, pointer_hits);
   if (outcome_class != NULL) (*env)->DeleteLocalRef(env, outcome_class);
+  if (byte_array_class != NULL) (*env)->DeleteLocalRef(env, byte_array_class);
+  if (scene_obj_class != NULL) (*env)->DeleteLocalRef(env, scene_obj_class);
+  if (swipe_class != NULL) (*env)->DeleteLocalRef(env, swipe_class);
+  if (press_class != NULL) (*env)->DeleteLocalRef(env, press_class);
   if (change_class != NULL) (*env)->DeleteLocalRef(env, change_class);
   if (host_field_class != NULL) (*env)->DeleteLocalRef(env, host_field_class);
   if (host_value_class != NULL) (*env)->DeleteLocalRef(env, host_value_class);

@@ -207,6 +207,8 @@ internal data class NuxiePlayerStepOutcome(
     val textGeometry: NuxieTextGeometryCapture = NuxieTextGeometryCapture.NotRequested,
     val focusResults: List<Boolean> = emptyList(),
     val focusState: NuxieFocusState? = null,
+    val presses: List<NuxiePlayerPress> = emptyList(),
+    val swipes: List<NuxiePlayerSwipe> = emptyList(),
 )
 
 /** JNI construction shapes copied from one owned `NuxPlayerStepResult`. */
@@ -218,6 +220,8 @@ internal data class NativePlayerStepOutcome(
     val viewModelChanges: Array<NativeViewModelChange>,
     val textGeometry: NativeTextGeometryCapture? = null,
     val focusResults: BooleanArray = booleanArrayOf(),
+    val presses: Array<NativePlayerPress> = emptyArray(),
+    val swipes: Array<NativePlayerSwipe> = emptyArray(),
 )
 
 internal data class NativeHostCommand(
@@ -320,6 +324,8 @@ internal fun NativePlayerStepOutcome.toPlayerStepOutcome(): NuxiePlayerStepOutco
         },
         textGeometry = textGeometry.toTextGeometryCapture(),
         focusResults = focusResults.toList(),
+        presses = presses.map(NativePlayerPress::toPlayerPress),
+        swipes = swipes.map(NativePlayerSwipe::toPlayerSwipe),
     )
 
 private fun NativeHostValue.toHostValue(): NuxieHostValue = when (kind) {
