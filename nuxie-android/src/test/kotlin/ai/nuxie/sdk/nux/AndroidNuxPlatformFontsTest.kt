@@ -101,4 +101,73 @@ class AndroidNuxPlatformFontsTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun apiBelow31ParsesFontsXmlWithAxisChildElements() {
+        val dir = Files.createTempDirectory("nux-platform-fonts-axis").toFile()
+        try {
+            File(dir, "Roboto-Regular.ttf").writeBytes("AXIS-UPRIGHT".toByteArray())
+            File(dir, "Roboto-Italic.ttf").writeBytes("AXIS-ITALIC".toByteArray())
+            val fontsXml = File(dir, "fonts.xml").apply {
+                writeText(
+                    """
+                    <familyset version="23">
+                      <family name="sans-serif">
+                        <font weight="400" style="normal">Roboto-Regular.ttf
+                          <axis tag="wdth" stylevalue="100" />
+                        </font>
+                        <font weight="400" style="italic">Roboto-Italic.ttf
+                          <axis tag="wdth" stylevalue="100" />
+                          <axis tag="ital" stylevalue="1" />
+                        </font>
+                        <font weight="700" style="normal">Roboto-Bold.ttf
+                          <axis tag="wght" stylevalue="700" />
+                        </font>
+                      </family>
+                    </familyset>
+                    """.trimIndent(),
+                )
+            }
+
+            val loader = AndroidNuxPlatformFonts(
+                apiLevel = 28,
+                fontDirectory = dir,
+                fontsXmlFile = fontsXml,
+            )
+
+            assertArrayEquals("AXIS-UPRIGHT".toByteArray(), loader.load(italic = false))
+            assertArrayEquals("AXIS-ITALIC".toByteArray(), loader.load(italic = true))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun otcCollectionWithUnextractableBytesDoesNotFallBackToRawBytes() {
+        val dir = Files.createTempDirectory("nux-platform-fonts-otc").toFile()
+        try {
+            File(dir, "NotoSansCJK.otc").writeBytes("NOT-A-VALID-OTC".toByteArray())
+            val fontsXml = File(dir, "fonts.xml").apply {
+                writeText(
+                    """
+                    <familyset version="23">
+                      <family name="sans-serif">
+                        <font weight="400" style="normal" index="0">NotoSansCJK.otc</font>
+                      </family>
+                    </familyset>
+                    """.trimIndent(),
+                )
+            }
+
+            val loader = AndroidNuxPlatformFonts(
+                apiLevel = 28,
+                fontDirectory = dir,
+                fontsXmlFile = fontsXml,
+            )
+
+            assertNull(loader.load(italic = false))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

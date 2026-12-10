@@ -88,7 +88,7 @@ internal class AndroidNuxPlatformFonts(
         val familyBody = familyMatch.groupValues[1]
         for (fontMatch in FONT_TAG_REGEX.findAll(familyBody)) {
             val attrs = fontMatch.groupValues[1]
-            val filename = fontMatch.groupValues[2].trim()
+            val filename = XML_NON_FILENAME_REGEX.replace(fontMatch.groupValues[2], "").trim()
             if (filename.isEmpty()) continue
             val weight = ATTR_WEIGHT_REGEX.find(attrs)?.groupValues?.get(1)?.toIntOrNull()
             val fontStyle = ATTR_STYLE_REGEX.find(attrs)?.groupValues?.get(1)?.lowercase(Locale.ROOT)
@@ -112,7 +112,8 @@ internal class AndroidNuxPlatformFonts(
             return extracted
         }
         // Only fall back to raw bytes for standalone .ttf/.otf files when index == 0.
-        return if (ttcIndex == 0 && !file.name.lowercase(Locale.ROOT).endsWith(".ttc")) raw else null
+        val lowerName = file.name.lowercase(Locale.ROOT)
+        return if (ttcIndex == 0 && !lowerName.endsWith(".ttc") && !lowerName.endsWith(".otc")) raw else null
     }
 
     @TargetApi(31)
@@ -148,7 +149,8 @@ internal class AndroidNuxPlatformFonts(
         private val SANS_SERIF_FAMILY_REGEX = Regex(
             """<family\b[^>]*\bname\s*=\s*"sans-serif"[^>]*>([\s\S]*?)</family>""",
         )
-        private val FONT_TAG_REGEX = Regex("""<font\b([^>]*)>([^<]+)</font>""")
+        private val FONT_TAG_REGEX = Regex("""<font\b([^>]*)>([\s\S]*?)</font>""")
+        private val XML_NON_FILENAME_REGEX = Regex("""<!--[\s\S]*?-->|<axis\b[^>]*>[\s\S]*?</axis>|<[^>]+>""")
         private val ATTR_WEIGHT_REGEX = Regex("""\bweight\s*=\s*"(\d+)"""")
         private val ATTR_STYLE_REGEX = Regex("""\bstyle\s*=\s*"([a-zA-Z]+)"""")
         private val ATTR_INDEX_REGEX = Regex("""\bindex\s*=\s*"(\d+)"""")
