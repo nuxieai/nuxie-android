@@ -2,15 +2,17 @@ package ai.nuxie.example
 
 import java.net.ServerSocket
 import java.net.SocketException
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 import org.json.JSONObject
 
-/** Real loopback HTTP; no internal Feature publication or lifecycle hooks. */
+/** Real loopback HTTP serving `/v1/sync` for example instrumentation tests. */
 internal class ExampleFeatureServer : AutoCloseable {
   private val socket = ServerSocket(0)
   val url = "http://127.0.0.1:${socket.localPort}"
   @Volatile var balance = 3
   @Volatile var rejectProfiles = false
+  private val revision = AtomicLong(1L)
   private val worker = thread(name = "feature-observation-http") {
     try {
       while (!socket.isClosed) socket.accept().use { connection ->
@@ -39,26 +41,42 @@ internal class ExampleFeatureServer : AutoCloseable {
           check(read > 0)
           offset += read
         }
-        val path = request.split(' ')[1]
+        val path = request.split(' ')[1].substringBefore('?')
         val status: Int
         val response: String
         when {
-          path == "/profile" && !rejectProfiles -> {
+          path == "/v1/sync" && !rejectProfiles -> {
+            val req = JSONObject(String(requestBytes, Charsets.UTF_8))
+            val items = req.optJSONArray("items")
+            var personId = req.getJSONObject("person").getString("id")
+            var taken = 0L
+            if (items != null) {
+              for (i in 0 until items.length()) {
+                val item = items.getJSONObject(i)
+                taken = maxOf(taken, item.getLong("n"))
+                val kind = item.optString("kind")
+                if (kind == "identify" || kind == "reset") {
+                  personId = item.getString("id")
+                }
+              }
+            }
+            val rev = revision.incrementAndGet()
             status = 200
-            response = """{"schemaVersion":"nuxie.journey-plane-profile.v2","status":"ok","delivery":{"renderBaseUrl":"https://render.example/","assetBaseUrl":"https://assets.example/"},"features":[{"id":"exports","type":"metered","balance":$balance,"unlimited":false,"nextResetAt":null,"interval":null}],"facts":{"properties":{},"memberships":{},"assignments":{}},"armedLegs":[],"releases":[]}"""
+            response = """{"taken":$taken,"now":"2026-12-11T15:00:00.000000Z","id":"$personId","heard":"2026-12-11T15:00:00.000000Z","revision":$rev,"facts":{"revision":$rev,"properties":{},"access":{"exports":{"ends":null,"changed":"2026-12-11T15:00:00.000000Z","balance":$balance,"unlimited":false}},"assignments":{}},"published":{"tag":"t1","experiences":[],"counted_events":[]}}"""
           }
-          path == "/entitled" -> {
+          path == "/v1/wait" -> {
             status = 200
-            response = JSONObject().put("customerId", JSONObject(String(requestBytes, Charsets.UTF_8)).getString("customerId"))
-              .put("featureId", "exports").put("requiredBalance", 1).put("code", "allowed")
-              .put("type", "metered").put("allowed", true).put("unlimited", false).put("balance", balance).toString()
+            response = """{"changed":false}"""
+          }
+          path == "/v1/events" -> {
+            status = 200
+            response = """{"accepted":1,"now":"2026-12-11T15:00:00.000000Z"}"""
           }
           else -> { status = 503; response = "{}" }
         }
         val bytes = response.toByteArray()
         connection.getOutputStream().apply {
-          write(("HTTP/1.1 $status Test\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\n" +
-            "Nuxie-App-Id: app_golden\r\nNuxie-App-Environment: test\r\nETag: \"feature-$balance\"\r\nConnection: close\r\n\r\n").toByteArray())
+          write(("HTTP/1.1 $status Test\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray())
           write(bytes)
           flush()
         }

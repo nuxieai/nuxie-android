@@ -1,7 +1,5 @@
 package ai.nuxie.sdk.nux
 
-import ai.nuxie.sdk.presentation.ExperienceLoadingView
-import ai.nuxie.sdk.presentation.loadingHighlight
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Application

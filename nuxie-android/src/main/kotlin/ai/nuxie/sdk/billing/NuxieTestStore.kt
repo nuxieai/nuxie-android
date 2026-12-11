@@ -1,13 +1,15 @@
 package ai.nuxie.sdk.billing
 
-import ai.nuxie.sdk.network.NuxieApi
+import ai.nuxie.sdk.sync.NuxieSyncApiError
+import ai.nuxie.sdk.sync.SyncCoordinator
+import ai.nuxie.sdk.sync.SyncCoordinatorError
+import ai.nuxie.sdk.sync.SyncPurchaseResponse
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.JsonObject
 
 internal enum class TestStorePurchaseChoice { PURCHASED, PENDING, CANCELLED, FAILED }
 internal enum class TestStoreRestoreChoice { RESTORED, NO_PURCHASES, FAILED }
@@ -19,16 +21,23 @@ internal interface TestStoreChoices {
     suspend fun restore(): TestStoreRestoreChoice
 }
 
-/** Asks the server to grant a Test Store purchase; answers with the `/purchase` body carrying access. */
+/**
+ * Asks `POST /v1/purchase` (`type = "test_store"`) to grant a Test Store purchase,
+ * pinned to the initiating `installId` and `distinctId`.
+ */
 internal fun interface TestStoreGranting {
-    suspend fun grant(catalogProductId: String, transactionId: String, distinctId: String): JsonObject
+    suspend fun grant(
+        productId: String,
+        transactionId: String,
+        expectedInstallId: UUID?,
+        expectedDistinctId: String,
+    ): SyncPurchaseResponse
 }
 
 internal data class TestStorePurchaseResponse(
     val result: PurchaseResult,
     val transactionId: String? = null,
-    /** The server's `/purchase` answer for a granted purchase. */
-    val access: JsonObject? = null,
+    val syncResponse: SyncPurchaseResponse? = null,
 )
 
 internal data class TestStoreRestoreResponse(
@@ -38,27 +47,46 @@ internal data class TestStoreRestoreResponse(
 
 /**
  * Customer-scoped purchases with no Play transaction or verification evidence.
- * A purchase asks the server to grant the Product's Features, as RevenueCat's
- * Test Store does; without that grant it fails.
+ * A purchase posts `POST /v1/purchase` (`type = "test_store"`) via [SyncCoordinator],
+ * which commits the returned authoritative `facts` directly into `sync-*.db`.
  */
 internal class NuxieTestStore(
     private val choices: TestStoreChoices,
     private val granting: TestStoreGranting,
 ) {
+    constructor(
+        choices: TestStoreChoices,
+        syncCoordinator: SyncCoordinator,
+    ) : this(
+        choices = choices,
+        granting = TestStoreGranting { productId, transactionId, expectedInstallId, expectedDistinctId ->
+            syncCoordinator.submitTestStorePurchase(
+                productId = productId,
+                transactionId = transactionId,
+                expectedInstallId = expectedInstallId,
+                expectedDistinctId = expectedDistinctId,
+            )
+        },
+    )
+
     private val mutex = Mutex()
     private val purchases = mutableMapOf<String, MutableMap<String, StoreProduct>>()
 
     /**
      * Grants whose outcome is unknown (the server may have committed them) keep
      * their transaction IDs, oldest first, so the customer's next Purchased of
-     * the same Product replays one instead of granting again. A purchase takes
-     * its ID while it runs, so one that overlaps it is a purchase of its own.
+     * the same Product replays one instead of granting again.
      */
     private val unsettledTransactionIds = mutableMapOf<Pair<String, String>, ArrayDeque<String>>()
 
-    suspend fun purchase(product: StoreProduct, distinctId: String, activity: android.app.Activity? = null): TestStorePurchaseResponse {
+    suspend fun purchase(
+        product: StoreProduct,
+        distinctId: String,
+        installId: UUID? = null,
+        activity: android.app.Activity? = null,
+    ): TestStorePurchaseResponse {
         // Do not hold storage ownership while waiting for a human choice. The
-        // initiating customer is retained even if the SDK identity changes.
+        // initiating customer and install are pinned even if identity changes while choosing.
         return when (if (activity == null) choices.purchase(product) else choices.purchase(product, activity)) {
             TestStorePurchaseChoice.PURCHASED -> {
                 val attempt = distinctId to product.productId
@@ -67,23 +95,40 @@ internal class NuxieTestStore(
                         unsettled.removeFirst().also { if (unsettled.isEmpty()) unsettledTransactionIds.remove(attempt) }
                     }
                 } ?: "nuxie-test-${UUID.randomUUID()}"
-                val access = try {
-                    granting.grant(product.productId, transactionId, distinctId)
+                val response = try {
+                    granting.grant(
+                        productId = product.productId,
+                        transactionId = transactionId,
+                        expectedInstallId = installId,
+                        expectedDistinctId = distinctId,
+                    )
                 } catch (cancellation: CancellationException) {
                     withContext(NonCancellable) {
-                        mutex.withLock { unsettledTransactionIds.getOrPut(attempt) { ArrayDeque() }.addLast(transactionId) }
+                        mutex.withLock {
+                            unsettledTransactionIds.getOrPut(attempt) { ArrayDeque() }.addLast(transactionId)
+                        }
                     }
                     throw cancellation
                 } catch (failure: Exception) {
-                    if (failure !is NuxieApi.TestStoreGrantRefusedException) {
-                        mutex.withLock { unsettledTransactionIds.getOrPut(attempt) { ArrayDeque() }.addLast(transactionId) }
+                    val definitivelyRefused = failure is NuxieSyncApiError.BadRequest ||
+                        failure is NuxieSyncApiError.Unauthorized ||
+                        failure is NuxieSyncApiError.NotFound ||
+                        failure is NuxieSyncApiError.Conflict ||
+                        failure is NuxieSyncApiError.Gone ||
+                        failure is SyncCoordinatorError.InstallResetInFlight ||
+                        failure is SyncCoordinatorError.IdentityChangedInFlight ||
+                        failure is SyncCoordinatorError.Tombstoned
+                    if (!definitivelyRefused) {
+                        mutex.withLock {
+                            unsettledTransactionIds.getOrPut(attempt) { ArrayDeque() }.addLast(transactionId)
+                        }
                     }
                     return TestStorePurchaseResponse(PurchaseResult.Failed(failure))
                 }
                 mutex.withLock {
                     purchases.getOrPut(distinctId) { linkedMapOf() }[product.productId] = product
                 }
-                TestStorePurchaseResponse(PurchaseResult.Purchased, transactionId, access)
+                TestStorePurchaseResponse(PurchaseResult.Purchased, transactionId, response)
             }
             TestStorePurchaseChoice.PENDING -> TestStorePurchaseResponse(PurchaseResult.Pending)
             TestStorePurchaseChoice.CANCELLED -> TestStorePurchaseResponse(PurchaseResult.Cancelled)

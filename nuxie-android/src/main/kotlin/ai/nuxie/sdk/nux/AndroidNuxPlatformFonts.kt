@@ -1,6 +1,6 @@
 package ai.nuxie.sdk.nux
 
-import ai.nuxie.sdk.experiences.SystemFontData
+import ai.nuxie.sdk.runtime.SystemFontData
 import android.annotation.TargetApi
 import android.graphics.Paint
 import android.graphics.Typeface

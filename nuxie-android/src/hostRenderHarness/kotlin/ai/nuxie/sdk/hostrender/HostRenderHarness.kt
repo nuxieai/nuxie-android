@@ -1,7 +1,5 @@
 package ai.nuxie.sdk.hostrender
 
-import ai.nuxie.sdk.experiences.ExperienceAssetImportBuilder
-import ai.nuxie.sdk.experiences.ExperienceViewModelBinding
 import ai.nuxie.sdk.runtime.DecodedImage
 import ai.nuxie.sdk.runtime.NuxImageDecoder
 import ai.nuxie.sdk.runtime.NuxieRuntime
@@ -57,7 +55,7 @@ internal class HostRenderHarness(
         val inspected = checkNotNull(runtime.inspectFileAssets(sceneBytes)) {
             "Runtime could not inspect the Experience asset catalog"
         }
-        val prepared = ExperienceAssetImportBuilder.build(descriptor, artifacts, inspected)
+        val prepared = HostRenderDescriptor.buildAssetImport(descriptor, artifacts, inspected)
         var file: ai.nuxie.sdk.runtime.NuxieRuntimeFile? = null
         var artboard: ai.nuxie.sdk.runtime.NuxieRuntimeArtboard? = null
         var player: ai.nuxie.sdk.runtime.NuxieRuntimePlayer? = null
@@ -78,7 +76,7 @@ internal class HostRenderHarness(
             artboard = checkNotNull(file.newArtboard(artboardName)) {
                 "Experience artboard is unavailable"
             }
-            ExperienceViewModelBinding.defaultSchemaName(descriptor, artboardName)?.let {
+            HostRenderDescriptor.defaultSchemaName(descriptor, artboardName)?.let {
                 artboard.bindDefaultViewModel(it)
             }
             player = checkNotNull(artboard.newPlayer()) {

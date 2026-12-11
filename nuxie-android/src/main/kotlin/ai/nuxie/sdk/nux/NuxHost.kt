@@ -296,6 +296,14 @@ internal class NuxHost(
         settle()
     }
 
+    override suspend fun dismiss() = withContext(actorDispatcher) {
+        val active = onScreen ?: records.firstOrNull { !it.closing && it.presenter?.screenClaim?.showing == true }
+        if (active != null) {
+            close(active)
+            settle()
+        }
+    }
+
     override suspend fun end() = withContext(actorDispatcher) {
         val activeFiles = services?.files ?: return@withContext
         endingAll = true

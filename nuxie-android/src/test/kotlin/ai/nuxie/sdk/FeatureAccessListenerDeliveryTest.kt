@@ -1,11 +1,15 @@
 package ai.nuxie.sdk
 
-import ai.nuxie.sdk.billing.OptimisticFeatureOverlay
 import ai.nuxie.sdk.core.NuxieCore
 import ai.nuxie.sdk.features.FeatureAccess
-import ai.nuxie.sdk.features.FeatureType
+import ai.nuxie.sdk.network.HttpTransport
+import ai.nuxie.sdk.sync.SyncTimestamp
 import ai.nuxie.sdk.testsupport.FakeTransport
+import ai.nuxie.sdk.testsupport.InertBillingClientAdapter
 import android.os.Looper
+import java.io.File
+import java.net.URL
+import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
@@ -21,24 +25,25 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 
 @RunWith(RobolectricTestRunner::class)
-class FeatureAccessListenerJourneyReleaseDeliveryTest {
+class FeatureAccessListenerDeliveryTest {
+    private lateinit var storageDir: File
+
     @Before
     fun setUp() {
+        storageDir = Files.createTempDirectory("feature-listener-test").toFile()
         Nuxie.resetForTesting()
-        Nuxie.overridesForTesting = NuxieCore.Overrides(
-            transport = FakeTransport(),
-            registerLifecycle = false,
-        )
     }
 
     @After
     fun tearDown() {
         Nuxie.resetForTesting()
         Nuxie.overridesForTesting = null
+        Nuxie.listener = null
+        storageDir.deleteRecursively()
     }
 
     @Test
-    fun purchaseMutationDeliversOneMainThreadTransitionMatchingTheFlow() {
+    fun syncFactMutationDeliversOneMainThreadTransitionMatchingTheFlow() {
         val callbacks = mutableListOf<Callback>()
         val listener = object : NuxieListener {
             override fun onAppActionRequested(sdk: Nuxie, action: AppAction) = Unit
@@ -57,34 +62,55 @@ class FeatureAccessListenerJourneyReleaseDeliveryTest {
                 )
             }
         }
+        val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+        val transport = FakeTransport { request ->
+            if (request.url.path == "/v1/sync") {
+                val personId = FakeTransport.requestPersonId(request)
+                val taken = FakeTransport.requestTaken(request)
+                HttpTransport.Response(
+                    200,
+                    """{"taken":$taken,"now":"$nowIso","id":"$personId","heard":null,"revision":2,"facts":{"revision":2,"properties":{},"access":{"pro":{"ends":null,"changed":"$nowIso","unlimited":true}},"assignments":{}}}"""
+                        .encodeToByteArray(),
+                )
+            } else {
+                FakeTransport.defaultSyncResponse(request)
+            }
+        }
         Nuxie.listener = listener
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            transport = transport,
+            registerLifecycle = false,
+            suppressBackgroundWork = true,
+            disableDefaultNuxRunner = true,
+            billingClientFactory = InertBillingClientAdapter.factory,
+        )
         Nuxie.setup(
             RuntimeEnvironment.getApplication(),
-            NuxieConfiguration("pk_test_feature_listener").apply { logLevel = LogLevel.NONE },
+            NuxieConfiguration("pk_test_feature_listener").apply {
+                logLevel = LogLevel.NONE
+                testingOverrides.apiEndpoint = URL("https://device.nuxie.test")
+                testingOverrides.customStoragePath = storageDir
+                testingOverrides.suppressBackgroundWork = true
+            },
         )
-        drainCommittedEvents()
-        val workerFinished = CountDownLatch(1)
 
+        val workerFinished = CountDownLatch(1)
         Thread {
             runBlocking {
-                val core = requireNotNull(Nuxie.core)
-                core.features.applyOptimisticPurchaseProjection(
-                    core.identity.distinctId(),
-                    mapOf("pro" to OptimisticFeatureOverlay(FeatureType.BOOLEAN, false, null)),
-                )
+                Nuxie.refreshFeatures()
             }
             workerFinished.countDown()
         }.start()
 
-        assertFalse(workerFinished.await(100, TimeUnit.MILLISECONDS))
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
         while (workerFinished.count != 0L && System.nanoTime() < deadline) {
             shadowOf(Looper.getMainLooper()).idle()
             Thread.yield()
         }
-
         assertTrue(workerFinished.await(100, TimeUnit.MILLISECONDS))
-        val expected = FeatureAccess(true, false, null, FeatureType.BOOLEAN)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val expected = FeatureAccess(featureId = "pro", allowed = true, isMetered = true, unlimited = true)
         assertEquals(
             listOf(Callback("pro", null, expected, expected, Looper.getMainLooper().thread)),
             callbacks,
@@ -113,75 +139,58 @@ class FeatureAccessListenerJourneyReleaseDeliveryTest {
             }
         }
         Nuxie.listener = listener
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            transport = FakeTransport(),
+            registerLifecycle = false,
+            suppressBackgroundWork = true,
+            disableDefaultNuxRunner = true,
+            billingClientFactory = InertBillingClientAdapter.factory,
+        )
         Nuxie.setup(
             RuntimeEnvironment.getApplication(),
             NuxieConfiguration("pk_test_feature_listener_fence").apply {
                 logLevel = LogLevel.NONE
+                testingOverrides.apiEndpoint = URL("https://device.nuxie.test")
+                testingOverrides.customStoragePath = storageDir
+                testingOverrides.suppressBackgroundWork = true
             },
         )
-        drainCommittedEvents()
-        val workerFinished = CountDownLatch(1)
-        val granted = FeatureAccess(true, false, null, FeatureType.BOOLEAN)
+        val core = requireNotNull(Nuxie.core)
+        val genBefore = core.identity.snapshot().personGeneration
 
+        val workerFinished = CountDownLatch(1)
         Thread {
             runBlocking {
-                val core = requireNotNull(Nuxie.core)
-                core.features.applyOptimisticPurchaseProjection(
-                    core.identity.distinctId(),
-                    mapOf("pro" to OptimisticFeatureOverlay(FeatureType.BOOLEAN, false, null)),
+                core.featureInfo.publish(
+                    features = mapOf("pro" to FeatureAccess(featureId = "pro", allowed = true)),
+                    state = ai.nuxie.sdk.features.FeatureInfo.State.Ready,
+                    identityGeneration = genBefore,
                 )
             }
             workerFinished.countDown()
         }.start()
 
-        val mainLooper = shadowOf(Looper.getMainLooper())
+        val looper = shadowOf(Looper.getMainLooper())
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
-        while (mainLooper.isIdle && System.nanoTime() < deadline) {
-            Thread.yield()
-        }
-        assertFalse(mainLooper.isIdle)
-        assertEquals(granted, Nuxie.features.all.value.getValue("pro"))
-        assertFalse(workerFinished.await(10, TimeUnit.MILLISECONDS))
+        while (looper.isIdle && System.nanoTime() < deadline) Thread.yield()
+        assertFalse("callback should be queued on main looper", looper.isIdle)
 
-        // The stale grant callback is already posted. Changing identity must
-        // publish the removal now and make that queued grant fail its last-mile fence.
-        Nuxie.identify("replacement-${System.nanoTime()}")
-        mainLooper.idle()
-
-        assertTrue(workerFinished.await(100, TimeUnit.MILLISECONDS))
-        assertEquals(
-            listOf(
-                Callback(
-                    "pro",
-                    granted,
-                    FeatureAccess(false, false, null, FeatureType.BOOLEAN),
-                    null,
-                    Looper.getMainLooper().thread,
-                ),
-            ),
-            callbacks,
+        core.featureInfo.publish(
+            features = emptyMap(),
+            state = ai.nuxie.sdk.features.FeatureInfo.State.Unknown,
+            identityGeneration = genBefore + 1L,
+            notifyListener = false,
         )
-    }
-
-    private fun drainCommittedEvents() {
-        val drained = CountDownLatch(1)
-        Thread {
-            runBlocking { requireNotNull(Nuxie.core).eventLog.awaitBarrier() }
-            drained.countDown()
-        }.start()
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
-        while (drained.count != 0L && System.nanoTime() < deadline) {
-            shadowOf(Looper.getMainLooper()).idle()
-            Thread.yield()
-        }
-        assertTrue(drained.await(100, TimeUnit.MILLISECONDS))
+        looper.idle()
+        assertTrue(workerFinished.await(2, TimeUnit.SECONDS))
+        assertTrue("stale identity callback must be fenced on main thread", callbacks.isEmpty())
     }
 
     private data class Callback(
         val featureId: String,
         val oldAccess: FeatureAccess?,
         val newAccess: FeatureAccess,
-        val flowAccessDuringCallback: FeatureAccess?,
+        val observedInFlow: FeatureAccess?,
         val thread: Thread,
     )
 }

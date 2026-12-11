@@ -1,7 +1,5 @@
 package ai.nuxie.sdk.runtime
 
-import ai.nuxie.sdk.experiences.SystemFontProvider
-import ai.nuxie.sdk.experiences.SystemFontRequirement
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONObject

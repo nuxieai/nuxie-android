@@ -1,7 +1,6 @@
 package ai.nuxie.example
 
 import ai.nuxie.sdk.Nuxie
-import ai.nuxie.sdk.features.FeatureCheckPolicy
 import ai.nuxie.sdk.features.FeatureInfo
 import android.app.Activity
 import android.app.Application
@@ -67,19 +66,19 @@ class FeatureObservationLifecycleTest {
           return text
         }
         await("initial profile and panel") {
-          Nuxie.features.snapshot.value.state == FeatureInfo.State.Ready && displayed().contains("Balance: 3.0")
+          Nuxie.features.snapshot.value.state == FeatureInfo.State.Ready && displayed().contains("Balance: 3")
         }
         instrumentation.uiAutomation.executeShellCommand("input keyevent KEYCODE_HOME").close()
         await("Activity stopped") { stopped.get() === host }
         server.balance = 8
-        val refreshed = runBlocking { Nuxie.hasFeature("exports", policy = FeatureCheckPolicy.REMOTE) }
-        assertEquals(8.0, refreshed.balance!!, 0.0)
-        assertEquals(8.0, Nuxie.features.snapshot.value.all.getValue("exports").balance!!, 0.0)
+        val refreshed = runBlocking { Nuxie.hasFeature("exports", refresh = true) }
+        assertEquals(8, refreshed.balance)
+        assertEquals(8, Nuxie.features.snapshot.value.all.getValue("exports").balance)
         instrumentation.waitForIdleSync()
-        assertTrue("Stopped collector must not rewrite the hidden view", displayed().contains("Balance: 3.0"))
+        assertTrue("Stopped collector must not rewrite the hidden view", displayed().contains("Balance: 3"))
         app.startActivity(Intent(app, MainActivity::class.java)
           .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
-        await("latest access after resume") { displayed().contains("Balance: 8.0") }
+        await("latest access after resume") { displayed().contains("Balance: 8") }
         assertSame("Resume must use the same Activity", host, (app as ExampleApplication).currentActivity)
 
         stopped.set(null)
@@ -89,7 +88,7 @@ class FeatureObservationLifecycleTest {
         instrumentation.runOnMainSync { Nuxie.identify("feature-lifecycle-second-${SystemClock.elapsedRealtime()}") }
         await("new customer unknown") { Nuxie.features.snapshot.value.state == FeatureInfo.State.Unknown }
         assertTrue(Nuxie.features.snapshot.value.all.isEmpty())
-        assertTrue(displayed().contains("Balance: 8.0"))
+        assertTrue(displayed().contains("Balance: 8"))
         app.startActivity(Intent(app, MainActivity::class.java)
           .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
         await("new customer waiting panel") { displayed() == "Waiting for exports access for the current customer." }
@@ -99,7 +98,7 @@ class FeatureObservationLifecycleTest {
         await("recreated Activity resumed") { app.currentActivity is MainActivity && app.currentActivity !== host }
         activity = app.currentActivity
         assertEquals("Recreation must preserve the current customer", switchedCustomer, Nuxie.distinctId)
-        instrumentation.runOnMainSync { Nuxie.reset() }
+        runBlocking { Nuxie.reset() }
         val anonymousCustomer = Nuxie.distinctId
         assertNotEquals(switchedCustomer, anonymousCustomer)
         val beforeResetRecreation = activity!!

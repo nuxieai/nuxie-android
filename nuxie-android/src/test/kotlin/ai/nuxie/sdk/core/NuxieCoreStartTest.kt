@@ -7,22 +7,19 @@ import ai.nuxie.sdk.billing.PurchaseEvidence
 import ai.nuxie.sdk.billing.PurchaseSend
 import ai.nuxie.sdk.billing.PurchaseSyncReason
 import ai.nuxie.sdk.billing.StoredPurchaseState
-import ai.nuxie.sdk.events.StoredEvent
-import ai.nuxie.sdk.events.SystemEventNames
 import ai.nuxie.sdk.identity.CustomerKind
 import ai.nuxie.sdk.network.HttpTransport
+import ai.nuxie.sdk.sync.SyncTimestamp
+import ai.nuxie.sdk.sync.SyncUuid
 import ai.nuxie.sdk.testsupport.FakeTransport
 import ai.nuxie.sdk.testsupport.InertBillingClientAdapter
-import ai.nuxie.sdk.testsupport.canonicalJourneyProfileResponse
 import com.android.billingclient.api.BillingClient
-import java.io.File
 import java.security.MessageDigest
-import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -36,8 +33,7 @@ class NuxieCoreStartTest {
     val temporaryFolder = TemporaryFolder()
 
     @Test
-    fun anEntryDueAtLaunchReportsItsSyncToJourneys() = runBlocking {
-        val journeyEvents = CopyOnWriteArrayList<StoredEvent>()
+    fun pendingPurchaseDueAtLaunchSyncsViaV1PurchaseAndUpdatesFeatures() = runBlocking {
         val evidenceStore = InMemoryPurchaseEvidenceStore()
         val transport = FakeTransport()
         val storage = temporaryFolder.newFolder("core")
@@ -46,33 +42,31 @@ class NuxieCoreStartTest {
             apiKey = "pk_test_start_order",
             environment = NuxieEnvironment.DEVELOPMENT,
             logLevel = LogLevel.NONE,
-            beforeSend = null,
             overrides = NuxieCore.Overrides(
                 transport = transport,
                 registerLifecycle = false,
+                suppressBackgroundWork = true,
+                disableDefaultNuxRunner = true,
                 purchaseEvidenceStore = evidenceStore,
-                eventDatabaseFile = File(storage, "events.db"),
-                profileCacheDirectory = File(storage, "profiles"),
-                requestInitialProfileRefresh = false,
+                customStoragePath = storage,
                 billingClientFactory = InertBillingClientAdapter.factory,
-                journeyEventObserver = { journeyEvents += it },
             ),
         )
         try {
             val customer = core.identity.distinctId()
-            // The server accepts the purchase at once.
+            val installWire = SyncUuid.wire(core.syncStore.installStateSync().installId)
+            val nowIso = SyncTimestamp.format(System.currentTimeMillis())
             transport.respond = { request ->
                 when (request.url.path) {
-                    "/purchase" -> HttpTransport.Response(
+                    "/v1/purchase" -> HttpTransport.Response(
                         200,
-                        """{"success":true,"customer_id":"$customer","features":[],"catalog_product":{"id":"nuxie-pro","store_product_id":"play-pro","store_product_type":"nonConsumable"}}"""
+                        """{"now":"$nowIso","facts":{"revision":2,"properties":{},"access":{"pro":{"ends":null,"changed":"$nowIso","unlimited":true}},"assignments":{}}}"""
                             .encodeToByteArray(),
                     )
-                    "/profile" -> canonicalJourneyProfileResponse()
-                    else -> HttpTransport.Response(200, ByteArray(0))
+                    else -> FakeTransport.defaultSyncResponse(request)
                 }
             }
-            // An entry stored by an earlier launch, overdue now.
+
             evidenceStore.upsert(
                 PurchaseEvidence(
                     purchaseToken = "launch-token",
@@ -82,10 +76,15 @@ class NuxieCoreStartTest {
                     productType = BillingClient.ProductType.INAPP,
                     purchaseState = StoredPurchaseState.PURCHASED,
                     obfuscatedAccountId = accountHash(customer),
-                    buyerDistinctId = customer,
+                    ownerDistinctId = customer,
                     nuxieManaged = true,
                     acknowledged = true,
-                    pendingSend = PurchaseSend(PurchaseSyncReason.PURCHASE, customer, CustomerKind.ANONYMOUS),
+                    pendingSend = PurchaseSend(
+                        reason = PurchaseSyncReason.PURCHASE,
+                        distinctId = customer,
+                        customerKind = CustomerKind.ANONYMOUS,
+                        installId = installWire,
+                    ),
                     syncAttempts = 1,
                     retryDueAtMillis = 1L,
                     firstSeenMillis = 1L,
@@ -97,21 +96,16 @@ class NuxieCoreStartTest {
             )
 
             core.start()
+            core.purchases.flushPendingPurchases()
 
-            withTimeout(10_000) {
-                while (evidenceStore.load().getValue("launch-token").syncedEventEmitted.not()) delay(10)
+            withTimeout(5_000) {
+                while (!evidenceStore.load().getValue("launch-token").synced) delay(10)
             }
-            core.eventLog.awaitBarrier()
-            // The event log may offer one event again with a fresher admission;
-            // what matters is that this event reached Journey routing.
-            assertEquals(
-                "Journey routing receives the launch send's purchase_synced",
-                listOf(JsonPrimitive("launch-token")),
-                journeyEvents
-                    .filter { it.name == SystemEventNames.PURCHASE_SYNCED }
-                    .distinctBy { it.id }
-                    .map { it.properties["transaction_id"] },
-            )
+            assertTrue(evidenceStore.load().getValue("launch-token").synced)
+            withTimeout(5_000) {
+                while (!core.featureInfo.isAllowed("pro")) delay(10)
+            }
+            assertEquals(true, core.featureInfo.isAllowed("pro"))
         } finally {
             core.stopAndAwait()
         }

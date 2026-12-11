@@ -2,31 +2,60 @@ package ai.nuxie.sdk.nux
 
 import ai.nuxie.sdk.logging.NuxieLog
 import java.io.File
+import java.net.URL
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 
 /**
- * This install's own ID for Nux: minted once and persisted in the runner's
- * folder (`<base>/nuxie/nux/install`), so it stays stable across sign-in,
- * sign-out, and reset, and changes only when the app's storage is wiped.
- *
- * `POST /nux` and `POST /profile` name it as `installId`, and [NuxTrackID]
- * builds deterministic event IDs over it. Mirrors iOS `NuxInstall`.
+ * Storage path & wire formatting helpers for Nux and the unified `sync-<scopeHash>.db`.
  */
 internal object NuxInstall {
     private const val LOG_TAG = "Nuxie"
 
-    /** The runner's folder: `nuxie/nux` under the app's private storage base. */
+    /** The runner's legacy/unscoped folder: `nuxie/nux` under the app's private storage base. */
     fun directory(baseDirectory: File): File =
         File(File(baseDirectory, "nuxie"), "nux")
 
-    /** Canonical wire encoding of [id] used by `POST /nux` and `POST /profile`. */
+    /**
+     * Scoped runner folder (`nuxie/nux-<scopeHash>`) keyed identically to [syncDatabaseFile]
+     * so switching API keys or endpoints never shares persisted Nux Experience sessions.
+     */
+    fun directory(baseDirectory: File, apiKey: String, endpoint: URL): File =
+        File(File(baseDirectory, "nuxie"), "nux-${scopeHash(apiKey, endpoint)}")
+
+    /**
+     * Scoped path to the single unified SQLite database (`sync-<scopeHash>.db`),
+     * keyed by `(apiKey, canonicalEndpointOrigin)` so staging/prod or key switches never collide.
+     */
+    fun syncDatabaseFile(baseDirectory: File, apiKey: String, endpoint: URL): File {
+        val dir = File(baseDirectory, "nuxie")
+        dir.mkdirs()
+        return File(dir, "sync-${scopeHash(apiKey, endpoint)}.db")
+    }
+
+    private fun scopeHash(apiKey: String, endpoint: URL): String {
+        val origin = buildString {
+            append(endpoint.protocol.lowercase(Locale.ROOT))
+            append("://")
+            append(endpoint.host.lowercase(Locale.ROOT))
+            if (endpoint.port != -1) {
+                append(':')
+                append(endpoint.port)
+            }
+        }
+        return MessageDigest.getInstance("SHA-256")
+            .digest("$apiKey\u0000$origin".toByteArray(Charsets.UTF_8))
+            .take(16)
+            .joinToString("") { "%02x".format(it) }
+    }
+
+    /** Canonical wire encoding of [id]. */
     fun wire(id: UUID): String = id.toString().lowercase(Locale.ROOT)
 
     /**
      * Reads the persisted install ID in [directory], or creates and atomically
-     * writes a new one when absent or unreadable. If writing fails, logs the
-     * failure and returns the newly minted ID for this launch.
+     * writes a new one when absent or unreadable.
      */
     fun id(directory: File): UUID {
         val file = File(directory, "install")

@@ -1325,3 +1325,25 @@ internal class NuxieMachineVideoPlayback(
         }
     }
 }
+
+/** Preserve a completed interruption even when both focus callbacks occur between scene updates. */
+internal fun NuxieRuntimePlayer.reconcileVideoInterruption(
+    video: NuxieVideoOccurrence,
+    wasInterrupted: Boolean,
+    interrupted: Boolean,
+    interruptionEnded: Boolean,
+    dispatch: (List<NuxieVideoAction>) -> Unit,
+): Boolean {
+    var applied = wasInterrupted
+    if (interruptionEnded && !applied) {
+        videoCommand(video.componentId, 6, 1.0, 4)
+        // Commit suspension separately: one batch containing both edges would cancel them out.
+        // Draining also honors any authored pause already queued before focus returned.
+        dispatch(videoStep(video.componentId, 0, video.generation))
+        applied = true
+    }
+    if (applied != interrupted) {
+        videoCommand(video.componentId, 6, if (interrupted) 1.0 else 0.0, 4)
+    }
+    return interrupted
+}

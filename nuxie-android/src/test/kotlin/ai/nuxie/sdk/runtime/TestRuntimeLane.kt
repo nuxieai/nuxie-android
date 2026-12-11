@@ -137,6 +137,3 @@ internal class TestRuntimeLane : NuxieRuntimeLane {
         const val THREAD_NAME = "com.nuxie.runtime.android.native"
     }
 }
-
-internal fun testRunValues(snapshot: ai.nuxie.sdk.presentation.ExperienceRunSnapshot?) =
-    ai.nuxie.sdk.presentation.ExperienceRunValues(snapshot, TestRuntimeLane())

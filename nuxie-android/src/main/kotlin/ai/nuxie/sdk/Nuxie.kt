@@ -1,41 +1,53 @@
 package ai.nuxie.sdk
 
-import ai.nuxie.sdk.core.NuxieCore
-import ai.nuxie.sdk.core.CoreConstruction
-import ai.nuxie.sdk.core.SdkLifecycle
-import ai.nuxie.sdk.events.SystemEventNames
-import ai.nuxie.sdk.features.FeatureAccess
-import ai.nuxie.sdk.features.FeatureCheckPolicy
-import ai.nuxie.sdk.features.FeatureInfo
-import ai.nuxie.sdk.features.FeatureUsageResult
-import ai.nuxie.sdk.identity.UserTransitionCoordinator
 import ai.nuxie.sdk.billing.NuxiePurchaseDelegate
 import ai.nuxie.sdk.billing.PurchaseHandlingMode
 import ai.nuxie.sdk.billing.PurchaseResult
 import ai.nuxie.sdk.billing.RestoreResult
 import ai.nuxie.sdk.billing.StoreProduct
 import ai.nuxie.sdk.billing.SubscriptionReplacement
+import ai.nuxie.sdk.core.CoreConstruction
+import ai.nuxie.sdk.core.NuxieCore
+import ai.nuxie.sdk.core.SdkLifecycle
+import ai.nuxie.sdk.events.EventSanitizer
+import ai.nuxie.sdk.events.JsonValueConverter
+import ai.nuxie.sdk.features.FeatureAccess
+import ai.nuxie.sdk.features.FeatureInfo
+import ai.nuxie.sdk.features.SpendResult
+import ai.nuxie.sdk.identity.IdentityService
+import ai.nuxie.sdk.logging.NuxieLog as Log
+import ai.nuxie.sdk.nux.NuxEvent
+import ai.nuxie.sdk.nux.NuxWithdrawal
+import ai.nuxie.sdk.sync.SyncUuid
 import android.app.Activity
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
-import ai.nuxie.sdk.logging.NuxieLog as Log
 import java.lang.ref.WeakReference
-import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-/** Entry point for event capture, Features, Experiences and purchases. */
+/** Entry point for event capture, Features, Experiences, and purchases. */
 object Nuxie {
     private const val LOG_TAG = "Nuxie"
 
     private val featureInfoInstance = FeatureInfo()
+    private val identityAdmissionLock = Any()
     private val lifecycle = SdkLifecycle<NuxieCore>(
         prepareStop = { listener = null; it.prepareForShutdown() },
         stop = { state ->
-            try { state.stopAndAwait() } finally { featureInfoInstance.reset() }
+            try {
+                state.stopAndAwait()
+            } finally {
+                featureInfoInstance.reset(
+                    identityGeneration = 0L,
+                    notifyListener = false,
+                    allowGenerationRollback = true,
+                )
+            }
         },
     )
 
@@ -47,7 +59,7 @@ object Nuxie {
     @Volatile
     private var listenerReference = WeakReference<NuxieListener>(null)
 
-    /** Weak listener for Experience requests delivered to the host app. */
+    /** Weak listener for Experience requests and Feature changes delivered to the host app. */
     var listener: NuxieListener?
         get() = listenerReference.get()
         set(value) {
@@ -56,8 +68,6 @@ object Nuxie {
                 if (value == null) pendingCallbacks.toMap().also { pendingCallbacks.clear() }
                 else emptyMap()
             }
-            // Clearing the listener withdraws queued deliveries. In particular,
-            // shutdown must not wait for a main-thread callback after detaching it.
             withdrawn.forEach { (task, finish) ->
                 mainHandler.removeCallbacks(task)
                 finish()
@@ -74,36 +84,46 @@ object Nuxie {
     val features: FeatureInfo
         get() = core?.featureInfo ?: featureInfoInstance
 
-    /** Repeated setup, including during teardown, is ignored. Await shutdown before setting up again. */
+    /**
+     * Initializes the Nuxie SDK with [configuration].
+     *
+     * Hydrates cached `facts` synchronously from `sync-*.db` before starting foreground
+     * Sync presence (`GET /v1/wait` + `POST /v1/sync`).
+     * Repeated setup, including during teardown, is ignored. Await shutdown before setting up again.
+     */
     fun setup(context: Context, configuration: NuxieConfiguration) {
         val installed = lifecycle.install(create = {
-            require(configuration.apiKey.isNotBlank()) { "apiKey must not be blank." }
+            val trimmedKey = configuration.apiKey.trim()
+            require(trimmedKey.isNotEmpty()) { "apiKey must not be blank." }
             Log.configure(configuration.logLevel, configuration.redactSensitiveData)
             featureInfoInstance.onFeatureChange = { featureId, oldAccess, newAccess, isCurrent ->
-                deliverFeatureAccessChange(featureId, oldAccess, newAccess, isCurrent)
+                postFeatureAccessChange(featureId, oldAccess, newAccess, isCurrent)
             }
-            val core = CoreConstruction().build(beforeRollback = { listener = null }) { construction ->
-                construction.onFailure { featureInfoInstance.reset() }
+            CoreConstruction().build(beforeRollback = { listener = null }) { construction ->
+                construction.onFailure {
+                    featureInfoInstance.reset(
+                        identityGeneration = 0L,
+                        notifyListener = false,
+                        allowGenerationRollback = true,
+                    )
+                }
                 NuxieCore(
                     context = context,
-                    apiKey = configuration.apiKey,
+                    apiKey = trimmedKey,
                     environment = configuration.environment,
                     logLevel = configuration.logLevel,
-                    beforeSend = configuration.beforeSend?.let { hook -> { event -> inCallback { hook(event) } } },
                     featureInfo = featureInfoInstance,
-                    featureCacheTtlMillis = configuration.featureCacheTTL,
-                    localeIdentifier = configuration.localeIdentifier,
                     purchaseDelegate = configuration.purchaseDelegate,
                     purchaseHandlingMode = configuration.purchaseHandlingMode,
                     testStoreEnabled = configuration.testStoreEnabled,
                     apiEndpointOverride = configuration.testingOverrides.apiEndpoint,
+                    customStoragePath = configuration.testingOverrides.customStoragePath,
+                    suppressBackgroundWork = configuration.testingOverrides.suppressBackgroundWork,
+                    httpTransportOverride = configuration.testingOverrides.httpTransport,
                     overrides = overridesForTesting ?: NuxieCore.Overrides(),
-                    forwardingEnabled = { listener != null },
-                    forwardActivity = ::deliverActivity,
                     construction = construction,
                 )
             }
-            core
         }, start = { it.start(context as? Activity) })
         if (!installed) {
             Log.w(LOG_TAG, "SDK setup ignored while a graph is active or changing.")
@@ -127,14 +147,16 @@ object Nuxie {
     private inline fun <T> inCallback(block: () -> T): T {
         val depth = callbackDepth.get() ?: 0
         callbackDepth.set(depth + 1)
-        return try { block() } finally {
+        return try {
+            block()
+        } finally {
             if (depth == 0) callbackDepth.remove() else callbackDepth.set(depth)
         }
     }
 
-    // MARK: Trigger
+    // MARK: - Trigger
 
-    /** Capture an event for delivery and ordered Journey evaluation. */
+    /** Tracks an event and offers it locally to any active Nux Experience runner. */
     fun trigger(
         event: String,
         properties: Map<String, Any?>? = null,
@@ -142,88 +164,97 @@ object Nuxie {
         val operation = lifecycle.admit() ?: return
         val core = operation.graph
         try {
-            core.eventLog.capture(event, properties)
-        } finally { operation.finish() }
+            val trimmed = event.trim()
+            if (trimmed.isEmpty()) {
+                Log.w(LOG_TAG, "trigger called with empty event name; ignoring")
+                return
+            }
+            val now = core.nowMillis()
+            val sanitized = EventSanitizer.sanitizeDataTypes(properties.orEmpty())
+            val eventId = SyncUuid.wire(SyncUuid.v7(now))
+
+            core.enqueueFacadeOperation {
+                val idSnapshot = core.identity.snapshot()
+                val enriched = core.contextBuilder.buildEnrichedProperties(sanitized)
+                val wireProps = JsonValueConverter.fromMap(enriched)
+                val nuxEvent = NuxEvent.fromProperties(
+                    name = trimmed,
+                    properties = sanitized,
+                    person = idSnapshot.personGeneration,
+                    atMillis = now,
+                )
+                try {
+                    core.syncCoordinator.trackEvent(
+                        id = eventId,
+                        name = trimmed,
+                        atMillis = now,
+                        properties = wireProps,
+                        expectedDistinctId = idSnapshot.distinctId,
+                    )
+                } catch (error: Throwable) {
+                    Log.w(LOG_TAG, "Failed to persist event", error, Log.sensitive("event", trimmed))
+                    return@enqueueFacadeOperation
+                }
+                core.scheduleForegroundEventFlush()
+                core.nuxExperiences?.let { runner ->
+                    core.awaitNuxReady()
+                    runner.offer(nuxEvent)
+                }
+            }
+        } finally {
+            operation.finish()
+        }
     }
 
-    // MARK: Feature access
+    // MARK: - Features & Metering
 
     /**
-     * Check whether the current customer has access to a Feature.
-     * Metered Features are evaluated against [requiredBalance].
+     * Checks whether the current customer has access to [featureId].
+     *
+     * Returns in 0ms from cached `facts` when `!refresh`, `facts` are loaded, and any metered
+     * `staleAtMillis` deadline has not passed. Otherwise refreshes from `POST /v1/sync`.
      */
     suspend fun hasFeature(
         featureId: String,
-        requiredBalance: Double = 1.0,
-        entityId: String? = null,
-        policy: FeatureCheckPolicy = FeatureCheckPolicy.CACHE_FIRST,
-    ): FeatureAccess {
-        return lifecycle.withOperation { state ->
-            val core = state
-            when (policy) {
-                FeatureCheckPolicy.CACHE_FIRST -> core.features.checkWithCache(
-                    featureId = featureId,
-                    requiredBalance = requiredBalance,
-                    entityId = entityId,
-                )
-                FeatureCheckPolicy.REMOTE -> core.features.check(
-                    featureId = featureId,
-                    requiredBalance = requiredBalance,
-                    entityId = entityId,
-                )
-            }
-        }
+        requiredBalance: Int = 1,
+        refresh: Boolean = false,
+    ): FeatureAccess = lifecycle.withOperation { core ->
+        core.awaitPendingIdentityTransitions()
+        core.features.hasFeature(
+            featureId = featureId,
+            requiredBalance = requiredBalance,
+            refresh = refresh,
+        )
     }
-
-    // MARK: Feature use
-
-    /** Report metered Feature use without waiting for server confirmation. */
-    fun useFeature(
-        featureId: String,
-        amount: Double = 1.0,
-        entityId: String? = null,
-        metadata: Map<String, Any?>? = null,
-    ) {
-        val copiedMetadata = metadata?.toMap()
-        lifecycle.launchOperation({ it.scope }) {
-            runCatching { it.featureUsage.useFeatureAndWait(featureId, amount, entityId, false, copiedMetadata) }
-                .onFailure { failure -> Log.w(LOG_TAG, "Feature use failed", failure) }
-        }
-    }
-
-    /** Report metered Feature use and await the server-authoritative result. */
-    suspend fun useFeatureAndWait(
-        featureId: String,
-        amount: Double = 1.0,
-        entityId: String? = null,
-        setUsage: Boolean = false,
-        metadata: Map<String, Any?>? = null,
-    ): FeatureUsageResult {
-        return lifecycle.withOperation { state ->
-            val core = state
-            core.featureUsage.useFeatureAndWait(featureId, amount, entityId, setUsage, metadata)
-        }
-    }
-
-    /** Consume an exact quantity with an operation ID retained across caller retries. */
-    suspend fun consumeFeature(
-        featureId: String,
-        quantity: Double = 1.0,
-        operationId: String,
-        entityId: String? = null,
-    ): ai.nuxie.sdk.features.FeatureConsumptionResult {
-        return lifecycle.withOperation { state ->
-            val core = state
-            core.featureUsage.consumeFeature(featureId, quantity, operationId, entityId)
-        }
-    }
-
-    // MARK: Identity
 
     /**
-     * Associate the device with a known user. The same id with no properties
-     * is a full no-op; a different id migrates anonymous history (first
-     * identify only), starts a new session, and captures `$identify`.
+     * Atomically spends [amount] units of metered [featureId] via `POST /v1/spend`.
+     *
+     * Supply your own stable [operationId] to guarantee idempotent retries across network failures.
+     */
+    suspend fun spendFeature(
+        featureId: String,
+        amount: Int = 1,
+        operationId: String? = null,
+    ): SpendResult = lifecycle.withOperation { core ->
+        core.awaitPendingIdentityTransitions()
+        core.features.spendFeature(
+            featureId = featureId,
+            amount = amount,
+            operationId = operationId,
+        )
+    }
+
+    /** Forces a fresh sync and returns all evaluated feature access snapshots. */
+    suspend fun refreshFeatures(): Map<String, FeatureAccess> = lifecycle.withOperation { core ->
+        core.awaitPendingIdentityTransitions()
+        core.features.refreshFeatures()
+    }
+
+    // MARK: - Identity
+
+    /**
+     * Associates this install with a known user ID and optional properties.
      */
     fun identify(
         distinctId: String,
@@ -233,101 +264,122 @@ object Nuxie {
         val operation = lifecycle.admit() ?: return
         val core = operation.graph
         try {
-            require(distinctId.isNotBlank()) { "distinctId must not be blank." }
+            val trimmed = distinctId.trim()
+            require(trimmed.isNotEmpty()) { "distinctId must not be blank." }
 
-            val copiedUserProperties = userProperties?.toMap()
-            val copiedUserPropertiesSetOnce = userPropertiesSetOnce?.toMap()
-            val publication = core.identity.withDecision {
-                val identity = core.identity
-                val (oldDistinctId, previousPerson) = identity.distinctIdAndPerson()
-                val wasIdentified = identity.isIdentified
-                val hasDifferentDistinctId = distinctId != oldDistinctId
+            val sanitizedSet = JsonValueConverter.fromMap(
+                EventSanitizer.sanitizeDataTypes(userProperties.orEmpty()),
+            )
+            val sanitizedSetOnce = JsonValueConverter.fromMap(
+                EventSanitizer.sanitizeDataTypes(userPropertiesSetOnce.orEmpty()),
+            )
 
-                identity.setDistinctId(distinctId)
-                val (currentDistinctId, currentPerson) = identity.distinctIdAndPerson()
-                core.notifyNuxPersonIfChanged(previousPerson, currentPerson)
-                if (hasDifferentDistinctId) {
-                    core.userTransitions.enqueue(
-                        UserTransitionCoordinator.Transition(
-                            kind = UserTransitionCoordinator.Kind.IDENTIFY,
-                            from = oldDistinctId,
-                            to = currentDistinctId,
-                            migrateEvents = !wasIdentified,
-                            samePerson = !wasIdentified,
-                        ),
-                    )
-                    // Rotating on every same-id identify would fragment sessions.
-                    core.sessions.startSession()
+            core.enqueueIdentityOperation {
+                val alreadyCurrent = synchronized(identityAdmissionLock) {
+                    val snap = core.identity.snapshot()
+                    snap.isIdentified && snap.distinctId == trimmed
                 }
-
-                val hasUserProperties =
-                    copiedUserProperties != null || copiedUserPropertiesSetOnce != null
-                if (hasDifferentDistinctId || hasUserProperties) {
-                    copiedUserProperties?.let { identity.setUserProperties(it) }
-                    copiedUserPropertiesSetOnce?.let { identity.setOnceUserProperties(it) }
-
-                    val properties = linkedMapOf<String, Any?>(
-                        "distinct_id" to currentDistinctId,
-                    )
-                    if (!wasIdentified && hasDifferentDistinctId) {
-                        properties["\$anon_distinct_id"] = oldDistinctId
+                if (!alreadyCurrent) {
+                    try {
+                        core.syncCoordinator.identify(trimmed)
+                    } catch (error: Throwable) {
+                        Log.w(LOG_TAG, "Failed to persist identify transition", error)
+                        return@enqueueIdentityOperation
                     }
-                    copiedUserProperties?.let { properties["\$set"] = it }
-                    copiedUserPropertiesSetOnce?.let { properties["\$set_once"] = it }
-                    core.eventLog.capture(
-                        SystemEventNames.IDENTIFY,
-                        properties,
-                        distinctIdOverride = currentDistinctId,
+                }
+                val result = synchronized(identityAdmissionLock) {
+                    core.identity.applyIdentify(trimmed)
+                }
+                if (result.changed) {
+                    core.featureInfo.reset(
+                        identityGeneration = result.snapshot.personGeneration,
+                        notifyListener = result.personChanged,
+                    )
+                    core.nuxExperiences?.let { runner ->
+                        core.awaitNuxReady()
+                        val admission = core.nextNuxAdmission()
+                        if (result.personChanged) {
+                            runner.personIs(result.snapshot.personGeneration)
+                            runner.withdraw(admission, NuxWithdrawal.PERSON_CHANGED)
+                        } else {
+                            runner.withdraw(admission, NuxWithdrawal.SIGNED_IN)
+                        }
+                    }
+                    core.features.handleIdentityChanged(
+                        distinctId = trimmed,
+                        identityGeneration = result.snapshot.personGeneration,
                     )
                 }
-
-                // Every durable consequence above belongs to this transition even
-                // if the visible publication synchronously identifies again.
-                if (hasDifferentDistinctId) {
-                    core.stageFeatureUserChange(oldDistinctId, currentDistinctId)
-                } else {
-                    null
+                if (sanitizedSet.isNotEmpty() || sanitizedSetOnce.isNotEmpty()) {
+                    runCatching {
+                        core.syncCoordinator.setProperties(
+                            set = sanitizedSet,
+                            setOnce = sanitizedSetOnce,
+                            expectedDistinctId = trimmed,
+                        )
+                    }
+                }
+                if (!core.effectiveSuppressBackgroundWork) {
+                    core.producerScope.launch {
+                        runCatching { core.syncCoordinator.sync() }
+                        if (result.changed) {
+                            runCatching { core.purchases.handleIdentityChanged() }
+                        }
+                    }
                 }
             }
-
-            // Publish after this decision has staged every durable consequence.
-            // An outer App Action may still hold the reentrant identity fence;
-            // nested transitions cannot erase the durable work above.
-            publication?.let {
-                kotlinx.coroutines.runBlocking { core.featureInfo.publish(it) }
-            }
-        } finally { operation.finish() }
+        } finally {
+            operation.finish()
+        }
     }
 
-    /** End the identified session and return to a (new or kept) anonymous id. */
-    fun reset(keepAnonymousId: Boolean = false) {
+    /**
+     * Resets the current install, minting a fresh install UUID and fresh anonymous ID
+     * and wiping cached state.
+     */
+    suspend fun reset() {
         val operation = lifecycle.admit() ?: return
-        val core = operation.graph
-        try {
-            val publication = core.identity.withDecision {
-                val identity = core.identity
-                val (previousDistinctId, previousPerson) = identity.distinctIdAndPerson()
-                identity.reset(keepAnonymousId)
-                val (newDistinctId, newPerson) = identity.distinctIdAndPerson()
-                core.notifyNuxPersonIfChanged(previousPerson, newPerson)
-                core.userTransitions.enqueue(
-                    UserTransitionCoordinator.Transition(
-                        kind = UserTransitionCoordinator.Kind.RESET,
-                        from = previousDistinctId,
-                        to = newDistinctId,
-                        migrateEvents = false,
-                        samePerson = false,
-                    ),
-                )
-                core.sessions.resetSession()
-
-                // Publication is staged after every durable reset consequence so
-                // reentrant identify cannot cause this RESET transition to vanish.
-                core.stageFeatureUserChange(previousDistinctId, newDistinctId)
+        lifecycle.execute(operation) { core ->
+            val freshAnon = IdentityService.generateAnonymousId()
+            val completion = CompletableDeferred<Unit>()
+            val enqueued = core.enqueueIdentityOperation {
+                try {
+                    // Persist durable reset first; if SQLite fails, propagate without
+                    // mutating in-memory identity so durable and in-memory state stay aligned.
+                    core.syncCoordinator.resetInstall(newDistinctId = freshAnon)
+                    val snap = synchronized(identityAdmissionLock) {
+                        core.identity.applyReset(freshAnon)
+                    }
+                    core.featureInfo.reset(
+                        identityGeneration = snap.personGeneration,
+                        notifyListener = true,
+                    )
+                    core.nuxExperiences?.let { runner ->
+                        core.awaitNuxReady()
+                        val admission = core.nextNuxAdmission()
+                        runner.personIs(snap.personGeneration)
+                        runner.withdraw(admission, NuxWithdrawal.PERSON_CHANGED)
+                    }
+                    core.features.handleIdentityChanged(
+                        distinctId = freshAnon,
+                        identityGeneration = snap.personGeneration,
+                    )
+                    if (!core.effectiveSuppressBackgroundWork) {
+                        core.syncCoordinator.startForeground()
+                        core.producerScope.launch {
+                            runCatching { core.purchases.handleIdentityChanged() }
+                        }
+                    }
+                    completion.complete(Unit)
+                } catch (error: Throwable) {
+                    completion.completeExceptionally(error)
+                }
             }
-
-            kotlinx.coroutines.runBlocking { core.featureInfo.publish(publication) }
-        } finally { operation.finish() }
+            if (!enqueued) {
+                throw IllegalStateException("Nuxie SDK is shutting down.")
+            }
+            completion.await()
+        }
     }
 
     val distinctId: String
@@ -339,72 +391,49 @@ object Nuxie {
     val isIdentified: Boolean
         get() = core?.identity?.isIdentified ?: false
 
-    // MARK: Profile
+    // MARK: - Presentation
 
-    /**
-     * Change the locale and fetch that locale's profile at once; null follows the device.
-     * Events sent meanwhile wait for the new profile, then reach Journeys against it.
-     * @throws IllegalStateException when the SDK is not running.
-     */
-    suspend fun setLocaleIdentifier(localeIdentifier: String?) {
-        val operation = lifecycle.admit() ?: throw IllegalStateException("Call Nuxie.setup first.")
-        lifecycle.execute(operation) { state ->
-            val core = state
-            val distinctId = core.identity.distinctId()
-            try {
-                // The whole change counts as one fetch, so the withdrawal already
-                // holds the customer's events until the new profile settles. The
-                // begin is queued before it can be cancelled, so it always settles.
-                core.journeys.profileRefetchWillBegin(distinctId)
-                if (core.profile.setLocaleIdentifier(localeIdentifier)) core.profile.refreshAndWait()
-            } finally {
-                withContext(NonCancellable) { core.journeys.profileRefetchDidSettle(distinctId) }
-            }
-        }
-    }
-
-    // MARK: Presentation
-
-    /** Dismiss the active engine-owned Experience and await local semantic completion. */
+    /** Dismisses any currently presented Nux Experience. */
     suspend fun dismiss() {
         val operation = lifecycle.admit() ?: return
-        lifecycle.execute(operation) { state ->
-            val core = state
-            core.presentations.dismissFromHost(core.identity.distinctId())
+        lifecycle.execute(operation) { core ->
+            core.nuxExperiences?.dismiss()
         }
     }
 
-    /**
-     * Last-mile App Action delivery. Journey execution calls this only after
-     * its liveness fences pass; the listener is resolved on the main thread
-     * so changing or clearing it before delivery takes effect immediately.
-     */
+    /** Last-mile App Action delivery on the main thread through the weak listener seam. */
     internal suspend fun deliverAppAction(action: AppAction) {
         deliverOnMain("App Action") { it.onAppActionRequested(this, action) }
     }
 
-    /** Journey publication admitted under its execution and identity fences. */
-    internal suspend fun deliverAppAction(
-        action: AppAction,
-        publishIfCurrent: ((() -> Unit) -> Boolean),
-    ): Boolean = deliverOnMainIfAdmitted("App Action", publishIfCurrent) {
-        it.onAppActionRequested(this, action)
-    }
-
-    /** Last-mile typed activity delivery through the weak listener seam. */
-    internal suspend fun deliverActivity(info: NuxieActivityInfo) {
-        deliverOnMain("activity") { it.onActivityEmitted(this, info) }
-    }
-
-    /** Last-mile Feature transition delivery through the weak listener seam. */
-    internal suspend fun deliverFeatureAccessChange(
+    private fun postFeatureAccessChange(
         featureId: String,
         oldAccess: FeatureAccess?,
         newAccess: FeatureAccess,
         isCurrent: () -> Boolean,
     ) {
-        deliverOnMain("Feature access change", isCurrent) {
-            it.featureAccessDidChange(featureId, oldAccess, newAccess)
+        if (!isCurrent() || listener == null) return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            listener?.let { resolved ->
+                if (isCurrent()) inCallback { resolved.featureAccessDidChange(featureId, oldAccess, newAccess) }
+            }
+            return
+        }
+        lateinit var task: Runnable
+        task = Runnable {
+            val claimed = synchronized(callbackLock) { pendingCallbacks.remove(task) != null }
+            if (!claimed) return@Runnable
+            listener?.let { resolved ->
+                if (isCurrent()) inCallback { resolved.featureAccessDidChange(featureId, oldAccess, newAccess) }
+            }
+        }
+        synchronized(callbackLock) {
+            if (listener != null && isCurrent()) {
+                pendingCallbacks[task] = {}
+                if (!mainHandler.post(task)) {
+                    pendingCallbacks.remove(task)
+                }
+            }
         }
     }
 
@@ -456,105 +485,71 @@ object Nuxie {
         }
     }
 
-    private suspend fun deliverOnMainIfAdmitted(
-        label: String,
-        publishIfCurrent: ((() -> Unit) -> Boolean),
-        callback: (NuxieListener) -> Unit,
-    ): Boolean {
-        if (listener == null) return publishIfCurrent {}
-        val publication = {
-            publishIfCurrent {
-                listener?.let { resolved -> inCallback { callback(resolved) } }
-            }
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) return publication()
-        return suspendCancellableCoroutine { continuation ->
-            val finishWithoutListener = {
-                if (continuation.isActive) {
-                    runCatching { publishIfCurrent {} }
-                        .onSuccess { continuation.resume(it) }
-                        .onFailure(continuation::resumeWithException)
-                }
-                Unit
-            }
-            lateinit var task: Runnable
-            task = Runnable {
-                val claimed = synchronized(callbackLock) { pendingCallbacks.remove(task) != null }
-                if (!claimed || !continuation.isActive) return@Runnable
-                runCatching(publication)
-                    .onSuccess { continuation.resume(it) }
-                    .onFailure(continuation::resumeWithException)
-            }
-            var withdrawn = false
-            val posted = synchronized(callbackLock) {
-                if (listener == null) {
-                    withdrawn = true
-                    true
-                } else {
-                    pendingCallbacks[task] = finishWithoutListener
-                    mainHandler.post(task).also { if (!it) pendingCallbacks.remove(task) }
-                }
-            }
-            continuation.invokeOnCancellation {
-                synchronized(callbackLock) { pendingCallbacks.remove(task) }
-                mainHandler.removeCallbacks(task)
-            }
-            if (withdrawn) finishWithoutListener()
-            else if (!posted) {
-                continuation.resumeWithException(
-                    IllegalStateException("Could not dispatch $label to the main thread."),
-                )
-            }
-        }
-    }
+    // MARK: - Commerce
 
-    // MARK: Commerce
-
-    /** Launch checkout for the exact StoreProduct that was shown. */
+    /** Launch checkout for the exact [StoreProduct] that was shown. */
     suspend fun purchase(
         activity: Activity,
         product: StoreProduct,
         replacement: SubscriptionReplacement? = null,
     ): PurchaseResult {
-        val operation = lifecycle.admit() ?: return PurchaseResult.Failed(IllegalStateException("Call Nuxie.setup first."))
-        return lifecycle.executeOwned(operation, { it.producerScope }) {
-            it.purchases.purchase(activity, product, replacement)
+        val operation = lifecycle.admit()
+            ?: return PurchaseResult.Failed(IllegalStateException("Call Nuxie.setup first."))
+        return lifecycle.executeOwned(operation, { it.producerScope }) { core ->
+            core.runFacadeOperation {}
+            core.purchases.purchase(activity, product, replacement)
         }
     }
 
-    /**
-     * Restore Play's currently active subscriptions and one-time purchases.
-     * Nuxie may move a purchase another customer owns to the current customer:
-     * a customer who never signed in is merged into them, and anyone else's
-     * purchase moves only to a customer signed in through [identify].
-     */
+    /** Restore Google Play's currently active subscriptions and one-time purchases. */
     suspend fun restorePurchases(): RestoreResult {
-        val operation = lifecycle.admit() ?: return RestoreResult.Failed(IllegalStateException("Call Nuxie.setup first."))
-        return lifecycle.executeOwned(operation, { it.producerScope }) { it.purchases.restorePurchases() }
+        val operation = lifecycle.admit()
+            ?: return RestoreResult.Failed(IllegalStateException("Call Nuxie.setup first."))
+        return lifecycle.executeOwned(operation, { it.producerScope }) { core ->
+            core.runFacadeOperation {}
+            core.purchases.restorePurchases()
+        }
     }
 
     /** Replace the delegate for future purchases/restores; requires a running SDK. */
     fun setPurchaseDelegate(delegate: NuxiePurchaseDelegate?) {
         val operation = lifecycle.admit() ?: throw IllegalStateException("Call Nuxie.setup first.")
-        try { operation.graph.purchaseSettings.delegate = delegate } finally { operation.finish() }
+        try {
+            operation.graph.purchaseSettings.delegate = delegate
+        } finally {
+            operation.finish()
+        }
     }
 
     /** Change ownership of future Play purchase handling; requires a running SDK. */
     fun setPurchaseHandlingMode(mode: PurchaseHandlingMode) {
         val operation = lifecycle.admit() ?: throw IllegalStateException("Call Nuxie.setup first.")
-        try { operation.graph.purchaseSettings.handlingMode = mode } finally { operation.finish() }
+        try {
+            operation.graph.purchaseSettings.handlingMode = mode
+        } finally {
+            operation.finish()
+        }
     }
+
+    // MARK: - Testing Seams (Internal)
 
     internal val core: NuxieCore?
         get() = lifecycle.graph
 
-    /** Testing seam: inject core overrides for the next setup. Not public API. */
     internal var overridesForTesting: NuxieCore.Overrides? = null
 
-    /** Testing seam: tear down the singleton between tests. Not public API. */
+    internal suspend fun syncForTesting() = lifecycle.withOperation { core ->
+        core.runFacadeOperation {}
+        core.syncCoordinator.sync()
+        Unit
+    }
+
+    internal suspend fun flushEventsForTesting(): Int = lifecycle.withOperation { core ->
+        core.runFacadeOperation {}
+        core.syncCoordinator.flushEvents()
+    }
+
     internal fun resetForTesting() {
         kotlinx.coroutines.runBlocking { shutdownAndAwait() }
     }
-
-
 }

@@ -1,9 +1,9 @@
 package ai.nuxie.sdk.sync
 
-import ai.nuxie.sdk.events.TimeBasedEpochGenerator
 import ai.nuxie.sdk.logging.NuxieLog
 import java.net.URI
 import java.net.URL
+import java.security.SecureRandom
 import java.util.Locale
 import java.util.UUID
 import kotlinx.serialization.json.Json
@@ -55,7 +55,39 @@ internal object SyncEndpoints {
 // MARK: - UUIDv7 & Wire Formatting Helpers
 
 internal object SyncUuid {
-    fun v7(): UUID = UUID.fromString(TimeBasedEpochGenerator.shared.next())
+    private val random = SecureRandom()
+    private val lock = Any()
+    private var lastTimestamp: Long = -1L
+    private val lastEntropy = ByteArray(10)
+
+    fun v7(nowMillis: Long = System.currentTimeMillis()): UUID {
+        val bytes = ByteArray(16)
+        synchronized(lock) {
+            if (nowMillis == lastTimestamp) {
+                for (index in lastEntropy.lastIndex downTo 0) {
+                    lastEntropy[index] = (lastEntropy[index].toInt() + 1).toByte()
+                    if (lastEntropy[index].toInt() != 0) break
+                }
+            } else {
+                lastTimestamp = nowMillis
+                random.nextBytes(lastEntropy)
+            }
+            for (index in 0 until 6) {
+                bytes[index] = (nowMillis ushr (40 - (index * 8))).toByte()
+            }
+            lastEntropy.copyInto(bytes, destinationOffset = 6)
+        }
+        bytes[6] = ((bytes[6].toInt() and 0x0f) or 0x70).toByte()
+        bytes[8] = ((bytes[8].toInt() and 0x3f) or 0x80).toByte()
+
+        var msb = 0L
+        var lsb = 0L
+        for (index in 0 until 8) {
+            msb = (msb shl 8) or (bytes[index].toLong() and 0xff)
+            lsb = (lsb shl 8) or (bytes[index + 8].toLong() and 0xff)
+        }
+        return UUID(msb, lsb)
+    }
 
     fun wire(id: UUID): String = id.toString().lowercase(Locale.ROOT)
 

@@ -1,16 +1,21 @@
 package ai.nuxie.sdk.billing
 
 import ai.nuxie.sdk.fixtures.FixtureRunner
+import ai.nuxie.sdk.sync.NuxieSyncApiError
+import ai.nuxie.sdk.sync.SyncFactAccess
+import ai.nuxie.sdk.sync.SyncFacts
+import ai.nuxie.sdk.sync.SyncPurchaseResponse
 import java.io.File
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.boolean
+import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
@@ -19,10 +24,15 @@ import org.junit.Test
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class NuxieTestStoreTest {
-    /** The server grants every purchase. */
-    private val granted = TestStoreGranting { _, _, _ ->
-        kotlinx.serialization.json.buildJsonObject { put("success", kotlinx.serialization.json.JsonPrimitive(true)) }
-    }
+    private val okResponse = SyncPurchaseResponse(
+        nowMillis = 1_700_000_000_000L,
+        facts = SyncFacts(
+            revision = 2L,
+            access = mapOf("pro" to SyncFactAccess(endsMillis = null, changedMillis = 1_700_000_000_000L, unlimited = true)),
+        ),
+    )
+
+    private val granted = TestStoreGranting { _, _, _, _ -> okResponse }
 
     private class Choices : TestStoreChoices {
         var purchaseChoice = TestStorePurchaseChoice.PURCHASED
@@ -33,9 +43,15 @@ class NuxieTestStoreTest {
     }
 
     private fun product(id: String, storeId: String = id) = StoreProduct(
-        productId = id, storeProductId = storeId, basePlanId = null, offerId = null,
-        placementId = null, rawProduct = null, offerToken = null,
-        isOfferPersonalized = false, productType = "inapp",
+        productId = id,
+        storeProductId = storeId,
+        basePlanId = null,
+        offerId = null,
+        placementId = null,
+        rawProduct = null,
+        offerToken = null,
+        isOfferPersonalized = false,
+        productType = "inapp",
     )
 
     @Test
@@ -112,45 +128,45 @@ class NuxieTestStoreTest {
     }
 
     @Test
-    fun `a purchase is granted by the server and carries the access it answers with`() = runTest {
-        val grants = mutableListOf<Triple<String, String, String>>()
-        val answer = kotlinx.serialization.json.buildJsonObject {
-            put("success", kotlinx.serialization.json.JsonPrimitive(true))
-            put("customer_id", kotlinx.serialization.json.JsonPrimitive("customer-1"))
-        }
-        val store = NuxieTestStore(Choices()) { catalogProductId, transactionId, distinctId ->
-            grants += Triple(catalogProductId, transactionId, distinctId)
-            answer
+    fun `a purchase is granted by the server with pinned installId and distinctId`() = runTest {
+        data class Call(val productId: String, val txId: String, val installId: UUID?, val distinctId: String)
+        val grants = mutableListOf<Call>()
+        val installId = UUID.randomUUID()
+        val store = NuxieTestStore(Choices()) { catalogProductId, transactionId, expectedInstallId, distinctId ->
+            grants += Call(catalogProductId, transactionId, expectedInstallId, distinctId)
+            okResponse
         }
 
-        val response = store.purchase(product("prd_annual", "cadence_pro:annual"), "alice")
+        val response = store.purchase(product("prd_annual", "cadence_pro:annual"), "alice", installId = installId)
 
         assertEquals(PurchaseResult.Purchased, response.result)
-        assertEquals(listOf(Triple("prd_annual", response.transactionId!!, "alice")), grants)
-        assertEquals(answer, response.access)
+        assertEquals(listOf(Call("prd_annual", response.transactionId!!, installId, "alice")), grants)
+        assertEquals(okResponse, response.syncResponse)
     }
 
     @Test
     fun `a purchase the server does not grant fails and leaves nothing to restore`() = runTest {
-        val store = NuxieTestStore(Choices()) { _, _, _ -> throw java.io.IOException("not granted") }
+        val store = NuxieTestStore(Choices()) { _, _, _, _ -> throw java.io.IOException("not granted") }
 
         val response = store.purchase(product("prd_annual"), "alice")
 
         assertTrue(response.result is PurchaseResult.Failed)
         assertNull(response.transactionId)
-        assertNull(response.access)
+        assertNull(response.syncResponse)
         assertTrue(store.restorePurchases("alice").products.isEmpty())
     }
 
     @Test
     fun `an unanswered grant is replayed by the next purchase of the same product`() = runTest {
         val transactionIds = mutableListOf<String>()
-        val answers = ArrayDeque<() -> kotlinx.serialization.json.JsonObject>(listOf(
-            { throw java.io.IOException("timeout") },
-            { throw java.io.IOException("Test Store grant answered HTTP 503") },
-            { kotlinx.serialization.json.buildJsonObject { put("success", kotlinx.serialization.json.JsonPrimitive(true)) } },
-        ))
-        val store = NuxieTestStore(Choices()) { _, transactionId, _ ->
+        val answers = ArrayDeque<() -> SyncPurchaseResponse>(
+            listOf(
+                { throw java.io.IOException("timeout") },
+                { throw NuxieSyncApiError.ServiceUnavailable(null, "503") },
+                { okResponse },
+            ),
+        )
+        val store = NuxieTestStore(Choices()) { _, transactionId, _, _ ->
             transactionIds += transactionId
             answers.removeFirst()()
         }
@@ -169,11 +185,11 @@ class NuxieTestStoreTest {
     fun `a refused or settled grant starts a new transaction next time`() = runTest {
         val transactionIds = mutableListOf<String>()
         var calls = 0
-        val store = NuxieTestStore(Choices()) { _, transactionId, _ ->
+        val store = NuxieTestStore(Choices()) { _, transactionId, _, _ ->
             transactionIds += transactionId
             calls += 1
-            if (calls == 1) throw ai.nuxie.sdk.network.NuxieApi.TestStoreGrantRefusedException(403)
-            kotlinx.serialization.json.buildJsonObject { put("success", kotlinx.serialization.json.JsonPrimitive(true)) }
+            if (calls == 1) throw NuxieSyncApiError.Unauthorized("refused")
+            okResponse
         }
 
         repeat(3) { store.purchase(product("prd_annual"), "alice") }
@@ -185,10 +201,10 @@ class NuxieTestStoreTest {
     fun `a purchase that overlaps one in flight is a purchase of its own`() = runTest {
         val transactionIds = mutableListOf<String>()
         val firstAnswer = CompletableDeferred<Unit>()
-        val store = NuxieTestStore(Choices()) { _, transactionId, _ ->
+        val store = NuxieTestStore(Choices()) { _, transactionId, _, _ ->
             transactionIds += transactionId
             if (transactionIds.size == 1) firstAnswer.await()
-            kotlinx.serialization.json.buildJsonObject { put("success", kotlinx.serialization.json.JsonPrimitive(true)) }
+            okResponse
         }
 
         val first = async { store.purchase(product("prd_credits"), "alice") }
@@ -205,12 +221,12 @@ class NuxieTestStoreTest {
     fun `overlapping unanswered grants are each replayed once`() = runTest {
         val transactionIds = mutableListOf<String>()
         val firstAnswer = CompletableDeferred<Unit>()
-        val store = NuxieTestStore(Choices()) { _, transactionId, _ ->
+        val store = NuxieTestStore(Choices()) { _, transactionId, _, _ ->
             transactionIds += transactionId
             val call = transactionIds.size
             if (call == 1) firstAnswer.await()
             if (call <= 2) throw java.io.IOException("timeout")
-            kotlinx.serialization.json.buildJsonObject { put("success", kotlinx.serialization.json.JsonPrimitive(true)) }
+            okResponse
         }
 
         val first = async { store.purchase(product("prd_credits"), "alice") }
@@ -222,17 +238,21 @@ class NuxieTestStoreTest {
 
         assertEquals(5, transactionIds.size)
         assertNotEquals(transactionIds[0], transactionIds[1])
-        assertEquals("each unanswered grant is replayed", transactionIds.subList(0, 2).toSet(), transactionIds.subList(2, 4).toSet())
+        assertEquals(
+            "each unanswered grant is replayed",
+            transactionIds.subList(0, 2).toSet(),
+            transactionIds.subList(2, 4).toSet(),
+        )
         assertTrue("once both are settled, a purchase is new", transactionIds[4] !in transactionIds.subList(0, 2))
     }
 
     @Test
     fun `an unanswered grant is kept for its own customer and product`() = runTest {
         val transactionIds = mutableListOf<String>()
-        val store = NuxieTestStore(Choices()) { _, transactionId, distinctId ->
+        val store = NuxieTestStore(Choices()) { _, transactionId, _, distinctId ->
             transactionIds += transactionId
             if (distinctId == "alice") throw java.io.IOException("timeout")
-            kotlinx.serialization.json.buildJsonObject { put("success", kotlinx.serialization.json.JsonPrimitive(true)) }
+            okResponse
         }
 
         store.purchase(product("prd_annual"), "alice")
@@ -246,7 +266,7 @@ class NuxieTestStoreTest {
     fun `only a purchased choice reaches the server`() = runTest {
         var grants = 0
         for (choice in TestStorePurchaseChoice.entries - TestStorePurchaseChoice.PURCHASED) {
-            val store = NuxieTestStore(Choices().apply { purchaseChoice = choice }) { _, _, _ ->
+            val store = NuxieTestStore(Choices().apply { purchaseChoice = choice }) { _, _, _, _ ->
                 grants += 1
                 error("granted a $choice purchase")
             }

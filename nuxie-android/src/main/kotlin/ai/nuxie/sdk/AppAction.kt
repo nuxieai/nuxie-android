@@ -178,12 +178,18 @@ internal object AppActionValueResolver {
     private val STRICT_NUMBER = Regex("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?")
 }
 
+/** Identifies the Experience that requested an [AppAction]. */
+data class ExperienceRef(
+    val experienceId: String,
+    val experienceVersion: String? = null,
+)
+
 /** A named action requested by an Experience for the host app to perform. */
 data class AppAction(
     /** The designer-authored action name. */
     val name: String,
     /** The fully resolved action payload, when one was authored. */
-    val payload: Map<String, AppActionValue>?,
-    /** The Experience and Journey that requested the action. */
+    val payload: Map<String, AppActionValue>? = null,
+    /** The Experience that requested the action. */
     val experience: ExperienceRef,
 )

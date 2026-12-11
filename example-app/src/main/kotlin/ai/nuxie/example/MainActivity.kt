@@ -3,7 +3,6 @@ package ai.nuxie.example
 import ai.nuxie.sdk.AppAction
 import ai.nuxie.sdk.LogLevel
 import ai.nuxie.sdk.Nuxie
-import ai.nuxie.sdk.NuxieActivityInfo
 import ai.nuxie.sdk.NuxieConfiguration
 import ai.nuxie.sdk.NuxieEnvironment
 import ai.nuxie.sdk.NuxieListener
@@ -50,11 +49,6 @@ class MainActivity : Activity() {
   private val listener = object : NuxieListener {
     override fun onAppActionRequested(sdk: Nuxie, action: AppAction) {
       status.text = "App Action requested: ${action.name}"
-    }
-
-    override fun onActivityEmitted(sdk: Nuxie, info: NuxieActivityInfo) {
-      ExampleAnalytics.record(info)
-      analytics.text = "Last SDK activity: ${info.name}"
     }
   }
 
@@ -112,8 +106,10 @@ class MainActivity : Activity() {
       }
     }
     if (ExamplePurchaseProvider.supportsAnonymousReset) button("Reset to anonymous identity") {
-      Nuxie.reset()
-      status.text = "Using an anonymous identity."
+      runOperation("Resetting…") {
+        Nuxie.reset()
+        "Using an anonymous identity."
+      }
     }
     logoutButton = Button(this).apply {
       text = "Sign out"

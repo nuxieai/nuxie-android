@@ -14,10 +14,6 @@ public final class NuxieListenerJavaInteropTest {
         assertNotNull(listener);
         assertTrue(
                 NuxieListener.class
-                        .getMethod("onActivityEmitted", Nuxie.class, NuxieActivityInfo.class)
-                        .isDefault());
-        assertTrue(
-                NuxieListener.class
                         .getMethod(
                                 "featureAccessDidChange",
                                 String.class,

@@ -1,6 +1,5 @@
 package ai.nuxie.sdk.billing
 
-import ai.nuxie.sdk.features.FeatureAllowance
 import com.android.billingclient.api.BillingClient
 import com.android.billingclient.api.ProductDetails
 import java.math.BigDecimal
@@ -19,7 +18,6 @@ class StoreProduct internal constructor(
     val isOfferPersonalized: Boolean,
     internal val productType: String,
     internal val consumable: Boolean = false,
-    internal val featureAllowances: List<FeatureAllowance> = emptyList(),
     internal val licensingPublicKey: String? = null,
     internal val purchaseContext: PurchaseContext? = null,
     /** Signed preview used only by Test Store; never native pricing or verification evidence. */
@@ -120,16 +118,4 @@ interface NuxiePurchaseDelegate {
 internal data class PurchaseContext(
     val experienceId: String?,
     val experienceVersion: String?,
-    val journeyId: String? = null,
-)
-
-/** A checkout-owned copy; shared catalog products never retain Journey ownership. */
-internal fun StoreProduct.forJourneyCheckout(journeyId: String?): StoreProduct = StoreProduct(
-    productId = productId, storeProductId = storeProductId, basePlanId = basePlanId,
-    purchaseOptionId = purchaseOptionId, offerId = offerId, placementId = placementId,
-    rawProduct = rawProduct, offerToken = offerToken, isOfferPersonalized = isOfferPersonalized,
-    productType = productType, consumable = consumable, featureAllowances = featureAllowances,
-    licensingPublicKey = licensingPublicKey,
-    purchaseContext = purchaseContext?.copy(journeyId = journeyId),
-    testStorePreview = testStorePreview,
 )

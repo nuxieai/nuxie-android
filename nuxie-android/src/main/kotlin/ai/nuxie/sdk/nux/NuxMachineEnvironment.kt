@@ -1,6 +1,5 @@
 package ai.nuxie.sdk.nux
 
-import ai.nuxie.sdk.presentation.ExperienceColorScheme
 import android.animation.ValueAnimator
 import android.content.Context
 import android.content.res.Configuration
