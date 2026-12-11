@@ -1,10 +1,14 @@
 package ai.nuxie.sdk
 
 import ai.nuxie.sdk.core.NuxieCore
-import ai.nuxie.sdk.events.SQLiteEventStore
-import java.io.File
-import kotlinx.coroutines.runBlocking
+import ai.nuxie.sdk.nux.NuxInstall
+import ai.nuxie.sdk.sync.SyncStore
 import ai.nuxie.sdk.testsupport.FakeTransport
+import ai.nuxie.sdk.testsupport.InertBillingClientAdapter
+import java.net.URL
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -20,16 +24,6 @@ class NuxieSetupPipelineTest {
     @get:Rule
     val temporaryFolder = TemporaryFolder()
 
-    @org.junit.Before
-    fun installFakeTransport() {
-        val storageDirectory = temporaryFolder.newFolder("setup")
-        Nuxie.overridesForTesting = NuxieCore.Overrides(
-            transport = FakeTransport(),
-            eventDatabaseFile = File(storageDirectory, "events.db"),
-            profileCacheDirectory = File(storageDirectory, "profiles"),
-        )
-    }
-
     @After
     fun tearDown() {
         Nuxie.resetForTesting()
@@ -37,54 +31,78 @@ class NuxieSetupPipelineTest {
     }
 
     @Test
-    fun setupCapturesInstallAndOpenMomentsIntoThePendingStore() = runBlocking {
+    fun setupCapturesInstallAndOpenMomentsIntoSyncStore() = runBlocking {
         val application = RuntimeEnvironment.getApplication()
-        Nuxie.setup(application, NuxieConfiguration("pk_test_pipeline"))
+        val storageDirectory = temporaryFolder.newFolder("setup")
+        val endpoint = URL("https://device.nuxie.test")
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            transport = FakeTransport(),
+            registerLifecycle = false,
+            disableDefaultNuxRunner = true,
+            billingClientFactory = InertBillingClientAdapter.factory,
+        )
+        Nuxie.setup(
+            application,
+            NuxieConfiguration("pk_test_pipeline").apply {
+                logLevel = LogLevel.NONE
+                testingOverrides.apiEndpoint = endpoint
+                testingOverrides.customStoragePath = storageDirectory
+                testingOverrides.suppressBackgroundWork = true
+            },
+        )
 
         val core = requireNotNull(Nuxie.core)
-        core.eventLog.awaitBarrier()
+        withTimeout(3_000) {
+            while (core.syncStore.pendingEdgeEvents(limit = 10).size < 2) delay(10)
+        }
 
-        val pending = core.store.pendingBatch(limit = 10)
-        assertEquals(listOf("\$app_installed", "\$app_opened"), pending.map { it.name })
-        // Every capture is enriched and attributed to the anonymous identity.
-        pending.forEach { event ->
-            assertEquals(core.identity.distinctId(), event.distinctId)
+        val pending = core.syncStore.pendingEdgeEvents(limit = 10)
+        assertEquals(listOf("\$app_installed", "\$app_opened"), pending.map { it.event.event })
+        pending.forEach { item ->
+            assertEquals(core.identity.distinctId(), item.event.distinctId)
         }
     }
 
     @Test
-    fun pendingEventsSurviveRestartOfThePipeline() = runBlocking {
+    fun pendingEventsAndInstallStateSurviveRestart() = runBlocking {
         val application = RuntimeEnvironment.getApplication()
         val storageDirectory = temporaryFolder.newFolder("restart")
-        val databaseFile = File(storageDirectory, "events.db")
+        val endpoint = URL("https://device.nuxie.test")
+        val apiKey = "pk_test_restart"
 
-        // First "process": capture through a real store.
         val first = NuxieCore(
             context = application,
-            apiKey = "pk_test_restart",
+            apiKey = apiKey,
             environment = NuxieEnvironment.DEVELOPMENT,
             logLevel = LogLevel.NONE,
-            beforeSend = null,
+            apiEndpointOverride = endpoint,
+            customStoragePath = storageDirectory,
+            suppressBackgroundWork = true,
             overrides = NuxieCore.Overrides(
+                transport = FakeTransport(),
                 registerLifecycle = false,
-                eventDatabaseFile = databaseFile,
-                profileCacheDirectory = File(storageDirectory, "profiles"),
+                disableDefaultNuxRunner = true,
+                billingClientFactory = InertBillingClientAdapter.factory,
             ),
         )
+        val firstInstallId = first.syncStore.installStateSync().installId
         try {
             first.start()
-            first.eventLog.awaitBarrier()
+            withTimeout(3_000) {
+                while (first.syncStore.pendingEdgeEvents(limit = 10).size < 2) delay(10)
+            }
         } finally {
-            first.stop()
+            first.stopAndAwait()
         }
 
-        // Second "process" over the same database sees the prior events.
-        val second = SQLiteEventStore(application, databaseFile = databaseFile)
+        val dbFile = NuxInstall.syncDatabaseFile(storageDirectory, apiKey, endpoint)
+        val reopened = SyncStore(dbFile)
         try {
-            val pending = second.pendingBatch(limit = 10)
-            assertTrue(pending.map { it.name }.containsAll(listOf("\$app_installed", "\$app_opened")))
+            assertEquals(firstInstallId, reopened.installStateSync().installId)
+            val pending = reopened.pendingEdgeEvents(limit = 10)
+            assertTrue(pending.map { it.event.event }.containsAll(listOf("\$app_installed", "\$app_opened")))
         } finally {
-            second.close()
+            reopened.close()
         }
     }
 }

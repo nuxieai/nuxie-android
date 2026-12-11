@@ -17,7 +17,7 @@ class SystemFontFallbackDeviceTest {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val baseline = InstrumentationRegistry.getArguments().getString("fontFallbackBaseline") == "true"
         assertTrue(NuxieRuntime.shared.isAvailable)
-        assertFalse(ai.nuxie.sdk.presentation.AndroidRenderCapability.isAvailable())
+        assertTrue(Build.VERSION.SDK_INT <= 23)
         val report = if (baseline) "Fallback hook: absent on main" else {
             val selected = java.util.concurrent.ConcurrentHashMap<Int, SystemFontFallbackChain.Face>()
             SystemFontFallback.selectionObserver = { character, face -> selected[character] = face }

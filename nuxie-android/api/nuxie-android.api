@@ -1,5 +1,6 @@
 public final class ai/nuxie/sdk/AppAction {
 	public fun <init> (Ljava/lang/String;Ljava/util/Map;Lai/nuxie/sdk/ExperienceRef;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/util/Map;Lai/nuxie/sdk/ExperienceRef;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun component1 ()Ljava/lang/String;
 	public final fun component2 ()Ljava/util/Map;
 	public final fun component3 ()Lai/nuxie/sdk/ExperienceRef;
@@ -60,27 +61,16 @@ public final class ai/nuxie/sdk/AppActionValue$String : ai/nuxie/sdk/AppActionVa
 	public fun toString ()Ljava/lang/String;
 }
 
-public final class ai/nuxie/sdk/DismissReason : java/lang/Enum {
-	public static final field ERROR Lai/nuxie/sdk/DismissReason;
-	public static final field GOAL_MET Lai/nuxie/sdk/DismissReason;
-	public static final field HOST Lai/nuxie/sdk/DismissReason;
-	public static final field USER Lai/nuxie/sdk/DismissReason;
-	public static fun getEntries ()Lkotlin/enums/EnumEntries;
-	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/sdk/DismissReason;
-	public static fun values ()[Lai/nuxie/sdk/DismissReason;
-}
-
 public final class ai/nuxie/sdk/ExperienceRef {
-	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun component1 ()Ljava/lang/String;
 	public final fun component2 ()Ljava/lang/String;
-	public final fun component3 ()Ljava/lang/String;
-	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Lai/nuxie/sdk/ExperienceRef;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/ExperienceRef;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;)Lai/nuxie/sdk/ExperienceRef;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/ExperienceRef;
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getExperienceId ()Ljava/lang/String;
 	public final fun getExperienceVersion ()Ljava/lang/String;
-	public final fun getJourneyId ()Ljava/lang/String;
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
 }
@@ -99,448 +89,46 @@ public final class ai/nuxie/sdk/LogLevel : java/lang/Enum {
 
 public final class ai/nuxie/sdk/Nuxie {
 	public static final field INSTANCE Lai/nuxie/sdk/Nuxie;
-	public final fun consumeFeature (Ljava/lang/String;DLjava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
-	public static synthetic fun consumeFeature$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;DLjava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 	public final fun dismiss (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun getAnonymousId ()Ljava/lang/String;
 	public final fun getDistinctId ()Ljava/lang/String;
 	public final fun getFeatures ()Lai/nuxie/sdk/features/FeatureInfo;
 	public final fun getListener ()Lai/nuxie/sdk/NuxieListener;
 	public final fun getVersion ()Ljava/lang/String;
-	public final fun hasFeature (Ljava/lang/String;DLjava/lang/String;Lai/nuxie/sdk/features/FeatureCheckPolicy;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
-	public static synthetic fun hasFeature$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;DLjava/lang/String;Lai/nuxie/sdk/features/FeatureCheckPolicy;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun hasFeature (Ljava/lang/String;IZLkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun hasFeature$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;IZLkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 	public final fun identify (Ljava/lang/String;Ljava/util/Map;Ljava/util/Map;)V
 	public static synthetic fun identify$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;Ljava/util/Map;Ljava/util/Map;ILjava/lang/Object;)V
 	public final fun isIdentified ()Z
 	public final fun isSetup ()Z
 	public final fun purchase (Landroid/app/Activity;Lai/nuxie/sdk/billing/StoreProduct;Lai/nuxie/sdk/billing/SubscriptionReplacement;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static synthetic fun purchase$default (Lai/nuxie/sdk/Nuxie;Landroid/app/Activity;Lai/nuxie/sdk/billing/StoreProduct;Lai/nuxie/sdk/billing/SubscriptionReplacement;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
-	public final fun reset (Z)V
-	public static synthetic fun reset$default (Lai/nuxie/sdk/Nuxie;ZILjava/lang/Object;)V
+	public final fun refreshFeatures (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun reset (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun restorePurchases (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun setListener (Lai/nuxie/sdk/NuxieListener;)V
-	public final fun setLocaleIdentifier (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun setPurchaseDelegate (Lai/nuxie/sdk/billing/NuxiePurchaseDelegate;)V
 	public final fun setPurchaseHandlingMode (Lai/nuxie/sdk/billing/PurchaseHandlingMode;)V
 	public final fun setup (Landroid/content/Context;Lai/nuxie/sdk/NuxieConfiguration;)V
 	public final fun shutdown ()V
 	public final fun shutdownAndAwait (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun spendFeature (Ljava/lang/String;ILjava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun spendFeature$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;ILjava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 	public final fun trigger (Ljava/lang/String;Ljava/util/Map;)V
 	public static synthetic fun trigger$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;Ljava/util/Map;ILjava/lang/Object;)V
-	public final fun useFeature (Ljava/lang/String;DLjava/lang/String;Ljava/util/Map;)V
-	public static synthetic fun useFeature$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;DLjava/lang/String;Ljava/util/Map;ILjava/lang/Object;)V
-	public final fun useFeatureAndWait (Ljava/lang/String;DLjava/lang/String;ZLjava/util/Map;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
-	public static synthetic fun useFeatureAndWait$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;DLjava/lang/String;ZLjava/util/Map;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
-}
-
-public abstract interface class ai/nuxie/sdk/NuxieActivity {
-	public fun getName ()Ljava/lang/String;
-	public fun getProperties ()Ljava/util/Map;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$AppBackgrounded : ai/nuxie/sdk/NuxieActivity {
-	public static final field INSTANCE Lai/nuxie/sdk/NuxieActivity$AppBackgrounded;
-	public fun equals (Ljava/lang/Object;)Z
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$AppInstalled : ai/nuxie/sdk/NuxieActivity {
-	public static final field INSTANCE Lai/nuxie/sdk/NuxieActivity$AppInstalled;
-	public fun equals (Ljava/lang/Object;)Z
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$AppOpened : ai/nuxie/sdk/NuxieActivity {
-	public static final field INSTANCE Lai/nuxie/sdk/NuxieActivity$AppOpened;
-	public fun equals (Ljava/lang/Object;)Z
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$AppUpdated : ai/nuxie/sdk/NuxieActivity {
-	public fun <init> (Ljava/lang/String;Ljava/lang/String;)V
-	public final fun component1 ()Ljava/lang/String;
-	public final fun component2 ()Ljava/lang/String;
-	public final fun copy (Ljava/lang/String;Ljava/lang/String;)Lai/nuxie/sdk/NuxieActivity$AppUpdated;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivity$AppUpdated;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivity$AppUpdated;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getFromVersion ()Ljava/lang/String;
-	public final fun getToVersion ()Ljava/lang/String;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$ExperienceDismissed : ai/nuxie/sdk/NuxieActivity {
-	public fun <init> (Lai/nuxie/sdk/ExperienceRef;Lai/nuxie/sdk/DismissReason;)V
-	public final fun component1 ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun component2 ()Lai/nuxie/sdk/DismissReason;
-	public final fun copy (Lai/nuxie/sdk/ExperienceRef;Lai/nuxie/sdk/DismissReason;)Lai/nuxie/sdk/NuxieActivity$ExperienceDismissed;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivity$ExperienceDismissed;Lai/nuxie/sdk/ExperienceRef;Lai/nuxie/sdk/DismissReason;ILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivity$ExperienceDismissed;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getExperience ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun getReason ()Lai/nuxie/sdk/DismissReason;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$ExperienceErrored : ai/nuxie/sdk/NuxieActivity {
-	public fun <init> (Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;)V
-	public final fun component1 ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun component2 ()Ljava/lang/String;
-	public final fun copy (Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;)Lai/nuxie/sdk/NuxieActivity$ExperienceErrored;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivity$ExperienceErrored;Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivity$ExperienceErrored;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getExperience ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun getMessage ()Ljava/lang/String;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$ExperienceLoadFailed : ai/nuxie/sdk/NuxieActivity {
-	public fun <init> (Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;)V
-	public final fun component1 ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun component2 ()Ljava/lang/String;
-	public final fun copy (Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;)Lai/nuxie/sdk/NuxieActivity$ExperienceLoadFailed;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivity$ExperienceLoadFailed;Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivity$ExperienceLoadFailed;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getExperience ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun getMessage ()Ljava/lang/String;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$ExperienceShown : ai/nuxie/sdk/NuxieActivity {
-	public fun <init> (Lai/nuxie/sdk/ExperienceRef;)V
-	public final fun component1 ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun copy (Lai/nuxie/sdk/ExperienceRef;)Lai/nuxie/sdk/NuxieActivity$ExperienceShown;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivity$ExperienceShown;Lai/nuxie/sdk/ExperienceRef;ILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivity$ExperienceShown;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getExperience ()Lai/nuxie/sdk/ExperienceRef;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$ExperimentExposure : ai/nuxie/sdk/NuxieActivity {
-	public fun <init> (Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;Ljava/lang/String;Z)V
-	public final fun component1 ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun component2 ()Ljava/lang/String;
-	public final fun component3 ()Ljava/lang/String;
-	public final fun component4 ()Z
-	public final fun copy (Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;Ljava/lang/String;Z)Lai/nuxie/sdk/NuxieActivity$ExperimentExposure;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivity$ExperimentExposure;Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;Ljava/lang/String;ZILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivity$ExperimentExposure;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getExperience ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun getExperimentKey ()Ljava/lang/String;
-	public final fun getVariantKey ()Ljava/lang/String;
-	public fun hashCode ()I
-	public final fun isHoldout ()Z
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$FeatureUsed : ai/nuxie/sdk/NuxieActivity {
-	public fun <init> (Ljava/lang/String;DLjava/lang/String;)V
-	public final fun component1 ()Ljava/lang/String;
-	public final fun component2 ()D
-	public final fun component3 ()Ljava/lang/String;
-	public final fun copy (Ljava/lang/String;DLjava/lang/String;)Lai/nuxie/sdk/NuxieActivity$FeatureUsed;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivity$FeatureUsed;Ljava/lang/String;DLjava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivity$FeatureUsed;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getAmount ()D
-	public final fun getEntityId ()Ljava/lang/String;
-	public final fun getFeatureId ()Ljava/lang/String;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$JourneyCompleted : ai/nuxie/sdk/NuxieActivity {
-	public fun <init> (Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;JLjava/lang/String;)V
-	public final fun component1 ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun component2 ()Ljava/lang/String;
-	public final fun component3 ()J
-	public final fun component4 ()Ljava/lang/String;
-	public final fun copy (Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;JLjava/lang/String;)Lai/nuxie/sdk/NuxieActivity$JourneyCompleted;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivity$JourneyCompleted;Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;JLjava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivity$JourneyCompleted;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getExperience ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun getGeneration ()J
-	public final fun getLegId ()Ljava/lang/String;
-	public final fun getOutcome ()Ljava/lang/String;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$JourneyStarted : ai/nuxie/sdk/NuxieActivity {
-	public fun <init> (Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;J)V
-	public final fun component1 ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun component2 ()Ljava/lang/String;
-	public final fun component3 ()J
-	public final fun copy (Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;J)Lai/nuxie/sdk/NuxieActivity$JourneyStarted;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivity$JourneyStarted;Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;JILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivity$JourneyStarted;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getExperience ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun getGeneration ()J
-	public final fun getLegId ()Ljava/lang/String;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$LinkOpened : ai/nuxie/sdk/NuxieActivity {
-	public fun <init> (Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
-	public final fun component1 ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun component2 ()Ljava/lang/String;
-	public final fun component3 ()J
-	public final fun component4 ()Ljava/lang/String;
-	public final fun component5 ()Ljava/lang/String;
-	public final fun component6 ()Ljava/lang/String;
-	public final fun component7 ()Ljava/lang/String;
-	public final fun component8 ()Ljava/lang/String;
-	public final fun copy (Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Lai/nuxie/sdk/NuxieActivity$LinkOpened;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivity$LinkOpened;Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivity$LinkOpened;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getDestination ()Ljava/lang/String;
-	public final fun getExperience ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun getGeneration ()J
-	public final fun getInstanceId ()Ljava/lang/String;
-	public final fun getLegId ()Ljava/lang/String;
-	public final fun getScreenId ()Ljava/lang/String;
-	public final fun getTarget ()Ljava/lang/String;
-	public final fun getUrl ()Ljava/lang/String;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$PermissionResolved : ai/nuxie/sdk/NuxieActivity {
-	public fun <init> (Lai/nuxie/sdk/ExperienceRef;Lai/nuxie/sdk/PermissionKind;Z)V
-	public final fun component1 ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun component2 ()Lai/nuxie/sdk/PermissionKind;
-	public final fun component3 ()Z
-	public final fun copy (Lai/nuxie/sdk/ExperienceRef;Lai/nuxie/sdk/PermissionKind;Z)Lai/nuxie/sdk/NuxieActivity$PermissionResolved;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivity$PermissionResolved;Lai/nuxie/sdk/ExperienceRef;Lai/nuxie/sdk/PermissionKind;ZILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivity$PermissionResolved;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getExperience ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun getGranted ()Z
-	public final fun getKind ()Lai/nuxie/sdk/PermissionKind;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$ProductsUnavailable : ai/nuxie/sdk/NuxieActivity {
-	public fun <init> (Lai/nuxie/sdk/ExperienceRef;Ljava/util/List;)V
-	public final fun component1 ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun component2 ()Ljava/util/List;
-	public final fun copy (Lai/nuxie/sdk/ExperienceRef;Ljava/util/List;)Lai/nuxie/sdk/NuxieActivity$ProductsUnavailable;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivity$ProductsUnavailable;Lai/nuxie/sdk/ExperienceRef;Ljava/util/List;ILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivity$ProductsUnavailable;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getExperience ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun getProductIds ()Ljava/util/List;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$PurchaseCancelled : ai/nuxie/sdk/NuxieActivity {
-	public fun <init> (Lai/nuxie/sdk/PurchaseInfo;)V
-	public final fun component1 ()Lai/nuxie/sdk/PurchaseInfo;
-	public final fun copy (Lai/nuxie/sdk/PurchaseInfo;)Lai/nuxie/sdk/NuxieActivity$PurchaseCancelled;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivity$PurchaseCancelled;Lai/nuxie/sdk/PurchaseInfo;ILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivity$PurchaseCancelled;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getInfo ()Lai/nuxie/sdk/PurchaseInfo;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$PurchaseCompleted : ai/nuxie/sdk/NuxieActivity {
-	public fun <init> (Lai/nuxie/sdk/PurchaseInfo;)V
-	public final fun component1 ()Lai/nuxie/sdk/PurchaseInfo;
-	public final fun copy (Lai/nuxie/sdk/PurchaseInfo;)Lai/nuxie/sdk/NuxieActivity$PurchaseCompleted;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivity$PurchaseCompleted;Lai/nuxie/sdk/PurchaseInfo;ILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivity$PurchaseCompleted;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getInfo ()Lai/nuxie/sdk/PurchaseInfo;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$PurchaseFailed : ai/nuxie/sdk/NuxieActivity {
-	public fun <init> (Lai/nuxie/sdk/PurchaseInfo;Ljava/lang/String;)V
-	public final fun component1 ()Lai/nuxie/sdk/PurchaseInfo;
-	public final fun component2 ()Ljava/lang/String;
-	public final fun copy (Lai/nuxie/sdk/PurchaseInfo;Ljava/lang/String;)Lai/nuxie/sdk/NuxieActivity$PurchaseFailed;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivity$PurchaseFailed;Lai/nuxie/sdk/PurchaseInfo;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivity$PurchaseFailed;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getInfo ()Lai/nuxie/sdk/PurchaseInfo;
-	public final fun getMessage ()Ljava/lang/String;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$PurchasePending : ai/nuxie/sdk/NuxieActivity {
-	public fun <init> (Lai/nuxie/sdk/PurchaseInfo;)V
-	public final fun component1 ()Lai/nuxie/sdk/PurchaseInfo;
-	public final fun copy (Lai/nuxie/sdk/PurchaseInfo;)Lai/nuxie/sdk/NuxieActivity$PurchasePending;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivity$PurchasePending;Lai/nuxie/sdk/PurchaseInfo;ILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivity$PurchasePending;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getInfo ()Lai/nuxie/sdk/PurchaseInfo;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$PurchaseSynced : ai/nuxie/sdk/NuxieActivity {
-	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lai/nuxie/sdk/ExperienceRef;)V
-	public final fun component1 ()Ljava/lang/String;
-	public final fun component2 ()Ljava/lang/String;
-	public final fun component3 ()Ljava/lang/String;
-	public final fun component4 ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lai/nuxie/sdk/ExperienceRef;)Lai/nuxie/sdk/NuxieActivity$PurchaseSynced;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivity$PurchaseSynced;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lai/nuxie/sdk/ExperienceRef;ILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivity$PurchaseSynced;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getExperience ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun getOriginalTransactionId ()Ljava/lang/String;
-	public final fun getProductId ()Ljava/lang/String;
-	public final fun getTransactionId ()Ljava/lang/String;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$RestoreCompleted : ai/nuxie/sdk/NuxieActivity {
-	public static final field INSTANCE Lai/nuxie/sdk/NuxieActivity$RestoreCompleted;
-	public fun equals (Ljava/lang/Object;)Z
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$RestoreFailed : ai/nuxie/sdk/NuxieActivity {
-	public fun <init> (Ljava/lang/String;)V
-	public final fun component1 ()Ljava/lang/String;
-	public final fun copy (Ljava/lang/String;)Lai/nuxie/sdk/NuxieActivity$RestoreFailed;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivity$RestoreFailed;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivity$RestoreFailed;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getMessage ()Ljava/lang/String;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$RestoreNoPurchases : ai/nuxie/sdk/NuxieActivity {
-	public static final field INSTANCE Lai/nuxie/sdk/NuxieActivity$RestoreNoPurchases;
-	public fun equals (Ljava/lang/Object;)Z
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$ScreenDismissed : ai/nuxie/sdk/NuxieActivity {
-	public fun <init> (Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;)V
-	public final fun component1 ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun component2 ()Ljava/lang/String;
-	public final fun copy (Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;)Lai/nuxie/sdk/NuxieActivity$ScreenDismissed;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivity$ScreenDismissed;Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivity$ScreenDismissed;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getExperience ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun getScreenId ()Ljava/lang/String;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivity$ScreenShown : ai/nuxie/sdk/NuxieActivity {
-	public fun <init> (Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;)V
-	public final fun component1 ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun component2 ()Ljava/lang/String;
-	public final fun copy (Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;)Lai/nuxie/sdk/NuxieActivity$ScreenShown;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivity$ScreenShown;Lai/nuxie/sdk/ExperienceRef;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivity$ScreenShown;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getExperience ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun getScreenId ()Ljava/lang/String;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivityInfo {
-	public static final field Companion Lai/nuxie/sdk/NuxieActivityInfo$Companion;
-	public static final field SCHEMA_VERSION I
-	public final fun component1 ()Ljava/lang/String;
-	public final fun component2 ()J
-	public final fun component3 ()J
-	public final fun component4 ()Lai/nuxie/sdk/NuxieActivity;
-	public final fun component5 ()Ljava/lang/String;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getActivity ()Lai/nuxie/sdk/NuxieActivity;
-	public final fun getCustomerId ()Ljava/lang/String;
-	public final fun getId ()Ljava/lang/String;
-	public final fun getName ()Ljava/lang/String;
-	public final fun getProperties ()Ljava/util/Map;
-	public final fun getReceivedAtMillis ()J
-	public final fun getTimestampMillis ()J
-	public fun hashCode ()I
-	public final fun isCurrentIdentity ()Z
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivityInfo$Companion {
-}
-
-public abstract interface class ai/nuxie/sdk/NuxieActivityValue {
-}
-
-public final class ai/nuxie/sdk/NuxieActivityValue$Bool : ai/nuxie/sdk/NuxieActivityValue {
-	public fun <init> (Z)V
-	public final fun component1 ()Z
-	public final fun copy (Z)Lai/nuxie/sdk/NuxieActivityValue$Bool;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivityValue$Bool;ZILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivityValue$Bool;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getValue ()Z
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivityValue$Double : ai/nuxie/sdk/NuxieActivityValue {
-	public fun <init> (D)V
-	public final fun component1 ()D
-	public final fun copy (D)Lai/nuxie/sdk/NuxieActivityValue$Double;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivityValue$Double;DILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivityValue$Double;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getValue ()D
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivityValue$Int : ai/nuxie/sdk/NuxieActivityValue {
-	public fun <init> (J)V
-	public final fun component1 ()J
-	public final fun copy (J)Lai/nuxie/sdk/NuxieActivityValue$Int;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivityValue$Int;JILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivityValue$Int;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getValue ()J
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/NuxieActivityValue$String : ai/nuxie/sdk/NuxieActivityValue {
-	public fun <init> (Ljava/lang/String;)V
-	public final fun component1 ()Ljava/lang/String;
-	public final fun copy (Ljava/lang/String;)Lai/nuxie/sdk/NuxieActivityValue$String;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieActivityValue$String;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/NuxieActivityValue$String;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getValue ()Ljava/lang/String;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
 }
 
 public final class ai/nuxie/sdk/NuxieConfiguration {
 	public fun <init> (Ljava/lang/String;)V
 	public final fun getApiKey ()Ljava/lang/String;
-	public final fun getBeforeSend ()Lkotlin/jvm/functions/Function1;
 	public final fun getEnvironment ()Lai/nuxie/sdk/NuxieEnvironment;
-	public final fun getFeatureCacheTTL ()J
-	public final fun getLocaleIdentifier ()Ljava/lang/String;
 	public final fun getLogLevel ()Lai/nuxie/sdk/LogLevel;
 	public final fun getPurchaseDelegate ()Lai/nuxie/sdk/billing/NuxiePurchaseDelegate;
 	public final fun getPurchaseHandlingMode ()Lai/nuxie/sdk/billing/PurchaseHandlingMode;
 	public final fun getRedactSensitiveData ()Z
 	public final fun getTestStoreEnabled ()Z
 	public final fun getTestingOverrides ()Lai/nuxie/sdk/NuxieTestingOverrides;
-	public final fun setBeforeSend (Lkotlin/jvm/functions/Function1;)V
 	public final fun setEnvironment (Lai/nuxie/sdk/NuxieEnvironment;)V
-	public final fun setFeatureCacheTTL (J)V
-	public final fun setLocaleIdentifier (Ljava/lang/String;)V
 	public final fun setLogLevel (Lai/nuxie/sdk/LogLevel;)V
 	public final fun setPurchaseDelegate (Lai/nuxie/sdk/billing/NuxiePurchaseDelegate;)V
 	public final fun setPurchaseHandlingMode (Lai/nuxie/sdk/billing/PurchaseHandlingMode;)V
@@ -556,48 +144,19 @@ public final class ai/nuxie/sdk/NuxieEnvironment : java/lang/Enum {
 	public static fun values ()[Lai/nuxie/sdk/NuxieEnvironment;
 }
 
-public final class ai/nuxie/sdk/NuxieEvent {
-	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;J)V
-	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;JILkotlin/jvm/internal/DefaultConstructorMarker;)V
-	public final fun getDistinctId ()Ljava/lang/String;
-	public final fun getId ()Ljava/lang/String;
-	public final fun getName ()Ljava/lang/String;
-	public final fun getProperties ()Ljava/util/Map;
-	public final fun getTimestampMillis ()J
-}
-
 public abstract interface class ai/nuxie/sdk/NuxieListener {
 	public fun featureAccessDidChange (Ljava/lang/String;Lai/nuxie/sdk/features/FeatureAccess;Lai/nuxie/sdk/features/FeatureAccess;)V
-	public fun onActivityEmitted (Lai/nuxie/sdk/Nuxie;Lai/nuxie/sdk/NuxieActivityInfo;)V
 	public abstract fun onAppActionRequested (Lai/nuxie/sdk/Nuxie;Lai/nuxie/sdk/AppAction;)V
 }
 
 public final class ai/nuxie/sdk/NuxieTestingOverrides {
 	public fun <init> ()V
 	public final fun getApiEndpoint ()Ljava/net/URL;
+	public final fun getCustomStoragePath ()Ljava/io/File;
+	public final fun getSuppressBackgroundWork ()Z
 	public final fun setApiEndpoint (Ljava/net/URL;)V
-}
-
-public final class ai/nuxie/sdk/PermissionKind : java/lang/Enum {
-	public static final field NOTIFICATIONS Lai/nuxie/sdk/PermissionKind;
-	public static final field OTHER Lai/nuxie/sdk/PermissionKind;
-	public static final field TRACKING Lai/nuxie/sdk/PermissionKind;
-	public static fun getEntries ()Lkotlin/enums/EnumEntries;
-	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/sdk/PermissionKind;
-	public static fun values ()[Lai/nuxie/sdk/PermissionKind;
-}
-
-public final class ai/nuxie/sdk/PurchaseInfo {
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getDisplayPrice ()Ljava/lang/String;
-	public final fun getExperience ()Lai/nuxie/sdk/ExperienceRef;
-	public final fun getPlacementId ()Ljava/lang/String;
-	public final fun getPrice ()Ljava/math/BigDecimal;
-	public final fun getProductId ()Ljava/lang/String;
-	public final fun getStoreProductId ()Ljava/lang/String;
-	public final fun getTransactionId ()Ljava/lang/String;
-	public fun hashCode ()I
-	public final fun isTestStore ()Z
+	public final fun setCustomStoragePath (Ljava/io/File;)V
+	public final fun setSuppressBackgroundWork (Z)V
 }
 
 public abstract interface class ai/nuxie/sdk/billing/NuxiePurchaseDelegate {
@@ -715,74 +274,62 @@ public final class ai/nuxie/sdk/billing/SubscriptionReplacementRequiredException
 }
 
 public final class ai/nuxie/sdk/features/FeatureAccess {
-	public fun <init> (ZZLjava/lang/Double;Lai/nuxie/sdk/features/FeatureType;)V
-	public final fun component1 ()Z
+	public static final field Companion Lai/nuxie/sdk/features/FeatureAccess$Companion;
+	public fun <init> (Ljava/lang/String;ZZZLjava/lang/Integer;Ljava/lang/Long;Ljava/lang/Long;)V
+	public synthetic fun <init> (Ljava/lang/String;ZZZLjava/lang/Integer;Ljava/lang/Long;Ljava/lang/Long;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun canAfford (I)Z
+	public static synthetic fun canAfford$default (Lai/nuxie/sdk/features/FeatureAccess;IILjava/lang/Object;)Z
+	public final fun component1 ()Ljava/lang/String;
 	public final fun component2 ()Z
-	public final fun component3 ()Ljava/lang/Double;
-	public final fun component4 ()Lai/nuxie/sdk/features/FeatureType;
-	public final fun copy (ZZLjava/lang/Double;Lai/nuxie/sdk/features/FeatureType;)Lai/nuxie/sdk/features/FeatureAccess;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/features/FeatureAccess;ZZLjava/lang/Double;Lai/nuxie/sdk/features/FeatureType;ILjava/lang/Object;)Lai/nuxie/sdk/features/FeatureAccess;
+	public final fun component3 ()Z
+	public final fun component4 ()Z
+	public final fun component5 ()Ljava/lang/Integer;
+	public final fun component6 ()Ljava/lang/Long;
+	public final fun component7 ()Ljava/lang/Long;
+	public final fun copy (Ljava/lang/String;ZZZLjava/lang/Integer;Ljava/lang/Long;Ljava/lang/Long;)Lai/nuxie/sdk/features/FeatureAccess;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/features/FeatureAccess;Ljava/lang/String;ZZZLjava/lang/Integer;Ljava/lang/Long;Ljava/lang/Long;ILjava/lang/Object;)Lai/nuxie/sdk/features/FeatureAccess;
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getAllowed ()Z
-	public final fun getBalance ()Ljava/lang/Double;
-	public final fun getType ()Lai/nuxie/sdk/features/FeatureType;
-	public final fun getUnlimited ()Z
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/features/FeatureCheckPolicy : java/lang/Enum {
-	public static final field CACHE_FIRST Lai/nuxie/sdk/features/FeatureCheckPolicy;
-	public static final field REMOTE Lai/nuxie/sdk/features/FeatureCheckPolicy;
-	public static fun getEntries ()Lkotlin/enums/EnumEntries;
-	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/sdk/features/FeatureCheckPolicy;
-	public static fun values ()[Lai/nuxie/sdk/features/FeatureCheckPolicy;
-}
-
-public final class ai/nuxie/sdk/features/FeatureConsumptionResult {
-	public fun <init> (Ljava/lang/String;ZLjava/lang/String;DLjava/lang/Double;ZZZLjava/lang/String;Ljava/lang/String;Ljava/lang/Long;)V
-	public synthetic fun <init> (Ljava/lang/String;ZLjava/lang/String;DLjava/lang/Double;ZZZLjava/lang/String;Ljava/lang/String;Ljava/lang/Long;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
-	public final fun component1 ()Ljava/lang/String;
-	public final fun component10 ()Ljava/lang/String;
-	public final fun component11 ()Ljava/lang/Long;
-	public final fun component2 ()Z
-	public final fun component3 ()Ljava/lang/String;
-	public final fun component4 ()D
-	public final fun component5 ()Ljava/lang/Double;
-	public final fun component6 ()Z
-	public final fun component7 ()Z
-	public final fun component8 ()Z
-	public final fun component9 ()Ljava/lang/String;
-	public final fun copy (Ljava/lang/String;ZLjava/lang/String;DLjava/lang/Double;ZZZLjava/lang/String;Ljava/lang/String;Ljava/lang/Long;)Lai/nuxie/sdk/features/FeatureConsumptionResult;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/features/FeatureConsumptionResult;Ljava/lang/String;ZLjava/lang/String;DLjava/lang/Double;ZZZLjava/lang/String;Ljava/lang/String;Ljava/lang/Long;ILjava/lang/Object;)Lai/nuxie/sdk/features/FeatureConsumptionResult;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getAccepted ()Z
-	public final fun getActive ()Z
-	public final fun getBalance ()Ljava/lang/Double;
-	public final fun getCode ()Ljava/lang/String;
-	public final fun getCustomerId ()Ljava/lang/String;
+	public final fun getBalance ()Ljava/lang/Integer;
+	public final fun getEndsAtMillis ()Ljava/lang/Long;
 	public final fun getFeatureId ()Ljava/lang/String;
-	public final fun getIdempotentReplay ()Z
-	public final fun getOccurredAtMs ()Ljava/lang/Long;
-	public final fun getOperationId ()Ljava/lang/String;
-	public final fun getQuantity ()D
+	public final fun getHasAccess ()Z
+	public final fun getHasBalance ()Z
+	public final fun getStaleAtMillis ()Ljava/lang/Long;
 	public final fun getUnlimited ()Z
 	public fun hashCode ()I
+	public final fun isMetered ()Z
 	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/features/FeatureAccess$Companion {
+	public final fun denied (Ljava/lang/String;)Lai/nuxie/sdk/features/FeatureAccess;
 }
 
 public final class ai/nuxie/sdk/features/FeatureInfo {
+	public static final field Companion Lai/nuxie/sdk/features/FeatureInfo$Companion;
 	public fun <init> ()V
 	public final fun awaitReady (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
-	public final fun balance (Ljava/lang/String;)Ljava/lang/Double;
+	public final fun balance (Ljava/lang/String;)Ljava/lang/Integer;
+	public final fun feature (Ljava/lang/String;)Lkotlinx/coroutines/flow/Flow;
+	public final fun get (Ljava/lang/String;)Lai/nuxie/sdk/features/FeatureAccess;
 	public final fun getAll ()Lkotlinx/coroutines/flow/StateFlow;
 	public final fun getSnapshot ()Lkotlinx/coroutines/flow/StateFlow;
 	public final fun getState ()Lkotlinx/coroutines/flow/StateFlow;
-	public final fun isAllowed (Ljava/lang/String;)Z
+	public final fun hasBalance (Ljava/lang/String;)Z
+	public final fun isAllowed (Ljava/lang/String;I)Z
+	public static synthetic fun isAllowed$default (Lai/nuxie/sdk/features/FeatureInfo;Ljava/lang/String;IILjava/lang/Object;)Z
+}
+
+public final class ai/nuxie/sdk/features/FeatureInfo$Companion {
+	public final fun preview (Ljava/util/Map;Lai/nuxie/sdk/features/FeatureInfo$State;)Lai/nuxie/sdk/features/FeatureInfo;
+	public static synthetic fun preview$default (Lai/nuxie/sdk/features/FeatureInfo$Companion;Ljava/util/Map;Lai/nuxie/sdk/features/FeatureInfo$State;ILjava/lang/Object;)Lai/nuxie/sdk/features/FeatureInfo;
 }
 
 public final class ai/nuxie/sdk/features/FeatureInfo$Snapshot {
+	public fun <init> ()V
 	public fun <init> (Ljava/util/Map;Lai/nuxie/sdk/features/FeatureInfo$State;JJ)V
+	public synthetic fun <init> (Ljava/util/Map;Lai/nuxie/sdk/features/FeatureInfo$State;JJILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun component1 ()Ljava/util/Map;
 	public final fun component2 ()Lai/nuxie/sdk/features/FeatureInfo$State;
 	public final fun component3 ()J
@@ -813,48 +360,26 @@ public final class ai/nuxie/sdk/features/FeatureInfo$State$Unknown : ai/nuxie/sd
 	public static final field INSTANCE Lai/nuxie/sdk/features/FeatureInfo$State$Unknown;
 }
 
-public final class ai/nuxie/sdk/features/FeatureType : java/lang/Enum {
-	public static final field BOOLEAN Lai/nuxie/sdk/features/FeatureType;
-	public static final field CREDIT_SYSTEM Lai/nuxie/sdk/features/FeatureType;
-	public static final field METERED Lai/nuxie/sdk/features/FeatureType;
-	public static fun getEntries ()Lkotlin/enums/EnumEntries;
-	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/sdk/features/FeatureType;
-	public static fun values ()[Lai/nuxie/sdk/features/FeatureType;
-}
-
-public final class ai/nuxie/sdk/features/FeatureUsageResult {
-	public fun <init> (ZLjava/lang/String;DLjava/lang/String;Lai/nuxie/sdk/features/FeatureUsageResult$UsageInfo;Lai/nuxie/sdk/features/FeatureAccess;)V
-	public synthetic fun <init> (ZLjava/lang/String;DLjava/lang/String;Lai/nuxie/sdk/features/FeatureUsageResult$UsageInfo;Lai/nuxie/sdk/features/FeatureAccess;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
-	public final fun component1 ()Z
+public final class ai/nuxie/sdk/features/SpendResult {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;IZLjava/lang/String;IZ)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;IZLjava/lang/String;IZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
 	public final fun component2 ()Ljava/lang/String;
-	public final fun component3 ()D
-	public final fun component4 ()Ljava/lang/String;
-	public final fun component5 ()Lai/nuxie/sdk/features/FeatureUsageResult$UsageInfo;
-	public final fun component6 ()Lai/nuxie/sdk/features/FeatureAccess;
-	public final fun copy (ZLjava/lang/String;DLjava/lang/String;Lai/nuxie/sdk/features/FeatureUsageResult$UsageInfo;Lai/nuxie/sdk/features/FeatureAccess;)Lai/nuxie/sdk/features/FeatureUsageResult;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/features/FeatureUsageResult;ZLjava/lang/String;DLjava/lang/String;Lai/nuxie/sdk/features/FeatureUsageResult$UsageInfo;Lai/nuxie/sdk/features/FeatureAccess;ILjava/lang/Object;)Lai/nuxie/sdk/features/FeatureUsageResult;
+	public final fun component3 ()I
+	public final fun component4 ()Z
+	public final fun component5 ()Ljava/lang/String;
+	public final fun component6 ()I
+	public final fun component7 ()Z
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;IZLjava/lang/String;IZ)Lai/nuxie/sdk/features/SpendResult;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/features/SpendResult;Ljava/lang/String;Ljava/lang/String;IZLjava/lang/String;IZILjava/lang/Object;)Lai/nuxie/sdk/features/SpendResult;
 	public fun equals (Ljava/lang/Object;)Z
-	public final fun getAmountUsed ()D
-	public final fun getAuthoritativeAccess ()Lai/nuxie/sdk/features/FeatureAccess;
+	public final fun getAmount ()I
+	public final fun getBalance ()I
 	public final fun getFeatureId ()Ljava/lang/String;
-	public final fun getMessage ()Ljava/lang/String;
-	public final fun getSuccess ()Z
-	public final fun getUsage ()Lai/nuxie/sdk/features/FeatureUsageResult$UsageInfo;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class ai/nuxie/sdk/features/FeatureUsageResult$UsageInfo {
-	public fun <init> (DLjava/lang/Double;Ljava/lang/Double;)V
-	public final fun component1 ()D
-	public final fun component2 ()Ljava/lang/Double;
-	public final fun component3 ()Ljava/lang/Double;
-	public final fun copy (DLjava/lang/Double;Ljava/lang/Double;)Lai/nuxie/sdk/features/FeatureUsageResult$UsageInfo;
-	public static synthetic fun copy$default (Lai/nuxie/sdk/features/FeatureUsageResult$UsageInfo;DLjava/lang/Double;Ljava/lang/Double;ILjava/lang/Object;)Lai/nuxie/sdk/features/FeatureUsageResult$UsageInfo;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getCurrent ()D
-	public final fun getLimit ()Ljava/lang/Double;
-	public final fun getRemaining ()Ljava/lang/Double;
+	public final fun getOperation ()Ljava/lang/String;
+	public final fun getReason ()Ljava/lang/String;
+	public final fun getSpent ()Z
+	public final fun getUnlimited ()Z
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
 }

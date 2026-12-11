@@ -2,688 +2,488 @@ package ai.nuxie.sdk.core
 
 import ai.nuxie.sdk.LogLevel
 import ai.nuxie.sdk.NuxieEnvironment
-import ai.nuxie.sdk.NuxieEvent
-import ai.nuxie.sdk.NuxieActivityInfo
-import ai.nuxie.sdk.Nuxie
-import ai.nuxie.sdk.events.ActivityForwarder
-import ai.nuxie.sdk.events.EventLog
-import ai.nuxie.sdk.events.EventStore
-import ai.nuxie.sdk.events.NuxieContextBuilder
-import ai.nuxie.sdk.events.SQLiteEventStore
-import ai.nuxie.sdk.events.StoredEvent
-import ai.nuxie.sdk.events.EventDeliveryWorker
-import ai.nuxie.sdk.features.FeatureInfo
-import ai.nuxie.sdk.features.FeatureService
-import ai.nuxie.sdk.features.FeatureUsageService
-import ai.nuxie.sdk.features.FeatureType
+import ai.nuxie.sdk.billing.AndroidTestStoreChoices
 import ai.nuxie.sdk.billing.BillingClientAdapterFactory
 import ai.nuxie.sdk.billing.FilePurchaseEvidenceStore
 import ai.nuxie.sdk.billing.GooglePlayBillingClientAdapter
-import ai.nuxie.sdk.billing.JourneyCommercePreparer
 import ai.nuxie.sdk.billing.NuxiePurchaseDelegate
 import ai.nuxie.sdk.billing.NuxieTestStore
-import ai.nuxie.sdk.billing.AndroidTestStoreChoices
-import ai.nuxie.sdk.billing.NuxieApiPurchaseSynchronizer
 import ai.nuxie.sdk.billing.PlayBillingConnection
 import ai.nuxie.sdk.billing.PurchaseEvidenceStore
 import ai.nuxie.sdk.billing.PurchaseHandlingMode
 import ai.nuxie.sdk.billing.PurchaseService
 import ai.nuxie.sdk.billing.PurchaseSettings
-import ai.nuxie.sdk.billing.ProductResolver
-import ai.nuxie.sdk.billing.registerJourneyProductMappings
-import ai.nuxie.sdk.billing.purchaseEvidenceDirectory
+import ai.nuxie.sdk.billing.SyncPurchaseSynchronizer
 import ai.nuxie.sdk.billing.purchaseAuthorityScope
-import ai.nuxie.sdk.experiences.JourneyProfileCatalog
-import ai.nuxie.sdk.experiences.JourneyTrustRoots
-import ai.nuxie.sdk.experiences.JourneyReleaseHighWaterStore
+import ai.nuxie.sdk.billing.purchaseEvidenceDirectory
+import ai.nuxie.sdk.events.EventSanitizer
+import ai.nuxie.sdk.events.JsonValueConverter
+import ai.nuxie.sdk.events.NuxieContextBuilder
+import ai.nuxie.sdk.features.FeatureAccess
+import ai.nuxie.sdk.features.FeatureInfo
+import ai.nuxie.sdk.features.FeatureService
 import ai.nuxie.sdk.identity.IdentityService
-import ai.nuxie.sdk.journey.JourneyService
-import ai.nuxie.sdk.journey.SignedTimezoneBundle
-import ai.nuxie.sdk.journey.JourneyEffectDispatcher
+import ai.nuxie.sdk.logging.NuxieLog as Log
 import ai.nuxie.sdk.network.HttpTransport
 import ai.nuxie.sdk.network.HttpUrlConnectionTransport
-import ai.nuxie.sdk.network.NuxieApi
 import ai.nuxie.sdk.nux.NuxDefaultRunnerFactory
 import ai.nuxie.sdk.nux.NuxEvent
 import ai.nuxie.sdk.nux.NuxExperienceRunner
 import ai.nuxie.sdk.nux.NuxExperienceServices
 import ai.nuxie.sdk.nux.NuxFiles
 import ai.nuxie.sdk.nux.NuxInstall
-import ai.nuxie.sdk.nux.NuxieNuxTransport
+import ai.nuxie.sdk.nux.NuxNoServer
+import ai.nuxie.sdk.nux.NuxPublication
+import ai.nuxie.sdk.nux.NuxWithdrawal
 import ai.nuxie.sdk.nux.NuxieStoreService
 import ai.nuxie.sdk.nux.NuxieTrackService
-import ai.nuxie.sdk.profile.ProfileService
-import ai.nuxie.sdk.profile.ProfileLocaleSettings
-import ai.nuxie.sdk.profile.ProfileStorageScope
-import ai.nuxie.sdk.identity.UserTransitionCoordinator
-import ai.nuxie.sdk.session.SessionService
-import ai.nuxie.sdk.runtime.NuxieEmbeddedRuntimeCompatibility
-import ai.nuxie.sdk.runtime.nuxieRuntimeSourceRevision
-import ai.nuxie.sdk.experiences.JourneyReleaseSupportedRuntime
-import ai.nuxie.sdk.experiences.JourneyReleaseArtifactAcquirer
-import ai.nuxie.sdk.presentation.ExperiencePresentationService
-import ai.nuxie.sdk.presentation.ExperiencePresentationException
-import ai.nuxie.sdk.presentation.AndroidRenderCapability
-import ai.nuxie.sdk.presentation.JourneyPresentationRequest
-import ai.nuxie.sdk.presentation.JourneyPresentationActionResult
-import ai.nuxie.sdk.presentation.JourneyPresentationOwner
-import ai.nuxie.sdk.presentation.JourneyPresentationResult
-import ai.nuxie.sdk.presentation.JourneyPresenting
+import ai.nuxie.sdk.sync.NuxieSyncApi
+import ai.nuxie.sdk.sync.NuxieSyncApiClient
+import ai.nuxie.sdk.sync.SyncCoordinator
+import ai.nuxie.sdk.sync.SyncCoordinatorConfiguration
+import ai.nuxie.sdk.sync.SyncEndpoints
+import ai.nuxie.sdk.sync.SyncPublished
+import ai.nuxie.sdk.sync.SyncStateSnapshot
+import ai.nuxie.sdk.sync.SyncStore
+import ai.nuxie.sdk.sync.SyncUuid
+import android.app.Activity
 import android.app.Application
 import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.os.Build
 import java.io.File
+import java.net.URI
 import java.net.URL
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.util.Locale
-
-/** Native provenance proves the runtime is present; compatibility is a separate contract. */
-internal fun supportedRuntimeForEmbeddedRuntime(nativeSourceRevision: String?): JourneyReleaseSupportedRuntime? {
-    if (nativeSourceRevision.isNullOrBlank()) return null
-    return JourneyReleaseSupportedRuntime(
-        currentSdkVersion = ai.nuxie.sdk.SdkVersion.VALUE,
-        supportedRuntimeRevisions = setOf(NuxieEmbeddedRuntimeCompatibility.SOURCE_REVISION),
-        supportedLuauRevisions = mapOf(
-            NuxieEmbeddedRuntimeCompatibility.LUAU_REVISION to
-                NuxieEmbeddedRuntimeCompatibility.LUAU_BYTECODE_VERSIONS,
-        ),
-        sceneFormatMajor = NuxieEmbeddedRuntimeCompatibility.SCENE_FORMAT_MAJOR,
-        sceneFormatMinor = NuxieEmbeddedRuntimeCompatibility.SCENE_FORMAT_MINOR,
-        timezoneDataRevision = SignedTimezoneBundle.REVISION,
-        timezoneDataSha256 = SignedTimezoneBundle.SHA256,
-        supportedCapabilities = NuxieEmbeddedRuntimeCompatibility.CAPABILITIES + setOf("system-fonts"),
-    )
-}
 
 /**
- * Constructor-injected composition root (iOS `NuxieCore` parity): concrete
- * services are created in dependency order and consumers receive
- * role-specific seams. [Overrides] is the ONLY injection point — tests fill
- * it; production passes none. No service locator.
+ * Constructor-injected composition root (iOS `NuxieCore` parity):
+ * wires `SyncStore` (`sync-*.db`) -> `SyncCoordinator` -> `IdentityService` +
+ * `FeatureService` + `PurchaseService` + `NuxExperienceRunner` + `NuxieLifecycleCoordinator`.
  */
 internal class NuxieCore(
     context: Context,
     val apiKey: String,
     val environment: NuxieEnvironment,
     val logLevel: LogLevel,
-    beforeSend: ((NuxieEvent) -> NuxieEvent?)?,
     val featureInfo: FeatureInfo = FeatureInfo(),
-    featureCacheTtlMillis: Long = 5L * 60L * 1000L,
-    localeIdentifier: String? = null,
     purchaseDelegate: NuxiePurchaseDelegate? = null,
     purchaseHandlingMode: PurchaseHandlingMode = PurchaseHandlingMode.NUXIE_MANAGED,
-    private val testStoreEnabled: Boolean = false,
+    val testStoreEnabled: Boolean = false,
     apiEndpointOverride: URL? = null,
+    customStoragePath: File? = null,
+    val suppressBackgroundWork: Boolean = false,
+    httpTransportOverride: HttpTransport? = null,
     overrides: Overrides = Overrides(),
-    private val forwardingEnabled: () -> Boolean = { false },
-    private val forwardActivity: suspend (NuxieActivityInfo) -> Unit = {},
     construction: CoreConstruction? = null,
 ) {
     init {
         if (testStoreEnabled) {
-            // The key's mode selects test content on any service, so the Test
-            // Store needs only a test key in a debuggable app.
             require(apiKey.startsWith("pk_test_")) { "testStoreEnabled requires a pk_test_ API key." }
-            require(context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+            val debuggable = overrides.debugBuild
+                ?: ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0)
+            require(debuggable) {
                 "testStoreEnabled requires a debuggable host application."
             }
         }
     }
 
-    private val registerLifecycle = overrides.registerLifecycle
-    private val stopped = AtomicBoolean(false)
-    private val shutdownCompletion = CompletableDeferred<Unit>()
-    private val preparationStarted = AtomicBoolean(false)
-    private val preparationCompletion = CompletableDeferred<Result<Unit>>()
-    private val requestInitialProfileRefresh = overrides.requestInitialProfileRefresh
-    private val journeyEventObserver = overrides.journeyEventObserver
-
-    internal fun interface PresentationFactory {
-        fun create(): ExperiencePresentationService
-    }
-
     internal class Overrides(
-        val store: EventStore? = null,
-        val identity: IdentityService? = null,
+        val syncApi: NuxieSyncApiClient? = null,
+        val syncCoordinatorConfiguration: SyncCoordinatorConfiguration? = null,
         val nowMillis: (() -> Long)? = null,
         val appVersion: (() -> String)? = null,
         val registerLifecycle: Boolean = true,
         val transport: HttpTransport? = null,
-        val presentationFactory: PresentationFactory? = null,
         val purchaseEvidenceStore: PurchaseEvidenceStore? = null,
-        val eventDatabaseFile: File? = null,
-        val profileCacheDirectory: File? = null,
-        val journeySupportedRuntime: (() -> JourneyReleaseSupportedRuntime?)? = null,
-        val deviceLocaleIdentifier: (() -> String)? = null,
-        /** Unit suites that hydrate profiles explicitly opt out so the
-         *  startup refresh cannot race their hydrations through the
-         *  authoritative revision fences. */
-        val requestInitialProfileRefresh: Boolean = true,
-        /** Unit suites inject an inert factory so a Robolectric billing
-         *  connection can never fire connection-driven recovery, whose
-         *  evidence-derived projection would clear a test's display overlay
-         *  mid-assertion. */
         val billingClientFactory: BillingClientAdapterFactory? = null,
-        /** Unit suites observe each committed event the Journey subscriber receives. */
-        val journeyEventObserver: ((StoredEvent) -> Unit)? = null,
-        /** Optional Nux Experience runner (null leaves Nux storage and requests untouched). */
+        val testStore: NuxieTestStore? = null,
+        val customStoragePath: File? = null,
+        val suppressBackgroundWork: Boolean? = null,
         val nuxExperiences: NuxExperienceRunner? = null,
-        /** Base directory for Nux files/install ID in unit tests. */
-        val nuxStorageDirectory: File? = null,
+        val disableDefaultNuxRunner: Boolean = false,
+        val debugBuild: Boolean? = null,
     )
 
-    private val appContext = context.applicationContext ?: context
-    private val nuxExperiences: NuxExperienceRunner? = overrides.nuxExperiences
-        ?: NuxDefaultRunnerFactory.createIfAvailable(
-            appContext = appContext,
-            currentActivity = { presentations.purchaseActivity() ?: lifecycleCoordinator.purchaseActivity() },
-        )
-    private val nuxDirectory: File? = if (nuxExperiences == null) {
-        null
-    } else {
-        NuxInstall.directory(overrides.nuxStorageDirectory ?: appContext.filesDir)
-    }
-    internal val nuxInstall: java.util.UUID? = nuxDirectory?.let(NuxInstall::id)
-    private var nuxFiles: NuxFiles? = null
-    private var nuxBeginJob: Job? = null
+    private val appContext: Context = context.applicationContext ?: context
+    private val registerLifecycle: Boolean = overrides.registerLifecycle
+    internal val effectiveSuppressBackgroundWork: Boolean =
+        overrides.suppressBackgroundWork ?: suppressBackgroundWork
+    internal val apiEndpoint: URL = apiEndpointOverride ?: environment.defaultEndpoint
+    internal val nowMillis: () -> Long = overrides.nowMillis ?: System::currentTimeMillis
+
+    private val storageBase: File = overrides.customStoragePath ?: customStoragePath ?: appContext.filesDir
+    private val stopped = AtomicBoolean(false)
+    private val shutdownCompletion = CompletableDeferred<Unit>()
+    private val preparationStarted = AtomicBoolean(false)
+    private val preparationCompletion = CompletableDeferred<Result<Unit>>()
+    private val nuxAdmissionCounter = AtomicLong(0L)
+    private val facadeClosed = AtomicBoolean(false)
 
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default).also { construction?.scope = it }
-    // Purchase/startup producers drain while the parent-owned consumers remain live.
     val producerScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
 
-    val identity: IdentityService = overrides.identity ?: IdentityService(appContext)
-
-    private val nowMillis: () -> Long = overrides.nowMillis ?: System::currentTimeMillis
-
-    private val profileLocale = ProfileLocaleSettings(
-        localeIdentifier = localeIdentifier,
-        deviceLocaleIdentifier = overrides.deviceLocaleIdentifier ?: { Locale.getDefault().toString() },
-    )
-
-    val sessions = SessionService(nowMillis)
-
-    val store: EventStore = (overrides.store ?: SQLiteEventStore(
-        appContext,
-        nowMillis = nowMillis,
-        databaseFile = overrides.eventDatabaseFile ?: File(appContext.filesDir, "nuxie/events.db"),
-        conversionCaptureScope = ProfileStorageScope(apiKey, environment).cacheSubdirectory,
-    )).also { store -> construction?.onFailure { store.close() } }
-
-    val userTransitions: UserTransitionCoordinator by lazy {
-        UserTransitionCoordinator(store, scope)
+    // Serial FIFO facade lane for identify, trigger, reset, and foreground/background transitions.
+    private val facadeChannel = Channel<suspend () -> Unit>(capacity = Channel.UNLIMITED)
+    private val facadeDrainJob: Job = scope.launch {
+        for (op in facadeChannel) {
+            try {
+                op()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                Log.w(LOG_TAG, "Facade operation failed", error)
+            }
+        }
     }
 
-    private val transport = overrides.transport ?: HttpUrlConnectionTransport()
+    private val transport: HttpTransport = overrides.transport ?: httpTransportOverride ?: HttpUrlConnectionTransport()
 
-    val api = NuxieApi(
-        apiKey = apiKey,
-        environment = environment,
-        transport = transport,
-        baseUrlOverride = apiEndpointOverride,
-    )
-
-    val contextBuilder = NuxieContextBuilder(appContext, environment, logLevel, identity)
-
-    val eventLog = EventLog(
-        store = store,
-        contextBuilder = contextBuilder,
-        identity = identity,
-        beforeSend = beforeSend,
-        scope = scope,
+    val syncStore: SyncStore = SyncStore(
+        databaseFile = NuxInstall.syncDatabaseFile(storageBase, apiKey, apiEndpoint),
+        initialDistinctId = IdentityService.generateAnonymousId(),
         nowMillis = nowMillis,
-        sessionIdProvider = { sessions.getSessionId() },
+    ).also { store -> construction?.onFailure { store.closeSync() } }
+
+    // Frame-0 lock-free reads from hydrated SyncStore!
+    private val initialInstall = syncStore.installStateSync()
+    private val initialSnapshot: SyncStateSnapshot = syncStore.snapshotSync()
+
+    val identity: IdentityService = IdentityService(
+        initialDistinctId = initialInstall.initialDistinctId,
+        currentDistinctId = initialInstall.currentDistinctId,
+        personGeneration = initialInstall.personGeneration.toLong(),
     )
 
-    private val purchaseEvidenceStore = overrides.purchaseEvidenceStore
+    val syncApi: NuxieSyncApiClient = overrides.syncApi ?: NuxieSyncApi(
+        apiKey = apiKey,
+        baseUrl = apiEndpoint,
+        transport = transport,
+        nowMillis = nowMillis,
+    )
+
+    val syncCoordinator: SyncCoordinator = SyncCoordinator(
+        api = syncApi,
+        store = syncStore,
+        config = overrides.syncCoordinatorConfiguration ?: SyncCoordinatorConfiguration(),
+        nowMillis = nowMillis,
+    ).also { coordinator -> construction?.onFailure { coordinator.close() } }
+
+    val contextBuilder: NuxieContextBuilder = NuxieContextBuilder(appContext, environment, logLevel, identity)
+
+    val purchaseSettings: PurchaseSettings = PurchaseSettings(purchaseDelegate, purchaseHandlingMode)
+
+    private val purchaseEvidenceStore: PurchaseEvidenceStore = overrides.purchaseEvidenceStore
         ?: FilePurchaseEvidenceStore(
-            purchaseEvidenceDirectory(appContext.filesDir, apiKey, environment, testStoreEnabled),
+            purchaseEvidenceDirectory(storageBase, apiKey, environment, testStoreEnabled),
         )
 
-    private val releaseTrustRoots = JourneyTrustRoots.keys(environment)
-    private val releaseHighWater = JourneyReleaseHighWaterStore(appContext)
-
-    val journeyProfiles = JourneyProfileCatalog(
-        trustedKeys = releaseTrustRoots,
-        highWater = releaseHighWater,
-        supportedRuntime = overrides.journeySupportedRuntime ?: ::journeySupportedRuntime,
-        onReleaseAdmitted = purchaseEvidenceStore::registerJourneyProductMappings,
-    )
-
-    val delivery = EventDeliveryWorker(
-        store = store,
-        api = api,
-        scope = scope,
-        nowMillis = nowMillis,
-    )
-
-    val features = FeatureService(
-        api = api,
-        identity = identity,
-        featureInfo = featureInfo,
-        cacheTtlMillis = featureCacheTtlMillis,
-        nowMillis = nowMillis,
-    )
-
-    val purchaseSettings = PurchaseSettings(purchaseDelegate, purchaseHandlingMode)
-
     private lateinit var purchaseService: PurchaseService
+    private lateinit var featureService: FeatureService
 
-    private val billing = PlayBillingConnection(
-        factory = overrides.billingClientFactory
-            ?: GooglePlayBillingClientAdapter.factory(appContext),
+    private val billing: PlayBillingConnection = PlayBillingConnection(
+        factory = overrides.billingClientFactory ?: GooglePlayBillingClientAdapter.factory(appContext),
         scope = producerScope,
         onPurchasesUpdated = { update -> producerScope.launch { purchaseService.onPurchasesUpdated(update) } },
         onConnected = { purchaseService.recover() },
-    ).also { billing -> construction?.onFailure { billing.close() } }
+    ).also { conn -> construction?.onFailure { conn.close() } }
 
-    private val testStore = if (testStoreEnabled) {
+    internal val nuxExperiences: NuxExperienceRunner? = overrides.nuxExperiences
+        ?: if (overrides.disableDefaultNuxRunner) {
+            null
+        } else {
+            NuxDefaultRunnerFactory.createIfAvailable(
+                appContext = appContext,
+                currentActivity = { lifecycleCoordinator.purchaseActivity() },
+            )
+        }
+
+    private val nuxDirectory: File? = if (nuxExperiences == null) {
+        null
+    } else {
+        NuxInstall.directory(storageBase, apiKey, apiEndpoint)
+    }
+    private var nuxFiles: NuxFiles? = null
+    private var nuxObserverJob: Job? = null
+    private val nuxReady = CompletableDeferred<Unit>().also { ready ->
+        if (nuxExperiences == null) ready.complete(Unit)
+    }
+    private val pendingIdentityLock = Any()
+    private var pendingIdentityCount = 0
+    private var identityIdleSignal: CompletableDeferred<Unit> = CompletableDeferred(Unit)
+    private val backgroundWorkLock = Any()
+    private var eventFlushJob: Job? = null
+    private var foregroundRecoveryJob: Job? = null
+
+    private val testStore: NuxieTestStore? = overrides.testStore ?: if (testStoreEnabled) {
         NuxieTestStore(
-            AndroidTestStoreChoices { presentations.purchaseActivity() ?: lifecycleCoordinator.purchaseActivity() },
-            api::grantTestStorePurchase,
+            choices = AndroidTestStoreChoices { lifecycleCoordinator.purchaseActivity() },
+            syncCoordinator = syncCoordinator,
         )
-    } else null
+    } else {
+        null
+    }
+
+    val features: FeatureService = FeatureService(
+        syncCoordinator = syncCoordinator,
+        featureInfo = featureInfo,
+        initialDistinctId = identity.distinctId(),
+        initialIdentityGeneration = identity.snapshot().personGeneration,
+        scope = scope,
+        nowMillis = nowMillis,
+        flushPendingPurchases = { purchaseService.flushPendingPurchases() },
+        readCachedSnapshotSync = syncStore::snapshotSync,
+    ).also { featureService = it }
 
     val purchases: PurchaseService = PurchaseService(
         billing = billing,
         evidenceStore = purchaseEvidenceStore,
-        synchronizer = NuxieApiPurchaseSynchronizer(api),
-        features = features,
+        synchronizer = SyncPurchaseSynchronizer(syncCoordinator),
         distinctId = identity::distinctId,
         customerKind = identity::customerKind,
-        identity = identity,
-        emit = eventLog::capture,
+        installIdProvider = { syncStore.installStateSync().installId },
+        emit = { name, properties, ownerDistinctId ->
+            emitSystemEvent(name, properties, ownerDistinctId)
+        },
         settings = purchaseSettings,
         scope = producerScope,
         nowMillis = nowMillis,
-        api = api,
         purchaseStorageScope = purchaseAuthorityScope(apiKey, environment, testStoreEnabled),
-        capturePurchaseSynced = eventLog::captureIdempotently,
-        capturePurchaseEvent = ::capturePurchaseEvent,
         testStore = testStore,
-        refreshFeatureAuthority = { profile.requestRefresh() },
+        identity = identity,
+        onReconcilingChanged = { reconciling -> featureService.setReconcilingPurchases(reconciling) },
+        onFactsCommitted = { featureService.syncFromStoreNow() },
     ).also { purchaseService = it }
 
-    private val journeyCommerce = JourneyCommercePreparer(
-        resolver = ProductResolver(billing, purchaseEvidenceStore, testStoreEnabled),
-        purchases = purchases,
-    )
-
-    /** Durable purchase capture; committed events enter the Journey route once. */
-    internal suspend fun capturePurchaseEvent(
-        name: String,
-        properties: Map<String, Any?>,
-        eventId: String,
-        distinctId: String,
-    ): Boolean {
-        return eventLog.captureIdempotentlyWithResult(
-            name,
-            properties,
-            eventId,
-            distinctId,
-        ).succeeded
-    }
-
-    /**
-     * Decide the complete destination Feature projection synchronously. The
-     * facade publishes the returned mutation after finishing its identity
-     * decision, so inline collectors cannot observe a half-switched customer.
-     */
-    fun stageFeatureUserChange(from: String, to: String): FeatureInfo.Mutation =
-        kotlinx.coroutines.runBlocking {
-            purchases.withOptimisticProjectionSnapshot(to) { destinationProjection ->
-                features.handleUserChange(from, to, destinationProjection)
-            }
-        }
-
-    val featureUsage = FeatureUsageService(
-        api = api,
-        purchases = purchases,
-        identity = identity,
-        features = features,
-        eventLog = eventLog,
-        scope = scope,
-        journalFile = File(purchaseEvidenceDirectory(appContext.filesDir, apiKey, environment, testStoreEnabled), "feature-commands.json"),
-        nowMillis = nowMillis,
-    )
-
-    private val releaseArtifactAcquirer = JourneyReleaseArtifactAcquirer(appContext, transport)
-
-    val presentations = (overrides.presentationFactory?.create()
-        ?: ExperiencePresentationService(
-            context = appContext,
-            emit = eventLog::capture,
-            scope = scope,
-            runtimeAvailable = AndroidRenderCapability::isAvailable,
-            currentDistinctId = identity::distinctId,
-            commerce = journeyCommerce,
-            foregroundActivity = { lifecycleCoordinator.resumedActivity() },
-            isAppForeground = { lifecycleCoordinator.isAppForeground() },
-        )).also { presentations -> construction?.onFailure { presentations.close() } }
-
-    private val journeyPresenter = object : JourneyPresenting {
-        override suspend fun openLink(owner: JourneyPresentationOwner, link: ai.nuxie.sdk.presentation.JourneyLinkRequest) =
-            presentations.openJourneyLink(owner, link)
-
-        override fun reserve(ownerDistinctId: String) =
-            presentations.reserveJourney(ownerDistinctId)
-
-        override suspend fun present(
-            request: JourneyPresentationRequest,
-        ): JourneyPresentationResult = try {
-            presentations.presentJourney(
-                fences = request.fences,
-                runValues = request.runValues,
-                release = request.release,
-                screenId = request.screenId,
-                transition = request.transition,
-                journeyId = request.journeyId,
-                ownerDistinctId = request.ownerDistinctId,
-                reservation = request.reservation,
-                canPresent = request.canPresent,
-                acquire = {
-                    releaseArtifactAcquirer.acquire(request.release, request.delivery)
-                },
-                nextBatchSequence = request.nextBatchSequence,
-                nextEmissionSequence = request.nextEmissionSequence,
-                onScreenChanged = request.onScreenChanged,
-                onScreenDismissed = request.onScreenDismissed,
-                onLinkOpened = request.onLinkOpened,
-                onEmissionBatch = request.onEmissionBatch,
-                onPresentationRevealed = request.onPresentationRevealed,
-                onOutcome = request.onOutcome,
-                onSystemBack = request.onSystemBack,
-            )
-            JourneyPresentationResult.Shown
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: ExperiencePresentationException) {
-            when (error.reason) {
-                ExperiencePresentationException.Reason.DECLINED ->
-                    JourneyPresentationResult.Declined
-                ExperiencePresentationException.Reason.JOURNEY_COMPLETED ->
-                    JourneyPresentationResult.Completed
-                ExperiencePresentationException.Reason.PRODUCTS_UNAVAILABLE ->
-                    JourneyPresentationResult.ProductsUnavailable
-                else -> JourneyPresentationResult.Failed
-            }
-        } catch (_: Exception) {
-            JourneyPresentationResult.Failed
-        }
-
-        override fun hasPresentedLayer(owner: JourneyPresentationOwner): Boolean =
-            presentations.hasPresentedJourneyLayer(owner)
-
-        override fun owns(owner: JourneyPresentationOwner): Boolean =
-            presentations.ownsJourney(owner)
-
-        override fun screenId(owner: JourneyPresentationOwner): String? =
-            presentations.journeyScreenId(owner)
-
-        override fun resolveAction(
-            owner: JourneyPresentationOwner,
-            action: kotlinx.serialization.json.JsonObject,
-            source: ai.nuxie.sdk.presentation.JourneyScreenEmissionSource?,
-            eventSource: ai.nuxie.sdk.presentation.JourneyRuntimeEventSource?,
-        ): kotlinx.serialization.json.JsonObject? =
-            presentations.resolveJourneyAction(owner, action, source, eventSource)
-
-        override suspend fun dispatchAction(
-            owner: JourneyPresentationOwner,
-            action: kotlinx.serialization.json.JsonObject,
-            effectId: String,
-        ): JourneyPresentationActionResult =
-            presentations.dispatchJourneyAction(owner, action, effectId)
-
-        override suspend fun projectCommerceOutcome(owner: JourneyPresentationOwner, type: ai.nuxie.sdk.journey.JourneyActionType,
-            outlet: String, errorCode: String, effectId: String) {
-            presentations.projectJourneyCommerceOutcome(owner, type, outlet, errorCode, effectId)
-        }
-
-        override fun cancelBackNavigation(owner: JourneyPresentationOwner) {
-            presentations.cancelBackNavigation(owner)
-        }
-
-        override suspend fun systemBack(owner: JourneyPresentationOwner, present: suspend (String) -> Unit) {
-            presentations.systemBackFromJourney(owner, present)
-        }
-
-        override suspend fun shutdownOwnedBy(ownerDistinctId: String) {
-            presentations.shutdownOwnedBy(ownerDistinctId)
-        }
-
-        override suspend fun shutdownPresentation(
-            ownerDistinctId: String,
-            journeyId: String,
-        ) {
-            presentations.shutdownJourney(ownerDistinctId, journeyId)
-        }
-    }
-
-    private val journeyDispatcher = JourneyEffectDispatcher(
-        identity = identity,
-        capture = eventLog::captureIdempotentlyIfCurrent,
-        deliverAppAction = Nuxie::deliverAppAction,
-    )
-
-    private val responseSaveDelivery = ai.nuxie.sdk.journey.JourneyResponseSaveDelivery(
-        directory = File(appContext.filesDir, "nuxie"), transport = api, coroutineScope = scope,
-    )
-
-    val journeys = JourneyService(
-        identity = identity,
-        events = store,
-        catalog = journeyProfiles,
-        journalDirectory = File(appContext.filesDir, "nuxie"),
-        responseSaveDelivery = responseSaveDelivery,
-        scope = scope,
-        capture = eventLog::captureIdempotently,
-        captureScreenEvent = eventLog::captureScreenEvent,
-        capturePresentationEvent = eventLog::captureRoutedSystemEvent,
-        featureAccess = { featureId ->
-            features.getForJourney(featureId, resolveUnknown = false)
-        },
-        offerFeatureAccess = { featureId -> features.getForJourney(featureId, resolveUnknown = true) },
-        dispatcher = journeyDispatcher,
-        linkRecorder = journeyDispatcher,
-        presenter = journeyPresenter,
-        nowMillis = nowMillis,
-        replayPendingLocalRoutes = eventLog::replayPendingLocalRoutes,
-        awaitEventsDrained = eventLog::awaitBarrier,
-        artifactManager = releaseArtifactAcquirer,
-        prepareNativeValues = { values, release, delivery ->
-            if (release.descriptor["render"] is kotlinx.serialization.json.JsonObject) releaseArtifactAcquirer.acquire(release, delivery).use { acquired ->
-                val bytes = acquired.sceneFile.readBytes()
-                values.lane.call { values.prepareForRun(bytes, release.descriptor, acquired.artifactsByKey) }
-            }
-        },
-    )
-
-    val profile = ProfileService(
-        context = appContext,
-        storageScope = ProfileStorageScope(apiKey, environment),
-        api = api,
-        identity = identity,
-        journeyProfiles = journeyProfiles,
-        journeys = journeys,
-        journeyArtifacts = releaseArtifactAcquirer,
-        stageFeatureProfile = { distinctId, body, purchaseRevision, authoritativeRevision, isCurrent ->
-            features.stageProfile(
-                distinctId,
-                body,
-                purchaseRevision,
-                authoritativeRevision,
-                isCurrent,
-            )
-        },
-        publishFeatureProfile = features::publishStaged,
-        captureFeaturePurchaseRevision = features::capturePurchaseRevision,
-        reserveFeatureAuthoritativeRevision = features::reserveAuthoritativeRevision,
-        scope = scope,
-        localeSettings = profileLocale,
-        nowMillis = nowMillis,
-        cacheDirectory = overrides.profileCacheDirectory,
-        nuxExperiences = nuxExperiences,
-        nuxInstall = nuxInstall,
-    )
-
-    val lifecycleTracker = AppLifecycleTracker(
+    val lifecycleTracker: AppLifecycleTracker = AppLifecycleTracker(
         preferences = appContext.getSharedPreferences(LIFECYCLE_PREFERENCES, Context.MODE_PRIVATE),
         appVersionProvider = overrides.appVersion ?: { defaultAppVersion() },
         nowMillis = nowMillis,
-        emit = { name, properties -> eventLog.capture(name, properties) },
+        emit = { name, properties -> emitSystemEvent(name, properties, identity.distinctId()) },
     )
 
-    private val lifecycleCoordinator: NuxieLifecycleCoordinator = NuxieLifecycleCoordinator(
-        lifecycleTracker,
-        sessions,
-        scope,
+    internal val lifecycleCoordinator: NuxieLifecycleCoordinator = NuxieLifecycleCoordinator(
+        tracker = lifecycleTracker,
+        scope = scope,
         onVisibilityChanged = { visible ->
-            journeys.onAppVisibilityChanged(visible)
             nuxExperiences?.presence(visible)
         },
         onBackground = {
-            journeys.settleAppBackground()
+            synchronized(backgroundWorkLock) {
+                foregroundRecoveryJob?.cancel()
+                foregroundRecoveryJob = null
+                eventFlushJob?.cancel()
+                eventFlushJob = null
+            }
+            runFacadeOperation {
+                syncCoordinator.stopForeground()
+            }
         },
         afterBackground = {
-            delivery.flushAll()
+            if (!effectiveSuppressBackgroundWork) {
+                // Wait for $app_backgrounded queued by trackAppBackgrounded() to commit to SQLite first.
+                runFacadeOperation {}
+                runCatching { syncCoordinator.flushEvents() }
+            }
         },
         onForeground = {
-            // Profile reconciliation is the server-authoritative refund and
-            // revocation lane. A failed revalidation leaves the authenticated
-            // cached authority in place for offline execution.
-            val token = journeys.foregroundRevalidationToken()
-            profile.refreshAndWait()
-            if (token != null) journeys.completeForegroundRevalidation(token)
-            // Purchase recovery handles still-active Play evidence.
-            purchases.recover()
-            featureUsage.recover()
-            delivery.flushAll()
+            if (!effectiveSuppressBackgroundWork) {
+                runFacadeOperation {
+                    syncCoordinator.startForeground()
+                }
+                scheduleForegroundEventFlush(delayMillis = 0L)
+                synchronized(backgroundWorkLock) {
+                    foregroundRecoveryJob?.cancel()
+                    foregroundRecoveryJob = producerScope.launch {
+                        runCatching { purchases.recover() }
+                    }
+                }
+            }
         },
     )
 
-    /** Notifies the installed Nux runner synchronously when the local person changes. */
-    fun notifyNuxPersonIfChanged(previousPerson: Long?, currentPerson: Long?) {
-        if (currentPerson == null || currentPerson == previousPerson) return
-        nuxExperiences?.personIs(currentPerson)
+    init {
+        // Frame-0 synchronous FeatureInfo hydration from cached sync-*.db facts!
+        hydrateFeatureInfoSynchronously(
+            snapshot = initialSnapshot,
+            identityGeneration = identity.snapshot().personGeneration,
+        )
     }
 
-    /** Called once from Nuxie.setup after construction. */
-    fun start(initialActivity: android.app.Activity? = null) {
-        featureUsage.startRecovery()
-        val activityForwarder = ActivityForwarder(deliver = forwardActivity)
-        eventLog.subscribeCommittedWithAdmission(
-            sampleGeneration = journeys::eventAdmissionGeneration,
-        ) { event, admittedGeneration ->
-            journeyEventObserver?.invoke(event)
-            journeys.handleEvent(event, admittedGeneration)
+    // MARK: - FIFO Serialized Facade Lane
+
+    fun enqueueFacadeOperation(op: suspend () -> Unit): Boolean {
+        if (facadeClosed.get()) return false
+        return facadeChannel.trySend(op).isSuccess
+    }
+
+    /** Enqueues an identity transition (`identify` or `reset`) on the facade FIFO and tracks a lightweight barrier for feature reads. */
+    fun enqueueIdentityOperation(op: suspend () -> Unit): Boolean {
+        if (facadeClosed.get()) return false
+        synchronized(pendingIdentityLock) {
+            if (pendingIdentityCount == 0) {
+                identityIdleSignal = CompletableDeferred()
+            }
+            pendingIdentityCount += 1
         }
-        eventLog.subscribeForwarding(
-            isEnabled = forwardingEnabled,
-            handler = activityForwarder::onCommitted,
-        )
-        // Every committed capture nudges the delivery threshold check.
-        eventLog.subscribeCommitted { delivery.kick() }
-        if (nuxExperiences != null && nuxDirectory != null && nuxInstall != null) {
-            val files = NuxFiles(directory = nuxDirectory, transport = transport)
+        val sent = facadeChannel.trySend {
+            try {
+                op()
+            } finally {
+                releaseIdentityPending()
+            }
+        }
+        if (!sent.isSuccess) {
+            releaseIdentityPending()
+            return false
+        }
+        return true
+    }
+
+    private fun releaseIdentityPending() {
+        synchronized(pendingIdentityLock) {
+            pendingIdentityCount = (pendingIdentityCount - 1).coerceAtLeast(0)
+            if (pendingIdentityCount == 0) {
+                identityIdleSignal.complete(Unit)
+            }
+        }
+    }
+
+    /** Awaits only pending `identify`/`reset` transitions without blocking behind unrelated trigger writes. */
+    suspend fun awaitPendingIdentityTransitions() {
+        val signal = synchronized(pendingIdentityLock) { identityIdleSignal }
+        signal.await()
+    }
+
+    /** Awaits Nux runner `begin()` completion (0ms immediate when runner is absent or already started). */
+    suspend fun awaitNuxReady() {
+        nuxReady.await()
+    }
+
+    suspend fun runFacadeOperation(op: suspend () -> Unit) {
+        if (facadeClosed.get()) return
+        val done = CompletableDeferred<Unit>()
+        val sent = facadeChannel.trySend {
+            try {
+                op()
+            } finally {
+                done.complete(Unit)
+            }
+        }
+        if (sent.isSuccess) {
+            done.await()
+        }
+    }
+
+    fun nextNuxAdmission(): Long = nuxAdmissionCounter.incrementAndGet()
+
+    // MARK: - Startup
+
+    fun start(initialActivity: Activity? = null) {
+        scope.launch {
+            features.start(initialSnapshot)
+        }
+        purchases.start()
+
+        val runner = nuxExperiences
+        val dir = nuxDirectory
+        if (runner != null && dir != null) {
+            val files = NuxFiles(directory = dir, transport = transport)
             nuxFiles = files
             val services = NuxExperienceServices(
-                directory = nuxDirectory,
+                directory = dir,
                 files = files,
-                install = nuxInstall,
+                install = initialInstall.installId,
                 store = NuxieStoreService(
                     productDetailsQuery = billing,
                     billingGateway = billing,
                     purchases = purchases,
                     identity = identity,
-                    activityProvider = { presentations.purchaseActivity() ?: lifecycleCoordinator.purchaseActivity() },
+                    activityProvider = { lifecycleCoordinator.purchaseActivity() },
                     testStore = testStore,
                 ),
-                tracks = NuxieTrackService(eventLog, identity),
-                transport = NuxieNuxTransport(api, identity, nuxInstall),
+                tracks = NuxieTrackService(
+                    syncCoordinator = syncCoordinator,
+                    identity = identity,
+                    contextBuilder = contextBuilder,
+                    onCaptured = { nuxEvent -> runner.offer(nuxEvent) },
+                ),
+                transport = NuxNoServer,
             )
-            val beginJob = scope.launch {
-                nuxExperiences.begin(services)
-                identity.withDecision {
-                    identity.distinctIdAndPerson().second?.let(nuxExperiences::personIs)
+            val defaultEnv = syncCoordinator.defaultPublicationEnvironment
+            val cachedSnapshot = initialSnapshot
+            nuxObserverJob = scope.launch {
+                try {
+                    runner.presence(true)
+                    runner.personIs(identity.snapshot().personGeneration)
+                    runner.begin(services)
+                } finally {
+                    nuxReady.complete(Unit)
                 }
-            }
-            nuxBeginJob = beginJob
-            eventLog.subscribeNuxCaptured { stored, capture ->
-                beginJob.join()
-                nuxExperiences.offer(NuxEvent.fromStoredEvent(stored, capture.person, capture.atMillis))
-            }
-        }
-        userTransitions.addObserver(UserTransitionCoordinator.Observer { _, from, _ ->
-            presentations.shutdownOwnedBy(from)
-        })
-        userTransitions.addObserver(UserTransitionCoordinator.Observer { _, from, to ->
-            journeys.handleUserChange(from, to)
-        })
-        userTransitions.addObserver(UserTransitionCoordinator.Observer { _, _, _ ->
-            // The retained-evidence projection already switched synchronously
-            // through stageFeatureUserChange. This queued lane reconciles Play
-            // and backend state without becoming the source of local readiness.
-            purchases.recover()
-        })
-        userTransitions.addTransitionObserver(UserTransitionCoordinator.TransitionObserver { transition ->
-            var refresh: CompletableDeferred<Boolean>? = null
-            try {
-                profile.nuxAwareTransitionObserver.handleTransition(transition)
-                // A reset can remove the returning customer's cache. Revalidate
-                // through the ordinary profile worker instead of leaving Feature
-                // readiness unknown until the next foreground transition.
-                refresh = profile.requestRefreshUntilSettled()
-            } finally {
-                // Journey holds the arriving customer's events from the
-                // transition until this refresh settles.
-                val pending = refresh
-                if (pending == null) {
-                    withContext(NonCancellable) { journeys.profileRefetchDidSettle(transition.to) }
-                } else {
-                    scope.launch {
-                        try {
-                            pending.await()
-                        } finally {
-                            withContext(NonCancellable) { journeys.profileRefetchDidSettle(transition.to) }
-                        }
+
+                val updates = syncCoordinator.stateUpdates(replayCurrent = true)
+                var lastDelivered: Triple<Long, Long?, String>? = null
+                cachedSnapshot.published?.let { cachedPub ->
+                    val scopeNow = identity.captureScope()
+                    lastDelivered = Triple(scopeNow.revision, scopeNow.person, cachedPub.tag)
+                    deliverPublications(cachedPub, cachedSnapshot.assetBaseUrl, runner, defaultEnv)
+                }
+
+                updates.collect { snap ->
+                    if (snap.isTombstoned) {
+                        lastDelivered = null
+                        runner.withdraw(nextNuxAdmission(), NuxWithdrawal.CLEARED)
+                        return@collect
+                    }
+                    val pub = snap.published ?: return@collect
+                    val scopeNow = identity.captureScope()
+                    if (snap.distinctId != null && snap.distinctId != scopeNow.distinctId) {
+                        return@collect
+                    }
+                    val key = Triple(scopeNow.revision, scopeNow.person, pub.tag)
+                    if (lastDelivered != key) {
+                        lastDelivered = key
+                        deliverPublications(pub, snap.assetBaseUrl, runner, defaultEnv)
                     }
                 }
             }
-        })
-        // Subscriber registration precedes recovery, while the synchronous
-        // enqueue keeps every later capture behind initialization in its FIFO.
-        journeys.enqueueInitialization()
-        // Outbox work begins only once everything that consumes its events is
-        // ready: the event subscribers are registered and Journey routing is
-        // queued, since the event log samples its subscribers at capture and
-        // never replays. The steps below (the lifecycle's foreground and the
-        // Billing connection both run purchase recovery) come after it.
-        purchases.start()
+        }
+
         if (registerLifecycle) {
             (appContext as? Application)?.registerActivityLifecycleCallbacks(lifecycleCoordinator)
             initialActivity?.let(lifecycleCoordinator::admitVisibleActivity)
         }
-        if (requestInitialProfileRefresh) {
-            profile.requestRefresh()
-        }
-        producerScope.launch {
-            featureUsage.recover()
-            delivery.flushAll()
-        }
+
         lifecycleTracker.trackAppLaunchEvents()
-        if (!testStoreEnabled) billing.connect()
+
+        if (!effectiveSuppressBackgroundWork) {
+            syncCoordinator.startForeground()
+            scheduleForegroundEventFlush(delayMillis = FOREGROUND_EVENT_FLUSH_COALESCE_MILLIS)
+            if (initialSnapshot.published == null) {
+                producerScope.launch {
+                    runCatching { syncCoordinator.fetchPublished() }
+                }
+            }
+            if (!testStoreEnabled) {
+                billing.connect()
+            }
+        }
     }
 
-    /** Every caller awaits one independently owned teardown; cancelling a waiter cannot cancel it. */
+    // MARK: - Teardown
+
     suspend fun stopAndAwait() {
         if (stopped.compareAndSet(false, true)) {
             CoroutineScope(Dispatchers.Default).launch {
@@ -696,10 +496,8 @@ internal class NuxieCore(
         shutdownCompletion.await()
     }
 
-    /** Blocking compatibility for internal callers until the facade adopts suspending teardown. */
     fun stop() = kotlinx.coroutines.runBlocking { stopAndAwait() }
 
-    /** Stop intake/producers; retain preparation failures for the final shutdown completion. */
     suspend fun prepareForShutdown() {
         if (preparationStarted.compareAndSet(false, true)) {
             CoroutineScope(Dispatchers.Default).launch {
@@ -710,11 +508,9 @@ internal class NuxieCore(
                                 (appContext as? Application)?.unregisterActivityLifecycleCallbacks(lifecycleCoordinator)
                             }
                         },
-                        { presentations.close() },
                         { purchaseService.stopCheckoutIntake() },
                         { billing.close() },
                         { lifecycleCoordinator.close() },
-                        { featureUsage.stopRecovery() },
                         {
                             producerScope.cancel()
                             producerScope.coroutineContext[Job]?.join()
@@ -729,33 +525,145 @@ internal class NuxieCore(
 
     private suspend fun stopGraph() = cleanup(
         { prepareForShutdown(); preparationCompletion.await().getOrThrow() },
-        { userTransitions.close() },
-        { profile.close() },
-        { featureUsage.close() },
-        { journeys.profileDidClearAll() },
-        { responseSaveDelivery.shutdown() },
-        { delivery.close() },
-        { eventLog.closeWorkers() },
-        { nuxBeginJob?.join() },
+        {
+            nuxReady.complete(Unit)
+            synchronized(pendingIdentityLock) {
+                pendingIdentityCount = 0
+                identityIdleSignal.complete(Unit)
+            }
+            facadeClosed.set(true)
+            facadeChannel.close()
+            facadeDrainJob.join()
+        },
+        { syncCoordinator.stopForeground() },
+        { features.stop() },
+        { nuxObserverJob?.cancel(); nuxObserverJob?.join() },
         { nuxExperiences?.end() },
         { nuxFiles?.close() },
+        { syncCoordinator.close() },
         {
             scope.cancel()
             scope.coroutineContext[Job]?.join()
         },
-        { store.close() },
+        { syncStore.close() },
     )
 
-    /** Attempt every resource in order; disposal failures must not strand later resources. */
     private suspend fun cleanup(vararg actions: suspend () -> Unit) {
         var failure: Throwable? = null
         for (action in actions) {
-            try { action() } catch (next: Throwable) {
+            try {
+                action()
+            } catch (next: Throwable) {
                 val first = failure
                 if (first == null) failure = next else if (first !== next) first.addSuppressed(next)
             }
         }
         failure?.let { throw it }
+    }
+
+    // MARK: - Helpers
+
+    internal fun emitSystemEvent(
+        name: String,
+        properties: Map<String, Any?>,
+        ownerDistinctId: String,
+    ) {
+        val now = nowMillis()
+        val sanitized = EventSanitizer.sanitizeDataTypes(properties)
+        val enriched = contextBuilder.buildEnrichedProperties(sanitized)
+        val wireProps = JsonValueConverter.fromMap(enriched)
+        val eventId = SyncUuid.wire(SyncUuid.v7(now))
+        val person = identity.snapshot().personGeneration
+        enqueueFacadeOperation {
+            try {
+                syncCoordinator.trackEvent(
+                    id = eventId,
+                    name = name,
+                    atMillis = now,
+                    properties = wireProps,
+                    expectedDistinctId = ownerDistinctId,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                Log.d(LOG_TAG, "System event capture skipped", error, Log.sensitive("event", name))
+                return@enqueueFacadeOperation
+            }
+            scheduleForegroundEventFlush()
+            nuxExperiences?.let { runner ->
+                awaitNuxReady()
+                runner.offer(
+                    NuxEvent.fromProperties(
+                        name = name,
+                        properties = sanitized,
+                        person = person,
+                        atMillis = now,
+                    ),
+                )
+            }
+        }
+    }
+
+    internal fun scheduleForegroundEventFlush(delayMillis: Long = FOREGROUND_EVENT_FLUSH_COALESCE_MILLIS) {
+        if (effectiveSuppressBackgroundWork || stopped.get()) return
+        synchronized(backgroundWorkLock) {
+            if (eventFlushJob?.isActive == true) return
+            eventFlushJob = producerScope.launch {
+                if (delayMillis > 0L) delay(delayMillis)
+                try {
+                    runCatching { syncCoordinator.flushEvents() }
+                } finally {
+                    synchronized(backgroundWorkLock) {
+                        if (eventFlushJob === coroutineContext[Job]) {
+                            eventFlushJob = null
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun deliverPublications(
+        published: SyncPublished,
+        assetBaseUrl: URL?,
+        runner: NuxExperienceRunner,
+        defaultEnv: String,
+    ) {
+        val resolvedBase = assetBaseUrl
+            ?: published.assetBaseUrl?.let(SyncEndpoints::validatedOrigin)
+            ?: apiEndpoint
+        val baseUri = runCatching { URI(resolvedBase.toExternalForm()) }.getOrNull() ?: return
+        val publications = published.experiences.mapNotNull { entry ->
+            NuxPublication.fromSyncEntry(entry, defaultEnvironment = defaultEnv)
+        }
+        val person = identity.snapshot().personGeneration
+        val admission = nextNuxAdmission()
+        runner.profile(publications, assetBase = baseUri, person = person, admission = admission)
+    }
+
+    private fun hydrateFeatureInfoSynchronously(
+        snapshot: SyncStateSnapshot,
+        identityGeneration: Long,
+    ) {
+        if (snapshot.isTombstoned) return
+        val facts = snapshot.facts ?: return
+        if (snapshot.distinctId != null && snapshot.distinctId != identity.distinctId()) return
+        val now = snapshot.adjustedNowMillis(nowMillis())
+        val evaluated = LinkedHashMap<String, FeatureAccess>(facts.access.size)
+        for ((key, entry) in facts.access) {
+            evaluated[key] = FeatureAccess.evaluate(
+                featureId = key,
+                entry = entry,
+                requiredBalance = 1,
+                nowMillis = now,
+            )
+        }
+        featureInfo.publish(
+            features = evaluated,
+            state = FeatureInfo.State.Ready,
+            identityGeneration = identityGeneration,
+            notifyListener = false,
+        )
     }
 
     private fun defaultAppVersion(): String = runCatching {
@@ -766,21 +674,16 @@ internal class NuxieCore(
     }.getOrDefault("unknown")
 
     private fun androidVersionCode(info: android.content.pm.PackageInfo): Long =
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             info.longVersionCode
         } else {
             @Suppress("DEPRECATION")
             info.versionCode.toLong()
         }
 
-    /** Runtime absence closes the Journey enrollment front door. */
-    private fun journeySupportedRuntime(): JourneyReleaseSupportedRuntime? {
-        if (!AndroidRenderCapability.isAvailable()) return null
-        return supportedRuntimeForEmbeddedRuntime(nuxieRuntimeSourceRevision())
-    }
-
     private companion object {
         const val LOG_TAG = "Nuxie"
         const val LIFECYCLE_PREFERENCES = "nuxie_lifecycle"
+        const val FOREGROUND_EVENT_FLUSH_COALESCE_MILLIS = 500L
     }
 }

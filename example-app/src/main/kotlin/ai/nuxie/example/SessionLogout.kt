@@ -18,7 +18,7 @@ import kotlinx.coroutines.sync.withLock
 internal class SessionLogout(
   private val operations: ProviderOperations,
   private val persist: suspend (LogoutJournal.Stage) -> Unit,
-  private val resetSdk: () -> Unit,
+  private val resetSdk: suspend () -> Unit,
   private val retireSdk: suspend () -> Unit,
   private val logoutProvider: suspend () -> Unit,
   dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,

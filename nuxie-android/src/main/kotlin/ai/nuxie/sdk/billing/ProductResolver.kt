@@ -2,7 +2,6 @@ package ai.nuxie.sdk.billing
 
 import com.android.billingclient.api.BillingClient
 import com.android.billingclient.api.ProductDetails
-import ai.nuxie.sdk.features.FeatureAllowance
 import ai.nuxie.sdk.logging.NuxieLog
 import kotlinx.serialization.json.JsonObject
 
@@ -22,8 +21,6 @@ internal data class CatalogProductRequest(
     val placementId: String? = null,
     val isOfferPersonalized: Boolean = false,
     val consumable: Boolean = false,
-    /** Already classified by the signed-release adapter via [FeatureAllowance.fromDescriptor]. */
-    val featureAllowances: List<FeatureAllowance> = emptyList(),
     val licensingPublicKey: String? = null,
     val experienceId: String? = null,
     val experienceVersion: String? = null,
@@ -115,7 +112,6 @@ internal class ProductResolver(
                 isOfferPersonalized = false,
                 productType = request.productType,
                 consumable = request.consumable,
-                featureAllowances = request.featureAllowances,
                 purchaseContext = PurchaseContext(request.experienceId, request.experienceVersion),
                 testStorePreview = preview,
             )
@@ -228,7 +224,6 @@ internal class ProductResolver(
                 isOfferPersonalized = request.isOfferPersonalized,
                 productType = request.productType,
                 consumable = request.consumable,
-                featureAllowances = request.featureAllowances,
                 licensingPublicKey = request.licensingPublicKey,
                 purchaseContext = PurchaseContext(request.experienceId, request.experienceVersion),
             )
@@ -261,7 +256,6 @@ internal class ProductResolver(
             isOfferPersonalized = request.isOfferPersonalized,
             productType = request.productType,
             consumable = false,
-            featureAllowances = request.featureAllowances,
             licensingPublicKey = request.licensingPublicKey,
             purchaseContext = PurchaseContext(request.experienceId, request.experienceVersion),
         )
@@ -329,9 +323,6 @@ internal class ProductResolver(
             purchaseContext?.experienceId,
             purchaseContext?.experienceVersion,
         ),
-        featureAllowances = featureAllowances.map {
-            StoredFeatureAllowance(it.featureId, it.type.name, it.unlimited, it.allowance)
-        },
         licensingPublicKey = licensingPublicKey,
     )
 

@@ -54,14 +54,6 @@ internal data class StoredPurchaseContext(
     val experienceVersion: String? = null,
     val price: BigDecimal? = null,
     val displayPrice: String? = null,
-    val journeyId: String? = null,
-)
-
-internal data class StoredFeatureAllowance(
-    val featureId: String,
-    val type: String,
-    val unlimited: Boolean,
-    val allowance: Double? = null,
 )
 
 /** Durable signed-catalog mapping plus the customer account used for checkout. */
@@ -76,27 +68,11 @@ internal data class StoredPurchaseBinding(
     val productType: String,
     val consumable: Boolean,
     val context: StoredPurchaseContext? = null,
-    val featureAllowances: List<StoredFeatureAllowance> = emptyList(),
     val licensingPublicKey: String? = null,
     val nuxieManaged: Boolean,
     val outcomeEventId: String? = null,
-    /**
-     * The checkout this binding was written for has not had its outcome yet.
-     * Only such a binding correlates a Play delivery with a checkout (its
-     * customer, outcome event and completion); once the checkout ends, or its
-     * completion is delivered, the binding keeps only catalog facts.
-     */
     val awaitingCheckout: Boolean = true,
-    /**
-     * The purchases Play already owned when the checkout began. None of them
-     * is the checkout's own purchase, so none is ever matched to this binding.
-     */
     val priorTokens: Set<String> = emptySet(),
-    /**
-     * The checkout this binding was written for, an id made when it began. A
-     * binding is retired only by name: by its own checkout, or by the completion
-     * of the purchase that matched it. One without an id correlates no delivery.
-     */
     val checkoutId: String? = null,
 )
 
@@ -109,7 +85,6 @@ internal data class StoredProductMapping(
     val productType: String,
     val consumable: Boolean,
     val context: StoredPurchaseContext? = null,
-    val featureAllowances: List<StoredFeatureAllowance> = emptyList(),
     val licensingPublicKey: String? = null,
 )
 
@@ -181,17 +156,24 @@ internal data class PurchaseSend(
     val customerKind: CustomerKind,
     /** Every stored send has one; [UNRECORDED_ADMISSION_ID] marks a send built without an admission. */
     val admissionId: String = UNRECORDED_ADMISSION_ID,
+    /** Optional pinned Sync install UUID string that initiated this send. */
+    val installId: String? = null,
 ) {
     companion object {
         const val UNRECORDED_ADMISSION_ID = "unrecorded"
 
         /** A new admission: this send with a fresh admission id. */
-        fun admit(reason: PurchaseSyncReason, distinctId: String, customerKind: CustomerKind) =
-            PurchaseSend(reason, distinctId, customerKind, java.util.UUID.randomUUID().toString())
+        fun admit(
+            reason: PurchaseSyncReason,
+            distinctId: String,
+            customerKind: CustomerKind,
+            installId: String? = null,
+        ) = PurchaseSend(reason, distinctId, customerKind, java.util.UUID.randomUUID().toString(), installId)
     }
 
     /** The same reason, requester and kind as a new admission. */
-    fun readmitted(): PurchaseSend = admit(reason, distinctId, customerKind)
+    fun readmitted(installId: String? = this.installId): PurchaseSend =
+        admit(reason, distinctId, customerKind, installId)
 }
 
 /** The Play facts a send of an entry carries, besides its admission's reason, requester and kind. */
@@ -204,19 +186,6 @@ internal data class SendPayload(
     val obfuscatedAccountId: String?,
 )
 
-/** One customer's consume admissions; null kinds preserve undeclared legacy uses. */
-internal data class StoredFeatureUseDeclarations(
-    val customerKinds: Map<String, CustomerKind>?,
-)
-
-/**
- * One Play purchase's durable outbox entry, keyed by its purchase token: the
- * only purchase state the SDK keeps. Once the server answers it, it stays as
- * the purchase's record with its own flags (answered, acknowledged or consumed
- * with Play, checkout completion delivered), so a later delivery of the same
- * purchase reads them instead of sending, finishing or delivering again. It
- * stores no signed purchase: what is sent is the token and its Play facts.
- */
 internal data class PurchaseEvidence(
     val purchaseToken: String,
     val packageName: String,
@@ -228,77 +197,29 @@ internal data class PurchaseEvidence(
     val productType: String? = null,
     val purchaseState: StoredPurchaseState,
     val obfuscatedAccountId: String? = null,
-    /**
-     * The customer whose checkout made this purchase: checkout correlation for
-     * events only. Null when no checkout's context came with it (a purchase a
-     * scan, a Restore or an already-owned checkout found), and then no
-     * `$purchase_completed` is ever emitted for it.
-     */
     val buyerDistinctId: String? = null,
-    /** The customer the server last attached this purchase to. Only the server's 200 sets it. */
     val ownerDistinctId: String? = null,
-    /** The server last refused this purchase: it is never sent again on its own, only by a Restore. */
     val refused: Boolean = false,
-    /** The outbox entry: the send still owed for this purchase, or null when none is. */
     val pendingSend: PurchaseSend? = null,
-    /**
-     * Customer id, then stable operation id. Claims retain every customer's
-     * history. Fresh rows start empty; absence marks legacy evidence for the
-     * row's recorded customer only.
-     */
-    val featureUseDeclarations: Map<String, StoredFeatureUseDeclarations>? = emptyMap(),
     val context: StoredPurchaseContext? = null,
-    /** Purchase-token-scoped allowance snapshot; null is unresolved and empty carries no Feature allowances. */
-    val pinnedFeatureAllowances: List<StoredFeatureAllowance>? = null,
     val acknowledged: Boolean,
     val consumed: Boolean = false,
     val syncAttempts: Int = 0,
-    /**
-     * Epoch millis when the owed entry is due again after its last failed send;
-     * null when it has not failed since it was admitted.
-     */
     val retryDueAtMillis: Long? = null,
     val completionAttempts: Int = 0,
     val firstSeenMillis: Long,
     val consumable: Boolean = false,
     val catalogResolved: Boolean = false,
     val completionEmitted: Boolean = false,
-    /**
-     * Whether the purchase's latest accepted admission was reported as
-     * `$purchase_synced` for the customer it was accepted for. Telemetry only:
-     * each accepted admission is reported once.
-     */
     val syncedEventEmitted: Boolean = false,
     val syncedCustomerId: String? = null,
     val nuxieManaged: Boolean = false,
-    /** Play's signature on this purchase verified against the catalog's licensing key. */
     val signatureVerified: Boolean = false,
     val authorityScope: String? = null,
     val backendSyncedAtMillis: Long? = null,
     val checkoutCompletionEventId: String? = null,
-    /** The checkout whose binding (or flight) this purchase matched; its completion retires that binding. */
     val checkoutId: String? = null,
 ) {
-    /** Attach legacy absence to the recorded customer before changing the row's requester or owner. */
-    val retainedFeatureUseDeclarations: Map<String, StoredFeatureUseDeclarations>
-        get() = featureUseDeclarations ?: (pendingSend?.distinctId ?: ownerDistinctId ?: buyerDistinctId)
-            ?.let { mapOf(it to StoredFeatureUseDeclarations(customerKinds = null)) }.orEmpty()
-
-    fun featureUseCustomerKinds(customerId: String): Map<String, CustomerKind>? {
-        val declarations = retainedFeatureUseDeclarations[customerId] ?: return emptyMap()
-        return declarations.customerKinds
-    }
-
-    fun admitFeatureUse(customerId: String, operationId: String, customerKind: CustomerKind): PurchaseEvidence {
-        val history = retainedFeatureUseDeclarations
-        val declarations = history[customerId] ?: StoredFeatureUseDeclarations(customerKinds = emptyMap())
-        val kinds = declarations.customerKinds
-        val admitted = if (kinds != null && operationId !in kinds) {
-            declarations.copy(customerKinds = kinds + (operationId to customerKind))
-        } else declarations
-        return copy(featureUseDeclarations = history + (customerId to admitted))
-    }
-
     /** The server accepted this purchase for its owner. */
     val synced: Boolean get() = ownerDistinctId != null
 
@@ -317,22 +238,11 @@ internal data class PurchaseEvidence(
     val needsManagedCompletion: Boolean
         get() = nuxieManaged && catalogResolved && if (consumable) !consumed else !acknowledged
 
-    /**
-     * Only the purchase's record: the server answered it (it is never sent
-     * again), it is done with Play, and its checkout completion is delivered or
-     * not owed. These flags, not any state kept beside the entry, decide what a
-     * later delivery of the purchase still does.
-     */
     val isSettled: Boolean
         get() = pendingSend == null && (synced || refused) &&
             !(synced && needsManagedCompletion) &&
             (completionEmitted || buyerDistinctId == null || refused)
 
-    /**
-     * Another customer's settled record is only the record of their purchase,
-     * so it gives way to [requester]'s checkout: the entry starts afresh.
-     * Any other entry of another customer stays theirs.
-     */
     fun givesWayTo(requester: String?): Boolean =
         requester != null && isSettled && (ownerDistinctId ?: buyerDistinctId) != requester
 }
@@ -735,26 +645,15 @@ internal class FilePurchaseEvidenceStore(
             evidence.ownerDistinctId?.let { put("ownerDistinctId", JsonPrimitive(it)) }
             put("refused", JsonPrimitive(evidence.refused))
             evidence.pendingSend?.let { send ->
-                put("pendingSend", JsonObject(mapOf(
-                    "reason" to JsonPrimitive(send.reason.wireValue),
-                    "distinctId" to JsonPrimitive(send.distinctId),
-                    "customerKind" to JsonPrimitive(send.customerKind.wireValue),
-                    "admissionId" to JsonPrimitive(send.admissionId),
-                )))
-            }
-            evidence.featureUseDeclarations?.let { history ->
-                put("featureUseDeclarations", JsonObject(history.mapValues { (_, declarations) ->
-                    JsonObject(buildMap {
-                        declarations.customerKinds?.let { kinds ->
-                            put("customerKinds", JsonObject(kinds.mapValues { JsonPrimitive(it.value.wireValue) }))
-                        }
-                    })
+                put("pendingSend", JsonObject(buildMap {
+                    put("reason", JsonPrimitive(send.reason.wireValue))
+                    put("distinctId", JsonPrimitive(send.distinctId))
+                    put("customerKind", JsonPrimitive(send.customerKind.wireValue))
+                    put("admissionId", JsonPrimitive(send.admissionId))
+                    send.installId?.let { put("installId", JsonPrimitive(it)) }
                 }))
             }
             evidence.context?.let { put("context", encodeContext(it)) }
-            evidence.pinnedFeatureAllowances?.let { allowances ->
-                put("pinnedFeatureAllowances", JsonArray(allowances.map(::encodeAllowance)))
-            }
             put("acknowledged", JsonPrimitive(evidence.acknowledged))
             put("consumed", JsonPrimitive(evidence.consumed))
             put("syncAttempts", JsonPrimitive(evidence.syncAttempts))
@@ -799,16 +698,7 @@ internal class FilePurchaseEvidenceStore(
         ownerDistinctId = raw.optionalString("ownerDistinctId"),
         refused = raw.optionalBoolean("refused") ?: throw MalformedField("refused"),
         pendingSend = raw.optionalObject("pendingSend")?.let(::decodeSend),
-        featureUseDeclarations = raw.optionalObject("featureUseDeclarations")?.mapValues { (_, value) ->
-            val declarations = value as? JsonObject ?: throw MalformedField("featureUseDeclarations")
-            StoredFeatureUseDeclarations(customerKinds = declarations.optionalObject("customerKinds")?.mapValues { (_, kind) ->
-                CustomerKind.entries.firstOrNull { it.wireValue == (kind as? JsonPrimitive)?.takeIf { it.isString }?.content }
-                    ?: throw MalformedField("featureUseDeclarations.customerKinds")
-            })
-        },
         context = raw.optionalObject("context")?.let(::decodeContext),
-        pinnedFeatureAllowances = raw.optionalArray("pinnedFeatureAllowances")
-            ?.map { decodeAllowance(it, "pinnedFeatureAllowances") },
         acknowledged = raw.optionalBoolean("acknowledged") ?: false,
         consumed = raw.optionalBoolean("consumed") ?: false,
         syncAttempts = raw.optionalInt("syncAttempts") ?: 0,
@@ -841,6 +731,7 @@ internal class FilePurchaseEvidenceStore(
             distinctId = raw.requiredString("distinctId", "pendingSend.distinctId"),
             customerKind = kind,
             admissionId = raw.requiredString("admissionId", "pendingSend.admissionId"),
+            installId = raw.optionalString("installId", "pendingSend.installId"),
         )
     }
 
@@ -856,7 +747,6 @@ internal class FilePurchaseEvidenceStore(
             put("productType", JsonPrimitive(binding.productType))
             put("consumable", JsonPrimitive(binding.consumable))
             binding.context?.let { put("context", encodeContext(it)) }
-            put("featureAllowances", JsonArray(binding.featureAllowances.map(::encodeAllowance)))
             binding.licensingPublicKey?.let { put("licensingPublicKey", JsonPrimitive(it)) }
             put("nuxieManaged", JsonPrimitive(binding.nuxieManaged))
             binding.outcomeEventId?.let { put("outcomeEventId", JsonPrimitive(it)) }
@@ -877,8 +767,6 @@ internal class FilePurchaseEvidenceStore(
         productType = raw.requiredString("productType"),
         consumable = raw.optionalBoolean("consumable") ?: false,
         context = raw.optionalObject("context")?.let(::decodeContext),
-        featureAllowances = raw.optionalArray("featureAllowances").orEmpty()
-            .map { decodeAllowance(it, "featureAllowances") },
         licensingPublicKey = raw.optionalString("licensingPublicKey"),
         nuxieManaged = raw.optionalBoolean("nuxieManaged") ?: false,
         outcomeEventId = raw.optionalString("outcomeEventId"),
@@ -900,7 +788,6 @@ internal class FilePurchaseEvidenceStore(
             productType = mapping.productType,
             consumable = mapping.consumable,
             context = mapping.context,
-            featureAllowances = mapping.featureAllowances,
             licensingPublicKey = mapping.licensingPublicKey,
             nuxieManaged = false,
         ),
@@ -915,8 +802,6 @@ internal class FilePurchaseEvidenceStore(
         productType = raw.requiredString("productType"),
         consumable = raw.optionalBoolean("consumable") ?: false,
         context = raw.optionalObject("context")?.let(::decodeContext),
-        featureAllowances = raw.optionalArray("featureAllowances").orEmpty()
-            .map { decodeAllowance(it, "featureAllowances") },
         licensingPublicKey = raw.optionalString("licensingPublicKey"),
     )
 
@@ -959,28 +844,10 @@ internal class FilePurchaseEvidenceStore(
     private fun JsonObject.optionalArray(key: String): JsonArray? =
         present(key)?.let { it as? JsonArray ?: throw MalformedField(key) }
 
-    private fun encodeAllowance(allowance: StoredFeatureAllowance): JsonObject = JsonObject(buildMap {
-        put("featureId", JsonPrimitive(allowance.featureId))
-        put("type", JsonPrimitive(allowance.type))
-        put("unlimited", JsonPrimitive(allowance.unlimited))
-        allowance.allowance?.let { put("allowance", JsonPrimitive(it)) }
-    })
-
-    private fun decodeAllowance(raw: JsonElement, field: String): StoredFeatureAllowance {
-        val allowance = raw as? JsonObject ?: throw MalformedField(field)
-        return StoredFeatureAllowance(
-            featureId = allowance.requiredString("featureId", "$field.featureId"),
-            type = allowance.requiredString("type", "$field.type"),
-            unlimited = allowance.optionalBoolean("unlimited", "$field.unlimited") ?: false,
-            allowance = allowance.optionalDouble("allowance", "$field.allowance"),
-        )
-    }
-
     private fun encodeContext(context: StoredPurchaseContext): JsonObject = JsonObject(buildMap {
         context.placementId?.let { put("placementId", JsonPrimitive(it)) }
         context.experienceId?.let { put("experienceId", JsonPrimitive(it)) }
         context.experienceVersion?.let { put("experienceVersion", JsonPrimitive(it)) }
-        context.journeyId?.let { put("journeyId", JsonPrimitive(it)) }
         context.price?.let { put("price", JsonPrimitive(it.toPlainString())) }
         context.displayPrice?.let { put("displayPrice", JsonPrimitive(it)) }
     })
@@ -992,7 +859,6 @@ internal class FilePurchaseEvidenceStore(
         price = raw.optionalString("price", "context.price")
             ?.let { it.toBigDecimalOrNull() ?: throw MalformedField("context.price") },
         displayPrice = raw.optionalString("displayPrice", "context.displayPrice"),
-        journeyId = raw.optionalString("journeyId", "context.journeyId"),
     )
 }
 

@@ -1,7 +1,6 @@
 package ai.nuxie.sdk.core
 
 import ai.nuxie.sdk.events.SystemEventNames
-import ai.nuxie.sdk.session.SessionService
 import android.app.Activity
 import android.content.Context
 import java.util.concurrent.CopyOnWriteArrayList
@@ -41,7 +40,7 @@ class NuxieLifecycleCoordinatorTest {
                 preferences = context.getSharedPreferences("visibility-fence", Context.MODE_PRIVATE),
                 appVersionProvider = { "1" }, nowMillis = { 100_000L }, emit = { _, _ -> },
             ),
-            sessions = SessionService { 100_000L }, scope = scope,
+            scope = scope,
             onVisibilityChanged = { visibility += it },
             onForeground = { entered.complete(Unit); release.await() },
         )
@@ -68,7 +67,7 @@ class NuxieLifecycleCoordinatorTest {
                 preferences = context.getSharedPreferences("checkout-owner", Context.MODE_PRIVATE),
                 appVersionProvider = { "1" }, nowMillis = { 100_000L }, emit = { _, _ -> },
             ),
-            sessions = SessionService { 100_000L }, scope = scope,
+            scope = scope,
         )
         val first = Robolectric.buildActivity(Activity::class.java).setup()
         val second = Robolectric.buildActivity(Activity::class.java).setup()
@@ -109,7 +108,6 @@ class NuxieLifecycleCoordinatorTest {
                 nowMillis = { 100_000L },
                 emit = { name, _ -> emitted += name },
             ),
-            sessions = SessionService { 100_000L },
             scope = scope,
             onForeground = {
                 calls.incrementAndGet()
@@ -151,7 +149,7 @@ class NuxieLifecycleCoordinatorTest {
         val context = RuntimeEnvironment.getApplication()
         val coordinator = NuxieLifecycleCoordinator(
             AppLifecycleTracker(context.getSharedPreferences("late-paused", Context.MODE_PRIVATE),
-                { "1" }, { 100_000L }, { _, _ -> }), SessionService { 100_000L }, scope)
+                { "1" }, { 100_000L }, { _, _ -> }), scope)
         val host = Robolectric.buildActivity(Activity::class.java).setup().visible().pause()
         try {
             coordinator.admitVisibleActivity(host.get())
@@ -188,7 +186,6 @@ class NuxieLifecycleCoordinatorTest {
         )
         val coordinator = NuxieLifecycleCoordinator(
             tracker = tracker,
-            sessions = SessionService { 100_000L },
             scope = scope,
             onForeground = {
                 order += "profile-revalidated"
@@ -240,7 +237,6 @@ class NuxieLifecycleCoordinatorTest {
         )
         val coordinator = NuxieLifecycleCoordinator(
             tracker = tracker,
-            sessions = SessionService { 100_000L },
             scope = scope,
             onForeground = {
                 if (attempts.incrementAndGet() == 1) throw java.io.IOException("profile failed")
@@ -286,7 +282,6 @@ class NuxieLifecycleCoordinatorTest {
         )
         val coordinator = NuxieLifecycleCoordinator(
             tracker = tracker,
-            sessions = SessionService { 100_000L },
             scope = scope,
             onBackground = { order += "runtime-closed" },
             afterBackground = {

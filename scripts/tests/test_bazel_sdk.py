@@ -447,9 +447,9 @@ class HelperAfter { }
         self.assertEqual(suite.classes([source]),
                          ["ai.nuxie.example.FirstOwner", "ai.nuxie.example.SecondOwner"])
 
-    def test_suite_preserves_insets_cases_without_running_the_helper_activity(self):
-        source = ROOT / "nuxie-android/src/test/kotlin/ai/nuxie/sdk/presentation/ExperienceWindowInsetsTest.kt"
-        self.assertEqual(suite.classes([source]), ["ai.nuxie.sdk.presentation.ExperienceWindowInsetsTest"])
+    def test_suite_preserves_loading_view_cases(self):
+        source = ROOT / "nuxie-android/src/test/kotlin/ai/nuxie/sdk/nux/ExperienceLoadingViewTest.kt"
+        self.assertEqual(suite.classes([source]), ["ai.nuxie.sdk.nux.ExperienceLoadingViewTest"])
 
     def test_ordinary_suite_excludes_live_native_smoke_and_preserves_host_option_tests(self):
         paths = list((ROOT / "nuxie-android/src/test").rglob("*.kt")) + list((ROOT / "nuxie-android/src/test").rglob("*.java"))

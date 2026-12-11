@@ -1,40 +1,46 @@
 package ai.nuxie.sdk.features
 
-import ai.nuxie.sdk.hasSameDoubleValueAs
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
-import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.map
 
 /**
- * Reactive snapshot of the current customer's Feature access. StateFlow
- * publication is thread-safe, so updates arrive from any thread; a
- * main-thread hop here would deadlock callers that hold the main thread.
+ * Reactive, thread-safe snapshot of the current customer's Feature access exposed as `Nuxie.features`.
+ *
+ * Hydrates synchronously from local `sync-*.db` on `Nuxie.setup()` (frame-0 [State.Ready] on launch 2+),
+ * and updates live on every sync, purchase, spend, `/v1/wait` wake, and expiry timer transition.
  */
 class FeatureInfo {
-    /** Whether server-backed Feature access is available and fully reconciled. */
+    /** Readiness of the current customer's feature snapshot. */
     sealed interface State {
-        /** No profile has hydrated access for the current customer yet. */
+        /** No `facts` snapshot has been loaded yet for the current customer. */
         object Unknown : State
 
-        /** Visible access currently includes an optimistic verified-purchase overlay. */
+        /** A local Play Store purchase is waiting on `POST /v1/purchase` confirmation. */
         object Reconciling : State
 
-        /** A profile is admitted and no optimistic purchase overlay is active. */
+        /** Cached or live `facts` are loaded and active for the current customer. */
         object Ready : State
     }
 
-    /** Access, readiness and identity from one committed publication. */
+    /** Coherent customer-scoped publication combining features, readiness, and generation metadata. */
     data class Snapshot(
-        val all: Map<String, FeatureAccess>,
+        val all: Map<String, FeatureAccess> = emptyMap(),
+        val state: State = State.Unknown,
+        val identityGeneration: Long = 0L,
+        val revision: Long = 0L,
+    )
+
+    private class PublishedSnapshot(
+        val features: Map<String, FeatureAccess>,
         val state: State,
+        val featuresRevision: Long,
         val identityGeneration: Long,
         val revision: Long,
     )
@@ -42,322 +48,158 @@ class FeatureInfo {
     private val published = MutableStateFlow(
         PublishedSnapshot(
             features = emptyMap(),
-            entities = emptyMap(),
             state = State.Unknown,
             featuresRevision = 0L,
-            generationSeq = 0L,
+            identityGeneration = 0L,
             revision = 0L,
-        )
+        ),
     )
-    private val stagingLock = Any()
-    private val emissionLock = Any()
-    private var generationSeqCounter = 0L
-    @Volatile
-    private var currentGeneration = Generation(seq = 0L)
-    private val entityAccess: Map<String, Map<String, FeatureAccess>>
-        get() = published.value.entities
 
     @Volatile
-    internal var onFeatureChange: suspend (
+    internal var onFeatureChange: (
         featureId: String,
         oldAccess: FeatureAccess?,
         newAccess: FeatureAccess,
         isCurrent: () -> Boolean,
     ) -> Unit = { _, _, _, _ -> }
 
-    /** One FIFO lane per customer-visible publication generation. */
-    private class Generation(
-        /** Monotonic swap order; newer generations carry larger values. */
-        val seq: Long,
-    ) {
-        var tail = CompletableDeferred<Unit>().also { it.complete(Unit) }
-    }
-
-    /**
-     * The one atomically published unit: values, entity scopes, and readiness
-     * commit together (a scope change can never leave Ready paired with stale
-     * values, and entity scopes cannot drift from the values they rode with).
-     */
-    private class PublishedSnapshot(
-        val features: Map<String, FeatureAccess>,
-        val entities: Map<String, Map<String, FeatureAccess>>,
-        val state: State,
-        val featuresRevision: Long,
-        /** Seq of the generation that stored this container. The commit
-         *  loop refuses to replace a container from a NEWER generation
-         *  (the fence check and the CAS are not one atomic step), and a
-         *  dedupe may only short-circuit within one generation: a
-         *  cross-generation publication always stores a fresh container so
-         *  a stale writer's CAS against the pre-swap object can never
-         *  succeed over a field-identical replacement (the ABA case). */
-        val generationSeq: Long,
-        val revision: Long,
-    )
-
-    /** Fence shared by readiness, values, and every last-mile callback. */
-    private inner class PublicationFence(
-        private val generation: Generation,
-        private val additionalCheck: () -> Boolean,
-    ) {
-        fun isCurrent(): Boolean =
-            currentGeneration === generation && additionalCheck()
-
-        suspend fun publishSnapshot(
-            features: Map<String, FeatureAccess>,
-            entities: Map<String, Map<String, FeatureAccess>>,
-            state: State?,
-        ) {
-            if (!isCurrent()) return
-            val oldFeatures = published.value.features
-            val observer = onFeatureChange
-            val callbacks = (oldFeatures.keys + features.keys).toSortedSet().mapNotNull { featureId ->
-                val oldAccess = oldFeatures[featureId]
-                val newAccess = features[featureId] ?: FEATURE_NOT_FOUND
-                if (oldAccess.hasSameFieldsAs(newAccess)) {
-                    null
-                } else {
-                    FeatureChange(featureId, oldAccess, newAccess)
-                }
-            }
-
-            // One CAS-committed container: values, entity scopes, and
-            // readiness commit atomically, with the fence re-checked every
-            // iteration and NO lock held across the store. StateFlow resumes
-            // unconfined collectors inline from the store, and a collector
-            // may reenter the facade; committing lock-free is what makes
-            // that reentry safe (the historical AB-BA deadlock). A stale
-            // writer either observes its dead fence and exits, or its
-            // committed container is immediately replaced by the live
-            // writer's own CAS retry.
-            if (commitSnapshot(features, entities, state) == null) return
-
-            callbacks.forEach { callback ->
-                if (!isCurrent()) return
-                runCatching {
-                    observer(
-                        callback.featureId,
-                        callback.oldAccess,
-                        callback.newAccess,
-                        ::isCurrent,
-                    )
-                }
-                if (!isCurrent()) return
-            }
-        }
-
-        private fun commitSnapshot(
-            features: Map<String, FeatureAccess>,
-            entities: Map<String, Map<String, FeatureAccess>>,
-            state: State?,
-        ): PublishedSnapshot? {
-            while (true) {
-                if (!isCurrent()) return null
-                // The fence check above and the CAS below are separate
-                // steps: an identity swap can commit between them. The
-                // stored container carries its writer's generation seq, so
-                // a stale writer that reads the post-swap container sees a
-                // newer seq and stands down instead of clobbering it.
-                val current = published.value
-                if (current.generationSeq > generation.seq) return null
-                val resolvedState = state ?: current.state
-                val featuresChanged = !current.features.hasSameFieldsAs(features)
-                val stateChanged = current.state != resolvedState
-                val entitiesChanged = current.entities != entities
-                val sameGeneration = current.generationSeq == generation.seq
-                if (sameGeneration && !featuresChanged && !stateChanged && !entitiesChanged) {
-                    return current
-                }
-                val next = PublishedSnapshot(
-                    // Field-equal features reuse the visible map so value,
-                    // replayCache, and suppressed collectors stay coherent
-                    // (signed zero and NaN field-compare differently than
-                    // reference reuse would suggest).
-                    features = if (featuresChanged) features else current.features,
-                    entities = entities,
-                    state = resolvedState,
-                    featuresRevision = current.featuresRevision +
-                        (if (featuresChanged) 1L else 0L),
-                    generationSeq = generation.seq,
-                    revision = current.revision + 1,
-                )
-                if (published.compareAndSet(current, next)) return next
-            }
-        }
-    }
-
-    private data class FeatureChange(
-        val featureId: String,
-        val oldAccess: FeatureAccess?,
-        val newAccess: FeatureAccess,
-    )
-
-    /** A FIFO position reserved at the engine mutation commit point. */
-    internal class Mutation internal constructor(
-        internal val previous: Deferred<Unit>,
-        internal val completed: CompletableDeferred<Unit>,
-        internal val apply: suspend () -> Unit,
-    )
-
-    /** Observers receive an initial coherent snapshot and every newer revision. */
+    /** Atomic snapshot combining [all], [state], `identityGeneration`, and monotonic `revision`. */
     val snapshot: StateFlow<Snapshot> = ProjectedStateFlow(
         source = published,
-        project = { Snapshot(it.features, it.state, it.generationSeq, it.revision) },
+        project = { Snapshot(it.features, it.state, it.identityGeneration, it.revision) },
         distinctBy = { it.revision },
     )
 
+    /** Readiness of [all] for the current customer. */
     val state: StateFlow<State> = ProjectedStateFlow(
         source = published,
         project = PublishedSnapshot::state,
         distinctBy = { it.state },
     )
+
+    /** All currently known features keyed by feature ID. */
     val all: StateFlow<Map<String, FeatureAccess>> = ProjectedStateFlow(
         source = published,
         project = PublishedSnapshot::features,
         distinctBy = { it.featuresRevision },
     )
 
-    /** Suspends until profile-backed Feature access is available. */
+    // MARK: - 0ms Synchronous Reads & Fine-Grained Observation
+
+    /** Returns `true` if [featureId] is allowed and satisfies [requiredBalance] (default `1`). */
+    fun isAllowed(featureId: String, requiredBalance: Int = 1): Boolean =
+        all.value[featureId]?.canAfford(requiredBalance) ?: false
+
+    /** Returns `true` if [featureId] is unlimited or has a positive remaining balance. */
+    fun hasBalance(featureId: String): Boolean =
+        all.value[featureId]?.hasBalance ?: false
+
+    /** Returns the remaining integer balance for a metered feature, or `null` for boolean/absent features. */
+    fun balance(featureId: String): Int? =
+        all.value[featureId]?.balance
+
+    /** Returns the current [FeatureAccess] entry if present in the current snapshot. */
+    operator fun get(featureId: String): FeatureAccess? =
+        all.value[featureId]
+
+    /**
+     * Observes a single feature's [FeatureAccess] with `.distinctUntilChanged()`.
+     * Absent features project as [FeatureAccess.denied].
+     */
+    fun feature(featureId: String): Flow<FeatureAccess> =
+        all.map { it[featureId] ?: FeatureAccess.denied(featureId) }.distinctUntilChanged()
+
+    /** Suspends until `facts`-backed Feature access is [State.Ready]. */
     suspend fun awaitReady() {
         state.filterIsInstance<State.Ready>().first()
     }
 
-    /** Whether the current cached access allows [featureId]. */
-    fun isAllowed(featureId: String): Boolean = all.value[featureId]?.allowed ?: false
-
-    /** Returns the globally scoped cached balance for [featureId]. */
-    fun balance(featureId: String): Double? = all.value[featureId]?.balance
-
-    internal suspend fun update(
-        features: Map<String, FeatureAccess>,
-        entities: Map<String, Map<String, FeatureAccess>>,
-        state: State? = null,
-    ) = publish(stageUpdate(features, entities, state))
-
-    internal fun stageUpdate(
-        features: Map<String, FeatureAccess>,
-        entities: Map<String, Map<String, FeatureAccess>>,
-        state: State? = null,
-        isCurrent: () -> Boolean = { true },
-    ): Mutation = stage(isCurrent) { fence ->
-        fence.publishSnapshot(features, entities, state)
-    }
+    // MARK: - Internal Publication
 
     /**
-     * Invalidate every older customer publication and stage the complete new
-     * customer view. Staging emits nothing; callers publish after their own
-     * identity-decision scope returns. An enclosing App Action callback may
-     * still hold the reentrant identity fence.
+     * Atomically publishes a newly evaluated feature map and readiness state.
+     *
+     * Lock-free CAS guarantees an older `identityGeneration` can never overwrite a newer
+     * generation (except explicit shutdown reset with `allowGenerationRollback = true`).
      */
-    internal fun stageIdentityChange(
+    internal fun publish(
         features: Map<String, FeatureAccess>,
-        entities: Map<String, Map<String, FeatureAccess>>,
         state: State,
-    ): Mutation = synchronized(emissionLock) {
-        synchronized(stagingLock) {
-            val generation = Generation(seq = ++generationSeqCounter)
-            currentGeneration = generation
-            stageLocked(generation, isCurrent = { true }) { fence ->
-                fence.publishSnapshot(features, entities, state)
+        identityGeneration: Long,
+        notifyListener: Boolean = true,
+        allowGenerationRollback: Boolean = false,
+    ) {
+        val snapshotCopy = features.toMap()
+        var previousFeatures: Map<String, FeatureAccess>
+        var committedGeneration: Long
+        while (true) {
+            val current = published.value
+            if (!allowGenerationRollback && current.identityGeneration > identityGeneration) {
+                return
             }
-        }
-    }
-
-    internal suspend fun update(featureId: String, access: FeatureAccess, entityId: String?) =
-        publish(stageUpdate(featureId, access, entityId))
-
-    internal fun stageUpdate(
-        featureId: String,
-        access: FeatureAccess,
-        entityId: String?,
-    ): Mutation = stage { fence ->
-        val snapshot = published.value
-        val entities = if (entityId == null) {
-            snapshot.entities
-        } else {
-            snapshot.entities + (
-                featureId to (snapshot.entities[featureId].orEmpty() + (entityId to access))
+            val featuresChanged = current.features != snapshotCopy
+            val stateChanged = current.state != state
+            val sameGeneration = current.identityGeneration == identityGeneration
+            if (sameGeneration && !featuresChanged && !stateChanged) {
+                return
+            }
+            val next = PublishedSnapshot(
+                features = if (featuresChanged) snapshotCopy else current.features,
+                state = state,
+                featuresRevision = current.featuresRevision + if (featuresChanged) 1L else 0L,
+                identityGeneration = identityGeneration,
+                revision = current.revision + 1L,
             )
+            if (published.compareAndSet(current, next)) {
+                previousFeatures = current.features
+                committedGeneration = identityGeneration
+                break
+            }
         }
-        // iOS has one reactive Feature map: an entity check publishes its
-        // result there even though its reusable cache entry stays scoped.
-        fence.publishSnapshot(if (entityId == null) snapshot.features + (featureId to access) else snapshot.features, entities, state = null)
-    }
 
-    internal suspend fun clear() = publish(stageClear())
-
-    internal fun stageClear(): Mutation = stage { fence ->
-        fence.publishSnapshot(emptyMap(), emptyMap(), state = null)
-    }
-
-    internal suspend fun reset() = publish(
-        stageIdentityChange(emptyMap(), emptyMap(), State.Unknown),
-    )
-
-    internal fun stageReset(): Mutation = stage { fence ->
-        fence.publishSnapshot(emptyMap(), emptyMap(), State.Unknown)
-    }
-
-    /** Reserve a FIFO position without changing the visible Feature snapshot. */
-    internal fun stageBarrier(): Mutation = stage { _ -> }
-
-    internal suspend fun publish(mutation: Mutation) {
-        // Once engine state commits, cancellation cannot abandon its matching
-        // listener/StateFlow publication or strand later FIFO reservations.
-        withContext(NonCancellable) {
-            mutation.previous.await()
-            try {
-                mutation.apply()
-            } finally {
-                mutation.completed.complete(Unit)
+        if (!notifyListener) return
+        val callback = onFeatureChange
+        val allKeys = (previousFeatures.keys + snapshotCopy.keys).toSortedSet()
+        for (featureId in allKeys) {
+            if (published.value.identityGeneration != committedGeneration) return
+            val oldAccess = previousFeatures[featureId]
+            val newAccess = snapshotCopy[featureId] ?: FeatureAccess.denied(featureId)
+            if (oldAccess != newAccess) {
+                callback(featureId, oldAccess, newAccess) {
+                    published.value.identityGeneration == committedGeneration
+                }
             }
         }
     }
 
-    private fun stage(
-        isCurrent: () -> Boolean = { true },
-        apply: suspend (PublicationFence) -> Unit,
-    ): Mutation = synchronized(stagingLock) {
-        stageLocked(currentGeneration, isCurrent, apply)
-    }
-
-    private fun stageLocked(
-        generation: Generation,
-        isCurrent: () -> Boolean,
-        apply: suspend (PublicationFence) -> Unit,
-    ): Mutation {
-        val completed = CompletableDeferred<Unit>()
-        val previous = generation.tail
-        generation.tail = completed
-        val fence = PublicationFence(generation, isCurrent)
-        return Mutation(previous, completed) { apply(fence) }
-    }
-
-
-    private companion object {
-        val FEATURE_NOT_FOUND = FeatureAccess(
-            allowed = false,
-            unlimited = false,
-            balance = null,
-            type = FeatureType.BOOLEAN,
+    /** Resets visible state to [State.Unknown] on identity switch or SDK shutdown. */
+    internal fun reset(
+        identityGeneration: Long = 0L,
+        notifyListener: Boolean = false,
+        allowGenerationRollback: Boolean = false,
+    ) {
+        publish(
+            features = emptyMap(),
+            state = State.Unknown,
+            identityGeneration = identityGeneration,
+            notifyListener = notifyListener,
+            allowGenerationRollback = allowGenerationRollback,
         )
     }
-}
 
-private fun FeatureAccess?.hasSameFieldsAs(other: FeatureAccess): Boolean =
-    this != null &&
-        allowed == other.allowed &&
-        unlimited == other.unlimited &&
-        balance.hasSameDoubleValueAs(other.balance) &&
-        type == other.type
-
-private fun Map<String, FeatureAccess>.hasSameFieldsAs(
-    other: Map<String, FeatureAccess>,
-): Boolean = size == other.size && all { (featureId, access) ->
-    other[featureId]?.let(access::hasSameFieldsAs) == true
+    companion object {
+        /** Builds a pre-populated [FeatureInfo] for Compose previews and UI tests. */
+        fun preview(
+            features: Map<String, FeatureAccess>,
+            state: State = State.Ready,
+        ): FeatureInfo = FeatureInfo().apply {
+            publish(features = features, state = state, identityGeneration = 1L, notifyListener = false)
+        }
+    }
 }
 
 /**
- * A read-only StateFlow projecting one field of the published snapshot,
+ * A read-only [StateFlow] projecting one field of the published snapshot,
  * emitting only when its projection's distinct key changes.
  */
 @OptIn(ExperimentalForInheritanceCoroutinesApi::class)

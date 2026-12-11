@@ -46,7 +46,7 @@ sdk_library(name = "sdk", srcs = SDK_MAIN_SRCS, deps = SDK_DEPS)
 # release continues to compile and package only the main SDK sources.
 sdk_library(
     name = "sdk_debug",
-    srcs = SDK_MAIN_SRCS + glob(["nuxie-android/src/debug/**/*.kt"]),
+    srcs = SDK_MAIN_SRCS + glob(["nuxie-android/src/debug/**/*.kt"], allow_empty = True),
     deps = SDK_DEPS,
 )
 
@@ -296,7 +296,7 @@ genrule(
 
 kt_android_library(
     name = "example_app",
-    srcs = glob(["example-app/src/main/**/*.kt", "example-app/src/nuxie/**/*.kt", "example-app/src/debug/**/*.kt"]) + [":example_build_config"],
+    srcs = glob(["example-app/src/main/**/*.kt", "example-app/src/nuxie/**/*.kt", "example-app/src/debug/**/*.kt"], allow_empty = True) + [":example_build_config"],
     manifest = ":example_debug_manifest",
     custom_package = "ai.nuxie.example",
     exports_manifest = 1,

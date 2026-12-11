@@ -1,6 +1,6 @@
 package ai.nuxie.sdk.nux
 
-import ai.nuxie.sdk.events.StoredEvent
+import ai.nuxie.sdk.events.JsonValueConverter
 import ai.nuxie.sdk.logging.NuxieLog
 import java.io.File
 import java.net.URI
@@ -50,9 +50,15 @@ internal data class NuxEvent(
     companion object {
         private const val LOG_TAG = "Nuxie"
 
-        fun fromStoredEvent(event: StoredEvent, person: Long, atMillis: Long): NuxEvent {
-            val values = LinkedHashMap<String, NuxEventValue>(event.properties.size)
-            for ((key, element) in event.properties) {
+        fun fromProperties(
+            name: String,
+            properties: Map<String, Any?>,
+            person: Long,
+            atMillis: Long,
+        ): NuxEvent {
+            val json = JsonValueConverter.fromMap(properties)
+            val values = LinkedHashMap<String, NuxEventValue>(json.size)
+            for ((key, element) in json) {
                 val parsed = NuxEventValue.fromJsonElement(element)
                 if (parsed != null) {
                     values[key] = parsed
@@ -61,13 +67,13 @@ internal data class NuxEvent(
                         LOG_TAG,
                         "Nux event property omitted because it is not a boolean, finite number, or string",
                         null,
-                        NuxieLog.sensitive("event", event.name),
+                        NuxieLog.sensitive("event", name),
                         NuxieLog.sensitive("property", key),
                     )
                 }
             }
             return NuxEvent(
-                name = event.name,
+                name = name,
                 atMillis = atMillis,
                 values = values,
                 person = person,
@@ -110,7 +116,7 @@ internal data class NuxExperienceServices(
 )
 
 /**
- * Seam for running Nux Experiences listed by an admitted profile, mirroring iOS
+ * Seam for running Nux Experiences listed by Sync `published`, mirroring iOS
  * `NuxExperienceRunner`. With none installed, `Nuxie` never fetches Nux files
  * or runs Nux machines.
  */
@@ -127,6 +133,7 @@ internal interface NuxExperienceRunner {
     fun presence(here: Boolean)
     suspend fun offer(event: NuxEvent)
     suspend fun end()
+    suspend fun dismiss() {}
     suspend fun profileAsks(person: Long): NuxProfileAsks? = null
     suspend fun profileAnswered(answers: List<NuxProfileAnswer>, to: NuxProfileAsks) {}
 }

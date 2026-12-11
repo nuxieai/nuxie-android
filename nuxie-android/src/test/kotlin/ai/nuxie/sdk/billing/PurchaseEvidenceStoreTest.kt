@@ -34,74 +34,6 @@ import ai.nuxie.sdk.identity.CustomerKind
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class PurchaseEvidenceStoreTest {
     @Test
-    fun consumeDeclarationsAreScopedToCustomersAndSurviveBookkeeping(): Unit = kotlinx.coroutines.runBlocking {
-        val directory = Files.createTempDirectory("nuxie-consume-declarations").toFile()
-        try {
-            val store = FilePurchaseEvidenceStore(directory)
-            val original = owed("token")
-            assertEquals(emptyMap<String, StoredFeatureUseDeclarations>(), original.featureUseDeclarations)
-            val admitted = original.admitFeatureUse("requester", "same-use", CustomerKind.ANONYMOUS)
-                .admitFeatureUse("customer-b", "same-use", CustomerKind.IDENTIFIED)
-                .admitFeatureUse("requester", "same-use", CustomerKind.IDENTIFIED)
-            assertEquals(mapOf("same-use" to CustomerKind.ANONYMOUS), admitted.featureUseCustomerKinds("requester"))
-            assertEquals(mapOf("same-use" to CustomerKind.IDENTIFIED), admitted.featureUseCustomerKinds("customer-b"))
-            assertEquals(emptyMap<String, CustomerKind>(), admitted.featureUseCustomerKinds("new-customer"))
-            assertTrue(store.upsert(admitted.copy(syncAttempts = 1, retryDueAtMillis = 100)))
-            val reopened = FilePurchaseEvidenceStore(directory).load().getValue("token")
-            assertEquals(admitted.featureUseDeclarations, reopened.featureUseDeclarations)
-            assertEquals(original.pendingSend, reopened.pendingSend)
-            val raw = Json.parseToJsonElement(File(directory, "purchase-evidence.json").readText()).jsonObject
-                .getValue("token").jsonObject
-            assertFalse(raw.containsKey("featureUseCustomerKinds"))
-            assertEquals(JsonPrimitive("anonymous"), raw.getValue("featureUseDeclarations").jsonObject
-                .getValue("requester").jsonObject.getValue("customerKinds").jsonObject["same-use"])
-            assertTrue(store.upsert(reopened.copy(pendingSend = null, ownerDistinctId = "requester")))
-            assertEquals(admitted.featureUseDeclarations, store.load().getValue("token").featureUseDeclarations)
-        } finally { directory.deleteRecursively() }
-    }
-
-    @Test
-    fun missingDeclarationsAndTheUnmergedFlatFieldDecodeAsLegacyForTheRecordedCustomerOnly(): Unit = kotlinx.coroutines.runBlocking {
-        val directory = Files.createTempDirectory("nuxie-legacy-declarations").toFile()
-        try {
-            val store = FilePurchaseEvidenceStore(directory)
-            val original = owed("token").copy(ownerDistinctId = "previous-owner", buyerDistinctId = "original-buyer")
-            assertTrue(store.upsert(original))
-            val file = File(directory, "purchase-evidence.json")
-            val row = Json.parseToJsonElement(file.readText()).jsonObject.getValue("token").jsonObject - "featureUseDeclarations"
-            for (withFlatField in listOf(false, true)) {
-                val legacyRow = if (withFlatField) row + ("featureUseCustomerKinds" to
-                    JsonObject(mapOf("same-use" to JsonPrimitive("identified")))) else row
-                file.writeText(JsonObject(mapOf("token" to JsonObject(legacyRow))).toString())
-                val older = FilePurchaseEvidenceStore(directory).load().getValue("token")
-                assertEquals(null, older.featureUseDeclarations)
-                assertEquals(null, older.featureUseCustomerKinds("requester"))
-                assertEquals(emptyMap<String, CustomerKind>(), older.featureUseCustomerKinds("customer-b"))
-                assertEquals(emptyMap<String, CustomerKind>(), older.featureUseCustomerKinds("previous-owner"))
-                assertEquals(emptyMap<String, CustomerKind>(), older.featureUseCustomerKinds("original-buyer"))
-                val moved = older.copy(
-                    pendingSend = PurchaseSend.admit(PurchaseSyncReason.PURCHASE, "customer-b", CustomerKind.IDENTIFIED),
-                    featureUseDeclarations = older.retainedFeatureUseDeclarations,
-                ).admitFeatureUse("requester", "same-use", CustomerKind.IDENTIFIED)
-                    .admitFeatureUse("customer-b", "same-use", CustomerKind.IDENTIFIED)
-                assertTrue(store.upsert(moved.copy(syncAttempts = 2)))
-                val reopened = FilePurchaseEvidenceStore(directory).load().getValue("token")
-                assertEquals(null, reopened.featureUseCustomerKinds("requester"))
-                assertEquals(mapOf("same-use" to CustomerKind.IDENTIFIED), reopened.featureUseCustomerKinds("customer-b"))
-                val history = Json.parseToJsonElement(file.readText()).jsonObject.getValue("token").jsonObject
-                    .getValue("featureUseDeclarations").jsonObject
-                assertEquals(JsonObject(emptyMap()), history["requester"])
-            }
-            // With no owed send, the server's owner is the recorded customer;
-            // without an owner either, the original buyer is the only named customer.
-            val noSend = original.copy(pendingSend = null, featureUseDeclarations = null)
-            assertEquals(null, noSend.featureUseCustomerKinds("previous-owner"))
-            assertEquals(emptyMap<String, CustomerKind>(), noSend.featureUseCustomerKinds("requester"))
-            assertEquals(null, noSend.copy(ownerDistinctId = null).featureUseCustomerKinds("original-buyer"))
-        } finally { directory.deleteRecursively() }
-    }
-
-    @Test
     fun unreadableAndCorruptEvidenceFilesAreLogged(): Unit = kotlinx.coroutines.runBlocking {
         val directory = Files.createTempDirectory("nuxie-corrupt-evidence").toFile()
         ai.nuxie.sdk.logging.NuxieLog.configure(ai.nuxie.sdk.LogLevel.WARN)
@@ -237,18 +169,18 @@ class PurchaseEvidenceStoreTest {
         val store = InMemoryPurchaseEvidenceStore()
         val first = StoredProductMapping(
             storeProductId = "play-credits", nuxieProductId = "credits", productType = "inapp", consumable = false,
-            featureAllowances = listOf(StoredFeatureAllowance("credits", "METERED", false, 1.0)),
+            licensingPublicKey = "key-1",
         )
-        val replacement = first.copy(featureAllowances = listOf(StoredFeatureAllowance("credits", "METERED", false, 99.0)))
+        val replacement = first.copy(licensingPublicKey = "key-2")
         val started = kotlinx.coroutines.CompletableDeferred<Unit>()
         val release = kotlinx.coroutines.CompletableDeferred<Unit>()
-        val seen = mutableListOf<Double?>()
+        val seen = mutableListOf<String?>()
         store.setProductMappingsChangedListener {
             if (seen.isEmpty()) {
                 started.complete(Unit)
                 release.await()
             }
-            seen += store.loadProductMappings().single().featureAllowances.single().allowance
+            seen += store.loadProductMappings().single().licensingPublicKey
         }
         val installer = async { store.upsertProductMapping(first) }
         started.await()
@@ -260,7 +192,7 @@ class PurchaseEvidenceStoreTest {
         release.complete(Unit)
         assertTrue(next.await())
         installer.join()
-        assertEquals(listOf(1.0, 99.0), seen)
+        assertEquals(listOf("key-1", "key-2"), seen)
     }
 
     @Test
@@ -282,7 +214,6 @@ class PurchaseEvidenceStoreTest {
                     "v1",
                     BigDecimal("9.990000"),
                     "€9.99",
-                    "checkout-journey",
                 ),
                 acknowledged = false,
                 syncAttempts = 1,
@@ -531,7 +462,6 @@ class PurchaseEvidenceStoreTest {
                     nuxieProductId = "pro-product",
                     productType = "inapp",
                     consumable = false,
-                    featureAllowances = emptyList(),
                 )
                 assertTrue(store.upsertProductMapping(mapping))
                 assertTrue("The same mapping again is still stored", store.upsertProductMapping(mapping))
@@ -539,50 +469,6 @@ class PurchaseEvidenceStoreTest {
                 assertTrue(store.upsertProductMapping(mapping.copy(consumable = true)))
                 assertEquals("A changed mapping is one more", 2, changes.get())
             }
-        } finally {
-            directory.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun fileStoreDistinguishesAbsentEmptyAndPopulatedPinnedAllowances(): Unit = kotlinx.coroutines.runBlocking {
-        val directory = Files.createTempDirectory("nuxie-pinned-purchase-allowances").toFile()
-        try {
-            val base = PurchaseEvidence(
-                purchaseToken = "absent",
-                packageName = "com.example.app",
-                storeProductIds = listOf("play-product"),
-                nuxieProductId = "nuxie-product",
-                purchaseState = StoredPurchaseState.PURCHASED,
-                buyerDistinctId = "customer-1",
-                ownerDistinctId = "customer-1",
-                acknowledged = false,
-                firstSeenMillis = 123L,
-            )
-            val empty = base.copy(
-                purchaseToken = "empty",
-                pinnedFeatureAllowances = emptyList(),
-            )
-            val populated = base.copy(
-                purchaseToken = "populated",
-                pinnedFeatureAllowances = listOf(
-                    StoredFeatureAllowance("credits", "METERED", false, allowance = 2.5),
-                ),
-            )
-            val store = FilePurchaseEvidenceStore(directory)
-
-            assertTrue(store.upsert(base))
-            assertTrue(store.upsert(empty))
-            assertTrue(store.upsert(populated))
-
-            assertEquals(
-                mapOf(
-                    base.purchaseToken to base,
-                    empty.purchaseToken to empty,
-                    populated.purchaseToken to populated,
-                ),
-                FilePurchaseEvidenceStore(directory).load(),
-            )
         } finally {
             directory.deleteRecursively()
         }
@@ -672,7 +558,6 @@ class PurchaseEvidenceStoreTest {
                     BigDecimal("9.990000"),
                     "€9.99",
                 ),
-                featureAllowances = listOf(StoredFeatureAllowance("pro", "BOOLEAN", false)),
                 licensingPublicKey = "public-key",
                 nuxieManaged = true,
             )
@@ -703,9 +588,6 @@ class PurchaseEvidenceStoreTest {
                     BigDecimal("9.990000"),
                     "€9.99",
                 ),
-                featureAllowances = listOf(
-                    StoredFeatureAllowance("exports", "METERED", false, allowance = 3.5),
-                ),
                 licensingPublicKey = "public-key",
             )
 
@@ -735,14 +617,10 @@ class PurchaseEvidenceStoreTest {
                 nuxieProductId = "credits",
                 productType = "inapp",
                 consumable = false,
-                featureAllowances = listOf(
-                    StoredFeatureAllowance("credits", "METERED", false, allowance = 1.0),
-                ),
+                licensingPublicKey = "key-1",
             )
             val replacement = first.copy(
-                featureAllowances = listOf(
-                    StoredFeatureAllowance("credits", "METERED", false, allowance = 99.0),
-                ),
+                licensingPublicKey = "key-2",
             )
             store.setProductMappingsChangedListener {
                 if (listenerInvocations.getAndIncrement() == 0) {
@@ -795,14 +673,12 @@ class PurchaseEvidenceStoreTest {
                 offerId = "launch",
                 productType = "subs",
                 consumable = false,
-                featureAllowances = listOf(StoredFeatureAllowance("annual-feature", "BOOLEAN", false)),
                 nuxieManaged = true,
             )
             val monthlyBinding = annualBinding.copy(
                 nuxieProductId = "pro-monthly",
                 basePlanId = "monthly",
                 offerId = null,
-                featureAllowances = listOf(StoredFeatureAllowance("monthly-feature", "BOOLEAN", false)),
             )
             val annualMapping = StoredProductMapping(
                 storeProductId = annualBinding.storeProductId,
@@ -811,13 +687,11 @@ class PurchaseEvidenceStoreTest {
                 offerId = annualBinding.offerId,
                 productType = annualBinding.productType,
                 consumable = false,
-                featureAllowances = annualBinding.featureAllowances,
             )
             val monthlyMapping = annualMapping.copy(
                 nuxieProductId = monthlyBinding.nuxieProductId,
                 basePlanId = monthlyBinding.basePlanId,
                 offerId = monthlyBinding.offerId,
-                featureAllowances = monthlyBinding.featureAllowances,
             )
 
             assertTrue(store.upsertBinding(annualBinding))
@@ -836,25 +710,6 @@ class PurchaseEvidenceStoreTest {
                 FilePurchaseEvidenceStore(directory).loadProductMappings().mapTo(mutableSetOf()) {
                     it.nuxieProductId
                 },
-            )
-        } finally {
-            directory.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun fileStoreIgnoresRetiredAllowanceKeys(): Unit = kotlinx.coroutines.runBlocking {
-        // Pre-GA hard cut: the retired localFeatureGrants key is not migrated;
-        // a mapping carrying only the old key decodes with no allowances.
-        val directory = Files.createTempDirectory("nuxie-product-mapping-retired").toFile()
-        try {
-            directory.resolve("purchase-catalog.json").writeText(
-                """[{"storeProductId":"play-pro","nuxieProductId":"pro","productType":"inapp","consumable":false,"localFeatureGrants":[{"featureId":"exports","type":"METERED","unlimited":false,"allowance":3.5}]}]""",
-            )
-
-            assertEquals(
-                emptyList<StoredFeatureAllowance>(),
-                FilePurchaseEvidenceStore(directory).loadProductMappings().single().featureAllowances,
             )
         } finally {
             directory.deleteRecursively()
