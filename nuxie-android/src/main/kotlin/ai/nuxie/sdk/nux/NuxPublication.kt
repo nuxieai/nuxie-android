@@ -1,6 +1,9 @@
 package ai.nuxie.sdk.nux
 
 import ai.nuxie.sdk.logging.NuxieLog
+import ai.nuxie.sdk.sync.SyncPublishedAsset
+import ai.nuxie.sdk.sync.SyncPublishedExperience
+import ai.nuxie.sdk.sync.SyncPublishedFile
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -123,6 +126,89 @@ internal data class NuxPublication(
             )
         }
 
+        /**
+         * Builds a validated [NuxPublication] from a `published.experiences[]` entry
+         * returned by `apps/nuxie-device` or `apps/nuxie-device-edge`.
+         */
+        fun fromSyncEntry(
+            entry: SyncPublishedExperience,
+            defaultEnvironment: String,
+        ): NuxPublication? {
+            val manifest = entry.manifest
+            if (manifest.schema != SUPPORTED_SCHEMA ||
+                entry.experience.isEmpty() ||
+                entry.version.isEmpty()
+            ) {
+                return null
+            }
+            if (manifest.experienceId != null && manifest.experienceId != entry.experience) {
+                return null
+            }
+            if (manifest.experienceVersionId != null && manifest.experienceVersionId != entry.version) {
+                return null
+            }
+            val resolvedVersionNumber = manifest.versionNumber ?: 1
+            if (resolvedVersionNumber <= 0) return null
+            val resolvedEnvironment = manifest.environment ?: defaultEnvironment
+            if (resolvedEnvironment !in SUPPORTED_ENVIRONMENTS) return null
+            val resolvedAppPlatformId = if (manifest.appPlatformId != null) {
+                manifest.appPlatformId.takeIf { it.isNotEmpty() } ?: return null
+            } else {
+                "android"
+            }
+            val resolvedBuildId = if (manifest.buildId != null) {
+                manifest.buildId.takeIf { it.isNotEmpty() } ?: return null
+            } else {
+                entry.version
+            }
+            val plan = fromSyncFile(manifest.plan) ?: return null
+            val views = fromSyncFile(manifest.views) ?: return null
+            val parsedAssets = ArrayList<Asset>(manifest.assets.size)
+            for (asset in manifest.assets) {
+                val parsed = fromSyncAsset(asset) ?: return null
+                parsedAssets.add(parsed)
+            }
+            return NuxPublication(
+                schema = manifest.schema,
+                experienceId = entry.experience,
+                experienceVersionId = entry.version,
+                versionNumber = resolvedVersionNumber,
+                environment = resolvedEnvironment,
+                appPlatformId = resolvedAppPlatformId,
+                buildId = resolvedBuildId,
+                plan = plan,
+                views = views,
+                assets = parsedAssets,
+            )
+        }
+
+        private fun fromSyncFile(file: SyncPublishedFile): File? {
+            if (file.key.isEmpty() || !NuxJsonCodec.isValidSha256(file.sha256) || !NuxJsonCodec.isValidSize(file.sizeBytes)) {
+                return null
+            }
+            return File(key = file.key, sha256 = file.sha256, sizeBytes = file.sizeBytes)
+        }
+
+        private fun fromSyncAsset(asset: SyncPublishedAsset): Asset? {
+            if (asset.path.isEmpty() ||
+                asset.kind.isEmpty() ||
+                asset.key.isEmpty() ||
+                !NuxJsonCodec.isValidSha256(asset.sha256) ||
+                !NuxJsonCodec.isValidSize(asset.sizeBytes) ||
+                asset.contentType.isEmpty()
+            ) {
+                return null
+            }
+            return Asset(
+                path = asset.path,
+                kind = asset.kind,
+                key = asset.key,
+                sha256 = asset.sha256,
+                sizeBytes = asset.sizeBytes,
+                contentType = asset.contentType,
+            )
+        }
+
         private fun decodeFile(element: JsonElement?): File {
             val obj = NuxJsonCodec.exactObject(element, FILE_KEYS)
             return File(
@@ -171,6 +257,10 @@ internal object NuxJsonCodec {
         }
         return primitive.content
     }
+
+    fun isValidSha256(value: String): Boolean = SHA256_REGEX.matches(value)
+
+    fun isValidSize(value: Long): Boolean = value in 0L..MAX_SAFE_INTEGER
 
     fun sha256(element: JsonElement?, field: String): String {
         val value = nonEmptyString(element, field)
