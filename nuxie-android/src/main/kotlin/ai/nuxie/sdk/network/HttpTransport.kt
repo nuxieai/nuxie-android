@@ -22,6 +22,8 @@ internal fun interface HttpTransport {
         val method: String = "POST",
         val followRedirects: Boolean = true,
         val cancellation: HttpCancellation? = null,
+        val connectTimeoutMillis: Int? = null,
+        val readTimeoutMillis: Int? = null,
     )
 
     class Response(
@@ -106,8 +108,8 @@ internal class HttpUrlConnectionTransport(
             connection.requestMethod = request.method
             connection.instanceFollowRedirects = request.followRedirects
             connection.doOutput = request.body.isNotEmpty() || request.method == "POST"
-            connection.connectTimeout = connectTimeoutMillis
-            connection.readTimeout = readTimeoutMillis
+            connection.connectTimeout = request.connectTimeoutMillis ?: connectTimeoutMillis
+            connection.readTimeout = request.readTimeoutMillis ?: readTimeoutMillis
             request.headers.forEach { (name, value) -> connection.setRequestProperty(name, value) }
             if (connection.doOutput) {
                 connection.setFixedLengthStreamingMode(request.body.size)
@@ -115,7 +117,11 @@ internal class HttpUrlConnectionTransport(
             }
 
             val statusCode = connection.responseCode
-            val stream = if (statusCode in 200..299) connection.inputStream else connection.errorStream
+            val stream = when (statusCode) {
+                204, 304 -> null
+                in 200..399 -> runCatching { connection.inputStream }.getOrNull() ?: connection.errorStream
+                else -> connection.errorStream
+            }
             val headers = connection.headerFields
                 .filterKeys { it != null }
                 .mapKeys { (name, _) -> name!! }

@@ -1,0 +1,2118 @@
+package ai.nuxie.sdk.sync
+
+import ai.nuxie.sdk.logging.NuxieLog
+import java.net.URL
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+// MARK: - Coordinator Errors & Configuration
+
+internal sealed class SyncCoordinatorError(override val message: String) : Exception(message) {
+    data object Tombstoned : SyncCoordinatorError(
+        "Sync install is tombstoned (410 Gone); call resetInstall(newDistinctId) to resume",
+    )
+
+    data object InstallResetInFlight : SyncCoordinatorError(
+        "Sync operation aborted because the install was reset while in flight",
+    )
+
+    data object IdentityChangedInFlight : SyncCoordinatorError(
+        "Sync operation aborted because the active identity changed while in flight",
+    )
+}
+
+internal data class SyncCoordinatorConfiguration(
+    val heartbeatIntervalMillis: Long = 30_000L,
+    val initialRetryBackoffMillis: Long = 1_000L,
+    val maxRetryBackoffMillis: Long = 60_000L,
+    val maxSyncBatchSize: Int = 100,
+    val maxEdgeBatchSize: Int = 500,
+    val maxGapRetries: Int = 3,
+    val maxRedirectRetries: Int = 2,
+    val maxSyncBatchBytes: Int = 1_900_000,
+)
+
+internal typealias HaveProvider = suspend () -> List<HeldCopy>
+internal typealias ScopedHaveProvider = suspend () -> HeldCopies
+
+// MARK: - SyncCoordinator
+
+/**
+ * Single-owner serialized sync engine for `apps/nuxie-device` and `apps/nuxie-device-edge`.
+ *
+ * Design invariants:
+ * - **Serialized network/mutation lane**: [sync], [flushEvents], [submitPlayStorePurchase],
+ *   [submitTestStorePurchase], [spend], [call], [fetchPublished], and [resetInstall] execute one
+ *   at a time via a FIFO serial lane so identity switches, stateful actions, edge drains, and
+ *   resets never race on the wire.
+ * - **Single unified SQLite store ([SyncStore])**: every sync response + outbox ack, `410 Gone`,
+ *   and `resetInstall` commits atomically in one transaction.
+ * - **Identity-boundary batching**: each `/v1/sync` batch targets one person, keeping `open`/`have`
+ *   evaluation straightforward.
+ * - **Foreground presence**: `GET /v1/wait` runs outside the mutation lane so long-polling never
+ *   blocks purchases, spends, calls, or explicit syncs; wakes trigger a serialized open sync.
+ */
+internal class SyncCoordinator(
+    private val api: NuxieSyncApiClient,
+    private val store: SyncStore,
+    private val config: SyncCoordinatorConfiguration = SyncCoordinatorConfiguration(),
+    haveProvider: HaveProvider? = null,
+    backgroundDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val nowMillis: () -> Long = System::currentTimeMillis,
+) {
+    /** Default environment for `NuxPublication` manifests that omit `environment`. */
+    val defaultPublicationEnvironment: String
+        get() = if (api.apiKey.startsWith("pk_test_")) "test" else "live"
+
+    private val stateLock = Any()
+    private val backgroundScope = CoroutineScope(SupervisorJob() + backgroundDispatcher)
+
+    /**
+     * Session-scoped sticky flag set once `POST /v1/events` returns `404` and all pending
+     * edge events have been promoted into `/v1/sync`.
+     */
+    @Volatile
+    var eventsEndpointUnsupported: Boolean = false
+        private set
+
+    // Monotonic versions & lifecycle fences (guarded by stateLock)
+    private var closed: Boolean = false
+    private var installGeneration: ULong = 0uL
+    private var outboxVersion: ULong = 0uL
+    private var activeResetCount: Int = 0
+    private var locallyTombstoned: Boolean = store.isGoneSync()
+    private var pendingTombstoneInstallId: UUID? = null
+
+    // Held-copy provider owned by the Nux host (guarded by stateLock)
+    private var defaultScopedHaveProvider: ScopedHaveProvider? = haveProvider?.let { provider ->
+        { HeldCopies.unscoped(provider()) }
+    }
+    private var defaultHaveProviderOwner: UUID? = null
+
+    // Serial FIFO lane state (guarded by stateLock)
+    private class LaneWaiter(val deferred: CompletableDeferred<Boolean>, var granted: Boolean = false)
+
+    private var laneBusy: Boolean = false
+    private val laneWaiters = ArrayDeque<LaneWaiter>()
+    private var activeLaneCancel: (() -> Unit)? = null
+    private var activeLaneForegroundGeneration: ULong? = null
+
+    // Single-flight sync coalescing (guarded by stateLock)
+    private var inFlightSyncDeferred: CompletableDeferred<SyncRunResult>? = null
+    private var inFlightSyncVersion: ULong = 0uL
+    private var inFlightSyncOpen: Boolean = false
+    private var inFlightSyncForceFull: Boolean = false
+    private var inFlightSyncExplicitHave: Boolean = false
+    private var inFlightSyncForegroundGeneration: ULong? = null
+
+    // Foreground loops (guarded by stateLock)
+    private var isForeground: Boolean = false
+    private var foregroundGeneration: ULong = 0uL
+    private var waitJob: Job? = null
+    private var heartbeatJob: Job? = null
+    private var syncRetryNotBeforeMillis: Long? = null
+
+    // State publishing & subscribers (guarded by stateLock)
+    private val subscribers = LinkedHashMap<UUID, Channel<SyncStateSnapshot>>()
+    private var lastPublishedStateSequence: ULong = 0uL
+    private var lastPublishedSnapshot: SyncStateSnapshot? = null
+    private val _state = MutableStateFlow(store.snapshotSync())
+
+    /** Reactive state snapshot stream with synchronous `.value` access. */
+    val state: StateFlow<SyncStateSnapshot> = _state.asStateFlow()
+
+    // MARK: - Lifecycle
+
+    fun close() {
+        val cancelActive: (() -> Unit)?
+        val channels: List<Channel<SyncStateSnapshot>>
+        val waiters: List<LaneWaiter>
+        synchronized(stateLock) {
+            if (closed) return
+            closed = true
+            isForeground = false
+            foregroundGeneration += 1uL
+            waitJob?.cancel()
+            waitJob = null
+            heartbeatJob?.cancel()
+            heartbeatJob = null
+            cancelActive = activeLaneCancel
+            waiters = laneWaiters.toList()
+            laneWaiters.clear()
+            channels = subscribers.values.toList()
+            subscribers.clear()
+        }
+        waiters.forEach { it.deferred.complete(false) }
+        cancelActive?.invoke()
+        channels.forEach { it.close() }
+        backgroundScope.cancel()
+    }
+
+    // MARK: - State & Observation
+
+    suspend fun currentState(): SyncStateSnapshot {
+        synchronized(stateLock) {
+            val published = lastPublishedSnapshot
+            if (published != null && published.isTombstoned == locallyTombstoned) {
+                return published
+            }
+        }
+        while (true) {
+            val (seqBefore, tombstoned, pendingInstall) = synchronized(stateLock) {
+                Triple(lastPublishedStateSequence, locallyTombstoned, pendingTombstoneInstallId)
+            }
+            val snap = if (tombstoned) {
+                reconcilePendingTombstoneIfNeeded()
+                val installId = pendingInstall ?: store.installState().installId
+                SyncStateSnapshot(installId = installId, isTombstoned = true)
+            } else {
+                store.snapshot()
+            }
+            synchronized(stateLock) {
+                if (lastPublishedStateSequence == seqBefore) {
+                    return snap.copy(stateSequence = seqBefore)
+                }
+                val published = lastPublishedSnapshot
+                if (published != null && published.isTombstoned == locallyTombstoned) {
+                    return published
+                }
+            }
+        }
+    }
+
+    suspend fun installState(): SyncInstallState {
+        val state = store.installState()
+        val (tombstoned, pendingInstall) = synchronized(stateLock) {
+            locallyTombstoned to pendingTombstoneInstallId
+        }
+        if (tombstoned && !state.isTombstoned) {
+            reconcilePendingTombstoneIfNeeded()
+            return state.copy(
+                installId = pendingInstall ?: state.installId,
+                isTombstoned = true,
+            )
+        }
+        return state
+    }
+
+    fun setHaveProvider(provider: HaveProvider?, owner: UUID? = null) {
+        if (provider != null) {
+            setScopedHaveProvider({ HeldCopies.unscoped(provider()) }, owner = owner)
+        } else {
+            setScopedHaveProvider(null, owner = owner)
+        }
+    }
+
+    fun setScopedHaveProvider(provider: ScopedHaveProvider?, owner: UUID? = null) {
+        synchronized(stateLock) {
+            if (provider == null && owner != null &&
+                defaultHaveProviderOwner != null && defaultHaveProviderOwner != owner
+            ) {
+                return
+            }
+            defaultScopedHaveProvider = provider
+            defaultHaveProviderOwner = if (provider == null) null else owner
+        }
+    }
+
+    fun stateUpdates(replayCurrent: Boolean = true): Flow<SyncStateSnapshot> = callbackFlow {
+        val id = UUID.randomUUID()
+        val channel = Channel<SyncStateSnapshot>(Channel.UNLIMITED)
+        if (replayCurrent && isLocallyTombstoned()) {
+            reconcilePendingTombstoneIfNeeded()
+        }
+        val alreadyClosed = synchronized(stateLock) {
+            if (closed) {
+                true
+            } else {
+                subscribers[id] = channel
+                if (replayCurrent) {
+                    val published = lastPublishedSnapshot
+                    val initial = if (published != null && published.isTombstoned == locallyTombstoned) {
+                        published
+                    } else if (locallyTombstoned) {
+                        val installId = pendingTombstoneInstallId ?: store.installStateSync().installId
+                        SyncStateSnapshot(
+                            installId = installId,
+                            isTombstoned = true,
+                            stateSequence = lastPublishedStateSequence,
+                        )
+                    } else {
+                        store.snapshotSync().copy(stateSequence = lastPublishedStateSequence)
+                    }
+                    channel.trySend(initial)
+                }
+                false
+            }
+        }
+        if (alreadyClosed) {
+            channel.close()
+            close()
+            return@callbackFlow
+        }
+        val pump = launch {
+            for (snapshot in channel) {
+                send(snapshot)
+            }
+            close()
+        }
+        awaitClose {
+            synchronized(stateLock) {
+                subscribers.remove(id)
+            }
+            channel.close()
+            pump.cancel()
+        }
+    }
+
+    private fun publish(snapshot: SyncStateSnapshot) {
+        val stamped: SyncStateSnapshot
+        val targets: List<Channel<SyncStateSnapshot>>
+        synchronized(stateLock) {
+            lastPublishedStateSequence += 1uL
+            stamped = snapshot.copy(stateSequence = lastPublishedStateSequence)
+            lastPublishedSnapshot = stamped
+            _state.value = stamped
+            targets = subscribers.values.toList()
+        }
+        for (channel in targets) {
+            channel.trySend(stamped)
+        }
+    }
+
+    // MARK: - Enqueueing (Events, Properties, Identity, Nux Reports)
+
+    suspend fun trackEvent(
+        id: String = SyncUuid.wire(SyncUuid.v7()),
+        name: String,
+        atMillis: Long = nowMillis(),
+        properties: JsonObject = JsonObject(emptyMap()),
+        value: Double? = null,
+        entityId: String? = null,
+        expectedDistinctId: String? = null,
+    ): Long {
+        val admittedInstallId = ensureOperationAllowedAndPinInstallId()
+        val seq = mapStoreError {
+            store.enqueueTrackedEvent(
+                id = id,
+                name = name,
+                atMillis = atMillis,
+                properties = properties,
+                value = value,
+                entityId = entityId,
+                expectedInstallId = admittedInstallId,
+                expectedDistinctIds = expectedDistinctId?.let(::listOf),
+                singleLaneFallback = eventsEndpointUnsupported,
+                maxBytes = config.maxSyncBatchBytes,
+            )
+        }
+        bumpOutboxVersion()
+        return seq
+    }
+
+    suspend fun trackNuxEvent(
+        trackId: String,
+        name: String,
+        atMillis: Long,
+        properties: JsonObject = JsonObject(emptyMap()),
+        expectedDistinctId: String? = null,
+    ): Boolean {
+        val admittedInstallId = ensureOperationAllowedAndPinInstallId()
+        val inserted = mapStoreError {
+            store.enqueueNuxTrackedEvent(
+                trackId = trackId,
+                name = name,
+                atMillis = atMillis,
+                properties = properties,
+                expectedInstallId = admittedInstallId,
+                expectedDistinctIds = expectedDistinctId?.let(::listOf),
+                singleLaneFallback = eventsEndpointUnsupported,
+                maxBytes = config.maxSyncBatchBytes,
+            )
+        }
+        if (inserted) {
+            bumpOutboxVersion()
+        }
+        return inserted
+    }
+
+    suspend fun setProperties(
+        set: JsonObject = JsonObject(emptyMap()),
+        setOnce: JsonObject = JsonObject(emptyMap()),
+        expectedDistinctId: String? = null,
+    ): Long {
+        val admittedInstallId = ensureOperationAllowedAndPinInstallId()
+        val seq = mapStoreError {
+            store.enqueueSyncItem(
+                payload = SyncItemPayload.SetProperties(set = set, setOnce = setOnce),
+                expectedInstallId = admittedInstallId,
+                expectedDistinctIds = expectedDistinctId?.let(::listOf),
+                maxBytes = config.maxSyncBatchBytes,
+            )
+        }
+        bumpOutboxVersion()
+        return seq
+    }
+
+    suspend fun identify(distinctId: String): Long {
+        val admittedInstallId = ensureOperationAllowedAndPinInstallId()
+        val seq = mapStoreError {
+            store.enqueueSyncItem(
+                payload = SyncItemPayload.Identify(distinctId),
+                expectedInstallId = admittedInstallId,
+                maxBytes = config.maxSyncBatchBytes,
+            )
+        }
+        bumpOutboxVersion()
+        return seq
+    }
+
+    suspend fun resetIdentity(newAnonymousId: String): Long {
+        val admittedInstallId = ensureOperationAllowedAndPinInstallId()
+        val seq = mapStoreError {
+            store.enqueueSyncItem(
+                payload = SyncItemPayload.Reset(newAnonymousId),
+                expectedInstallId = admittedInstallId,
+                maxBytes = config.maxSyncBatchBytes,
+            )
+        }
+        bumpOutboxVersion()
+        return seq
+    }
+
+    suspend fun enqueueNuxReport(
+        sessionId: String,
+        experience: String,
+        plan: String,
+        reportNumber: ULong,
+        kind: SyncNuxSaidKind,
+        saidExperience: String?,
+        saidPlan: String?,
+        said: ByteArray,
+        expectedInstallId: UUID,
+        expectedDistinctIds: List<String>,
+    ): EnqueuedNuxReport {
+        ensureOperationAllowed()
+        val result = mapStoreError {
+            store.enqueueNuxReport(
+                sessionId = sessionId,
+                experience = experience,
+                plan = plan,
+                reportNumber = reportNumber,
+                kind = kind,
+                saidExperience = saidExperience,
+                saidPlan = saidPlan,
+                said = said,
+                expectedInstallId = expectedInstallId,
+                expectedDistinctIds = expectedDistinctIds,
+                maxBytes = config.maxSyncBatchBytes,
+            )
+        }
+        if (result.didInsert) {
+            bumpOutboxVersion()
+        }
+        return result
+    }
+
+    suspend fun areNuxReportsTaken(
+        sessionId: String,
+        experience: String,
+        plan: String,
+        through: ULong,
+        expectAnySyncItem: Boolean,
+        expectedInstallId: UUID,
+    ): Boolean = store.areNuxReportsTaken(
+        sessionId = sessionId,
+        experience = experience,
+        plan = plan,
+        through = through,
+        expectAnySyncItem = expectAnySyncItem,
+        expectedInstallId = expectedInstallId,
+    )
+
+    suspend fun reconcilePendingAcknowledgedReports(
+        sessionId: String,
+        experience: String,
+        plan: String,
+        through: ULong,
+        expectAnySyncItem: Boolean,
+        expectedInstallId: UUID,
+        pruneIfTaken: Boolean = false,
+    ): Boolean {
+        val taken = areNuxReportsTaken(
+            sessionId = sessionId,
+            experience = experience,
+            plan = plan,
+            through = through,
+            expectAnySyncItem = expectAnySyncItem,
+            expectedInstallId = expectedInstallId,
+        )
+        if (taken && pruneIfTaken) {
+            pruneNuxReportDedup(
+                sessionId = sessionId,
+                experience = experience,
+                plan = plan,
+                through = through,
+                expectedInstallId = expectedInstallId,
+            )
+        }
+        return taken
+    }
+
+    suspend fun pruneNuxReportDedup(
+        sessionId: String,
+        experience: String,
+        plan: String,
+        through: ULong,
+        expectedInstallId: UUID,
+    ) {
+        store.pruneNuxReportDedup(
+            sessionId = sessionId,
+            experience = experience,
+            plan = plan,
+            through = through,
+            expectedInstallId = expectedInstallId,
+        )
+    }
+
+    // MARK: - Sync (`POST /v1/sync`)
+
+    suspend fun sync(
+        open: Boolean? = null,
+        haveProvider: HaveProvider? = null,
+        forceFullSync: Boolean = false,
+    ): SyncStateSnapshot = syncInternal(
+        open = open,
+        haveProvider = haveProvider,
+        forceFullSync = forceFullSync,
+    ).snapshot
+
+    private suspend fun syncInternal(
+        open: Boolean? = null,
+        haveProvider: HaveProvider? = null,
+        forceFullSync: Boolean = false,
+    ): SyncRunResult {
+        ensureOperationAllowed()
+        val effectiveOpen: Boolean
+        val requestedVersion: ULong
+        val entryGeneration: ULong
+        val entryForegroundGen: ULong?
+        val coalesced: CompletableDeferred<SyncRunResult>?
+
+        synchronized(stateLock) {
+            effectiveOpen = open ?: isForeground
+            requestedVersion = outboxVersion
+            entryGeneration = installGeneration
+            entryForegroundGen = if (effectiveOpen) foregroundGeneration else null
+
+            val existing = inFlightSyncDeferred
+            coalesced = if (!forceFullSync &&
+                haveProvider == null &&
+                existing != null &&
+                existing.isActive &&
+                !inFlightSyncForceFull &&
+                !inFlightSyncExplicitHave &&
+                inFlightSyncVersion >= requestedVersion &&
+                (!effectiveOpen || (inFlightSyncOpen && inFlightSyncForegroundGeneration == foregroundGeneration))
+            ) {
+                existing
+            } else {
+                null
+            }
+        }
+        if (coalesced != null) {
+            return coalesced.await()
+        }
+
+        val explicitProvider: ScopedHaveProvider? = haveProvider?.let { provider ->
+            { HeldCopies.unscoped(provider()) }
+        }
+
+        return runSerialized(
+            entryGeneration = entryGeneration,
+            expectedForegroundGeneration = entryForegroundGen,
+        ) {
+            ensureOperationAllowed()
+            if (entryForegroundGen != null && entryForegroundGen != currentForegroundGeneration()) {
+                throw CancellationException("Foreground generation changed before sync started")
+            }
+            val shared = CompletableDeferred<SyncRunResult>()
+            synchronized(stateLock) {
+                inFlightSyncDeferred = shared
+                inFlightSyncVersion = outboxVersion
+                inFlightSyncOpen = effectiveOpen
+                inFlightSyncForceFull = forceFullSync
+                inFlightSyncExplicitHave = explicitProvider != null
+                inFlightSyncForegroundGeneration = entryForegroundGen
+            }
+            try {
+                val result = runSyncLocked(
+                    open = effectiveOpen,
+                    explicitHaveProvider = explicitProvider,
+                    forceFullSync = forceFullSync,
+                    emptyBootstrapOnly = false,
+                    generation = entryGeneration,
+                    expectedForegroundGeneration = entryForegroundGen,
+                )
+                shared.complete(result)
+                result
+            } catch (error: Throwable) {
+                shared.completeExceptionally(error)
+                throw error
+            } finally {
+                synchronized(stateLock) {
+                    if (inFlightSyncDeferred === shared) {
+                        inFlightSyncDeferred = null
+                        inFlightSyncForceFull = false
+                        inFlightSyncExplicitHave = false
+                        inFlightSyncForegroundGeneration = null
+                    }
+                }
+            }
+        }
+    }
+
+    private data class SyncRunResult(
+        val snapshot: SyncStateSnapshot,
+        val wasDeferred: Boolean,
+        val acknowledgedEventCount: Int,
+    )
+
+    private class SyncLoopState(
+        var gapRetries: Int = 0,
+        var redirectRetries: Int = 0,
+        var batchLimit: Int,
+        var omitHaveOnce: Boolean = false,
+        var omitHaveNeedsOpenFollowUp: Boolean = false,
+        var totalAcknowledgedEvents: Int = 0,
+    )
+
+    private sealed class WireRoundOutcome {
+        data class Done(val snapshot: SyncStateSnapshot) : WireRoundOutcome()
+        data object ContinueLoop : WireRoundOutcome()
+    }
+
+    private suspend fun runSyncLocked(
+        open: Boolean,
+        explicitHaveProvider: ScopedHaveProvider?,
+        forceFullSync: Boolean,
+        emptyBootstrapOnly: Boolean,
+        generation: ULong,
+        expectedForegroundGeneration: ULong? = null,
+    ): SyncRunResult {
+        val loop = SyncLoopState(batchLimit = maxOf(1, config.maxSyncBatchSize))
+        var attemptedBootstrapPublished = false
+        var skippedEdgeDrainForOutage = false
+
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            checkGeneration(generation)
+            if (expectedForegroundGeneration != null && expectedForegroundGeneration != currentForegroundGeneration()) {
+                throw CancellationException("Foreground generation changed during sync")
+            }
+            if (isLocallyTombstoned()) {
+                reconcilePendingTombstoneIfNeeded()
+                throw SyncCoordinatorError.Tombstoned
+            }
+            val install = store.installState()
+            if (install.isTombstoned) {
+                throw SyncCoordinatorError.Tombstoned
+            }
+
+            // Reconcile any unclassified edge events if `published` is already cached.
+            store.reconcileEdgeEventsWithPublished()
+
+            // 1. If unclassified edge events exist before the first `published` has arrived,
+            //    run one empty sync first so newly classified counted events keep capture order.
+            val stateBefore = store.snapshot()
+            val isBootstrapEmptySync = !emptyBootstrapOnly &&
+                !attemptedBootstrapPublished &&
+                stateBefore.published == null &&
+                store.hasUnclassifiedEdgeEvents()
+
+            // 2. Peek next batch (without assigning wire_n) to handle pre-sync edge drain,
+            //    then collect held copies and atomically prepare/defer/recheck inside SyncStore.
+            if (!emptyBootstrapOnly && !isBootstrapEmptySync) {
+                val singleLaneActive = eventsEndpointUnsupported || store.isSingleLaneFallbackActive()
+                val requireEdgeDrain = !singleLaneActive && !skippedEdgeDrainForOutage
+                val peek = store.peekNextSyncBatch(
+                    limit = loop.batchLimit,
+                    requireEmptyEdgeBeforeDrainSensitive = requireEdgeDrain,
+                )
+                if (peek.needsPreSyncEdgeDrain) {
+                    if (!attemptPreSyncEdgeDrainLocked(generation = generation)) {
+                        skippedEdgeDrainForOutage = true
+                    }
+                    continue
+                }
+
+                // Collect held copies BEFORE assigning wire_n so an out-of-scope foreground Nux
+                // report or newly arrived drain-sensitive item can be checked atomically inside
+                // `prepareSyncBatch`. Collection is cancellation-aware so `resetInstall` and
+                // `stopForeground` never stall behind a blocked host callback.
+                val activeProvider = explicitHaveProvider ?: currentDefaultHaveProvider()
+                val scopedHave = if (loop.omitHaveOnce || activeProvider == null) {
+                    HeldCopies.unscoped(emptyList())
+                } else {
+                    collectHeldCopiesCancellably(activeProvider)
+                }
+                currentCoroutineContext().ensureActive()
+                checkGeneration(generation)
+                if (expectedForegroundGeneration != null &&
+                    expectedForegroundGeneration != currentForegroundGeneration()
+                ) {
+                    throw CancellationException("Foreground generation changed during haveProvider collection")
+                }
+
+                val prepareResult = store.prepareSyncBatch(
+                    limit = loop.batchLimit,
+                    maxBytes = config.maxSyncBatchBytes,
+                    scopedHave = if (loop.omitHaveOnce) null else scopedHave,
+                    deferForegroundNuxIfOutOfScope = open && !loop.omitHaveOnce,
+                    requireEmptyEdgeBeforeDrainSensitive = requireEdgeDrain,
+                )
+                val batch = when (prepareResult) {
+                    is PrepareSyncBatchResult.Ready -> prepareResult.batch
+                    PrepareSyncBatchResult.NeedsPreSyncEdgeDrain -> {
+                        if (!attemptPreSyncEdgeDrainLocked(generation = generation)) {
+                            skippedEdgeDrainForOutage = true
+                        }
+                        continue
+                    }
+                    PrepareSyncBatchResult.DeferredOutOfScopeNux -> {
+                        if (forceFullSync) {
+                            throw NuxieSyncApiError.TransportError(
+                                "Foreground Nux report deferred while held-copy provider is out of scope",
+                            )
+                        }
+                        return SyncRunResult(
+                            snapshot = store.snapshot(),
+                            wasDeferred = true,
+                            acknowledgedEventCount = loop.totalAcknowledgedEvents,
+                        )
+                    }
+                }
+
+                when (
+                    val outcome = executeSyncWireRound(
+                        batch = batch,
+                        open = open,
+                        scopedHave = scopedHave,
+                        hasHaveProvider = activeProvider != null,
+                        omitHave = loop.omitHaveOnce,
+                        forceFullSync = forceFullSync,
+                        isEmptyBootstrapOnly = false,
+                        isBootstrapEmptySync = false,
+                        generation = generation,
+                        loop = loop,
+                    )
+                ) {
+                    is WireRoundOutcome.Done -> return SyncRunResult(
+                        snapshot = outcome.snapshot,
+                        wasDeferred = false,
+                        acknowledgedEventCount = loop.totalAcknowledgedEvents,
+                    )
+                    WireRoundOutcome.ContinueLoop -> continue
+                }
+            } else {
+                // Empty sync (either initial publication bootstrap or sync-first empty bootstrap).
+                if (isBootstrapEmptySync) {
+                    attemptedBootstrapPublished = true
+                }
+                val activeProvider = if (emptyBootstrapOnly) {
+                    null
+                } else {
+                    explicitHaveProvider ?: currentDefaultHaveProvider()
+                }
+                val scopedHave = if (emptyBootstrapOnly || loop.omitHaveOnce || activeProvider == null) {
+                    HeldCopies.unscoped(emptyList())
+                } else {
+                    collectHeldCopiesCancellably(activeProvider)
+                }
+                currentCoroutineContext().ensureActive()
+                checkGeneration(generation)
+                if (expectedForegroundGeneration != null &&
+                    expectedForegroundGeneration != currentForegroundGeneration()
+                ) {
+                    throw CancellationException("Foreground generation changed during empty sync")
+                }
+
+                val targetDistinctId = stateBefore.distinctId ?: install.initialDistinctId
+                val syntheticBatch = PreparedSyncBatch(
+                    install = install,
+                    state = stateBefore,
+                    items = emptyList(),
+                    targetDistinctId = targetDistinctId,
+                    containsIdentityChange = false,
+                    containsNux = false,
+                    hasIdentityChangeAfterBatch = false,
+                )
+                when (
+                    val outcome = executeSyncWireRound(
+                        batch = syntheticBatch,
+                        open = if (emptyBootstrapOnly) false else open,
+                        scopedHave = scopedHave,
+                        hasHaveProvider = activeProvider != null,
+                        omitHave = emptyBootstrapOnly || loop.omitHaveOnce,
+                        forceFullSync = forceFullSync && !emptyBootstrapOnly && !isBootstrapEmptySync,
+                        isEmptyBootstrapOnly = emptyBootstrapOnly,
+                        isBootstrapEmptySync = isBootstrapEmptySync,
+                        generation = generation,
+                        loop = loop,
+                    )
+                ) {
+                    is WireRoundOutcome.Done -> return SyncRunResult(
+                        snapshot = outcome.snapshot,
+                        wasDeferred = false,
+                        acknowledgedEventCount = loop.totalAcknowledgedEvents,
+                    )
+                    WireRoundOutcome.ContinueLoop -> continue
+                }
+            }
+        }
+    }
+
+    private suspend fun executeSyncWireRound(
+        batch: PreparedSyncBatch,
+        open: Boolean,
+        scopedHave: HeldCopies,
+        hasHaveProvider: Boolean,
+        omitHave: Boolean,
+        forceFullSync: Boolean,
+        isEmptyBootstrapOnly: Boolean,
+        isBootstrapEmptySync: Boolean,
+        generation: ULong,
+        loop: SyncLoopState,
+    ): WireRoundOutcome {
+        val dedupHave = deduplicateHeldCopies(scopedHave.copies)
+        val haveInScope = !omitHave && scopedHave.matches(
+            installId = batch.install.installId,
+            distinctId = batch.targetDistinctId,
+        )
+        val wireHave = if (haveInScope) dedupHave else emptyList()
+        val wireOmittedHave = !haveInScope
+        val effectiveOpen = open && haveInScope
+
+        val haveMap = LinkedHashMap<String, HeldCopy>(wireHave.size)
+        for (copy in wireHave) {
+            haveMap[copy.experience] = copy
+        }
+        val nuxActive = hasHaveProvider || wireHave.isNotEmpty()
+        val needsAnswersRefresh = !wireOmittedHave && (
+            batch.state.answersOmittedHave ||
+                haveMap != batch.state.answersHave ||
+                (nuxActive && batch.state.answersSyncSequence == 0uL) ||
+                ((nuxActive || effectiveOpen) &&
+                    batch.state.publishedTag != null &&
+                    batch.state.answersPublishedTag != batch.state.publishedTag) ||
+                (effectiveOpen && !batch.state.answersWereOpen)
+            )
+
+        val request = SyncRequest(
+            key = api.apiKey,
+            install = batch.install.installId,
+            personId = batch.install.initialDistinctId,
+            items = batch.items,
+            open = effectiveOpen,
+            have = wireHave,
+            published = batch.state.publishedTag,
+            facts = if (batch.containsIdentityChange) null else batch.state.requestFactsRevision,
+            revision = if (forceFullSync || needsAnswersRefresh || batch.containsIdentityChange) {
+                null
+            } else {
+                batch.state.revision
+            },
+        )
+
+        return try {
+            val response = api.sync(request, baseUrl = batch.state.home)
+            checkGeneration(generation)
+            clearRetryNotBefore()
+
+            // Once a response is ready to commit, execute SQLite commit + reconciliation +
+            // state publication atomically under NonCancellable so caller cancellation never
+            // leaves disk and observers diverged.
+            val (applied, reconciled) = withContext(NonCancellable) {
+                checkGeneration(generation)
+                val committed = store.applySyncResponseAndAcknowledge(
+                    response = response,
+                    installId = batch.install.installId,
+                    sentHave = wireHave,
+                    omittedHave = wireOmittedHave,
+                    sentPublishedTag = request.published,
+                    wasOpen = effectiveOpen,
+                )
+                val promoted = runCatching { store.reconcileEdgeEventsWithPublished() }.getOrDefault(0)
+                publish(committed.snapshot)
+                committed to promoted
+            }
+            loop.totalAcknowledgedEvents += applied.acknowledgedEventCount
+            currentCoroutineContext().ensureActive()
+
+            if (isEmptyBootstrapOnly) {
+                return WireRoundOutcome.Done(applied.snapshot)
+            }
+
+            // Reset one-shot 413 `omitHave` flag now that this round succeeded.
+            val shouldFollowUpOpen = loop.omitHaveNeedsOpenFollowUp && open
+            loop.omitHaveOnce = false
+            loop.omitHaveNeedsOpenFollowUp = false
+
+            val remaining = store.pendingSyncItemCount()
+            val madeProgress = batch.items.lastOrNull()?.let { response.taken >= it.n } ?: false
+            if (remaining > 0 && (madeProgress || isBootstrapEmptySync || reconciled > 0)) {
+                loop.gapRetries = 0
+                return WireRoundOutcome.ContinueLoop
+            }
+            if (shouldFollowUpOpen && remaining == 0) {
+                loop.gapRetries = 0
+                return WireRoundOutcome.ContinueLoop
+            }
+            WireRoundOutcome.Done(applied.snapshot)
+        } catch (error: NuxieSyncApiError) {
+            checkGeneration(generation)
+            recordRetryAfter(error)
+            when (error) {
+                is NuxieSyncApiError.SyncGap -> {
+                    val gap = withContext(NonCancellable) {
+                        checkGeneration(generation)
+                        val result = store.acknowledgeGap(
+                            through = error.taken,
+                            installId = batch.install.installId,
+                        )
+                        if (result.updatedSnapshot != null) {
+                            publish(result.updatedSnapshot)
+                        }
+                        result
+                    }
+                    currentCoroutineContext().ensureActive()
+                    if (gap.isContiguous && loop.gapRetries < config.maxGapRetries) {
+                        loop.gapRetries += 1
+                        WireRoundOutcome.ContinueLoop
+                    } else {
+                        throw error
+                    }
+                }
+                is NuxieSyncApiError.PayloadTooLarge -> {
+                    if (batch.items.size > 1) {
+                        loop.batchLimit = maxOf(1, batch.items.size / 2)
+                        WireRoundOutcome.ContinueLoop
+                    } else if (wireHave.isNotEmpty() && (!effectiveOpen || !batch.containsNux)) {
+                        loop.omitHaveOnce = true
+                        loop.omitHaveNeedsOpenFollowUp = effectiveOpen && batch.items.isNotEmpty()
+                        WireRoundOutcome.ContinueLoop
+                    } else {
+                        throw error
+                    }
+                }
+                is NuxieSyncApiError.Moved -> {
+                    val result = store.setHome(error.home, installId = batch.install.installId)
+                    if (result.didChange) {
+                        publish(result.snapshot)
+                    }
+                    if (loop.redirectRetries < config.maxRedirectRetries) {
+                        loop.redirectRetries += 1
+                        WireRoundOutcome.ContinueLoop
+                    } else {
+                        throw error
+                    }
+                }
+                is NuxieSyncApiError.Gone -> {
+                    handleGoneLocked(installId = batch.install.installId, generation = generation)
+                    throw error
+                }
+                else -> throw error
+            }
+        }
+    }
+
+    // MARK: - Dual-Lane Edge Events (`POST /v1/events` + `404` Fallback)
+
+    suspend fun flushEvents(): Int {
+        ensureOperationAllowed()
+        val generation = currentInstallGeneration()
+        return runSerialized(entryGeneration = generation) {
+            ensureOperationAllowed()
+            val outcome = drainEdgeEventsLocked(generation = generation)
+            var syncedEvents = 0
+            if (outcome.needsSync) {
+                try {
+                    val syncResult = runSyncLocked(
+                        open = currentIsForeground(),
+                        explicitHaveProvider = null,
+                        forceFullSync = false,
+                        emptyBootstrapOnly = false,
+                        generation = generation,
+                    )
+                    syncedEvents = syncResult.acknowledgedEventCount
+                } catch (error: Throwable) {
+                    val isFatal = error is CancellationException ||
+                        error == SyncCoordinatorError.Tombstoned ||
+                        error == SyncCoordinatorError.InstallResetInFlight ||
+                        error is NuxieSyncApiError.Gone
+                    if (outcome.accepted > 0 && !isFatal) {
+                        NuxieLog.d(
+                            "NuxieSync",
+                            "Edge flush accepted events; follow-up sync deferred after transient error",
+                            error,
+                            NuxieLog.status("accepted", outcome.accepted),
+                        )
+                        return@runSerialized outcome.accepted
+                    }
+                    throw error
+                }
+            }
+            outcome.accepted + syncedEvents
+        }
+    }
+
+    private data class EdgeDrainOutcome(
+        val accepted: Int,
+        val needsSync: Boolean,
+    )
+
+    private suspend fun drainEdgeEventsLocked(generation: ULong): EdgeDrainOutcome {
+        checkGeneration(generation)
+        if (isLocallyTombstoned()) {
+            reconcilePendingTombstoneIfNeeded()
+            throw SyncCoordinatorError.Tombstoned
+        }
+        val install = store.installState()
+        if (install.isTombstoned) {
+            throw SyncCoordinatorError.Tombstoned
+        }
+
+        if (eventsEndpointUnsupported || store.isSingleLaneFallbackActive()) {
+            val promoted = store.promoteAllEdgeEventsToSync(installId = install.installId)
+            eventsEndpointUnsupported = true
+            val pendingSync = store.pendingSyncItemCount()
+            return EdgeDrainOutcome(accepted = 0, needsSync = promoted > 0 || pendingSync > 0)
+        }
+
+        // Always reconcile pending Edge rows against any cached publication BEFORE draining Edge,
+        // so rows from a prior launch whose publication was already saved are never deleted on ack.
+        store.reconcileEdgeEventsWithPublished()
+
+        // Before acknowledging Edge delivery on a fresh install, ensure `published` has arrived
+        // so `counted_events` are classified and retained for `/v1/sync` instead of deleted on ack.
+        val initialSnapshot = store.snapshot()
+        if (initialSnapshot.published == null && store.hasUnclassifiedEdgeEvents()) {
+            var classifiedViaEdge = false
+            try {
+                val fetched = api.fetchPublished(ifNoneMatch = null)
+                checkGeneration(generation)
+                if (fetched is SyncPublishedFetchResult.Modified) {
+                    val updated = store.applyPublished(
+                        published = fetched.published,
+                        etag = fetched.etag,
+                        installId = install.installId,
+                    )
+                    store.reconcileEdgeEventsWithPublished()
+                    publish(updated)
+                    classifiedViaEdge = true
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                // `GET /v1/published` is not install-scoped; never tombstone on its errors.
+                // Fall through to the install-scoped empty bootstrap `/v1/sync`.
+                checkGeneration(generation)
+            }
+
+            if (!classifiedViaEdge && store.snapshot().published == null) {
+                runSyncLocked(
+                    open = false,
+                    explicitHaveProvider = null,
+                    forceFullSync = false,
+                    emptyBootstrapOnly = true,
+                    generation = generation,
+                )
+                store.reconcileEdgeEventsWithPublished()
+            }
+        }
+
+        var totalAccepted = 0
+        var batchLimit = maxOf(1, config.maxEdgeBatchSize)
+
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            checkGeneration(generation)
+            val pending = store.pendingEdgeEvents(
+                limit = batchLimit,
+                maxBytes = config.maxSyncBatchBytes,
+            )
+            if (pending.isEmpty()) {
+                val pendingSync = store.pendingSyncItemCount()
+                return EdgeDrainOutcome(accepted = totalAccepted, needsSync = pendingSync > 0)
+            }
+
+            val request = SyncEventsBatchRequest(
+                key = api.apiKey,
+                install = install.installId,
+                events = pending.map { it.event },
+            )
+            try {
+                val response = api.sendEvents(request)
+                checkGeneration(generation)
+                val ackCount = minOf(maxOf(0, response.accepted), pending.size)
+                if (ackCount > 0) {
+                    store.acknowledgeEdgeEvents(
+                        sequences = pending.take(ackCount).map { it.sequence },
+                        installId = install.installId,
+                    )
+                    totalAccepted += ackCount
+                } else {
+                    throw NuxieSyncApiError.TransportError(
+                        "Edge /v1/events accepted 0 of ${pending.size} events",
+                    )
+                }
+            } catch (error: NuxieSyncApiError) {
+                checkGeneration(generation)
+                when (error) {
+                    is NuxieSyncApiError.NotFound -> {
+                        NuxieLog.i(
+                            "NuxieSync",
+                            "POST /v1/events returned 404; falling back to single-lane POST /v1/sync",
+                        )
+                        store.promoteAllEdgeEventsToSync(installId = install.installId)
+                        eventsEndpointUnsupported = true
+                        bumpOutboxVersion()
+                        return EdgeDrainOutcome(accepted = totalAccepted, needsSync = true)
+                    }
+                    is NuxieSyncApiError.PayloadTooLarge -> {
+                        if (pending.size > 1) {
+                            batchLimit = maxOf(1, pending.size / 2)
+                            continue
+                        }
+                        // Drop unsendable oversized singleton edge event so it does not block the queue.
+                        store.acknowledgeEdgeEvents(
+                            sequences = listOf(pending[0].sequence),
+                            installId = install.installId,
+                        )
+                        NuxieLog.w(
+                            "NuxieSync",
+                            "Dropped oversized edge event after HTTP 413",
+                            null,
+                            NuxieLog.sensitive("event_id", pending[0].event.id),
+                        )
+                        continue
+                    }
+                    is NuxieSyncApiError.Gone -> {
+                        handleGoneLocked(installId = install.installId, generation = generation)
+                        throw error
+                    }
+                    else -> throw error
+                }
+            }
+        }
+    }
+
+    // MARK: - Stateful Routes (`/v1/purchase`, `/v1/spend`, `/v1/call`, `/v1/published`)
+
+    suspend fun submitPlayStorePurchase(
+        purchaseToken: String,
+        productId: String? = null,
+        packageName: String? = null,
+        basePlanId: String? = null,
+        purchaseOptionId: String? = null,
+        offerId: String? = null,
+        obfuscatedAccountId: String? = null,
+        productType: SyncPlayStoreProductType? = null,
+        reason: SyncPurchaseReason,
+        expectedInstallId: UUID? = null,
+        expectedDistinctId: String? = null,
+    ): SyncPurchaseResponse {
+        ensureOperationAllowed()
+        val generation = currentInstallGeneration()
+        val currentInstall = store.installState()
+        if (expectedInstallId != null && currentInstall.installId != expectedInstallId) {
+            throw SyncCoordinatorError.InstallResetInFlight
+        }
+        if (expectedDistinctId != null && currentInstall.currentDistinctId != expectedDistinctId) {
+            throw SyncCoordinatorError.IdentityChangedInFlight
+        }
+        val pinnedDistinctId = expectedDistinctId ?: currentInstall.currentDistinctId
+        return runSerialized(entryGeneration = generation) {
+            ensureOperationAllowed()
+            runStatefulActionLocked(
+                generation = generation,
+                pinnedDistinctId = pinnedDistinctId,
+                expectedInstallId = expectedInstallId,
+                expectedDistinctIds = expectedDistinctId?.let(::listOf),
+            ) { install, state ->
+                val request = SyncPlayStorePurchaseRequest(
+                    key = api.apiKey,
+                    install = install.installId,
+                    purchaseToken = purchaseToken,
+                    productId = productId,
+                    packageName = packageName,
+                    basePlanId = basePlanId,
+                    purchaseOptionId = purchaseOptionId,
+                    offerId = offerId,
+                    obfuscatedAccountId = obfuscatedAccountId,
+                    productType = productType,
+                    reason = reason,
+                    facts = state.requestFactsRevision,
+                )
+                val response = api.playStorePurchase(request, baseUrl = state.home)
+                checkGeneration(generation)
+                withContext(NonCancellable) {
+                    checkGeneration(generation)
+                    val applied = store.applyFacts(
+                        facts = response.facts,
+                        serverNowMillis = response.nowMillis,
+                        installId = install.installId,
+                    )
+                    if (applied.didUpdate) {
+                        publish(applied.snapshot)
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                response
+            }
+        }
+    }
+
+    suspend fun submitTestStorePurchase(
+        productId: String,
+        transactionId: String,
+        expectedInstallId: UUID? = null,
+        expectedDistinctId: String? = null,
+    ): SyncPurchaseResponse {
+        ensureOperationAllowed()
+        val generation = currentInstallGeneration()
+        val currentInstall = store.installState()
+        if (expectedInstallId != null && currentInstall.installId != expectedInstallId) {
+            throw SyncCoordinatorError.InstallResetInFlight
+        }
+        if (expectedDistinctId != null && currentInstall.currentDistinctId != expectedDistinctId) {
+            throw SyncCoordinatorError.IdentityChangedInFlight
+        }
+        val pinnedDistinctId = expectedDistinctId ?: currentInstall.currentDistinctId
+        return runSerialized(entryGeneration = generation) {
+            ensureOperationAllowed()
+            runStatefulActionLocked(
+                generation = generation,
+                pinnedDistinctId = pinnedDistinctId,
+                expectedInstallId = expectedInstallId,
+                expectedDistinctIds = expectedDistinctId?.let(::listOf),
+            ) { install, state ->
+                val request = SyncTestStorePurchaseRequest(
+                    key = api.apiKey,
+                    install = install.installId,
+                    productId = productId,
+                    transactionId = transactionId,
+                    facts = state.requestFactsRevision,
+                )
+                val response = api.testStorePurchase(request, baseUrl = state.home)
+                checkGeneration(generation)
+                withContext(NonCancellable) {
+                    checkGeneration(generation)
+                    val applied = store.applyFacts(
+                        facts = response.facts,
+                        serverNowMillis = response.nowMillis,
+                        installId = install.installId,
+                    )
+                    if (applied.didUpdate) {
+                        publish(applied.snapshot)
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                response
+            }
+        }
+    }
+
+    suspend fun spend(
+        feature: String,
+        amount: Long,
+        operation: String,
+        expectedInstallId: UUID? = null,
+        expectedDistinctId: String? = null,
+    ): SyncSpendResponse {
+        ensureOperationAllowed()
+        val generation = currentInstallGeneration()
+        val currentInstall = store.installState()
+        if (expectedInstallId != null && currentInstall.installId != expectedInstallId) {
+            throw SyncCoordinatorError.InstallResetInFlight
+        }
+        if (expectedDistinctId != null && currentInstall.currentDistinctId != expectedDistinctId) {
+            throw SyncCoordinatorError.IdentityChangedInFlight
+        }
+        val pinnedDistinctId = expectedDistinctId ?: currentInstall.currentDistinctId
+        return runSerialized(entryGeneration = generation) {
+            ensureOperationAllowed()
+            runStatefulActionLocked(
+                generation = generation,
+                pinnedDistinctId = pinnedDistinctId,
+                expectedInstallId = expectedInstallId,
+                expectedDistinctIds = expectedDistinctId?.let(::listOf),
+            ) { install, state ->
+                val request = SyncSpendRequest(
+                    key = api.apiKey,
+                    install = install.installId,
+                    feature = feature,
+                    amount = amount,
+                    operation = operation,
+                    facts = state.requestFactsRevision,
+                )
+                val response = api.spend(request, baseUrl = state.home)
+                checkGeneration(generation)
+                withContext(NonCancellable) {
+                    checkGeneration(generation)
+                    val applied = store.applyFacts(
+                        facts = response.facts,
+                        serverNowMillis = response.nowMillis,
+                        installId = install.installId,
+                    )
+                    if (applied.didUpdate) {
+                        publish(applied.snapshot)
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                response
+            }
+        }
+    }
+
+    suspend fun call(
+        experience: String,
+        callId: SyncCallId,
+        send: String,
+        arguments: JsonObject = JsonObject(emptyMap()),
+        expectedInstallId: UUID? = null,
+        expectedDistinctIds: List<String>? = null,
+    ): SyncCallResponse {
+        ensureOperationAllowed()
+        val generation = currentInstallGeneration()
+        val pinnedDistinctId = store.installState().currentDistinctId
+        return runSerialized(entryGeneration = generation) {
+            ensureOperationAllowed()
+            runStatefulActionLocked(
+                generation = generation,
+                pinnedDistinctId = pinnedDistinctId,
+                expectedInstallId = expectedInstallId,
+                expectedDistinctIds = expectedDistinctIds,
+            ) { install, state ->
+                val request = SyncCallRequest(
+                    key = api.apiKey,
+                    install = install.installId,
+                    experience = experience,
+                    call = callId,
+                    send = send,
+                    arguments = arguments,
+                )
+                val response = api.call(request, baseUrl = state.home)
+                checkGeneration(generation)
+                response
+            }
+        }
+    }
+
+    private suspend fun <T> runStatefulActionLocked(
+        generation: ULong,
+        pinnedDistinctId: String,
+        expectedInstallId: UUID?,
+        expectedDistinctIds: List<String>?,
+        perform: suspend (SyncInstallState, SyncStateSnapshot) -> T,
+    ): T {
+        var syncedFirst = false
+        var redirected = false
+
+        if (isLocallyTombstoned()) {
+            reconcilePendingTombstoneIfNeeded()
+            throw SyncCoordinatorError.Tombstoned
+        }
+
+        // Verify the active identity still matches the one pinned before entering the FIFO lane.
+        val initialInstall = store.installState()
+        val initialState = store.snapshot()
+        verifyScopedInstallAndIdentity(
+            install = initialInstall,
+            expectedInstallId = expectedInstallId,
+            expectedDistinctIds = expectedDistinctIds,
+        )
+        if (initialInstall.currentDistinctId != pinnedDistinctId) {
+            throw SyncCoordinatorError.IdentityChangedInFlight
+        }
+        val hasIdentityDesync = initialState.distinctId != null && initialState.distinctId != pinnedDistinctId
+        val hasPendingIdentity = store.hasPendingIdentityMutation()
+        if (hasPendingIdentity || hasIdentityDesync) {
+            runSyncLocked(
+                open = currentIsForeground(),
+                explicitHaveProvider = null,
+                forceFullSync = false,
+                emptyBootstrapOnly = false,
+                generation = generation,
+            )
+            syncedFirst = true
+        }
+
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            checkGeneration(generation)
+            if (isLocallyTombstoned()) {
+                reconcilePendingTombstoneIfNeeded()
+                throw SyncCoordinatorError.Tombstoned
+            }
+            val install = store.installState()
+            val state = store.snapshot()
+            verifyScopedInstallAndIdentity(
+                install = install,
+                expectedInstallId = expectedInstallId,
+                expectedDistinctIds = expectedDistinctIds,
+            )
+            if (install.currentDistinctId != pinnedDistinctId) {
+                throw SyncCoordinatorError.IdentityChangedInFlight
+            }
+            if (store.hasPendingIdentityMutation()) {
+                throw SyncCoordinatorError.IdentityChangedInFlight
+            }
+            if (state.distinctId != null && state.distinctId != pinnedDistinctId) {
+                throw SyncCoordinatorError.IdentityChangedInFlight
+            }
+            if (syncedFirst && state.distinctId != pinnedDistinctId) {
+                throw SyncCoordinatorError.IdentityChangedInFlight
+            }
+
+            try {
+                return perform(install, state)
+            } catch (error: NuxieSyncApiError) {
+                checkGeneration(generation)
+                when {
+                    error is NuxieSyncApiError.SyncFirstRequired && !syncedFirst -> {
+                        syncedFirst = true
+                        val syncResult = runSyncLocked(
+                            open = currentIsForeground(),
+                            explicitHaveProvider = null,
+                            forceFullSync = false,
+                            emptyBootstrapOnly = false,
+                            generation = generation,
+                        )
+                        if (syncResult.wasDeferred) {
+                            runSyncLocked(
+                                open = false,
+                                explicitHaveProvider = null,
+                                forceFullSync = false,
+                                emptyBootstrapOnly = true,
+                                generation = generation,
+                            )
+                        }
+                        continue
+                    }
+                    error is NuxieSyncApiError.Moved && !redirected -> {
+                        redirected = true
+                        val result = store.setHome(error.home, installId = install.installId)
+                        if (result.didChange) {
+                            publish(result.snapshot)
+                        }
+                        continue
+                    }
+                    error is NuxieSyncApiError.Gone -> {
+                        handleGoneLocked(installId = install.installId, generation = generation)
+                        throw error
+                    }
+                    else -> throw error
+                }
+            }
+        }
+    }
+
+    suspend fun fetchPublished(): SyncPublished? {
+        ensureOperationAllowed()
+        val generation = currentInstallGeneration()
+        return runSerialized(entryGeneration = generation) {
+            ensureOperationAllowed()
+            val install = store.installState()
+            if (install.isTombstoned) {
+                throw SyncCoordinatorError.Tombstoned
+            }
+            val state = store.snapshot()
+            val ifNoneMatch = state.publishedETag ?: state.publishedTag
+            val result = api.fetchPublished(ifNoneMatch = ifNoneMatch)
+            checkGeneration(generation)
+            when (result) {
+                is SyncPublishedFetchResult.Modified -> {
+                    withContext(NonCancellable) {
+                        checkGeneration(generation)
+                        val updated = store.applyPublished(
+                            published = result.published,
+                            etag = result.etag,
+                            installId = install.installId,
+                        )
+                        runCatching { store.reconcileEdgeEventsWithPublished() }
+                        publish(updated)
+                    }
+                    currentCoroutineContext().ensureActive()
+                    result.published
+                }
+                is SyncPublishedFetchResult.NotModified -> state.published
+            }
+        }
+    }
+
+    // MARK: - Foreground Presence (`GET /v1/wait` + 30s `still_open` Heartbeat)
+
+    fun startForeground() {
+        val fgGen: ULong
+        val instGen: ULong
+        val intervalMillis = maxOf(50L, config.heartbeatIntervalMillis)
+        val initialBackoffMillis = maxOf(10L, config.initialRetryBackoffMillis)
+        val maxBackoffMillis = maxOf(initialBackoffMillis, config.maxRetryBackoffMillis)
+
+        synchronized(stateLock) {
+            if (closed || isForeground || locallyTombstoned || activeResetCount > 0) return
+            isForeground = true
+            foregroundGeneration += 1uL
+            fgGen = foregroundGeneration
+            instGen = installGeneration
+            waitJob?.cancel()
+            heartbeatJob?.cancel()
+            waitJob = backgroundScope.launch {
+                driveWaitLoop(
+                    foregroundGen = fgGen,
+                    installGen = instGen,
+                    initialBackoffMillis = initialBackoffMillis,
+                    maxBackoffMillis = maxBackoffMillis,
+                )
+            }
+            heartbeatJob = backgroundScope.launch {
+                driveHeartbeatLoop(
+                    foregroundGen = fgGen,
+                    installGen = instGen,
+                    intervalMillis = intervalMillis,
+                )
+            }
+        }
+    }
+
+    fun stopForeground() {
+        val cancelForegroundLane: (() -> Unit)?
+        synchronized(stateLock) {
+            val endingFgGen = foregroundGeneration
+            isForeground = false
+            foregroundGeneration += 1uL
+            waitJob?.cancel()
+            waitJob = null
+            heartbeatJob?.cancel()
+            heartbeatJob = null
+            cancelForegroundLane = if (activeLaneForegroundGeneration == endingFgGen) {
+                activeLaneCancel
+            } else {
+                null
+            }
+        }
+        cancelForegroundLane?.invoke()
+    }
+
+    private sealed class WaitDirective {
+        data object Stop : WaitDirective()
+        data object Sync : WaitDirective()
+        data class Sleep(val delayMillis: Long) : WaitDirective()
+        data class Poll(
+            val install: UUID,
+            val revision: Long,
+            val distinctId: String?,
+            val baseUrl: URL?,
+        ) : WaitDirective()
+    }
+
+    private suspend fun prepareWaitStep(
+        foregroundGen: ULong,
+        installGen: ULong,
+        needsOpenSync: Boolean,
+    ): WaitDirective {
+        val active = synchronized(stateLock) {
+            isForeground && foregroundGen == foregroundGeneration &&
+                installGen == installGeneration &&
+                !locallyTombstoned &&
+                activeResetCount == 0
+        }
+        if (!active || !currentCoroutineContext().isActive) return WaitDirective.Stop
+        val install = store.installState()
+        if (install.isTombstoned) return WaitDirective.Stop
+        remainingRetryDelayMillis()?.let { return WaitDirective.Sleep(it) }
+        val state = store.snapshot()
+        val revision = state.revision
+        if (needsOpenSync || revision == null) return WaitDirective.Sync
+        return WaitDirective.Poll(
+            install = install.installId,
+            revision = revision,
+            distinctId = state.distinctId,
+            baseUrl = state.home,
+        )
+    }
+
+    private suspend fun handleWaitError(
+        error: NuxieSyncApiError,
+        installId: UUID,
+        generation: ULong,
+        pollDistinctId: String?,
+        pollHome: URL?,
+    ): Pair<Boolean, Long?> {
+        recordRetryAfter(error)
+        return when (error) {
+            is NuxieSyncApiError.Gone -> {
+                runCatching {
+                    runSerialized(entryGeneration = generation) {
+                        handleGoneLocked(installId = installId, generation = generation)
+                    }
+                }
+                false to null
+            }
+            is NuxieSyncApiError.Moved -> {
+                runCatching {
+                    runSerialized(entryGeneration = generation) {
+                        val currentState = store.snapshot()
+                        if (currentState.distinctId == pollDistinctId &&
+                            currentState.home?.toExternalForm() == pollHome?.toExternalForm()
+                        ) {
+                            val result = store.setHome(error.home, installId = installId)
+                            if (result.didChange) publish(result.snapshot)
+                        }
+                    }
+                }
+                true to null
+            }
+            is NuxieSyncApiError.SyncFirstRequired -> true to null
+            else -> false to remainingRetryDelayMillis()
+        }
+    }
+
+    private suspend fun driveWaitLoop(
+        foregroundGen: ULong,
+        installGen: ULong,
+        initialBackoffMillis: Long,
+        maxBackoffMillis: Long,
+    ) {
+        var backoffMillis = initialBackoffMillis
+        var needsOpenSync = true
+
+        while (currentCoroutineContext().isActive) {
+            when (
+                val directive = prepareWaitStep(
+                    foregroundGen = foregroundGen,
+                    installGen = installGen,
+                    needsOpenSync = needsOpenSync,
+                )
+            ) {
+                WaitDirective.Stop -> return
+                is WaitDirective.Sleep -> {
+                    if (!sleepCancellable(directive.delayMillis)) return
+                }
+                WaitDirective.Sync -> {
+                    try {
+                        val result = syncInternal(open = true, haveProvider = null, forceFullSync = false)
+                        if (result.wasDeferred) {
+                            needsOpenSync = true
+                            val retryDelay = backoffMillis
+                            backoffMillis = minOf(maxBackoffMillis, backoffMillis * 2L)
+                            if (!sleepCancellable(retryDelay)) return
+                        } else {
+                            needsOpenSync = false
+                            backoffMillis = initialBackoffMillis
+                        }
+                    } catch (_: CancellationException) {
+                        // A coalesced external Sync may be cancelled while this foreground loop
+                        // is still active; only exit when our own loop/foreground session stopped.
+                        if (!currentCoroutineContext().isActive ||
+                            !isForegroundStillActive(foregroundGen = foregroundGen, installGen = installGen)
+                        ) {
+                            return
+                        }
+                        val retryDelay = backoffMillis
+                        backoffMillis = minOf(maxBackoffMillis, backoffMillis * 2L)
+                        if (!sleepCancellable(retryDelay)) return
+                    } catch (error: SyncCoordinatorError) {
+                        if (error == SyncCoordinatorError.Tombstoned ||
+                            error == SyncCoordinatorError.InstallResetInFlight
+                        ) {
+                            return
+                        }
+                    } catch (error: NuxieSyncApiError) {
+                        if (error is NuxieSyncApiError.Gone) return
+                        val retryDelay = maxOf(backoffMillis, error.retryAfterMillis ?: 0L)
+                        backoffMillis = minOf(maxBackoffMillis, backoffMillis * 2L)
+                        if (!sleepCancellable(retryDelay)) return
+                    } catch (_: Throwable) {
+                        val retryDelay = backoffMillis
+                        backoffMillis = minOf(maxBackoffMillis, backoffMillis * 2L)
+                        if (!sleepCancellable(retryDelay)) return
+                    }
+                }
+                is WaitDirective.Poll -> {
+                    try {
+                        val result = api.wait(
+                            install = directive.install,
+                            revision = directive.revision,
+                            baseUrl = directive.baseUrl,
+                        )
+                        backoffMillis = initialBackoffMillis
+                        if (result.changed) {
+                            needsOpenSync = true
+                        }
+                    } catch (_: CancellationException) {
+                        return
+                    } catch (error: NuxieSyncApiError) {
+                        val (needsSync, serverDelay) = handleWaitError(
+                            error = error,
+                            installId = directive.install,
+                            generation = installGen,
+                            pollDistinctId = directive.distinctId,
+                            pollHome = directive.baseUrl,
+                        )
+                        if (error is NuxieSyncApiError.Gone) return
+                        if (needsSync) {
+                            needsOpenSync = true
+                            backoffMillis = initialBackoffMillis
+                        } else {
+                            val retryDelay = maxOf(backoffMillis, serverDelay ?: 0L)
+                            backoffMillis = minOf(maxBackoffMillis, backoffMillis * 2L)
+                            if (!sleepCancellable(retryDelay)) return
+                        }
+                    } catch (_: Throwable) {
+                        val retryDelay = backoffMillis
+                        backoffMillis = minOf(maxBackoffMillis, backoffMillis * 2L)
+                        if (!sleepCancellable(retryDelay)) return
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun driveHeartbeatLoop(
+        foregroundGen: ULong,
+        installGen: ULong,
+        intervalMillis: Long,
+    ) {
+        var nextDelayMillis = intervalMillis
+        while (currentCoroutineContext().isActive) {
+            if (!sleepCancellable(nextDelayMillis)) return
+            if (!isForegroundStillActive(foregroundGen = foregroundGen, installGen = installGen)) return
+            val sharedDelay = remainingRetryDelayMillis()
+            if (sharedDelay != null) {
+                nextDelayMillis = maxOf(10L, sharedDelay)
+                continue
+            }
+            try {
+                sync(open = true)
+                nextDelayMillis = intervalMillis
+            } catch (_: CancellationException) {
+                if (!currentCoroutineContext().isActive ||
+                    !isForegroundStillActive(foregroundGen = foregroundGen, installGen = installGen)
+                ) {
+                    return
+                }
+                nextDelayMillis = intervalMillis
+            } catch (error: SyncCoordinatorError) {
+                if (error == SyncCoordinatorError.Tombstoned ||
+                    error == SyncCoordinatorError.InstallResetInFlight
+                ) {
+                    return
+                }
+                nextDelayMillis = intervalMillis
+            } catch (error: NuxieSyncApiError) {
+                if (error is NuxieSyncApiError.Gone) return
+                nextDelayMillis = maxOf(intervalMillis, error.retryAfterMillis ?: 0L)
+            } catch (_: Throwable) {
+                nextDelayMillis = intervalMillis
+            }
+        }
+    }
+
+    private suspend fun isForegroundStillActive(foregroundGen: ULong, installGen: ULong): Boolean {
+        val active = synchronized(stateLock) {
+            isForeground && foregroundGen == foregroundGeneration &&
+                installGen == installGeneration &&
+                !locallyTombstoned &&
+                activeResetCount == 0
+        }
+        if (!active) return false
+        return !store.isTombstoned()
+    }
+
+    // MARK: - 410 Gone & Install Reset
+
+    private suspend fun handleGoneLocked(installId: UUID, generation: ULong) {
+        val jobsToCancel: Pair<Job?, Job?>
+        val shouldCommit = synchronized(stateLock) {
+            if (installGeneration != generation) {
+                return
+            }
+            locallyTombstoned = true
+            pendingTombstoneInstallId = installId
+            installGeneration += 1uL
+            syncRetryNotBeforeMillis = null
+            // Stop foreground state immediately so no new iterations start, while deferring
+            // cancellation of waitJob/heartbeatJob until after the durable SQLite tombstone
+            // commits so a foreground 410 does not cancel itself before persisting the wipe.
+            isForeground = false
+            foregroundGeneration += 1uL
+            jobsToCancel = waitJob to heartbeatJob
+            waitJob = null
+            heartbeatJob = null
+            true
+        }
+        if (!shouldCommit) return
+        val wiped = withContext(NonCancellable) {
+            runCatching { store.markTombstoned(expectedInstallId = installId) }.getOrNull()
+        }
+        if (wiped != null) {
+            synchronized(stateLock) {
+                if (pendingTombstoneInstallId == installId) {
+                    pendingTombstoneInstallId = null
+                }
+            }
+            publish(wiped)
+        } else {
+            publish(SyncStateSnapshot(installId = installId, isTombstoned = true))
+        }
+        jobsToCancel.first?.cancel()
+        jobsToCancel.second?.cancel()
+    }
+
+    private suspend fun reconcilePendingTombstoneIfNeeded() {
+        val pendingId = synchronized(stateLock) { pendingTombstoneInstallId } ?: return
+        if (runCatching { store.markTombstoned(expectedInstallId = pendingId) }.getOrNull() != null) {
+            synchronized(stateLock) {
+                if (pendingTombstoneInstallId == pendingId) {
+                    pendingTombstoneInstallId = null
+                }
+            }
+        }
+    }
+
+    suspend fun resetInstall(
+        newDistinctId: String,
+        newInstallId: UUID = SyncUuid.v7(),
+    ): SyncInstallState {
+        // Fence new enqueues and immediately invalidate any in-flight work.
+        val resetGeneration: ULong
+        val cancelActive: (() -> Unit)?
+        synchronized(stateLock) {
+            if (closed) throw CancellationException("SyncCoordinator is closed")
+            activeResetCount += 1
+            installGeneration += 1uL
+            resetGeneration = installGeneration
+            syncRetryNotBeforeMillis = null
+            cancelActive = activeLaneCancel
+        }
+        stopForeground()
+        cancelActive?.invoke()
+
+        try {
+            val install = runSerialized(entryGeneration = resetGeneration) {
+                withContext(NonCancellable) {
+                    val result = store.resetInstall(
+                        newDistinctId = newDistinctId,
+                        newInstallId = newInstallId,
+                    )
+                    synchronized(stateLock) {
+                        locallyTombstoned = false
+                        pendingTombstoneInstallId = null
+                        outboxVersion += 1uL
+                    }
+                    publish(result.state)
+                    result.install
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            return install
+        } finally {
+            synchronized(stateLock) {
+                activeResetCount -= 1
+            }
+        }
+    }
+
+    private suspend fun ensureOperationAllowed() {
+        val (isClosed, resetting, tombstoned) = synchronized(stateLock) {
+            Triple(closed, activeResetCount > 0, locallyTombstoned)
+        }
+        if (isClosed) {
+            throw CancellationException("SyncCoordinator is closed")
+        }
+        if (resetting) {
+            throw SyncCoordinatorError.InstallResetInFlight
+        }
+        if (tombstoned) {
+            reconcilePendingTombstoneIfNeeded()
+            throw SyncCoordinatorError.Tombstoned
+        }
+    }
+
+    private suspend fun ensureOperationAllowedAndPinInstallId(): UUID {
+        val installId = synchronized(stateLock) {
+            if (closed) throw CancellationException("SyncCoordinator is closed")
+            if (activeResetCount > 0) throw SyncCoordinatorError.InstallResetInFlight
+            if (locallyTombstoned) null else store.installStateSync().installId
+        }
+        if (installId == null) {
+            reconcilePendingTombstoneIfNeeded()
+            throw SyncCoordinatorError.Tombstoned
+        }
+        return installId
+    }
+
+    // MARK: - FIFO Serial Lane & Helpers
+
+    private suspend fun <T> runSerialized(
+        entryGeneration: ULong,
+        expectedForegroundGeneration: ULong? = null,
+        operation: suspend () -> T,
+    ): T {
+        acquireLane()
+        try {
+            currentCoroutineContext().ensureActive()
+            checkGeneration(entryGeneration)
+            if (expectedForegroundGeneration != null && expectedForegroundGeneration != currentForegroundGeneration()) {
+                throw CancellationException("Foreground generation changed before lane execution")
+            }
+
+            return coroutineScope {
+                val child = async { operation() }
+                val registerError: Throwable? = synchronized(stateLock) {
+                    when {
+                        entryGeneration != installGeneration -> SyncCoordinatorError.InstallResetInFlight
+                        expectedForegroundGeneration != null && expectedForegroundGeneration != foregroundGeneration ->
+                            CancellationException("Foreground generation changed before lane execution")
+                        else -> {
+                            activeLaneCancel = {
+                                child.cancel(CancellationException("Sync lane operation cancelled"))
+                            }
+                            activeLaneForegroundGeneration = expectedForegroundGeneration
+                            null
+                        }
+                    }
+                }
+                if (registerError != null) {
+                    child.cancel()
+                    throw registerError
+                }
+                try {
+                    child.await()
+                } catch (cancelled: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    checkGeneration(entryGeneration)
+                    throw cancelled
+                } finally {
+                    synchronized(stateLock) {
+                        activeLaneCancel = null
+                        activeLaneForegroundGeneration = null
+                    }
+                }
+            }
+        } finally {
+            releaseLane()
+        }
+    }
+
+    private suspend fun acquireLane() {
+        currentCoroutineContext().ensureActive()
+        val waiter: LaneWaiter? = synchronized(stateLock) {
+            if (closed) {
+                throw CancellationException("SyncCoordinator is closed")
+            }
+            if (!laneBusy) {
+                laneBusy = true
+                null
+            } else {
+                LaneWaiter(CompletableDeferred()).also { laneWaiters.addLast(it) }
+            }
+        }
+        if (waiter == null) return
+        val acquired = try {
+            waiter.deferred.await()
+        } catch (cancelled: CancellationException) {
+            val needRelease = synchronized(stateLock) {
+                val removed = laneWaiters.remove(waiter)
+                !removed && waiter.granted
+            }
+            if (needRelease) {
+                releaseLane()
+            }
+            throw cancelled
+        }
+        if (!acquired) {
+            throw CancellationException("Sync lane waiter cancelled")
+        }
+    }
+
+    private fun releaseLane() {
+        val next: LaneWaiter? = synchronized(stateLock) {
+            if (closed || laneWaiters.isEmpty()) {
+                laneBusy = false
+                null
+            } else {
+                laneWaiters.removeFirst().also { it.granted = true }
+            }
+        }
+        next?.deferred?.complete(true)
+    }
+
+    private fun checkGeneration(expected: ULong) {
+        val current = synchronized(stateLock) { installGeneration }
+        if (expected != current) {
+            throw SyncCoordinatorError.InstallResetInFlight
+        }
+    }
+
+    private fun currentInstallGeneration(): ULong = synchronized(stateLock) { installGeneration }
+
+    private fun currentForegroundGeneration(): ULong = synchronized(stateLock) { foregroundGeneration }
+
+    private fun currentIsForeground(): Boolean = synchronized(stateLock) { isForeground }
+
+    private fun isLocallyTombstoned(): Boolean = synchronized(stateLock) { locallyTombstoned }
+
+    private fun currentDefaultHaveProvider(): ScopedHaveProvider? =
+        synchronized(stateLock) { defaultScopedHaveProvider }
+
+    private fun bumpOutboxVersion() {
+        synchronized(stateLock) { outboxVersion += 1uL }
+    }
+
+    private fun verifyScopedInstallAndIdentity(
+        install: SyncInstallState,
+        expectedInstallId: UUID?,
+        expectedDistinctIds: List<String>?,
+    ) {
+        if (install.isTombstoned) {
+            throw SyncCoordinatorError.Tombstoned
+        }
+        if (expectedInstallId != null && install.installId != expectedInstallId) {
+            throw SyncCoordinatorError.InstallResetInFlight
+        }
+        if (expectedDistinctIds != null && install.currentDistinctId !in expectedDistinctIds) {
+            throw SyncCoordinatorError.IdentityChangedInFlight
+        }
+    }
+
+    private suspend inline fun <T> mapStoreError(block: () -> T): T = try {
+        block()
+    } catch (error: SyncStoreError) {
+        when (error) {
+            SyncStoreError.Tombstoned -> throw SyncCoordinatorError.Tombstoned
+            SyncStoreError.InstallMismatch -> throw SyncCoordinatorError.InstallResetInFlight
+            SyncStoreError.IdentityMismatch -> throw SyncCoordinatorError.IdentityChangedInFlight
+            else -> throw error
+        }
+    }
+
+    private fun recordRetryAfter(error: NuxieSyncApiError) {
+        val delayMillis = error.retryAfterMillis ?: return
+        if (delayMillis <= 0L) return
+        val candidate = nowMillis() + delayMillis
+        synchronized(stateLock) {
+            val existing = syncRetryNotBeforeMillis
+            syncRetryNotBeforeMillis = if (existing != null) maxOf(existing, candidate) else candidate
+        }
+    }
+
+    private fun clearRetryNotBefore() {
+        synchronized(stateLock) { syncRetryNotBeforeMillis = null }
+    }
+
+    private fun remainingRetryDelayMillis(): Long? = synchronized(stateLock) {
+        val notBefore = syncRetryNotBeforeMillis ?: return@synchronized null
+        val remaining = notBefore - nowMillis()
+        if (remaining <= 0L) {
+            syncRetryNotBeforeMillis = null
+            null
+        } else {
+            remaining
+        }
+    }
+
+    private suspend fun attemptPreSyncEdgeDrainLocked(generation: ULong): Boolean = try {
+        drainEdgeEventsLocked(generation = generation)
+        true
+    } catch (error: NuxieSyncApiError) {
+        if (error is NuxieSyncApiError.Gone) throw error
+        if (eventsEndpointUnsupported || store.isSingleLaneFallbackActive()) throw error
+        NuxieLog.d("NuxieSync", "Pre-sync Edge drain failed transiently; proceeding with /v1/sync", error)
+        false
+    } catch (error: SyncCoordinatorError) {
+        throw error
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Throwable) {
+        if (eventsEndpointUnsupported || store.isSingleLaneFallbackActive()) throw error
+        NuxieLog.d("NuxieSync", "Pre-sync Edge drain failed transiently; proceeding with /v1/sync", error)
+        false
+    }
+
+    private suspend fun collectHeldCopiesCancellably(provider: ScopedHaveProvider): HeldCopies {
+        currentCoroutineContext().ensureActive()
+        if (synchronized(stateLock) { closed }) {
+            throw CancellationException("SyncCoordinator is closed")
+        }
+        return suspendCancellableCoroutine { cont ->
+            val job = backgroundScope.launch {
+                try {
+                    val result = provider()
+                    if (cont.isActive) cont.resume(result)
+                } catch (cancelled: CancellationException) {
+                    if (cont.isActive) cont.resumeWithException(cancelled)
+                } catch (error: Throwable) {
+                    if (cont.isActive) cont.resumeWithException(error)
+                }
+            }
+            job.invokeOnCompletion { cause ->
+                if (cont.isActive) {
+                    cont.resumeWithException(cause ?: CancellationException("SyncCoordinator is closed"))
+                }
+            }
+            cont.invokeOnCancellation { cause ->
+                job.cancel(cause as? CancellationException ?: CancellationException("haveProvider cancelled"))
+            }
+        }
+    }
+
+    private suspend fun sleepCancellable(delayMillis: Long): Boolean = try {
+        delay(maxOf(0L, delayMillis))
+        currentCoroutineContext().isActive
+    } catch (_: CancellationException) {
+        false
+    }
+
+    private companion object {
+        fun deduplicateHeldCopies(copies: List<HeldCopy>): List<HeldCopy> {
+            val seen = HashSet<String>(copies.size)
+            val result = ArrayList<HeldCopy>(copies.size)
+            for (copy in copies) {
+                if (seen.add(copy.experience)) {
+                    result.add(copy)
+                }
+            }
+            return result
+        }
+    }
+}
