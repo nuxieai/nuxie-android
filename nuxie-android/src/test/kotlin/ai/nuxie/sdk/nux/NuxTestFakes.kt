@@ -1,12 +1,35 @@
 package ai.nuxie.sdk.nux
 
 import ai.nuxie.sdk.network.HttpTransport
+import ai.nuxie.sdk.sync.EnqueuedNuxReport
+import ai.nuxie.sdk.sync.HeldCopy
+import ai.nuxie.sdk.sync.ScopedHaveProvider
+import ai.nuxie.sdk.sync.SyncCallId
+import ai.nuxie.sdk.sync.SyncCallResponse
+import ai.nuxie.sdk.sync.SyncFacts
+import ai.nuxie.sdk.sync.SyncHex
+import ai.nuxie.sdk.sync.SyncInstallState
+import ai.nuxie.sdk.sync.SyncNuxSaidKind
+import ai.nuxie.sdk.sync.SyncPlanAnswer
+import ai.nuxie.sdk.sync.SyncPublished
+import ai.nuxie.sdk.sync.SyncPublishedAsset
+import ai.nuxie.sdk.sync.SyncPublishedExperience
+import ai.nuxie.sdk.sync.SyncPublishedFile
+import ai.nuxie.sdk.sync.SyncPublishedManifest
+import ai.nuxie.sdk.sync.SyncRecord
+import ai.nuxie.sdk.sync.SyncStateSnapshot
 import java.io.ByteArrayInputStream
 import java.net.URI
+import java.net.URL
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.onSubscription
 
 internal fun sha256Hex(bytes: ByteArray): String =
     MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
@@ -90,8 +113,9 @@ internal class FakeNuxMachineSession(
     var currentDisk: ByteArray = initialDisk.copyOf()
     var restoredBytes: ByteArray? = null
     var askPayload: ByteArray? = nuxAskBytes(hasCopy = false)
-    val queuedReports = ArrayDeque<ByteArray>()
-    val pendingCalls = LinkedHashMap<NuxMachineCallID, Pair<ByteArray, ByteArray>>() // call -> (askBytes, arrivalBytes)
+    var heldCopyValue: NuxMachineHeldCopy? = null
+    val queuedReports = mutableListOf<NuxMachineReportSaid>()
+    val pendingCalls = LinkedHashMap<NuxMachineCallID, Pair<ByteArray, NuxMachineCallArrivalJson>>()
     val pendingTracks = mutableListOf<NuxMachineTrack>()
 
     val presenceLog = mutableListOf<Pair<Boolean, Long>>()
@@ -99,14 +123,14 @@ internal class FakeNuxMachineSession(
     val clearLog = mutableListOf<Boolean>()
     val clockLog = mutableListOf<NuxClock>()
     val answersReceived = mutableListOf<ByteArray>()
-    val takenReceived = mutableListOf<ByteArray>()
+    val takenThroughLog = mutableListOf<ULong>()
     val askedReceived = mutableListOf<Pair<NuxMachineCallID, ByteArray>>()
     val offlineReplies = mutableListOf<NuxMachineCallID>()
     var reachedCount = 0
     var sayCount = 0
 
     var onAnswer: ((FakeNuxMachineSession, ByteArray) -> Unit)? = null
-    var onTaken: ((FakeNuxMachineSession, ByteArray) -> Unit)? = null
+    var onTaken: ((FakeNuxMachineSession, ULong) -> Unit)? = null
     var onAsked: ((FakeNuxMachineSession, NuxMachineCallID, ByteArray) -> NuxMachineAskedResult)? = null
     var onRestore: ((FakeNuxMachineSession, ByteArray) -> Unit)? = null
 
@@ -177,16 +201,21 @@ internal class FakeNuxMachineSession(
         sayCount += 1
     }
 
-    override fun reports(): List<ByteArray> {
+    override fun reportSaids(): List<NuxMachineReportSaid> {
         checkNotEnded()
-        return queuedReports.map { it.copyOf() }
+        return queuedReports.map { NuxMachineReportSaid(it.number, it.kind, it.bytes) }
     }
 
-    override fun taken(bytes: ByteArray) {
+    override fun heldCopy(): NuxMachineHeldCopy? {
         checkNotEnded()
-        takenReceived.add(bytes.copyOf())
-        if (queuedReports.isNotEmpty()) queuedReports.removeFirst()
-        onTaken?.invoke(this, bytes)
+        return heldCopyValue
+    }
+
+    override fun taken(through: ULong) {
+        checkNotEnded()
+        takenThroughLog.add(through)
+        queuedReports.removeAll { it.number <= through }
+        onTaken?.invoke(this, through)
     }
 
     override fun callAsks(): List<NuxMachineCallAsk> {
@@ -194,9 +223,9 @@ internal class FakeNuxMachineSession(
         return pendingCalls.entries.map { (id, pair) -> NuxMachineCallAsk(id, pair.first) }
     }
 
-    override fun callArrival(call: NuxMachineCallID): ByteArray {
+    override fun callArrivalJson(call: NuxMachineCallID): NuxMachineCallArrivalJson {
         checkNotEnded()
-        return pendingCalls[call]?.second?.copyOf() ?: throw NuxMachineError.UnknownCall()
+        return pendingCalls[call]?.second ?: throw NuxMachineError.UnknownCall()
     }
 
     override fun asked(call: NuxMachineCallID, answer: ByteArray, nowMillis: Long): NuxMachineAskedResult {
@@ -229,22 +258,302 @@ internal class FakeNuxMachineSession(
     }
 }
 
-internal class FakeNuxTransport(
-    private val handler: suspend (NuxRequest, Long) -> NuxReply = { request, _ ->
-        when (request.kind) {
-            NuxRequest.Kind.ASK_IF_CURRENT -> NuxReply.Answer("current".encodeToByteArray())
-            NuxRequest.Kind.REPORT -> NuxReply.Answer("taken".encodeToByteArray())
-            NuxRequest.Kind.TAKE_COPY -> NuxReply.Later("none")
-            NuxRequest.Kind.CALL_ARRIVAL -> NuxReply.Answer("arrived".encodeToByteArray())
-            NuxRequest.Kind.ASK_ABOUT_CALL -> NuxReply.Answer("replied".encodeToByteArray())
-        }
+internal fun syncPublishedOf(
+    publications: List<NuxPublication>,
+    tag: String = "tag-1",
+    assetBaseUrl: String? = TEST_ASSET_BASE.toString(),
+): SyncPublished = SyncPublished(
+    tag = tag,
+    assetBaseUrl = assetBaseUrl,
+    experiences = publications.map { pub ->
+        SyncPublishedExperience(
+            experience = pub.experienceId,
+            version = pub.experienceVersionId,
+            manifest = SyncPublishedManifest(
+                schema = pub.schema,
+                plan = SyncPublishedFile(pub.plan.key, pub.plan.sha256, pub.plan.sizeBytes),
+                views = SyncPublishedFile(pub.views.key, pub.views.sha256, pub.views.sizeBytes),
+                assets = pub.assets.map { asset ->
+                    SyncPublishedAsset(
+                        path = asset.path,
+                        kind = asset.kind,
+                        key = asset.key,
+                        sha256 = asset.sha256,
+                        sizeBytes = asset.sizeBytes,
+                        contentType = asset.contentType,
+                    )
+                },
+                experienceId = pub.experienceId,
+                experienceVersionId = pub.experienceVersionId,
+                versionNumber = pub.versionNumber,
+                environment = pub.environment,
+                appPlatformId = pub.appPlatformId,
+                buildId = pub.buildId,
+            ),
+        )
     },
-) : NuxTransport {
-    val requests = CopyOnWriteArrayList<Pair<NuxRequest, Long>>()
+)
 
-    override suspend fun post(request: NuxRequest, person: Long): NuxReply {
-        requests.add(request to person)
-        return handler(request, person)
+internal class FakeNuxSyncChannel(
+    initialInstallId: UUID = UUID.fromString("11111111-1111-1111-1111-111111111111"),
+    initialDistinctId: String = "anon_test",
+    override val defaultPublicationEnvironment: String = "live",
+    override val fallbackAssetBaseUrl: URL? = URL("https://cdn.nuxie.test/nux/"),
+) : NuxSyncChannel {
+    private var sequenceCounter: ULong = 0uL
+    private var outboxSequence: Long = 0L
+    private var install: SyncInstallState = SyncInstallState(
+        installId = initialInstallId,
+        nextSequenceNumber = 1L,
+        lastTaken = 0L,
+        initialDistinctId = initialDistinctId,
+        currentDistinctId = initialDistinctId,
+        isTombstoned = false,
+        personGeneration = 1uL,
+    )
+
+    private val _state = MutableStateFlow(
+        SyncStateSnapshot(
+            installId = initialInstallId,
+            distinctId = initialDistinctId,
+            stateSequence = 0uL,
+            facts = SyncFacts(revision = 0L),
+            published = null,
+            records = emptyList(),
+            answers = emptyMap(),
+        ),
+    )
+    override val state: StateFlow<SyncStateSnapshot> = _state
+
+    private val updates = MutableSharedFlow<SyncStateSnapshot>(extraBufferCapacity = 64)
+
+    var haveProvider: ScopedHaveProvider? = null
+        private set
+    var haveProviderOwner: UUID? = null
+        private set
+
+    data class EnqueuedCall(
+        val sessionId: String,
+        val experience: String,
+        val plan: String,
+        val reportNumber: ULong,
+        val kind: SyncNuxSaidKind,
+        val saidExperience: String?,
+        val saidPlan: String?,
+        val said: ByteArray,
+        val ifInstallId: UUID,
+        val ifDistinctIds: List<String>,
+    )
+
+    data class PrunedCall(
+        val sessionId: String,
+        val experience: String,
+        val plan: String,
+        val through: ULong,
+        val ifInstallId: UUID,
+    )
+
+    data class ServerCallInvocation(
+        val experience: String,
+        val callId: SyncCallId,
+        val send: String,
+        val argumentsJson: String,
+        val ifInstallId: UUID,
+        val ifDistinctIds: List<String>,
+    )
+
+    data class SyncRequest(
+        val open: Boolean?,
+        val forceFullSync: Boolean,
+        val have: Map<String, HeldCopy>?,
+    )
+
+    val enqueuedReports = CopyOnWriteArrayList<EnqueuedCall>()
+    val takenReports = LinkedHashSet<String>()
+    val prunedDedup = CopyOnWriteArrayList<PrunedCall>()
+    val syncRequests = CopyOnWriteArrayList<SyncRequest>()
+    val serverCalls = CopyOnWriteArrayList<ServerCallInvocation>()
+
+    var enqueueHandler: (suspend (EnqueuedCall) -> EnqueuedNuxReport)? = null
+    var areTakenHandler: (suspend (String, String, String, ULong, Boolean, UUID) -> Boolean)? = null
+    var syncHandler: (suspend (open: Boolean?, forceFullSync: Boolean, have: Map<String, HeldCopy>?) -> SyncStateSnapshot)? = null
+    var callServerHandler: (suspend (ServerCallInvocation) -> SyncCallResponse)? = null
+
+    fun setInstallState(next: SyncInstallState) {
+        install = next
+        _state.value = _state.value.copy(
+            installId = next.installId,
+            distinctId = next.currentDistinctId,
+            isTombstoned = next.isTombstoned,
+        )
+    }
+
+    fun emitSnapshot(
+        published: SyncPublished? = _state.value.published,
+        assetBaseUrl: URL? = _state.value.assetBaseUrl,
+        records: List<SyncRecord> = _state.value.records,
+        answers: Map<String, SyncPlanAnswer> = _state.value.answers,
+        answersSyncSequence: ULong = _state.value.answersSyncSequence,
+        answersHave: Map<String, HeldCopy> = _state.value.answersHave,
+        answersOmittedHave: Boolean = _state.value.answersOmittedHave,
+        isTombstoned: Boolean = _state.value.isTombstoned,
+        installOverride: SyncInstallState = install,
+        stateSequenceOverride: ULong? = null,
+    ): SyncStateSnapshot {
+        install = installOverride
+        val seq = stateSequenceOverride ?: (++sequenceCounter)
+        val snap = SyncStateSnapshot(
+            installId = installOverride.installId,
+            distinctId = installOverride.currentDistinctId,
+            stateSequence = seq,
+            facts = _state.value.facts,
+            published = published,
+            assetBaseUrl = assetBaseUrl,
+            records = records,
+            answers = answers,
+            answersSyncSequence = answersSyncSequence,
+            answersHave = answersHave,
+            answersOmittedHave = answersOmittedHave,
+            isTombstoned = isTombstoned,
+        )
+        _state.value = snap
+        updates.tryEmit(snap)
+        return snap
+    }
+
+    override suspend fun currentState(): SyncStateSnapshot = _state.value
+
+    override suspend fun installState(): SyncInstallState = install
+
+    override fun stateUpdates(replayCurrent: Boolean): Flow<SyncStateSnapshot> =
+        if (replayCurrent) {
+            updates.onSubscription { emit(_state.value) }
+        } else {
+            updates
+        }
+
+    override fun setHaveProvider(provider: ScopedHaveProvider?, owner: UUID?) {
+        if (provider == null) {
+            if (owner == null || haveProviderOwner == owner) {
+                haveProvider = null
+                haveProviderOwner = null
+            }
+        } else {
+            haveProvider = provider
+            haveProviderOwner = owner
+        }
+    }
+
+    override suspend fun enqueueNuxReport(
+        sessionId: String,
+        experience: String,
+        plan: String,
+        reportNumber: ULong,
+        kind: SyncNuxSaidKind,
+        saidExperience: String?,
+        saidPlan: String?,
+        said: ByteArray,
+        ifInstallId: UUID,
+        ifDistinctIds: List<String>,
+    ): EnqueuedNuxReport {
+        val call = EnqueuedCall(
+            sessionId = sessionId,
+            experience = experience,
+            plan = plan,
+            reportNumber = reportNumber,
+            kind = kind,
+            saidExperience = saidExperience,
+            saidPlan = saidPlan,
+            said = said.copyOf(),
+            ifInstallId = ifInstallId,
+            ifDistinctIds = ifDistinctIds,
+        )
+        enqueuedReports.add(call)
+        enqueueHandler?.let { return it(call) }
+        val key = "$sessionId:$experience:$plan:$reportNumber"
+        val isNew = takenReports.add(key)
+        val seq = if (isNew) ++outboxSequence else outboxSequence
+        return EnqueuedNuxReport(
+            outboxSequence = seq,
+            didInsert = isNew,
+            isPending = true,
+        )
+    }
+
+    override suspend fun areNuxReportsTaken(
+        sessionId: String,
+        experience: String,
+        plan: String,
+        through: ULong,
+        expectAnySyncItem: Boolean,
+        ifInstallId: UUID,
+    ): Boolean {
+        areTakenHandler?.let {
+            return it(sessionId, experience, plan, through, expectAnySyncItem, ifInstallId)
+        }
+        return ifInstallId == install.installId
+    }
+
+    override suspend fun pruneNuxReportDedup(
+        sessionId: String,
+        experience: String,
+        plan: String,
+        through: ULong,
+        ifInstallId: UUID,
+    ) {
+        prunedDedup.add(PrunedCall(sessionId, experience, plan, through, ifInstallId))
+    }
+
+    override suspend fun sync(open: Boolean?, forceFullSync: Boolean): SyncStateSnapshot {
+        val scoped = haveProvider?.invoke()
+        val currentHave: Map<String, HeldCopy> = if (scoped != null && scoped.matches(install.installId, install.currentDistinctId)) {
+            scoped.copies.associateBy { it.experience }
+        } else {
+            emptyMap()
+        }
+        syncRequests.add(SyncRequest(open = open, forceFullSync = forceFullSync, have = currentHave))
+        syncHandler?.let { handler ->
+            val next = handler(open, forceFullSync, currentHave)
+            _state.value = next
+            updates.tryEmit(next)
+            return next
+        }
+        val seq = ++sequenceCounter
+        val next = _state.value.copy(
+            stateSequence = seq,
+            answersSyncSequence = seq,
+            answersHave = currentHave,
+            answersOmittedHave = false,
+        )
+        _state.value = next
+        updates.tryEmit(next)
+        return next
+    }
+
+    override suspend fun callServer(
+        experience: String,
+        callId: SyncCallId,
+        send: String,
+        argumentsJson: String,
+        ifInstallId: UUID,
+        ifDistinctIds: List<String>,
+    ): SyncCallResponse {
+        val inv = ServerCallInvocation(
+            experience = experience,
+            callId = callId,
+            send = send,
+            argumentsJson = argumentsJson,
+            ifInstallId = ifInstallId,
+            ifDistinctIds = ifDistinctIds,
+        )
+        serverCalls.add(inv)
+        callServerHandler?.let { return it(inv) }
+        return SyncCallResponse(
+            nowMillis = 10_000L,
+            asked = SyncHex.encode("asked-ok".encodeToByteArray()),
+            statusCode = 200,
+            retryAfterMillis = null,
+        )
     }
 }
 
@@ -315,6 +624,8 @@ internal class FakeNuxRecordPresenter(
     val toldPresenceTimestamps = mutableListOf<Long>()
     var startedWith: NuxRecordStart? = null
     var endedCount: Int = 0
+    var dismissPresentedCount: Int = 0
+    var onDismissPresented: (suspend (FakeNuxRecordPresenter) -> Unit)? = null
     var edge: FakeNuxRecordEdge? = null
 
     override val lastWaitingPresenceHere: Boolean?
@@ -365,6 +676,11 @@ internal class FakeNuxRecordPresenter(
         startBehavior(this, beginning, created)
     }
 
+    override suspend fun dismissPresented() {
+        dismissPresentedCount += 1
+        onDismissPresented?.invoke(this) ?: end()
+    }
+
     override fun end() {
         endedCount += 1
         if (_screenClaim.showing) {
@@ -381,7 +697,7 @@ internal class FakeNuxRecordPresenter(
 internal fun testServices(
     directory: java.io.File,
     httpTransport: FakeHttpAssetTransport = FakeHttpAssetTransport(),
-    nuxTransport: NuxTransport = FakeNuxTransport(),
+    syncChannel: NuxSyncChannel? = null,
     trackService: NuxTrackService? = null,
     storeService: NuxStoreService = NuxNoStore,
     install: UUID = UUID.fromString("11111111-1111-1111-1111-111111111111"),
@@ -396,7 +712,7 @@ internal fun testServices(
     install = install,
     store = storeService,
     tracks = trackService,
-    transport = nuxTransport,
+    syncChannel = syncChannel,
 )
 
 internal val TEST_ASSET_BASE: URI = URI("https://cdn.nuxie.test/nux/")

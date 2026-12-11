@@ -1,5 +1,6 @@
 package ai.nuxie.sdk.nux
 
+import ai.nuxie.sdk.sync.SyncUuid
 import android.annotation.SuppressLint
 import android.os.Build
 import java.io.File
@@ -42,6 +43,8 @@ internal class NuxDisk(
         val experience: String,
         val plan: String,
         val views: String,
+        val sessionId: String? = null,
+        val installId: UUID? = null,
     )
 
     /** A file about to be pruned, paired with its validated descriptor and bytes. */
@@ -53,16 +56,30 @@ internal class NuxDisk(
         val bytes: ByteArray = bytes.copyOf()
     }
 
-    /** Atomically writes the `.about` descriptor for [kept] naming [views] SHA-256. */
+    /** Atomically writes the `.about` descriptor for [kept] naming [views] SHA-256 and optional Sync session/install IDs. */
     @Throws(IOException::class)
-    fun describe(kept: Kept, views: String) {
+    fun describe(
+        kept: Kept,
+        views: String,
+        sessionId: String? = null,
+        installId: UUID? = null,
+    ) {
         val payload = buildJsonObject {
             put("experience", JsonPrimitive(kept.experience))
             put("plan", JsonPrimitive(kept.plan))
             put("views", JsonPrimitive(views))
+            if (sessionId != null) {
+                put("sessionId", JsonPrimitive(sessionId))
+            }
+            if (installId != null) {
+                put("installId", JsonPrimitive(SyncUuid.wire(installId)))
+            }
         }.toString().encodeToByteArray()
         writeAtomically(File(directory, kept.name + ABOUT_SUFFIX), payload)
     }
+
+    /** Reads the `.about` descriptor beside [kept], or `null` when absent or malformed. */
+    fun readAbout(kept: Kept): About? = parseAbout(File(directory, kept.name + ABOUT_SUFFIX))
 
     /**
      * Returns every persisted disk file for [person] not in [kept] that has a
@@ -105,6 +122,14 @@ internal class NuxDisk(
         writeAtomically(File(directory, asKept.name), bytes)
     }
 
+    /** Removes [kept]'s persisted session bytes and `.about` metadata if present. */
+    fun remove(kept: Kept) {
+        val dataFile = File(directory, kept.name)
+        if (dataFile.exists()) dataFile.delete()
+        val aboutFile = File(directory, kept.name + ABOUT_SUFFIX)
+        if (aboutFile.exists()) aboutFile.delete()
+    }
+
     /** Removes every file and `.about` descriptor not in [kept], including other persons'. */
     fun keep(kept: List<Kept>) {
         val keepNames = HashSet<String>(kept.size * 2)
@@ -137,7 +162,16 @@ internal class NuxDisk(
         val experience = (obj["experience"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
         val plan = (obj["plan"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
         val views = (obj["views"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
-        About(experience = experience, plan = plan, views = views)
+        val sessionId = (obj["sessionId"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        val installId = (obj["installId"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?.let(SyncUuid::parseOrNull)
+        About(
+            experience = experience,
+            plan = plan,
+            views = views,
+            sessionId = sessionId,
+            installId = installId,
+        )
     }.getOrNull()
 
     private fun writeAtomically(target: File, bytes: ByteArray) {

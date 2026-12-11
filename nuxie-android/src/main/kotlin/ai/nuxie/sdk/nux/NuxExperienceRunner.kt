@@ -112,7 +112,7 @@ internal data class NuxExperienceServices(
     val install: UUID,
     val store: NuxStoreService = NuxNoStore,
     val tracks: NuxTrackService? = null,
-    val transport: NuxTransport = NuxNoServer,
+    val syncChannel: NuxSyncChannel? = null,
 )
 
 /**
@@ -123,6 +123,9 @@ internal data class NuxExperienceServices(
 internal interface NuxExperienceRunner {
     suspend fun begin(services: NuxExperienceServices)
     fun personIs(person: Long)
+    fun personIs(person: Long, distinctId: String) {
+        personIs(person)
+    }
     suspend fun profile(
         publications: List<NuxPublication>,
         assetBase: URI,
@@ -134,6 +137,4 @@ internal interface NuxExperienceRunner {
     suspend fun offer(event: NuxEvent)
     suspend fun end()
     suspend fun dismiss() {}
-    suspend fun profileAsks(person: Long): NuxProfileAsks? = null
-    suspend fun profileAnswered(answers: List<NuxProfileAnswer>, to: NuxProfileAsks) {}
 }

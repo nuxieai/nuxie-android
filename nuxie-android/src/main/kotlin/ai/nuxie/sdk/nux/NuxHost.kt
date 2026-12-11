@@ -1,8 +1,13 @@
 package ai.nuxie.sdk.nux
 
 import ai.nuxie.sdk.logging.NuxieLog
+import ai.nuxie.sdk.sync.HeldCopies
+import ai.nuxie.sdk.sync.HeldCopy
+import ai.nuxie.sdk.sync.SyncEndpoints
+import ai.nuxie.sdk.sync.SyncStateSnapshot
 import java.io.File
 import java.net.URI
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -37,11 +42,13 @@ internal fun interface NuxConnectionWatcher {
 
 /**
  * Coordinates published Nux Experiences for the active person on this device:
+ * - Subscribes to [NuxSyncChannel.stateUpdates] in monotonic `stateSequence` order
  * - Fetches and content-verifies plan, views, and background assets via [NuxFiles]
- * - Opens one [NuxDevice] per `(person, experience, plan)` and walks its server lifecycle
- * - Maintains strict per-person isolation (`personIs`, `withdraw`, `profile`, `profileAsks`)
- * - Queues records in profile order (at most one active record per Experience)
- * - Arbitrates single-page screen ownership (`clear` / `blocked`)
+ * - Opens one [NuxDevice] per `(person, experience, plan)` and walks its Sync lifecycle
+ * - Registers a person-scoped `haveProvider` ([HeldCopies]) on [NuxSyncChannel]
+ * - Maintains strict per-person & per-install isolation (`personIs`, `withdraw`, `410` tombstones)
+ * - Queues records in published order (at most one active record per Experience)
+ * - Arbitrates single-page screen ownership (`clear` / `blocked`) and host-initiated [dismiss]
  * - Drains tracks from kept and leaving [NuxDisk]s before pruning files and disks.
  *
  * Mirrors iOS `NuxHost`.
@@ -91,6 +98,7 @@ internal class NuxHost(
         val experience: Listed,
         val person: Long,
         var phase: RecordPhase,
+        val offeredCopyIdentity: NuxDevice.CopyIdentity? = null,
     ) {
         val fromCopy: Boolean = (phase as? RecordPhase.Queued)?.beginning is NuxRecordStart.Copy
         var presenter: NuxRecordPresenter? = null
@@ -143,11 +151,19 @@ internal class NuxHost(
 
     private val actorScope = CoroutineScope(SupervisorJob() + actorDispatcher)
     private val keptFiles = NuxKeptFiles()
-    private val rounds = NuxProfileRounds()
 
     private var services: NuxExperienceServices? = null
     private var wanted: Wanted = Wanted.Unheard
     private var here: Long? = null
+    private var hereDistinctId: String? = null
+    private var hereAllowedDistinctIds: Set<String> = emptySet()
+    private var deviceSyncProviderOwner: UUID? = null
+    private var activeDeviceInstallId: UUID? = null
+    private var lastAppliedStateSequence: ULong = 0uL
+    private var wipeDisksWithoutPreservingTracks: Boolean = false
+    private var deviceStateJob: Job? = null
+    private var pendingInitialDeviceSnapshot: SyncStateSnapshot? = null
+    private var deviceSyncSessionToken: Long = 0L
     private var admission: Long = 0L
     private val listed = mutableListOf<Listed>()
     private val records = mutableListOf<NuxRecord>()
@@ -185,18 +201,82 @@ internal class NuxHost(
         }
         list()
         settle()
+
+        val deviceSync = services.syncChannel
+        if (deviceSync != null) {
+            deviceSyncSessionToken += 1L
+            val token = deviceSyncSessionToken
+            val providerOwner = UUID.randomUUID()
+            deviceSyncProviderOwner = providerOwner
+            val currentInstall = deviceSync.installState()
+            if (token != deviceSyncSessionToken || this@NuxHost.services == null) return@withContext
+            activeDeviceInstallId = currentInstall.installId
+            deviceSync.setHaveProvider(
+                provider = { collectHeldCopies() },
+                owner = providerOwner,
+            )
+            if (token != deviceSyncSessionToken || this@NuxHost.services == null) {
+                deviceSync.setHaveProvider(null, owner = providerOwner)
+                return@withContext
+            }
+            val updates = deviceSync.stateUpdates(replayCurrent = true)
+            if (token != deviceSyncSessionToken || this@NuxHost.services == null) {
+                deviceSync.setHaveProvider(null, owner = providerOwner)
+                return@withContext
+            }
+            deviceStateJob = actorScope.launch {
+                updates.collect { snapshot ->
+                    if (deviceSyncSessionToken != token) {
+                        throw CancellationException("NuxHost sync session ended")
+                    }
+                    applyDeviceState(snapshot)
+                }
+            }
+        }
     }
 
     override fun personIs(person: Long) {
         actorScope.launch {
-            handlePersonIs(person)
+            updatePerson(person, distinctId = null)
         }
     }
 
-    private fun handlePersonIs(person: Long) {
-        if (here == person) return
+    override fun personIs(person: Long, distinctId: String) {
+        actorScope.launch {
+            updatePerson(person, distinctId = distinctId)
+        }
+    }
+
+    private fun updatePerson(person: Long, distinctId: String?) {
+        val hadKnownIdentity = here != null && hereDistinctId != null
+        val personChanged = here != person
+        if (!personChanged) {
+            if (distinctId != null && hereDistinctId != distinctId) {
+                val previous = hereDistinctId
+                hereAllowedDistinctIds = if (previous != null) {
+                    setOf(previous, distinctId)
+                } else {
+                    setOf(distinctId)
+                }
+                hereDistinctId = distinctId
+                if (!hadKnownIdentity && pendingInitialDeviceSnapshot != null) {
+                    val pending = pendingInitialDeviceSnapshot!!
+                    pendingInitialDeviceSnapshot = null
+                    applyDeviceState(pending)
+                } else {
+                    reconcileDeviceStateForCurrentPerson()
+                }
+            }
+            return
+        }
+        if (distinctId != null) {
+            hereDistinctId = distinctId
+            hereAllowedDistinctIds = setOf(distinctId)
+        } else {
+            hereDistinctId = null
+            hereAllowedDistinctIds = emptySet()
+        }
         here = person
-        rounds.keepOnly(person)
         when (val current = wanted) {
             Wanted.Unheard, Wanted.Withdrawn -> Unit
             is Wanted.ListedPublications -> if (current.person != person) wanted = Wanted.Withdrawn
@@ -204,6 +284,27 @@ internal class NuxHost(
         }
         list()
         settle()
+        if (!hadKnownIdentity && hereDistinctId != null && pendingInitialDeviceSnapshot != null) {
+            val pending = pendingInitialDeviceSnapshot!!
+            pendingInitialDeviceSnapshot = null
+            applyDeviceState(pending)
+        } else {
+            pendingInitialDeviceSnapshot = null
+            reconcileDeviceStateForCurrentPerson()
+        }
+    }
+
+    private fun reconcileDeviceStateForCurrentPerson() {
+        val deviceSync = services?.syncChannel ?: return
+        val person = here ?: return
+        if (hereDistinctId == null) return
+        val token = deviceSyncSessionToken
+        actorScope.launch {
+            val current = deviceSync.currentState()
+            if (deviceSyncSessionToken == token && here == person) {
+                applyDeviceState(current)
+            }
+        }
     }
 
     override suspend fun profile(
@@ -212,6 +313,10 @@ internal class NuxHost(
         person: Long,
         admission: Long,
     ) = withContext(actorDispatcher) {
+        // Sync-backed hosts drive listings exclusively from `syncChannel.stateUpdates`
+        // in strict `stateSequence` order so out-of-band Core callbacks cannot overwrite
+        // newer Sync state.
+        if (services?.syncChannel != null) return@withContext
         if (here == null) here = person
         if (person != here || !heard(admission)) return@withContext
         wanted = Wanted.ListedPublications(
@@ -224,13 +329,16 @@ internal class NuxHost(
     }
 
     override suspend fun withdraw(admission: Long, reason: NuxWithdrawal) = withContext(actorDispatcher) {
+        // Sync-backed hosts handle `410` tombstones exclusively through `applyDeviceState`
+        // in strict monotonic `stateSequence` order so a delayed legacy `CLEARED` callback
+        // cannot clear a fresh install after `reset()`.
+        if (services?.syncChannel != null && reason == NuxWithdrawal.CLEARED) return@withContext
         if (!heard(admission)) return@withContext
         when (reason) {
             NuxWithdrawal.PERSON_CHANGED -> return@withContext
             NuxWithdrawal.CLEARED -> {
                 wanted = Wanted.Withdrawn
                 endingAll = true
-                rounds.dropAll()
             }
             NuxWithdrawal.LOCALE, NuxWithdrawal.SIGNED_IN, NuxWithdrawal.REFUSED -> {
                 wanted = Wanted.Held
@@ -249,39 +357,10 @@ internal class NuxHost(
     private fun handlePresence(here: Boolean) {
         if (appHere == here) return
         appHere = here
-        if (!here) rounds.leave()
         for (device in devices.values.toList()) {
             device.presence(here)
         }
     }
-
-    override suspend fun profileAsks(person: Long): NuxProfileAsks? = withContext(actorDispatcher) {
-        if (here != null && here != person) return@withContext null
-        val round = rounds.begin(person)
-        val open = if (services == null) initialAppHere() else appHere
-        val copies = mutableListOf<NuxProfileCopy>()
-        val hers = devices.entries
-            .filter { it.key.person == person }
-            .sortedWith(compareBy<Map.Entry<NuxDisk.Kept, NuxDevice>>({ it.key.experience }, { it.key.plan }))
-        for ((kept, device) in hers) {
-            if (device.ended) continue
-            val body = device.askingWithCopy() ?: continue
-            copies.add(
-                NuxProfileCopy(
-                    experienceId = kept.experience,
-                    planSha256 = kept.plan,
-                    body = body,
-                ),
-            )
-        }
-        NuxProfileAsks(round = round, person = person, open = open, copies = copies)
-    }
-
-    override suspend fun profileAnswered(answers: List<NuxProfileAnswer>, to: NuxProfileAsks) =
-        withContext(actorDispatcher) {
-            val admittedAnswers = if (here == null || here == to.person) answers else emptyList()
-            rounds.answered(admittedAnswers, to)
-        }
 
     override suspend fun offer(event: NuxEvent) = withContext(actorDispatcher) {
         if (services == null) return@withContext
@@ -297,15 +376,46 @@ internal class NuxHost(
     }
 
     override suspend fun dismiss() = withContext(actorDispatcher) {
-        val active = onScreen ?: records.firstOrNull { !it.closing && it.presenter?.screenClaim?.showing == true }
-        if (active != null) {
-            close(active)
+        val presented = records.firstOrNull { !it.closing && it.presenter?.screenClaim?.showing == true }
+            ?: return@withContext
+        val device = presented.device
+        val dismissedCopy = device?.heldCopyForSync()
+        val activePresenter = presented.presenter
+        if (activePresenter != null) {
+            activePresenter.dismissPresented()
             settle()
+        }
+        // If the Experience declined programmatic close (e.g. non-dismissible sheet),
+        // force-close its sheet and release only the exact copy we dismissed on a host-owned
+        // teardown coroutine so cancelling the `dismiss()` caller cannot leave an invisible
+        // copy advertised in `have`.
+        if (!presented.closing && presented.presenter?.status?.isFinal != true) {
+            close(presented)
+            settle()
+            val teardownJob = actorScope.launch {
+                presented.ending.await()
+                if (device != null && dismissedCopy != null) {
+                    device.releaseDismissedCopy(matching = dismissedCopy)
+                }
+            }
+            teardownJob.join()
+        } else {
+            presented.ending.await()
         }
     }
 
     override suspend fun end() = withContext(actorDispatcher) {
         val activeFiles = services?.files ?: return@withContext
+        val deviceSync = services?.syncChannel
+        val providerOwner = deviceSyncProviderOwner
+        deviceSyncProviderOwner = null
+        deviceSyncSessionToken += 1L
+        deviceStateJob?.cancel()
+        deviceStateJob = null
+        pendingInitialDeviceSnapshot = null
+        if (deviceSync != null && providerOwner != null) {
+            deviceSync.setHaveProvider(null, owner = providerOwner)
+        }
         endingAll = true
         settle()
         endDevices { true }
@@ -315,10 +425,14 @@ internal class NuxHost(
         }
         wanted = Wanted.Unheard
         here = null
+        hereDistinctId = null
+        hereAllowedDistinctIds = emptySet()
+        activeDeviceInstallId = null
+        lastAppliedStateSequence = 0uL
+        wipeDisksWithoutPreservingTracks = false
         admission = 0L
         offers.clear()
         refusals.clear()
-        rounds.dropAll()
         connectionHandle?.stop()
         connectionHandle = null
         timeZoneHandle?.stop()
@@ -364,6 +478,9 @@ internal class NuxHost(
     suspend fun timeZoneChanged(clock: NuxClock = wallClock()) = withContext(actorDispatcher) {
         tellEach(NuxMachineWorldWord.Clock(clock))
     }
+
+    /** Test/inspection helper: inspect the currently held copies [NuxHost] would advertise in `have`. */
+    suspend fun collectHeldCopiesForTesting(): HeldCopies = collectHeldCopies()
 
     /** Test/inspection helper: last told world & presence state for [experienceId]. */
     suspend fun told(experienceId: String): NuxMachineTold? = withContext(actorDispatcher) {
@@ -516,6 +633,9 @@ internal class NuxHost(
             val next = openRecords.firstOrNull { it.phase is RecordPhase.Queued }
             if (next != null && devices[next.kept]?.asked != false) {
                 if (!start(next, activeServices)) {
+                    if (next.fromCopy) {
+                        devices[next.kept]?.clearLastOfferedCopy()
+                    }
                     close(next)
                     settleAgain = true
                 }
@@ -566,7 +686,7 @@ internal class NuxHost(
                     kept = kept,
                     viewsSha256 = experience.publication.views.sha256,
                     openSession = { sessionFactory.open(opened.plan, opened.views) },
-                    transport = activeServices.transport,
+                    deviceSync = activeServices.syncChannel,
                     disk = disk(activeServices),
                     tracks = tracks,
                     refusal = refusal,
@@ -578,13 +698,14 @@ internal class NuxHost(
                             clear = records.none { it.presenter?.screenClaim?.showing == true },
                         )
                     },
-                    rounds = rounds,
+                    deviceInstallId = activeDeviceInstallId,
+                    allowedDeviceDistinctIds = { allowedDeviceDistinctIds(kept.person) },
                     actorDispatcher = actorDispatcher,
                     clockMillis = clockMillis,
                     wallClock = wallClock,
                 )
                 device.onAsked = { settle() }
-                device.onCopy = { copy -> copyArrived(copy, device) }
+                device.onCopy = { copy, identity -> copyArrived(copy, identity, device) }
                 device.onLetGo = { letGo(device) }
                 devices[kept] = device
                 device.launch()
@@ -622,8 +743,12 @@ internal class NuxHost(
         return true
     }
 
-    private fun copyArrived(copy: ByteArray, device: NuxDevice) {
-        if (devices[device.kept] !== device) return
+    private fun copyArrived(
+        copy: ByteArray,
+        identity: NuxDevice.CopyIdentity?,
+        device: NuxDevice,
+    ): Boolean {
+        if (devices[device.kept] !== device) return false
         val experience = openListings().firstOrNull {
             it.id == device.kept.experience && it.publication.plan.sha256 == device.kept.plan
         }
@@ -634,16 +759,17 @@ internal class NuxHost(
                 null,
                 NuxieLog.sensitive("experienceId", device.kept.experience),
             )
-            return
+            return false
         }
-        records.add(
-            NuxRecord(
-                experience = experience,
-                person = device.kept.person,
-                phase = RecordPhase.Queued(NuxRecordStart.Copy(copy)),
-            ),
+        val record = NuxRecord(
+            experience = experience,
+            person = device.kept.person,
+            phase = RecordPhase.Queued(NuxRecordStart.Copy(copy)),
+            offeredCopyIdentity = identity,
         )
+        records.add(record)
         settle()
+        return !record.closing
     }
 
     private fun letGo(device: NuxDevice) {
@@ -684,12 +810,22 @@ internal class NuxHost(
         val queued = record.phase as? RecordPhase.Queued ?: return false
         val opened = record.experience.opened ?: return false
         val device = devices[record.kept] ?: return false
+        val offered = record.offeredCopyIdentity
+        if (offered != null && device.currentQueuedCopyBytes(offered.id, offered.generation) == null) {
+            NuxieLog.i(
+                LOG_TAG,
+                "Dropping obsolete queued server copy before starting record",
+                null,
+                NuxieLog.sensitive("experienceId", record.id),
+            )
+            return false
+        }
         val store = NuxStore(
             service = activeServices.store,
             person = record.person,
             publication = record.experience.publication,
         )
-        val boundServerCall = AtomicReference<(suspend (NuxMachineCallID, ByteArray) -> Unit)?>(null)
+        val boundServerCall = AtomicReference<(suspend (NuxMachineCallID) -> Unit)?>(null)
         val presenter = presenterFactory.create(
             NuxRecordPresenterRequest(
                 publication = record.experience.publication,
@@ -701,10 +837,10 @@ internal class NuxHost(
                 files = activeServices.files,
                 keepDisk = device.keepDisk(),
                 tracked = device.tracked(),
-                serverCall = { call, body ->
+                serverCall = { call ->
                     val activeCall = boundServerCall.get()
                     if (activeCall != null) {
-                        activeCall(call, body)
+                        activeCall(call)
                     }
                 },
                 onDownloadChanged = { asking ->
@@ -736,9 +872,31 @@ internal class NuxHost(
         recordsStarted += 1
         val startJob = actorScope.launch {
             device.free(presenter)
+            val refreshedCopyBytes = if (offered != null) {
+                device.currentQueuedCopyBytes(offered.id, offered.generation)
+            } else {
+                null
+            }
+            if (offered != null && refreshedCopyBytes == null) {
+                NuxieLog.i(
+                    LOG_TAG,
+                    "Dropping obsolete server copy after device handoff",
+                    null,
+                    NuxieLog.sensitive("experienceId", record.id),
+                )
+                presenter.end()
+                record.startReturned = true
+                settle()
+                return@launch
+            }
             if (!record.closing && !device.ended) {
+                val startBeginning = if (offered != null && refreshedCopyBytes != null) {
+                    NuxRecordStart.Copy(refreshedCopyBytes)
+                } else {
+                    queued.beginning
+                }
                 boundServerCall.set(device.postServerCall())
-                presenter.start(queued.beginning) { makeEdge ->
+                presenter.start(startBeginning) { makeEdge ->
                     boundServerCall.set(device.postServerCall())
                     device.lend(presenter, makeEdge)
                 }
@@ -866,7 +1024,7 @@ internal class NuxHost(
         }
         val stored = HashSet<String>()
         val activePerson = here
-        if (activePerson != null) {
+        if (activePerson != null && !wipeDisksWithoutPreservingTracks) {
             for (left in currentDisk.leaving(disks, person = activePerson)) {
                 if (holdsUncapturedTracks(left, activePerson, activeServices)) {
                     disks.add(left.kept)
@@ -939,6 +1097,148 @@ internal class NuxHost(
                 NuxieLog.sensitive("experienceId", experience),
             )
             false
+        }
+    }
+
+    // MARK: Device Sync
+
+    private suspend fun collectHeldCopies(): HeldCopies = withContext(actorDispatcher) {
+        val currentPerson = here
+        if (services == null || currentPerson == null || hereDistinctId == null) {
+            return@withContext HeldCopies(installId = null, distinctIds = emptyList(), copies = emptyList())
+        }
+        val allowedIds = hereAllowedDistinctIds.toList()
+        val activeDevices = devices.entries
+            .filter { !it.value.ended && it.key.person == currentPerson }
+            .sortedWith(compareBy<Map.Entry<NuxDisk.Kept, NuxDevice>>({ it.key.experience }, { it.key.plan }))
+        val copies = mutableListOf<HeldCopy>()
+        for ((kept, device) in activeDevices) {
+            if (device.ended || here != currentPerson) continue
+            val held = device.heldCopyForSync() ?: continue
+            copies.add(
+                HeldCopy(
+                    experience = kept.experience,
+                    id = held.id,
+                    generation = held.generation,
+                    entry = held.entry,
+                ),
+            )
+        }
+        HeldCopies(
+            installId = activeDeviceInstallId,
+            distinctIds = allowedIds,
+            copies = copies,
+        )
+    }
+
+    private fun allowedDeviceDistinctIds(person: Long): Set<String> {
+        if (here != person || hereDistinctId == null) return emptySet()
+        return hereAllowedDistinctIds
+    }
+
+    private fun acceptsDeviceIdentity(distinctId: String?, person: Long): Boolean {
+        if (distinctId == null) return false
+        return distinctId in allowedDeviceDistinctIds(person)
+    }
+
+    private fun applyDeviceState(snapshot: SyncStateSnapshot) {
+        val activeServices = services ?: return
+        if (snapshot.stateSequence < lastAppliedStateSequence) return
+        lastAppliedStateSequence = snapshot.stateSequence
+
+        val incomingInstallId = snapshot.installId
+        if (incomingInstallId != null) {
+            val previousInstallId = activeDeviceInstallId
+            if (previousInstallId != null && previousInstallId != incomingInstallId) {
+                // New install after reset: retire every old-install session, record, disk,
+                // and refusal even if the distinct ID stayed the same.
+                activeDeviceInstallId = incomingInstallId
+                pendingInitialDeviceSnapshot = null
+                wanted = Wanted.Withdrawn
+                endingAll = true
+                refusals.clear()
+                wipeDisksWithoutPreservingTracks = true
+                list()
+                settle()
+                disk(activeServices).keep(emptyList())
+                wipeDisksWithoutPreservingTracks = false
+            } else {
+                activeDeviceInstallId = incomingInstallId
+            }
+        }
+        if (snapshot.isTombstoned) {
+            pendingInitialDeviceSnapshot = null
+            wanted = Wanted.Withdrawn
+            endingAll = true
+            refusals.clear()
+            wipeDisksWithoutPreservingTracks = true
+            list()
+            settle()
+            disk(activeServices).keep(emptyList())
+            wipeDisksWithoutPreservingTracks = false
+            return
+        }
+        val person = here
+        val currentId = hereDistinctId
+        if (person == null || currentId == null) {
+            pendingInitialDeviceSnapshot = snapshot
+            return
+        }
+
+        val mayListPublications: Boolean
+        val snapDistinctId = snapshot.distinctId
+        if (snapDistinctId != null) {
+            if (!acceptsDeviceIdentity(snapDistinctId, person)) {
+                NuxieLog.i(LOG_TAG, "Ignoring device Sync snapshot for non-active distinctId")
+                return
+            }
+            mayListPublications = (snapDistinctId == currentId)
+            if (mayListPublications) {
+                hereAllowedDistinctIds = setOf(currentId)
+            }
+        } else {
+            // Published catalog from `/v1/published` before the first `/v1/sync` has no
+            // `distinctId` yet; list it unless we are awaiting a sign-in transition.
+            mayListPublications = (hereAllowedDistinctIds == setOf(currentId))
+        }
+
+        val effectiveAssetUrl = snapshot.assetBaseUrl
+            ?: snapshot.published?.assetBaseUrl?.let(SyncEndpoints::validatedOrigin)
+            ?: activeServices.syncChannel?.fallbackAssetBaseUrl
+        val effectiveAssetBase = effectiveAssetUrl?.let { url ->
+            runCatching { URI(url.toExternalForm()) }.getOrNull()
+        }
+        val defaultEnv = activeServices.syncChannel?.defaultPublicationEnvironment ?: "live"
+        val published = snapshot.published
+        if (mayListPublications && published != null && effectiveAssetBase != null) {
+            val publications = published.experiences.mapNotNull { entry ->
+                NuxPublication.fromSyncEntry(entry, defaultEnvironment = defaultEnv)
+            }
+            val nextWanted = Wanted.ListedPublications(
+                publications = publications,
+                base = effectiveAssetBase,
+                person = person,
+            )
+            val currentWanted = wanted
+            val changed = if (currentWanted is Wanted.ListedPublications) {
+                currentWanted.publications != publications ||
+                    currentWanted.base != effectiveAssetBase ||
+                    currentWanted.person != person
+            } else {
+                true
+            }
+            if (changed || openListings().any { it.unfetched }) {
+                wanted = nextWanted
+                list()
+                settle()
+            }
+        }
+
+        if (snapDistinctId == null) return
+        for ((kept, device) in devices.entries.toList()) {
+            if (kept.person == person && !device.ended) {
+                device.receiveSyncSnapshot(snapshot)
+            }
         }
     }
 

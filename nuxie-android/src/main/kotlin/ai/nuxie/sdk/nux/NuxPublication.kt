@@ -232,7 +232,7 @@ internal data class NuxPublication(
     }
 }
 
-/** Shared strict JSON/Base64 helpers for [NuxPublication], [NuxProfileAnswer], and [NuxHTTPReply]. */
+/** Shared strict JSON/Base64 helpers for [NuxPublication]. */
 internal object NuxJsonCodec {
     private const val MAX_SAFE_INTEGER = 9_007_199_254_740_991L
     private val SHA256_REGEX = Regex("^[a-f0-9]{64}$")

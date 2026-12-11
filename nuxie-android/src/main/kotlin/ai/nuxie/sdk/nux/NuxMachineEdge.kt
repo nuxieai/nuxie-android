@@ -63,7 +63,7 @@ internal class NuxMachineEdge(
     private val byteSource: NuxMachineByteSource,
     private val keepDisk: (ByteArray) -> Boolean,
     private val tracked: (List<NuxMachineTrack>) -> Unit,
-    private val serverCall: suspend (NuxMachineCallID, ByteArray) -> Unit,
+    private val serverCall: suspend (NuxMachineCallID) -> Unit,
     private val onReport: (NuxMachineEdgeReport) -> Unit,
     private val runtime: NuxieRuntime = NuxieRuntime.shared,
     private val rendererProvider: () -> NuxieAndroidVulkanRenderer? = { null },
@@ -301,6 +301,19 @@ internal class NuxMachineEdge(
         } catch (error: Throwable) {
             handleDeliveryError(error, "swipe($gesture)", nowMillis)
             NuxMachineSwipeDid.Stopped
+        }
+    }
+
+    override suspend fun closed(shown: NuxMachineShown, nowMillis: Long) = inTurn {
+        try {
+            val presented = session.readPresented()
+            if (presented.none { it.shown == shown }) return@inTurn
+            val rows = session.closed(shown.instance, nowMillis)
+            finishDelivery(rows, nowMillis)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "closed(${shown.instance})", nowMillis)
         }
     }
 
@@ -1070,15 +1083,15 @@ internal class NuxMachineEdge(
                 return
             }
             val arrival = try {
-                session.callArrival(call.id)
+                session.callArrivalJson(call.id)
             } catch (_: NuxMachineError.NoRecord) {
                 unansweredCalls.remove(call.id)
                 return
             } catch (_: Throwable) {
                 null
             }
-            if (arrival == null || arrival.isEmpty()) {
-                // Live awaited server call with no arrival bytes (e.g. prepared server read
+            if (arrival == null || arrival.send.isEmpty()) {
+                // Live awaited server call with no arrival JSON (e.g. prepared server read
                 // such as `assigned`): settle offline on the presenter lane. If the call
                 // was genuinely retired, `session.reply` throws UnknownCall/NoRecord and drops cleanly.
                 pendingAsyncDispatches.add {
@@ -1090,7 +1103,7 @@ internal class NuxMachineEdge(
             }
             pendingAsyncDispatches.add {
                 workScope.launch {
-                    runCatching { serverCall(call.id, arrival) }
+                    runCatching { serverCall(call.id) }
                 }
             }
             return

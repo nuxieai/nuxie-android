@@ -117,6 +117,7 @@ class NuxMachineSheetPresenterTest {
         val wakes = mutableListOf<Long>()
         val presences = mutableListOf<Pair<Boolean, Long>>()
         val swipes = mutableListOf<Triple<NuxMachineSwipeGesture, NuxMachineShown, Long>>()
+        val closings = mutableListOf<Pair<NuxMachineShown, Long>>()
         val navigations = mutableListOf<Pair<String, Long>>()
         val hostFaults = mutableListOf<Pair<NuxMachineHostFault, Long>>()
         var refreshCount = 0
@@ -130,6 +131,7 @@ class NuxMachineSheetPresenterTest {
         var onSwipe: (NuxMachineSwipeGesture, NuxMachineShown, Long) -> NuxMachineSwipeDid = { _, _, _ ->
             NuxMachineSwipeDid.Delivered(NuxMachineSwipeWould.CLOSES)
         }
+        var onClosed: (NuxMachineShown, Long) -> Unit = { _, _ -> }
         var onNavigateWould: (String) -> Boolean = { false }
         var onNavigate: (String, Long) -> Boolean = { _, _ -> false }
         var onRefresh: () -> Unit = {}
@@ -182,6 +184,12 @@ class NuxMachineSheetPresenterTest {
             log.add("swipe:$gesture:${shown.journey}.${shown.instance}@$nowMillis")
             swipes.add(Triple(gesture, shown, nowMillis))
             return onSwipe(gesture, shown, nowMillis)
+        }
+
+        override suspend fun closed(shown: NuxMachineShown, nowMillis: Long) {
+            log.add("closed:${shown.journey}.${shown.instance}@$nowMillis")
+            closings.add(shown to nowMillis)
+            onClosed(shown, nowMillis)
         }
 
         override suspend fun navigate(address: String, nowMillis: Long): Boolean {
@@ -933,6 +941,60 @@ class NuxMachineSheetPresenterTest {
         advanceUntilIdle()
 
         assertEquals(listOf(2_000L), edge.wakes)
+        assertEquals(NuxRecordStatus.ENDED, presenter.status)
+        presenter.closeScope()
+    }
+
+    @Test
+    fun dismissPresentedDeliversClosedDirectlyWithoutTriggeringAuthoredSwipeControl() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val root = page(
+            journey = 1L,
+            instance = 10L,
+            route = "root",
+            presentation = NuxMachinePresentation.SHEET,
+            swipeDown = NuxMachineSwipeWould.PRESSES,
+        )
+        val host = RecordingSegmentHost()
+        val session = FakeNuxMachineSession()
+        lateinit var edge: FakePresenterEdge
+
+        val presenter = NuxMachineSheetPresenter(
+            segmentHost = host,
+            edgeBuilder = { s, report ->
+                FakePresenterEdge(s, report).also { created ->
+                    edge = created
+                    created.onStart = { _, _, _ ->
+                        report(NuxMachineEdgeReport.Delivered(listOf(root), emptyList()))
+                    }
+                    created.onSwipe = { _, _, _ ->
+                        throw AssertionError("Host dismissPresented() must NOT invoke authored swipe gesture")
+                    }
+                    created.onClosed = { _, _ ->
+                        report(
+                            NuxMachineEdgeReport.Delivered(
+                                emptyList(),
+                                listOf(NuxMachineHostRow.End(NuxMachineEnding.EXITED)),
+                            ),
+                        )
+                    }
+                }
+            },
+            mainDispatcher = dispatcher,
+            clockMillis = { 5_000L },
+        )
+
+        presenter.blocked = false
+        presenter.start(NuxRecordStart.Event("launch", emptyMap())) { makeEdge -> makeEdge(session) }
+        advanceUntilIdle()
+        assertEquals(NuxRecordStatus.OPEN, presenter.status)
+        assertTrue(presenter.screenClaim.showing)
+
+        presenter.dismissPresented()
+        advanceUntilIdle()
+
+        assertTrue("Host dismiss must not dispatch swipe(DOWN)", edge.swipes.isEmpty())
+        assertEquals(listOf(root.shown to 5_000L), edge.closings)
         assertEquals(NuxRecordStatus.ENDED, presenter.status)
         presenter.closeScope()
     }

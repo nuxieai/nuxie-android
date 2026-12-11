@@ -45,9 +45,11 @@ typedef struct {
   uint32_t (*reached)(NuxMachineSession *session);
   uint32_t (*say)(NuxMachineSession *session);
   uint32_t (*report_count)(const NuxMachineSession *session, size_t *out_count);
-  uint32_t (*report)(NuxMachineSession *session, size_t index, uint64_t *out_number,
-                     const uint8_t **out_bytes, size_t *out_len);
-  uint32_t (*taken)(NuxMachineSession *session, const uint8_t *bytes, size_t len);
+  uint32_t (*report_said)(NuxMachineSession *session, size_t index, uint64_t *out_number,
+                          uint32_t *out_kind, const uint8_t **out_bytes, size_t *out_len);
+  uint32_t (*held_copy)(const NuxMachineSession *session, bool *out_has_copy, uint64_t *out_record,
+                        uint32_t *out_generation, bool *out_has_entry, uint32_t *out_entry);
+  uint32_t (*taken_number)(NuxMachineSession *session, uint64_t taken_number);
   uint32_t (*track_count)(const NuxMachineSession *session, size_t *out_count);
   uint32_t (*track)(NuxMachineSession *session, size_t index, uint64_t *out_record,
                     uint32_t *out_generation, uint64_t *out_counter, int64_t *out_at,
@@ -58,8 +60,8 @@ typedef struct {
   uint32_t (*call_ask_count)(const NuxMachineSession *session, size_t *out_count);
   uint32_t (*call_ask)(NuxMachineSession *session, size_t index, NuxMachineCallId *out_call,
                        const uint8_t **out_bytes, size_t *out_len);
-  uint32_t (*call_arrival)(NuxMachineSession *session, NuxMachineCallId call,
-                           const uint8_t **out_bytes, size_t *out_len);
+  uint32_t (*call_arrival_json)(NuxMachineSession *session, NuxMachineCallId call,
+                                NuxMachineStr *out_send, NuxMachineStr *out_arguments);
   uint32_t (*asked)(NuxMachineSession *session, NuxMachineCallId call, const uint8_t *bytes,
                     size_t len, int64_t now, uint32_t *out_answered);
   uint32_t (*copy)(NuxMachineSession *session, const uint8_t *bytes, size_t len, int64_t now);
@@ -208,15 +210,16 @@ static bool populate_machine_api_locked(void *handle) {
   RESOLVE_REQ(handle, api.reached, "nux_machine_reached");
   RESOLVE_REQ(handle, api.say, "nux_machine_say");
   RESOLVE_REQ(handle, api.report_count, "nux_machine_report_count");
-  RESOLVE_REQ(handle, api.report, "nux_machine_report");
-  RESOLVE_REQ(handle, api.taken, "nux_machine_taken");
+  RESOLVE_REQ(handle, api.report_said, "nux_machine_report_said");
+  RESOLVE_REQ(handle, api.held_copy, "nux_machine_held_copy");
+  RESOLVE_REQ(handle, api.taken_number, "nux_machine_taken_number");
   RESOLVE_REQ(handle, api.track_count, "nux_machine_track_count");
   RESOLVE_REQ(handle, api.track, "nux_machine_track");
   RESOLVE_REQ(handle, api.ask_if_current, "nux_machine_ask_if_current");
   RESOLVE_REQ(handle, api.answer, "nux_machine_answer");
   RESOLVE_REQ(handle, api.call_ask_count, "nux_machine_call_ask_count");
   RESOLVE_REQ(handle, api.call_ask, "nux_machine_call_ask");
-  RESOLVE_OPT(handle, api.call_arrival, "nux_machine_call_arrival");
+  RESOLVE_REQ(handle, api.call_arrival_json, "nux_machine_call_arrival_json");
   RESOLVE_REQ(handle, api.asked, "nux_machine_asked");
   RESOLVE_REQ(handle, api.copy, "nux_machine_copy");
   RESOLVE_REQ(handle, api.effect_count, "nux_machine_effect_count");
@@ -1548,12 +1551,12 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReportCount(
 }
 
 JNIEXPORT jbyteArray JNICALL
-Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReport(
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReportSaid(
     JNIEnv *env, jobject self, jlong handle, jint index, jlongArray number_out,
-    jintArray status_out) {
+    jintArray kind_out, jintArray status_out) {
   (void)self;
   const MachineApi *api = ensure_machine_api();
-  if (api == NULL) {
+  if (api == NULL || api->report_said == NULL) {
     set_status_out(env, status_out, NUX_MACHINE_JNI_UNAVAILABLE);
     return NULL;
   }
@@ -1562,10 +1565,11 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReport(
     return NULL;
   }
   uint64_t number = 0;
+  uint32_t kind = 0;
   const uint8_t *bytes = NULL;
   size_t len = 0;
-  uint32_t status = api->report(from_box_handle(handle)->session, (size_t)index, &number, &bytes,
-                                &len);
+  uint32_t status = api->report_said(from_box_handle(handle)->session, (size_t)index, &number,
+                                     &kind, &bytes, &len);
   set_status_out(env, status_out, status);
   if (status != NUX_MACHINE_OK) return NULL;
   if (number_out != NULL && (*env)->GetArrayLength(env, number_out) > 0) {
@@ -1573,21 +1577,67 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReport(
     (*env)->SetLongArrayRegion(env, number_out, 0, 1, &jnum);
     clear_jni_exception(env);
   }
+  if (kind_out != NULL && (*env)->GetArrayLength(env, kind_out) > 0) {
+    jint jkind = (jint)kind;
+    (*env)->SetIntArrayRegion(env, kind_out, 0, 1, &jkind);
+    clear_jni_exception(env);
+  }
   return copy_bytes(env, bytes, len);
 }
 
 JNIEXPORT jint JNICALL
-Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeTaken(
-    JNIEnv *env, jobject self, jlong handle, jbyteArray bytes) {
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeHeldCopy(
+    JNIEnv *env, jobject self, jlong handle, jbooleanArray has_copy_out, jlongArray record_out,
+    jintArray generation_out, jbooleanArray has_entry_out, jintArray entry_out) {
   (void)self;
   const MachineApi *api = ensure_machine_api();
-  if (api == NULL) return NUX_MACHINE_JNI_UNAVAILABLE;
+  if (api == NULL || api->held_copy == NULL) return NUX_MACHINE_JNI_UNAVAILABLE;
   if (handle == 0) return NUX_MACHINE_NOT_A_SESSION;
-  jsize len = (bytes != NULL) ? (*env)->GetArrayLength(env, bytes) : 0;
-  jbyte *ptr = len > 0 ? (*env)->GetByteArrayElements(env, bytes, NULL) : NULL;
-  uint32_t status = api->taken(from_box_handle(handle)->session, (const uint8_t *)ptr, (size_t)len);
-  if (ptr != NULL) (*env)->ReleaseByteArrayElements(env, bytes, ptr, JNI_ABORT);
-  return (jint)status;
+  bool has_copy = false;
+  uint64_t record = 0;
+  uint32_t generation = 0;
+  bool has_entry = false;
+  uint32_t entry = 0;
+  uint32_t status = api->held_copy(from_box_handle(handle)->session, &has_copy, &record,
+                                   &generation, &has_entry, &entry);
+  if (status != NUX_MACHINE_OK) return (jint)status;
+  if (has_copy_out != NULL && (*env)->GetArrayLength(env, has_copy_out) > 0) {
+    jboolean jhas = has_copy ? JNI_TRUE : JNI_FALSE;
+    (*env)->SetBooleanArrayRegion(env, has_copy_out, 0, 1, &jhas);
+    clear_jni_exception(env);
+  }
+  if (record_out != NULL && (*env)->GetArrayLength(env, record_out) > 0) {
+    jlong jrec = (jlong)record;
+    (*env)->SetLongArrayRegion(env, record_out, 0, 1, &jrec);
+    clear_jni_exception(env);
+  }
+  if (generation_out != NULL && (*env)->GetArrayLength(env, generation_out) > 0) {
+    jint jgen = (jint)generation;
+    (*env)->SetIntArrayRegion(env, generation_out, 0, 1, &jgen);
+    clear_jni_exception(env);
+  }
+  if (has_entry_out != NULL && (*env)->GetArrayLength(env, has_entry_out) > 0) {
+    jboolean jhas_entry = has_entry ? JNI_TRUE : JNI_FALSE;
+    (*env)->SetBooleanArrayRegion(env, has_entry_out, 0, 1, &jhas_entry);
+    clear_jni_exception(env);
+  }
+  if (entry_out != NULL && (*env)->GetArrayLength(env, entry_out) > 0) {
+    jint jentry = (jint)entry;
+    (*env)->SetIntArrayRegion(env, entry_out, 0, 1, &jentry);
+    clear_jni_exception(env);
+  }
+  return NUX_MACHINE_OK;
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeTakenNumber(
+    JNIEnv *env, jobject self, jlong handle, jlong taken_number) {
+  (void)env;
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->taken_number == NULL) return NUX_MACHINE_JNI_UNAVAILABLE;
+  if (handle == 0) return NUX_MACHINE_NOT_A_SESSION;
+  return (jint)api->taken_number(from_box_handle(handle)->session, (uint64_t)taken_number);
 }
 
 JNIEXPORT jbyteArray JNICALL
@@ -1679,27 +1729,36 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeCallAsk(
   return copy_bytes(env, bytes, len);
 }
 
-JNIEXPORT jbyteArray JNICALL
-Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeCallArrival(
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeCallArrivalJson(
     JNIEnv *env, jobject self, jlong handle, jlong record, jint generation, jlong counter,
-    jintArray status_out) {
+    jobjectArray out_pair) {
   (void)self;
   const MachineApi *api = ensure_machine_api();
-  if (api == NULL || api->call_arrival == NULL) {
-    set_status_out(env, status_out, NUX_MACHINE_JNI_UNAVAILABLE);
-    return NULL;
-  }
-  if (handle == 0) {
-    set_status_out(env, status_out, NUX_MACHINE_NOT_A_SESSION);
-    return NULL;
+  if (api == NULL || api->call_arrival_json == NULL) return NUX_MACHINE_JNI_UNAVAILABLE;
+  if (handle == 0) return NUX_MACHINE_NOT_A_SESSION;
+  if (out_pair == NULL || (*env)->GetArrayLength(env, out_pair) < 2) {
+    return NUX_MACHINE_NULL_ARGUMENT;
   }
   NuxMachineCallId call_id = {(uint64_t)record, (uint32_t)generation, (uint64_t)counter};
-  const uint8_t *bytes = NULL;
-  size_t len = 0;
-  uint32_t status = api->call_arrival(from_box_handle(handle)->session, call_id, &bytes, &len);
-  set_status_out(env, status_out, status);
-  if (status != NUX_MACHINE_OK) return NULL;
-  return copy_bytes(env, bytes, len);
+  NuxMachineStr send = {NULL, 0};
+  NuxMachineStr arguments = {NULL, 0};
+  uint32_t status = api->call_arrival_json(from_box_handle(handle)->session, call_id, &send,
+                                           &arguments);
+  if (status != NUX_MACHINE_OK) return (jint)status;
+  jstring jsend = copy_utf8_string(env, send);
+  jstring jargs = copy_utf8_string(env, arguments);
+  if (jsend == NULL || jargs == NULL) {
+    if (jargs != NULL) (*env)->DeleteLocalRef(env, jargs);
+    if (jsend != NULL) (*env)->DeleteLocalRef(env, jsend);
+    return NUX_MACHINE_NULL_ARGUMENT;
+  }
+  (*env)->SetObjectArrayElement(env, out_pair, 0, jsend);
+  (*env)->SetObjectArrayElement(env, out_pair, 1, jargs);
+  (*env)->DeleteLocalRef(env, jargs);
+  (*env)->DeleteLocalRef(env, jsend);
+  if (clear_jni_exception(env)) return NUX_MACHINE_NULL_ARGUMENT;
+  return NUX_MACHINE_OK;
 }
 
 JNIEXPORT jint JNICALL

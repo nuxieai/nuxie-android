@@ -183,19 +183,33 @@ internal object NuxMachineNativeBridge {
     external fun nativeReached(handle: Long): Int
     external fun nativeSay(handle: Long): Int
     external fun nativeReportCount(handle: Long, statusOut: IntArray): Int
-    external fun nativeReport(handle: Long, index: Int, numberOut: LongArray, statusOut: IntArray): ByteArray?
-    external fun nativeTaken(handle: Long, bytes: ByteArray): Int
+    external fun nativeReportSaid(
+        handle: Long,
+        index: Int,
+        numberOut: LongArray,
+        kindOut: IntArray,
+        statusOut: IntArray,
+    ): ByteArray?
+    external fun nativeHeldCopy(
+        handle: Long,
+        hasCopyOut: BooleanArray,
+        recordOut: LongArray,
+        generationOut: IntArray,
+        hasEntryOut: BooleanArray,
+        entryOut: IntArray,
+    ): Int
+    external fun nativeTakenNumber(handle: Long, takenNumber: Long): Int
     external fun nativeAskIfCurrent(handle: Long, asksOut: BooleanArray, statusOut: IntArray): ByteArray?
     external fun nativeAnswer(handle: Long, bytes: ByteArray): Int
     external fun nativeCallAskCount(handle: Long, statusOut: IntArray): Int
     external fun nativeCallAsk(handle: Long, index: Int, idOut: LongArray, statusOut: IntArray): ByteArray?
-    external fun nativeCallArrival(
+    external fun nativeCallArrivalJson(
         handle: Long,
         record: Long,
         generation: Int,
         counter: Long,
-        statusOut: IntArray,
-    ): ByteArray?
+        outPair: Array<String?>,
+    ): Int
 
     external fun nativeAsked(
         handle: Long,

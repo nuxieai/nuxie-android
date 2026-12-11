@@ -368,6 +368,18 @@ enum {
   NUX_MACHINE_ASKED_OFFLINE = 2,
 };
 
+// Standalone `Said` item kinds returned by `nux_machine_report_said`.
+enum {
+  NUX_MACHINE_SAID_WORD = 1,
+  NUX_MACHINE_SAID_TOLD = 2,
+  NUX_MACHINE_SAID_START = 3,
+  NUX_MACHINE_SAID_OPENED = 4,
+  NUX_MACHINE_SAID_SAVED = 5,
+  NUX_MACHINE_SAID_NOTE = 6,
+  NUX_MACHINE_SAID_SEND = 7,
+  NUX_MACHINE_SAID_ENDING = 8,
+};
+
 // Row phases & halves & step styles.
 enum {
   NUX_MACHINE_PHASE_IDLE = 0,

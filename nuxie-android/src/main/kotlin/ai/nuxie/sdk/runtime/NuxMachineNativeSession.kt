@@ -3,15 +3,19 @@ package ai.nuxie.sdk.runtime
 import ai.nuxie.sdk.nux.NuxClock
 import ai.nuxie.sdk.nux.NuxEventValue
 import ai.nuxie.sdk.nux.NuxMachineAskedResult
+import ai.nuxie.sdk.nux.NuxMachineCallArrivalJson
 import ai.nuxie.sdk.nux.NuxMachineCallAsk
 import ai.nuxie.sdk.nux.NuxMachineCallID
 import ai.nuxie.sdk.nux.NuxMachineControlEvent
 import ai.nuxie.sdk.nux.NuxMachineEnvironment
 import ai.nuxie.sdk.nux.NuxMachineError
 import ai.nuxie.sdk.nux.NuxMachineFailure
+import ai.nuxie.sdk.nux.NuxMachineHeldCopy
 import ai.nuxie.sdk.nux.NuxMachineHostFault
 import ai.nuxie.sdk.nux.NuxMachinePresented
 import ai.nuxie.sdk.nux.NuxMachineReply
+import ai.nuxie.sdk.nux.NuxMachineReportSaid
+import ai.nuxie.sdk.nux.NuxMachineSaidKind
 import ai.nuxie.sdk.nux.NuxMachineScreenPlace
 import ai.nuxie.sdk.nux.NuxMachineSession
 import ai.nuxie.sdk.nux.NuxMachineSessionFactory
@@ -115,13 +119,33 @@ internal interface NuxMachineNativeApi {
     fun reached(handle: Long): Int
     fun say(handle: Long): Int
     fun reportCount(handle: Long, statusOut: IntArray): Int
-    fun report(handle: Long, index: Int, numberOut: LongArray, statusOut: IntArray): ByteArray?
-    fun taken(handle: Long, bytes: ByteArray): Int
+    fun reportSaid(
+        handle: Long,
+        index: Int,
+        numberOut: LongArray,
+        kindOut: IntArray,
+        statusOut: IntArray,
+    ): ByteArray?
+    fun heldCopy(
+        handle: Long,
+        hasCopyOut: BooleanArray,
+        recordOut: LongArray,
+        generationOut: IntArray,
+        hasEntryOut: BooleanArray,
+        entryOut: IntArray,
+    ): Int
+    fun takenNumber(handle: Long, takenNumber: Long): Int
     fun askIfCurrent(handle: Long, asksOut: BooleanArray, statusOut: IntArray): ByteArray?
     fun answer(handle: Long, bytes: ByteArray): Int
     fun callAskCount(handle: Long, statusOut: IntArray): Int
     fun callAsk(handle: Long, index: Int, idOut: LongArray, statusOut: IntArray): ByteArray?
-    fun callArrival(handle: Long, record: Long, generation: Int, counter: Long, statusOut: IntArray): ByteArray?
+    fun callArrivalJson(
+        handle: Long,
+        record: Long,
+        generation: Int,
+        counter: Long,
+        outPair: Array<String?>,
+    ): Int
     fun asked(
         handle: Long,
         record: Long,
@@ -333,11 +357,27 @@ internal object JniNuxMachineNativeApi : NuxMachineNativeApi {
     override fun reportCount(handle: Long, statusOut: IntArray): Int =
         NuxMachineNativeBridge.nativeReportCount(handle, statusOut)
 
-    override fun report(handle: Long, index: Int, numberOut: LongArray, statusOut: IntArray): ByteArray? =
-        NuxMachineNativeBridge.nativeReport(handle, index, numberOut, statusOut)
+    override fun reportSaid(
+        handle: Long,
+        index: Int,
+        numberOut: LongArray,
+        kindOut: IntArray,
+        statusOut: IntArray,
+    ): ByteArray? = NuxMachineNativeBridge.nativeReportSaid(handle, index, numberOut, kindOut, statusOut)
 
-    override fun taken(handle: Long, bytes: ByteArray): Int =
-        NuxMachineNativeBridge.nativeTaken(handle, bytes)
+    override fun heldCopy(
+        handle: Long,
+        hasCopyOut: BooleanArray,
+        recordOut: LongArray,
+        generationOut: IntArray,
+        hasEntryOut: BooleanArray,
+        entryOut: IntArray,
+    ): Int = NuxMachineNativeBridge.nativeHeldCopy(
+        handle, hasCopyOut, recordOut, generationOut, hasEntryOut, entryOut,
+    )
+
+    override fun takenNumber(handle: Long, takenNumber: Long): Int =
+        NuxMachineNativeBridge.nativeTakenNumber(handle, takenNumber)
 
     override fun askIfCurrent(handle: Long, asksOut: BooleanArray, statusOut: IntArray): ByteArray? =
         NuxMachineNativeBridge.nativeAskIfCurrent(handle, asksOut, statusOut)
@@ -351,13 +391,13 @@ internal object JniNuxMachineNativeApi : NuxMachineNativeApi {
     override fun callAsk(handle: Long, index: Int, idOut: LongArray, statusOut: IntArray): ByteArray? =
         NuxMachineNativeBridge.nativeCallAsk(handle, index, idOut, statusOut)
 
-    override fun callArrival(
+    override fun callArrivalJson(
         handle: Long,
         record: Long,
         generation: Int,
         counter: Long,
-        statusOut: IntArray,
-    ): ByteArray? = NuxMachineNativeBridge.nativeCallArrival(handle, record, generation, counter, statusOut)
+        outPair: Array<String?>,
+    ): Int = NuxMachineNativeBridge.nativeCallArrivalJson(handle, record, generation, counter, outPair)
 
     override fun asked(
         handle: Long,
@@ -873,13 +913,7 @@ internal class NuxMachineNativeSession internal constructor(
     }
 
     override fun answer(bytes: ByteArray) {
-        val status = api.answer(requireHandle(), bytes)
-        if (status == NUX_MACHINE_OK || status == NUX_MACHINE_TOO_MUCH_UNSAID) return
-        if (status == NUX_MACHINE_FAULTED) {
-            val left = runCatching { readEffects() }.getOrElse { emptyList() }
-            throw NuxMachineError.Fault("Machine faulted during answer", rows = left)
-        }
-        checkStatus(status, "answer")
+        finishDeliveryStatus(api.answer(requireHandle(), bytes), "answer")
     }
 
     override fun reached() {
@@ -890,28 +924,54 @@ internal class NuxMachineNativeSession internal constructor(
         checkStatus(api.say(requireHandle()), "say")
     }
 
-    override fun reports(): List<ByteArray> {
+    override fun reportSaids(): List<NuxMachineReportSaid> {
         val status = intArrayOf(NUX_MACHINE_OK)
         val count = api.reportCount(requireHandle(), status)
         checkStatus(status[0], "reportCount")
-        val out = ArrayList<ByteArray>(count)
+        val out = ArrayList<NuxMachineReportSaid>(count)
         val numberOut = LongArray(1)
+        val kindOut = IntArray(1)
         for (i in 0 until count) {
-            val bytes = api.report(requireHandle(), i, numberOut, status)
-            checkStatus(status[0], "report")
-            out.add(bytes ?: ByteArray(0))
+            val bytes = api.reportSaid(requireHandle(), i, numberOut, kindOut, status)
+            checkStatus(status[0], "reportSaid")
+            val kind = NuxMachineSaidKind.fromCKind(kindOut[0])
+                ?: throw NuxMachineError.Fault("Unknown Nux machine said kind: ${kindOut[0]}")
+            out.add(
+                NuxMachineReportSaid(
+                    number = numberOut[0].toULong(),
+                    kind = kind,
+                    bytes = bytes ?: ByteArray(0),
+                ),
+            )
         }
         return out
     }
 
-    override fun taken(bytes: ByteArray) {
-        val status = api.taken(requireHandle(), bytes)
-        if (status == NUX_MACHINE_OK || status == NUX_MACHINE_TOO_MUCH_UNSAID) return
-        if (status == NUX_MACHINE_FAULTED) {
-            val left = runCatching { readEffects() }.getOrElse { emptyList() }
-            throw NuxMachineError.Fault("Machine faulted during taken", rows = left)
-        }
-        checkStatus(status, "taken")
+    override fun heldCopy(): NuxMachineHeldCopy? {
+        val hasCopyOut = booleanArrayOf(false)
+        val recordOut = LongArray(1)
+        val generationOut = IntArray(1)
+        val hasEntryOut = booleanArrayOf(false)
+        val entryOut = IntArray(1)
+        val status = api.heldCopy(
+            requireHandle(),
+            hasCopyOut,
+            recordOut,
+            generationOut,
+            hasEntryOut,
+            entryOut,
+        )
+        checkStatus(status, "heldCopy")
+        if (!hasCopyOut[0]) return null
+        return NuxMachineHeldCopy(
+            id = recordOut[0].toULong(),
+            generation = generationOut[0].toUInt(),
+            entry = if (hasEntryOut[0]) entryOut[0].toUInt() else null,
+        )
+    }
+
+    override fun taken(through: ULong) {
+        finishDeliveryStatus(api.takenNumber(requireHandle(), through.toLong()), "taken")
     }
 
     override fun callAsks(): List<NuxMachineCallAsk> {
@@ -933,11 +993,20 @@ internal class NuxMachineNativeSession internal constructor(
         return out
     }
 
-    override fun callArrival(call: NuxMachineCallID): ByteArray {
-        val status = intArrayOf(NUX_MACHINE_OK)
-        val bytes = api.callArrival(requireHandle(), call.record, call.generation, call.counter, status)
-        checkStatus(status[0], "callArrival")
-        return bytes ?: ByteArray(0)
+    override fun callArrivalJson(call: NuxMachineCallID): NuxMachineCallArrivalJson {
+        val outPair = arrayOfNulls<String>(2)
+        val status = api.callArrivalJson(
+            requireHandle(),
+            call.record,
+            call.generation,
+            call.counter,
+            outPair,
+        )
+        checkStatus(status, "callArrivalJson")
+        return NuxMachineCallArrivalJson(
+            send = outPair[0].orEmpty(),
+            argumentsJson = outPair[1] ?: "{}",
+        )
     }
 
     override fun asked(call: NuxMachineCallID, answer: ByteArray, nowMillis: Long): NuxMachineAskedResult {
