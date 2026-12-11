@@ -1,5 +1,11 @@
 package ai.nuxie.sdk.nux
 
+import ai.nuxie.sdk.sync.NuxieSyncApiError
+import ai.nuxie.sdk.sync.SyncCallResponse
+import ai.nuxie.sdk.sync.SyncHex
+import ai.nuxie.sdk.sync.SyncPlanAnswer
+import ai.nuxie.sdk.sync.SyncRecord
+import ai.nuxie.sdk.sync.SyncStateSnapshot
 import java.io.File
 import java.nio.file.Files
 import java.util.UUID
@@ -45,33 +51,77 @@ class NuxDeviceTest {
         tempDir.deleteRecursively()
     }
 
+    private fun answerSnapshot(
+        channel: FakeNuxSyncChannel,
+        answerBytes: ByteArray,
+        sequence: ULong,
+        records: List<SyncRecord> = emptyList(),
+    ): SyncStateSnapshot = channel.state.value.copy(
+        stateSequence = sequence,
+        answersSyncSequence = sequence,
+        answers = mapOf(
+            kept.experience to SyncPlanAnswer(
+                plan = kept.plan,
+                answer = SyncHex.encode(answerBytes),
+            ),
+        ),
+        answersHave = emptyMap(),
+        answersOmittedHave = false,
+        records = records,
+    )
+
     @Test
     fun launchWalkAsksPostsOldestFirstReportsTakesCopyAndWritesAboutBeforeDisk() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val session = FakeNuxMachineSession().apply {
-            queuedReports.addLast("report-1".encodeToByteArray())
-            queuedReports.addLast("report-2".encodeToByteArray())
+            queuedReports.add(
+                NuxMachineReportSaid(
+                    number = 1uL,
+                    kind = NuxMachineSaidKind.START,
+                    bytes = "report-1".encodeToByteArray(),
+                ),
+            )
+            queuedReports.add(
+                NuxMachineReportSaid(
+                    number = 2uL,
+                    kind = NuxMachineSaidKind.OPENED,
+                    bytes = "report-2".encodeToByteArray(),
+                ),
+            )
         }
-        val transport = FakeNuxTransport { req, _ ->
-            when (req.kind) {
-                NuxRequest.Kind.ASK_IF_CURRENT -> NuxReply.Answer("ans-current".encodeToByteArray())
-                NuxRequest.Kind.REPORT -> NuxReply.Answer(("taken-" + req.body.decodeToString()).encodeToByteArray())
-                NuxRequest.Kind.TAKE_COPY -> NuxReply.Answer("server-copy".encodeToByteArray())
-                else -> NuxReply.Later("unused")
-            }
+        val syncChannel = FakeNuxSyncChannel(initialInstallId = installId, initialDistinctId = "user_7")
+        val syncSeq = AtomicLong(0L)
+        syncChannel.syncHandler = { _, _, _ ->
+            val seq = syncSeq.incrementAndGet().toULong()
+            answerSnapshot(
+                channel = syncChannel,
+                answerBytes = "ans-current".encodeToByteArray(),
+                sequence = seq,
+                records = listOf(
+                    SyncRecord(
+                        experience = kept.experience,
+                        id = 10uL,
+                        generation = 1u,
+                        alive = true,
+                        copy = SyncHex.encode("server-copy".encodeToByteArray()),
+                    ),
+                ),
+            )
         }
+
         val device = NuxDevice(
             kept = kept,
             viewsSha256 = viewsSha,
             openSession = { session },
-            transport = transport,
+            deviceSync = syncChannel,
             disk = disk,
             tracks = null,
             refusal = NuxRefusal(),
             askWaitMillis = 1_000L,
             appHere = { true },
             worldNow = { NuxDeviceWorldState(online = true, clear = true) },
-            rounds = null,
+            deviceInstallId = installId,
+            allowedDeviceDistinctIds = { setOf("user_7") },
             actorDispatcher = dispatcher,
             clockMillis = { 10_000L },
         )
@@ -79,156 +129,56 @@ class NuxDeviceTest {
         var askedFired = false
         var receivedCopy: ByteArray? = null
         device.onAsked = { askedFired = true }
-        device.onCopy = { receivedCopy = it }
+        device.onCopy = { bytes, _ ->
+            receivedCopy = bytes
+            true
+        }
 
         device.launch()
         advanceUntilIdle()
 
         assertTrue(device.asked)
         assertTrue(askedFired)
-        assertEquals(
-            listOf(
-                NuxRequest.Kind.ASK_IF_CURRENT,
-                NuxRequest.Kind.REPORT,
-                NuxRequest.Kind.REPORT,
-                NuxRequest.Kind.TAKE_COPY,
-            ),
-            transport.requests.map { it.first.kind },
-        )
-        assertEquals(1, session.answersReceived.size)
-        assertArrayEquals("ans-current".encodeToByteArray(), session.answersReceived.single())
+        assertTrue(session.answersReceived.isNotEmpty())
+        assertArrayEquals("ans-current".encodeToByteArray(), session.answersReceived.first())
         assertEquals(1, session.reachedCount)
         assertEquals(1, session.sayCount)
-        assertEquals(
-            listOf("taken-report-1", "taken-report-2"),
-            session.takenReceived.map { it.decodeToString() },
-        )
+        assertEquals(listOf(1uL, 2uL), syncChannel.enqueuedReports.map { it.reportNumber })
+        assertEquals(listOf(2uL), session.takenThroughLog)
+        assertEquals(1, syncChannel.prunedDedup.size)
+        assertEquals(2uL, syncChannel.prunedDedup.single().through)
         assertArrayEquals("server-copy".encodeToByteArray(), receivedCopy)
-        assertTrue(File(File(tempDir, "disk"), kept.name + NuxDisk.ABOUT_SUFFIX).isFile)
+        val about = disk.readAbout(kept)
+        assertNotNull(about)
+        assertEquals(installId, about!!.installId)
+        assertNotNull(about.sessionId)
         assertArrayEquals("initial".encodeToByteArray(), disk.read(kept))
-        device.end()
-    }
-
-    @Test
-    fun launchAskConsumesMatchingProfileRoundAnswerWithoutPostingAskIfCurrent() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val copyAsk = nuxAskBytes(hasCopy = true, payload = byteArrayOf(0x42))
-        val session = FakeNuxMachineSession().apply {
-            askPayload = copyAsk
-        }
-        val rounds = NuxProfileRounds()
-        val roundId = rounds.begin(kept.person)
-        val asks = NuxProfileAsks(
-            round = roundId,
-            person = kept.person,
-            open = true,
-            copies = listOf(NuxProfileCopy(kept.experience, kept.plan, copyAsk)),
-        )
-        rounds.answered(
-            answers = listOf(NuxProfileAnswer(kept.experience, kept.plan, "from-profile".encodeToByteArray())),
-            to = asks,
-        )
-
-        val transport = FakeNuxTransport()
-        val device = NuxDevice(
-            kept = kept,
-            viewsSha256 = viewsSha,
-            openSession = { session },
-            transport = transport,
-            disk = disk,
-            tracks = null,
-            refusal = NuxRefusal(),
-            askWaitMillis = 1_000L,
-            appHere = { true },
-            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
-            rounds = rounds,
-            actorDispatcher = dispatcher,
-            clockMillis = { 10_000L },
-        )
-
-        device.launch()
-        advanceUntilIdle()
-
-        assertTrue(device.asked)
-        assertArrayEquals("from-profile".encodeToByteArray(), session.answersReceived.single())
-        assertTrue(transport.requests.none { it.first.kind == NuxRequest.Kind.ASK_IF_CURRENT })
-        assertTrue(transport.requests.any { it.first.kind == NuxRequest.Kind.TAKE_COPY })
-        device.end()
-    }
-
-    @Test
-    fun profileRoundMismatchFallsBackToDirectAskIfCurrent() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val oldCopyAsk = nuxAskBytes(hasCopy = true, payload = byteArrayOf(0x01))
-        val newCopyAsk = nuxAskBytes(hasCopy = true, payload = byteArrayOf(0x02))
-        val session = FakeNuxMachineSession().apply {
-            askPayload = newCopyAsk
-        }
-        val rounds = NuxProfileRounds()
-        val roundId = rounds.begin(kept.person)
-        val asks = NuxProfileAsks(
-            round = roundId,
-            person = kept.person,
-            open = true,
-            copies = listOf(NuxProfileCopy(kept.experience, kept.plan, oldCopyAsk)),
-        )
-        rounds.answered(
-            answers = listOf(NuxProfileAnswer(kept.experience, kept.plan, "stale-profile".encodeToByteArray())),
-            to = asks,
-        )
-
-        val transport = FakeNuxTransport { req, _ ->
-            when (req.kind) {
-                NuxRequest.Kind.ASK_IF_CURRENT -> NuxReply.Answer("direct-answer".encodeToByteArray())
-                else -> NuxReply.Later("none")
-            }
-        }
-        val device = NuxDevice(
-            kept = kept,
-            viewsSha256 = viewsSha,
-            openSession = { session },
-            transport = transport,
-            disk = disk,
-            tracks = null,
-            refusal = NuxRefusal(),
-            askWaitMillis = 1_000L,
-            appHere = { true },
-            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
-            rounds = rounds,
-            actorDispatcher = dispatcher,
-            clockMillis = { 10_000L },
-        )
-
-        device.launch()
-        advanceUntilIdle()
-
-        assertEquals(1, transport.requests.count { it.first.kind == NuxRequest.Kind.ASK_IF_CURRENT })
-        assertArrayEquals("direct-answer".encodeToByteArray(), session.answersReceived.single())
         device.end()
     }
 
     @Test
     fun launchAskTimeoutSettlesGateAndDropsStaleAnswerIfCopyChanged() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val askGate = CompletableDeferred<NuxReply>()
+        val askGate = CompletableDeferred<SyncStateSnapshot>()
         val session = FakeNuxMachineSession().apply {
-            askPayload = nuxAskBytes(hasCopy = false)
+            heldCopyValue = null
         }
-        val transport = FakeNuxTransport { req, _ ->
-            if (req.kind == NuxRequest.Kind.ASK_IF_CURRENT) askGate.await() else NuxReply.Later("none")
+        val syncChannel = FakeNuxSyncChannel(initialInstallId = installId, initialDistinctId = "user_7").apply {
+            syncHandler = { _, _, _ -> askGate.await() }
         }
         val device = NuxDevice(
             kept = kept,
             viewsSha256 = viewsSha,
             openSession = { session },
-            transport = transport,
+            deviceSync = syncChannel,
             disk = disk,
             tracks = null,
             refusal = NuxRefusal(),
             askWaitMillis = 1_000L,
             appHere = { true },
             worldNow = { NuxDeviceWorldState(online = true, clear = true) },
-            rounds = null,
+            deviceInstallId = installId,
+            allowedDeviceDistinctIds = { setOf("user_7") },
             actorDispatcher = dispatcher,
             clockMillis = { 10_000L },
         )
@@ -244,9 +194,9 @@ class NuxDeviceTest {
         assertTrue(device.asked)
         assertEquals(1, askedCount)
 
-        // Simulate a local record starting after launchAskWait elapsed.
-        session.askPayload = nuxAskBytes(hasCopy = true, payload = byteArrayOf(0x99.toByte()))
-        askGate.complete(NuxReply.Answer("late-answer".encodeToByteArray()))
+        // Simulate a local record starting after launchAskWait elapsed (heldCopy changed from null -> id 99).
+        session.heldCopyValue = NuxMachineHeldCopy(id = 99uL, generation = 1u, entry = 0u)
+        askGate.complete(answerSnapshot(syncChannel, "late-answer".encodeToByteArray(), sequence = 1uL))
         advanceUntilIdle()
 
         assertTrue("Stale answer for old copy must be dropped", session.answersReceived.isEmpty())
@@ -264,7 +214,13 @@ class NuxDeviceTest {
             scope = CoroutineScope(SupervisorJob() + dispatcher),
         )
         val session = FakeNuxMachineSession().apply {
-            queuedReports.addLast("report-with-track".encodeToByteArray())
+            queuedReports.add(
+                NuxMachineReportSaid(
+                    number = 1uL,
+                    kind = NuxMachineSaidKind.START,
+                    bytes = "report-with-track".encodeToByteArray(),
+                ),
+            )
             pendingTracks.add(
                 NuxMachineTrack(
                     name = "trial_started",
@@ -276,19 +232,20 @@ class NuxDeviceTest {
                 ),
             )
         }
-        val transport = FakeNuxTransport()
+        val syncChannel = FakeNuxSyncChannel(initialInstallId = installId, initialDistinctId = "user_7")
         val device = NuxDevice(
             kept = kept,
             viewsSha256 = viewsSha,
             openSession = { session },
-            transport = transport,
+            deviceSync = syncChannel,
             disk = disk,
             tracks = tracks,
             refusal = NuxRefusal(),
             askWaitMillis = 1_000L,
             appHere = { true },
             worldNow = { NuxDeviceWorldState(online = true, clear = true) },
-            rounds = null,
+            deviceInstallId = installId,
+            allowedDeviceDistinctIds = { setOf("user_7") },
             actorDispatcher = dispatcher,
             clockMillis = { 10_000L },
         )
@@ -296,7 +253,7 @@ class NuxDeviceTest {
         device.launch()
         advanceUntilIdle()
 
-        assertTrue("taken must NOT be delivered while track capture failed", session.takenReceived.isEmpty())
+        assertTrue("taken must NOT be delivered while track capture failed", session.takenThroughLog.isEmpty())
         assertEquals(1, session.queuedReports.size)
 
         allowCapture.set(true)
@@ -304,7 +261,7 @@ class NuxDeviceTest {
         advanceUntilIdle()
 
         assertEquals(1, trackService.captured.size)
-        assertEquals(1, session.takenReceived.size)
+        assertEquals(listOf(1uL), session.takenThroughLog)
         assertTrue(session.queuedReports.isEmpty())
         device.end()
     }
@@ -313,45 +270,51 @@ class NuxDeviceTest {
     fun sharedPerPersonRefusalStopsAllRequestsAcrossDevices() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val refusal = NuxRefusal()
-        val transport = FakeNuxTransport { _, _ -> NuxReply.Refused("nux.too_many_installs") }
+        val syncChannel = FakeNuxSyncChannel(initialInstallId = installId, initialDistinctId = "user_7").apply {
+            syncHandler = { _, _, _ ->
+                throw NuxieSyncApiError.Unauthorized("authentication_failed")
+            }
+        }
         val device1 = NuxDevice(
             kept = kept,
             viewsSha256 = viewsSha,
             openSession = { FakeNuxMachineSession() },
-            transport = transport,
+            deviceSync = syncChannel,
             disk = disk,
             tracks = null,
             refusal = refusal,
             askWaitMillis = 1_000L,
             appHere = { true },
             worldNow = { NuxDeviceWorldState(online = true, clear = true) },
-            rounds = null,
+            deviceInstallId = installId,
+            allowedDeviceDistinctIds = { setOf("user_7") },
             actorDispatcher = dispatcher,
         )
         val device2 = NuxDevice(
             kept = kept.copy(experience = "exp_other"),
             viewsSha256 = viewsSha,
             openSession = { FakeNuxMachineSession() },
-            transport = transport,
+            deviceSync = syncChannel,
             disk = disk,
             tracks = null,
             refusal = refusal,
             askWaitMillis = 1_000L,
             appHere = { true },
             worldNow = { NuxDeviceWorldState(online = true, clear = true) },
-            rounds = null,
+            deviceInstallId = installId,
+            allowedDeviceDistinctIds = { setOf("user_7") },
             actorDispatcher = dispatcher,
         )
 
         device1.launch()
         advanceUntilIdle()
-        assertEquals("nux.too_many_installs", refusal.code)
-        assertEquals(1, transport.requests.size)
+        assertEquals("unauthorized", refusal.code)
+        assertEquals(1, syncChannel.syncRequests.size)
 
         device2.launch()
         advanceUntilIdle()
         assertTrue(device2.asked)
-        assertEquals("Second device for refused person must not post", 1, transport.requests.size)
+        assertEquals("Second device for refused person must not sync", 1, syncChannel.syncRequests.size)
 
         device1.end()
         device2.end()
@@ -361,23 +324,24 @@ class NuxDeviceTest {
     fun presenceGateAdmitsLeaveImmediatelyAndHoldsReturnUntilAskSettles() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val clock = AtomicLong(1_000L)
-        val askGate = CompletableDeferred<NuxReply>()
+        val askGate = CompletableDeferred<SyncStateSnapshot>()
         val session = FakeNuxMachineSession()
-        val transport = FakeNuxTransport { req, _ ->
-            if (req.kind == NuxRequest.Kind.ASK_IF_CURRENT) askGate.await() else NuxReply.Later("none")
+        val syncChannel = FakeNuxSyncChannel(initialInstallId = installId, initialDistinctId = "user_7").apply {
+            syncHandler = { _, _, _ -> askGate.await() }
         }
         val device = NuxDevice(
             kept = kept,
             viewsSha256 = viewsSha,
             openSession = { session },
-            transport = transport,
+            deviceSync = syncChannel,
             disk = disk,
             tracks = null,
             refusal = NuxRefusal(),
             askWaitMillis = 5_000L,
             appHere = { true },
             worldNow = { NuxDeviceWorldState(online = true, clear = true) },
-            rounds = null,
+            deviceInstallId = installId,
+            allowedDeviceDistinctIds = { setOf("user_7") },
             actorDispatcher = dispatcher,
             clockMillis = { clock.get() },
         )
@@ -401,7 +365,7 @@ class NuxDeviceTest {
         assertEquals(listOf(false to 2_000L), session.presenceLog)
 
         // Complete the ask -> held return is released at its original timestamp 3_000L.
-        askGate.complete(NuxReply.Answer("ok".encodeToByteArray()))
+        askGate.complete(answerSnapshot(syncChannel, "ok".encodeToByteArray(), sequence = 1uL))
         advanceUntilIdle()
         assertEquals(listOf(false to 2_000L, true to 3_000L), session.presenceLog)
         assertEquals(NuxDevice.Admission.NOW, device.admit(NuxDevice.Inbound.Wake))
@@ -409,16 +373,16 @@ class NuxDeviceTest {
     }
 
     @Test
-    fun serverCallsPostArrivalBeforeAskAboutCallAndSettleOfflineOnlyWhenUnproven() = runTest {
+    fun serverCallsPostArrivalWithRetryAndSettleOfflineOnlyWhenUnproven() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val call1 = NuxMachineCallID(101L)
         val call2 = NuxMachineCallID(202L)
         val online = AtomicBoolean(true)
-        val arrivalReply = AtomicInteger(0)
+        val callAttempt = AtomicInteger(0)
 
         val session = FakeNuxMachineSession().apply {
             openRecord = true
-            pendingCalls[call1] = "ask-101".encodeToByteArray() to "arrival-101".encodeToByteArray()
+            pendingCalls[call1] = "ask-101".encodeToByteArray() to NuxMachineCallArrivalJson("do_work", """{"x":1}""")
             onAsked = { _, id, bytes ->
                 if (id == call1 && bytes.decodeToString() == "waits") {
                     NuxMachineAskedResult.WAITS
@@ -427,17 +391,23 @@ class NuxDeviceTest {
                 }
             }
         }
-        val transport = FakeNuxTransport { req, _ ->
-            when (req.kind) {
-                NuxRequest.Kind.ASK_IF_CURRENT -> NuxReply.Answer("current".encodeToByteArray())
-                NuxRequest.Kind.CALL_ARRIVAL -> {
-                    when (arrivalReply.getAndIncrement()) {
-                        0 -> NuxReply.Later("retry") // KeepOut: must repost call_arrival next walk!
-                        else -> NuxReply.Answer("waits".encodeToByteArray())
-                    }
+        val syncChannel = FakeNuxSyncChannel(initialInstallId = installId, initialDistinctId = "user_7").apply {
+            syncHandler = { _, _, _ -> answerSnapshot(this, "current".encodeToByteArray(), sequence = 1uL) }
+            callServerHandler = {
+                when (callAttempt.getAndIncrement()) {
+                    0 -> throw NuxieSyncApiError.ServiceUnavailable(retryAfterMillis = 100L, detail = "busy")
+                    1 -> SyncCallResponse(
+                        nowMillis = 10_000L,
+                        asked = SyncHex.encode("waits".encodeToByteArray()),
+                        statusCode = 202,
+                        retryAfterMillis = 100L,
+                    )
+                    else -> SyncCallResponse(
+                        nowMillis = 10_000L,
+                        asked = SyncHex.encode("done".encodeToByteArray()),
+                        statusCode = 200,
+                    )
                 }
-                NuxRequest.Kind.ASK_ABOUT_CALL -> NuxReply.Answer("done".encodeToByteArray())
-                else -> NuxReply.Later("none")
             }
         }
 
@@ -445,45 +415,36 @@ class NuxDeviceTest {
             kept = kept,
             viewsSha256 = viewsSha,
             openSession = { session },
-            transport = transport,
+            deviceSync = syncChannel,
             disk = disk,
             tracks = null,
             refusal = NuxRefusal(),
             askWaitMillis = 1_000L,
             appHere = { true },
             worldNow = { NuxDeviceWorldState(online = online.get(), clear = true) },
-            rounds = null,
+            deviceInstallId = installId,
+            allowedDeviceDistinctIds = { setOf("user_7") },
             actorDispatcher = dispatcher,
         )
 
-        // Walk 1: posts call_arrival -> Later (KeepOut) -> does NOT settle offline.
+        // Launch walk posts call1 -> 503 (KeepOut + retry) -> 202 (WAITS + retry) -> 200 (REPLIED)!
         device.launch()
         advanceUntilIdle()
-        assertEquals(listOf(NuxRequest.Kind.ASK_IF_CURRENT, NuxRequest.Kind.CALL_ARRIVAL), transport.requests.map { it.first.kind })
+
+        assertEquals(3, syncChannel.serverCalls.size)
         assertTrue(session.offlineReplies.isEmpty())
-
-        // Walk 2 (reconnect): reposts call_arrival -> Answer("waits") -> transitions to ANSWERED.
-        device.reconnected()
-        advanceUntilIdle()
-        assertEquals(NuxRequest.Kind.CALL_ARRIVAL, transport.requests.last().first.kind)
-        assertTrue(call1 in session.pendingCalls)
-
-        // Walk 3 (reconnect): now posts ask_about_call -> Answer("done") -> REPLIED & settled.
-        device.reconnected()
-        advanceUntilIdle()
-        assertEquals(NuxRequest.Kind.ASK_ABOUT_CALL, transport.requests.last().first.kind)
         assertFalse(call1 in session.pendingCalls)
         assertEquals(0, device.trackedCallAttemptsCount)
 
         // Offline call2 via postServerCall() settles offline immediately without posting.
         online.set(false)
-        session.pendingCalls[call2] = "ask-202".encodeToByteArray() to "arrival-202".encodeToByteArray()
-        val beforeCount = transport.requests.size
+        session.pendingCalls[call2] = "ask-202".encodeToByteArray() to NuxMachineCallArrivalJson("offline_fn", "{}")
+        val beforeCount = syncChannel.serverCalls.size
         val postCall = device.postServerCall()
-        launch(dispatcher) { postCall(call2, "arrival-202".encodeToByteArray()) }
+        launch(dispatcher) { postCall(call2) }
         advanceUntilIdle()
 
-        assertEquals(beforeCount, transport.requests.size)
+        assertEquals(beforeCount, syncChannel.serverCalls.size)
         assertEquals(listOf(call2), session.offlineReplies)
         device.end()
     }
@@ -492,20 +453,22 @@ class NuxDeviceTest {
     fun faultEndsSessionAndRenewsFromPersistedDisk() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val sessions = mutableListOf<FakeNuxMachineSession>()
+        val syncChannel = FakeNuxSyncChannel(initialInstallId = installId, initialDistinctId = "user_7")
         val device = NuxDevice(
             kept = kept,
             viewsSha256 = viewsSha,
             openSession = {
                 FakeNuxMachineSession(initialDisk = "fresh".encodeToByteArray()).also { sessions.add(it) }
             },
-            transport = FakeNuxTransport(),
+            deviceSync = syncChannel,
             disk = disk,
             tracks = null,
             refusal = NuxRefusal(),
             askWaitMillis = 1_000L,
             appHere = { true },
             worldNow = { NuxDeviceWorldState(online = true, clear = true) },
-            rounds = null,
+            deviceInstallId = installId,
+            allowedDeviceDistinctIds = { setOf("user_7") },
             actorDispatcher = dispatcher,
         )
 
@@ -536,25 +499,24 @@ class NuxDeviceTest {
             openRecord = true
             onAnswer = { s, _ -> s.openRecord = false }
         }
-        val transport = FakeNuxTransport { req, _ ->
-            if (req.kind == NuxRequest.Kind.ASK_IF_CURRENT) {
-                NuxReply.Answer("not-current-close".encodeToByteArray())
-            } else {
-                NuxReply.Later("none")
+        val syncChannel = FakeNuxSyncChannel(initialInstallId = installId, initialDistinctId = "user_7").apply {
+            syncHandler = { _, _, _ ->
+                answerSnapshot(this, "not-current-close".encodeToByteArray(), sequence = 1uL)
             }
         }
         val device = NuxDevice(
             kept = kept,
             viewsSha256 = viewsSha,
             openSession = { session },
-            transport = transport,
+            deviceSync = syncChannel,
             disk = disk,
             tracks = null,
             refusal = NuxRefusal(),
             askWaitMillis = 1_000L,
             appHere = { true },
             worldNow = { NuxDeviceWorldState(online = true, clear = true) },
-            rounds = null,
+            deviceInstallId = installId,
+            allowedDeviceDistinctIds = { setOf("user_7") },
             actorDispatcher = dispatcher,
         )
 
@@ -584,32 +546,31 @@ class NuxDeviceTest {
     @Test
     fun supersededAskCancelsPreviousAskAndDropsItsLateAnswer() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val firstAskGate = CompletableDeferred<NuxReply>()
-        val secondAskGate = CompletableDeferred<NuxReply>()
+        val firstAskGate = CompletableDeferred<SyncStateSnapshot>()
+        val secondAskGate = CompletableDeferred<SyncStateSnapshot>()
         val askSeq = AtomicInteger(0)
         val session = FakeNuxMachineSession()
-        val transport = FakeNuxTransport { req, _ ->
-            if (req.kind == NuxRequest.Kind.ASK_IF_CURRENT) {
+        val syncChannel = FakeNuxSyncChannel(initialInstallId = installId, initialDistinctId = "user_7").apply {
+            syncHandler = { _, _, _ ->
                 when (askSeq.getAndIncrement()) {
                     0 -> firstAskGate.await()
                     else -> secondAskGate.await()
                 }
-            } else {
-                NuxReply.Later("none")
             }
         }
         val device = NuxDevice(
             kept = kept,
             viewsSha256 = viewsSha,
             openSession = { session },
-            transport = transport,
+            deviceSync = syncChannel,
             disk = disk,
             tracks = null,
             refusal = NuxRefusal(),
             askWaitMillis = 5_000L,
             appHere = { true },
             worldNow = { NuxDeviceWorldState(online = true, clear = true) },
-            rounds = null,
+            deviceInstallId = installId,
+            allowedDeviceDistinctIds = { setOf("user_7") },
             actorDispatcher = dispatcher,
         )
 
@@ -624,11 +585,11 @@ class NuxDeviceTest {
         assertEquals(2, askSeq.get())
 
         // Even if ask #1 resolves first, it was superseded and must be ignored.
-        firstAskGate.complete(NuxReply.Answer("stale-ask-1".encodeToByteArray()))
+        firstAskGate.complete(answerSnapshot(syncChannel, "stale-ask-1".encodeToByteArray(), sequence = 1uL))
         runCurrent()
         assertTrue(session.answersReceived.isEmpty())
 
-        secondAskGate.complete(NuxReply.Answer("fresh-ask-2".encodeToByteArray()))
+        secondAskGate.complete(answerSnapshot(syncChannel, "fresh-ask-2".encodeToByteArray(), sequence = 2uL))
         advanceUntilIdle()
         assertEquals(listOf("fresh-ask-2"), session.answersReceived.map { it.decodeToString() })
         device.end()
@@ -675,14 +636,13 @@ class NuxDeviceTest {
             kept = kept,
             viewsSha256 = viewsSha,
             openSession = { session },
-            transport = FakeNuxTransport(),
+            deviceSync = null,
             disk = disk,
             tracks = null,
             refusal = NuxRefusal(),
             askWaitMillis = 1_000L,
             appHere = { true },
             worldNow = { NuxDeviceWorldState(online = true, clear = true) },
-            rounds = null,
             actorDispatcher = dispatcher,
         )
 
@@ -712,43 +672,41 @@ class NuxDeviceTest {
     }
 
     @Test
-    fun supersededAskAndProfileAnswersAreRecheckedAtPresenterDeliveryPoint() = runTest {
+    fun supersededAskIsRecheckedAtPresenterDeliveryPoint() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val deliveryEntered = CompletableDeferred<Unit>()
         val releaseDelivery = CompletableDeferred<Unit>()
         val askSeq = AtomicInteger(0)
         val firstAnswerReturned = AtomicBoolean(false)
-        val secondAskGate = CompletableDeferred<NuxReply>()
+        val secondAskGate = CompletableDeferred<SyncStateSnapshot>()
 
         val session = FakeNuxMachineSession().apply {
             openRecord = true
-            askPayload = nuxAskBytes(hasCopy = true, payload = byteArrayOf(0x11))
         }
-        val transport = FakeNuxTransport { req, _ ->
-            if (req.kind == NuxRequest.Kind.ASK_IF_CURRENT) {
+        val syncChannel = FakeNuxSyncChannel(initialInstallId = installId, initialDistinctId = "user_7").apply {
+            syncHandler = { _, _, _ ->
                 when (askSeq.getAndIncrement()) {
                     0 -> {
                         firstAnswerReturned.set(true)
-                        NuxReply.Answer("stale-direct-answer".encodeToByteArray())
+                        answerSnapshot(this, "stale-direct-answer".encodeToByteArray(), sequence = 1uL)
                     }
                     else -> secondAskGate.await()
                 }
-            } else {
-                NuxReply.Later("none")
             }
         }
         val device = NuxDevice(
             kept = kept,
             viewsSha256 = viewsSha,
             openSession = { session },
-            transport = transport,
+            deviceSync = syncChannel,
             disk = disk,
             tracks = null,
             refusal = NuxRefusal(),
             askWaitMillis = 5_000L,
             appHere = { true },
             worldNow = { NuxDeviceWorldState(online = true, clear = true) },
-            rounds = null,
+            deviceInstallId = installId,
+            allowedDeviceDistinctIds = { setOf("user_7") },
             actorDispatcher = dispatcher,
         )
 
@@ -788,80 +746,10 @@ class NuxDeviceTest {
             session.answersReceived.none { it.decodeToString() == "stale-direct-answer" },
         )
 
-        secondAskGate.complete(NuxReply.Answer("fresh-direct-answer".encodeToByteArray()))
+        secondAskGate.complete(answerSnapshot(syncChannel, "fresh-direct-answer".encodeToByteArray(), sequence = 2uL))
         advanceUntilIdle()
         assertEquals(listOf("fresh-direct-answer"), session.answersReceived.map { it.decodeToString() })
         device.end()
-
-        // Part B: profile handIn superseded while suspended at presenter delivery point.
-        val profileDeliveryEntered = CompletableDeferred<Unit>()
-        val releaseProfileDelivery = CompletableDeferred<Unit>()
-        val copyAsk = nuxAskBytes(hasCopy = true, payload = byteArrayOf(0x22))
-        val session2 = FakeNuxMachineSession().apply {
-            openRecord = true
-            askPayload = copyAsk
-        }
-        val rounds = NuxProfileRounds()
-        val round1 = rounds.begin(kept.person)
-        rounds.answered(
-            answers = listOf(NuxProfileAnswer(kept.experience, kept.plan, "stale-profile-answer".encodeToByteArray())),
-            to = NuxProfileAsks(round1, kept.person, true, listOf(NuxProfileCopy(kept.experience, kept.plan, copyAsk))),
-        )
-        val device2 = NuxDevice(
-            kept = kept,
-            viewsSha256 = viewsSha,
-            openSession = { session2 },
-            transport = FakeNuxTransport { req, _ ->
-                if (req.kind == NuxRequest.Kind.ASK_IF_CURRENT) {
-                    NuxReply.Answer("fresh-after-supersede".encodeToByteArray())
-                } else {
-                    NuxReply.Later("none")
-                }
-            },
-            disk = disk,
-            tracks = null,
-            refusal = NuxRefusal(),
-            askWaitMillis = 5_000L,
-            appHere = { true },
-            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
-            rounds = rounds,
-            actorDispatcher = dispatcher,
-        )
-        val slowPresenter2 = object : NuxRecordPresenter by FakeNuxRecordPresenter() {
-            var interceptOnce = true
-            override suspend fun <T> server(
-                admitted: () -> Boolean,
-                block: (NuxMachineSession, Long) -> T,
-            ): NuxPresenterDelivery<T> {
-                if (interceptOnce && !profileDeliveryEntered.isCompleted) {
-                    interceptOnce = false
-                    profileDeliveryEntered.complete(Unit)
-                    releaseProfileDelivery.await()
-                }
-                if (!admitted()) return NuxPresenterDelivery.Dropped
-                return NuxPresenterDelivery.Delivered(block(session2, 1_000L))
-            }
-        }
-        device2.free(slowPresenter2)
-        device2.lend(slowPresenter2) { s -> FakeNuxRecordEdge(s) }
-
-        device2.launch()
-        runCurrent()
-        profileDeliveryEntered.await()
-
-        // Supersede ticket while profile handIn waits at presenter delivery point.
-        device2.presence(here = false)
-        device2.presence(here = true)
-        runCurrent()
-        releaseProfileDelivery.complete(Unit)
-        advanceUntilIdle()
-
-        assertTrue(
-            "Superseded profile answer must be dropped at presenter delivery point",
-            session2.answersReceived.none { it.decodeToString() == "stale-profile-answer" },
-        )
-        assertEquals(listOf("fresh-after-supersede"), session2.answersReceived.map { it.decodeToString() })
-        device2.end()
     }
 
     @Test
@@ -883,14 +771,13 @@ class NuxDeviceTest {
                 kept = kept,
                 viewsSha256 = viewsSha,
                 openSession = { brokenSession },
-                transport = FakeNuxTransport(),
+                deviceSync = null,
                 disk = disk,
                 tracks = null,
                 refusal = NuxRefusal(),
                 askWaitMillis = 1_000L,
                 appHere = { true },
                 worldNow = { NuxDeviceWorldState(online = true, clear = true) },
-                rounds = null,
                 actorDispatcher = dispatcher,
             )
         }.exceptionOrNull()
@@ -911,7 +798,6 @@ class NuxDeviceTest {
 
         val session = FakeNuxMachineSession().apply {
             openRecord = true
-            askPayload = nuxAskBytes(hasCopy = true, payload = byteArrayOf(0x33))
         }
         val wrappedSession = object : NuxMachineSession by session {
             override fun close() {
@@ -925,14 +811,13 @@ class NuxDeviceTest {
             kept = kept,
             viewsSha256 = viewsSha,
             openSession = { wrappedSession },
-            transport = FakeNuxTransport(),
+            deviceSync = null,
             disk = disk,
             tracks = null,
             refusal = NuxRefusal(),
             askWaitMillis = 1_000L,
             appHere = { true },
             worldNow = { NuxDeviceWorldState(online = true, clear = true) },
-            rounds = null,
             actorDispatcher = dispatcher,
         )
 
@@ -950,49 +835,48 @@ class NuxDeviceTest {
                 return NuxPresenterDelivery.Delivered(block(wrappedSession, 1_000L))
             }
         }
-        device.free(presenter)
-        device.lend(presenter) { s ->
-            object : NuxRecordEdge {
-                override suspend fun <T> server(
-                    nowMillis: Long,
-                    admitted: () -> Boolean,
-                    block: (NuxMachineSession) -> T,
-                ): NuxEdgeDelivery<T> = NuxEdgeDelivery.Delivered(block(s))
+        val edge = object : NuxRecordEdge {
+            override suspend fun <T> server(
+                nowMillis: Long,
+                admitted: () -> Boolean,
+                block: (NuxMachineSession) -> T,
+            ): NuxEdgeDelivery<T> = NuxEdgeDelivery.Delivered(block(wrappedSession))
 
-                override suspend fun close() {
-                    if (!deliveryFinished.get()) {
-                        edgeClosedBeforeDeliveryFinished.set(true)
-                    }
-                    edgeClosed.set(true)
+            override suspend fun close() {
+                if (!deliveryFinished.get()) {
+                    edgeClosedBeforeDeliveryFinished.set(true)
                 }
+                edgeClosed.set(true)
             }
         }
 
-        // Start lane entry A (suspended inside presenter.server).
-        val askJob = launch(dispatcher) { device.askingWithCopy() }
+        device.free(presenter)
+        device.lend(presenter) { edge }
+
+        // Start delivery A on the lane via heldCopyForSync() and wait until it is actively inside presenter.server.
+        val askJob = launch(dispatcher) { device.heldCopyForSync() }
         runCurrent()
         deliveryEntered.await()
 
-        // Enqueue intermediate lane entry B (allowAfterEnd = false) behind A, advance so B
-        // actually enters queued(...) and suspends on A.join(), then call recordOver(presenter)
-        // (handingBack, allowAfterEnd = true) and end() (cancelling B!).
+        // Enqueue an intermediate lane entry B (allowAfterEnd = false) behind A.
         device.world(NuxMachineWorldWord.Clock(NuxClock()))
         runCurrent()
+
+        // Start hand-back (which queues behind B) and immediately call device.end() which cancels B!
         device.recordOver(presenter)
         device.end()
         runCurrent()
 
-        assertFalse("edge.close() must NOT run while lane entry A is still active", edgeClosed.get())
-        assertFalse("session.close() must NOT run while lane entry A is still active", session.closed)
+        assertFalse("Edge must NOT close while active delivery A is still running", edgeClosed.get())
+        assertFalse("Session must NOT close while active delivery A is still running", sessionClosedBeforeDeliveryFinished.get())
 
-        // Now finish delivery A -> handingBack must run and cleanly close edge & session.
+        // Release delivery A -> handBack finishes edge.close(), then session closes cleanly.
         releaseDelivery.complete(Unit)
         advanceUntilIdle()
         askJob.cancel()
 
-        assertFalse("edge must never close before delivery A finishes", edgeClosedBeforeDeliveryFinished.get())
-        assertFalse("session must never close before delivery A finishes", sessionClosedBeforeDeliveryFinished.get())
-        assertTrue("edge must close once delivery A finishes", edgeClosed.get())
-        assertTrue("session must close once delivery A finishes", session.closed)
+        assertTrue("Edge must close after delivery A completes", edgeClosed.get())
+        assertFalse("Edge closed before delivery A finished", edgeClosedBeforeDeliveryFinished.get())
+        assertFalse("Session closed before delivery A finished", sessionClosedBeforeDeliveryFinished.get())
     }
 }

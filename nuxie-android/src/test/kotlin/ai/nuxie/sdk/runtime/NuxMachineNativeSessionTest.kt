@@ -3,14 +3,17 @@ package ai.nuxie.sdk.runtime
 import ai.nuxie.sdk.nux.NuxClock
 import ai.nuxie.sdk.nux.NuxEventValue
 import ai.nuxie.sdk.nux.NuxMachineAskedResult
+import ai.nuxie.sdk.nux.NuxMachineCallArrivalJson
 import ai.nuxie.sdk.nux.NuxMachineCallID
 import ai.nuxie.sdk.nux.NuxMachineControlEvent
 import ai.nuxie.sdk.nux.NuxMachineDetent
 import ai.nuxie.sdk.nux.NuxMachineEnding
 import ai.nuxie.sdk.nux.NuxMachineError
 import ai.nuxie.sdk.nux.NuxMachineFailure
+import ai.nuxie.sdk.nux.NuxMachineHeldCopy
 import ai.nuxie.sdk.nux.NuxMachinePresentation
 import ai.nuxie.sdk.nux.NuxMachineReply
+import ai.nuxie.sdk.nux.NuxMachineSaidKind
 import ai.nuxie.sdk.nux.NuxMachineShown
 import ai.nuxie.sdk.nux.NuxMachineSwipeWould
 import ai.nuxie.sdk.nux.NuxMachineValue
@@ -245,9 +248,29 @@ class NuxMachineNativeSessionTest {
         session.sceneControl(NuxMachineShown(1L, 7L), sceneObj, NuxMachineControlEvent.CHANGE, "hi", 3200L)
         assertEquals("hi", api.lastControlText)
         val cid = NuxMachineCallID(99L, 3, 12L)
-        assertArrayEquals(byteArrayOf(7, 7), session.callArrival(cid))
+        assertEquals(
+            NuxMachineCallArrivalJson(send = "server_fn", argumentsJson = """{"k":"v"}"""),
+            session.callArrivalJson(cid),
+        )
         assertEquals(NuxMachineAskedResult.REPLIED, session.asked(cid, byteArrayOf(1), 3300L))
         session.reply(cid, NuxMachineReply.Failure(NuxMachineFailure(NuxMachineFailure.Code.OFFLINE, "net", "offline")), 3400L)
+
+        // Sync CAPI helpers: reportSaids, heldCopy, taken(through)
+        api.reportSaidsResult = listOf(
+            Triple(10L, NuxMachineSaidKind.START.cKind, byteArrayOf(0x01, 0x02)),
+            Triple(11L, NuxMachineSaidKind.ENDING.cKind, byteArrayOf(0x03)),
+        )
+        api.heldCopyResult = NuxMachineHeldCopy(id = 42uL, generation = 3u, entry = 7u)
+        val saids = session.reportSaids()
+        assertEquals(2, saids.size)
+        assertEquals(10uL, saids[0].number)
+        assertEquals(NuxMachineSaidKind.START, saids[0].kind)
+        assertArrayEquals(byteArrayOf(0x01, 0x02), saids[0].bytes)
+        assertEquals(11uL, saids[1].number)
+        assertEquals(NuxMachineSaidKind.ENDING, saids[1].kind)
+        assertEquals(NuxMachineHeldCopy(id = 42uL, generation = 3u, entry = 7u), session.heldCopy())
+        session.taken(through = 11uL)
+        assertEquals(listOf(11L), api.takenNumbers)
 
         session.close()
         assertEquals(1, api.freeCount)
@@ -379,7 +402,12 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
     var nextScenePressStatus: Int = NUX_MACHINE_OK
     var wakeStatusResult: Int = NUX_MACHINE_OK
     var callArrivalStatus: Int = NUX_MACHINE_OK
-    var callArrivalBytes: ByteArray = byteArrayOf(7, 7)
+    var callArrivalSend: String = "server_fn"
+    var callArrivalArgumentsJson: String = """{"k":"v"}"""
+    var reportSaidsResult: List<Triple<Long, Int, ByteArray>> = emptyList()
+    var heldCopyResult: NuxMachineHeldCopy? = null
+    var takenNumbers = mutableListOf<Long>()
+    var closedInstances = mutableListOf<Long>()
     var replyStatusResult: Int = NUX_MACHINE_OK
     var onStartWith: (() -> Int)? = null
     var onNavigateWould: ((String) -> Pair<Boolean, Int>)? = null
@@ -485,7 +513,10 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
         return 0
     }
 
-    override fun closed(handle: Long, instance: Long, nowMillis: Long): Int = NUX_MACHINE_OK
+    override fun closed(handle: Long, instance: Long, nowMillis: Long): Int {
+        closedInstances.add(instance)
+        return NUX_MACHINE_OK
+    }
     override fun hostFault(handle: Long, code: Int): Int = NUX_MACHINE_OK
 
     override fun reply(
@@ -547,15 +578,54 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
     override fun say(handle: Long): Int = NUX_MACHINE_OK
     override fun reportCount(handle: Long, statusOut: IntArray): Int {
         statusOut[0] = NUX_MACHINE_OK
-        return 0
+        return reportSaidsResult.size
     }
 
-    override fun report(handle: Long, index: Int, numberOut: LongArray, statusOut: IntArray): ByteArray? {
-        statusOut[0] = NUX_MACHINE_OUT_OF_RANGE
-        return null
+    override fun reportSaid(
+        handle: Long,
+        index: Int,
+        numberOut: LongArray,
+        kindOut: IntArray,
+        statusOut: IntArray,
+    ): ByteArray? {
+        val item = reportSaidsResult.getOrNull(index)
+        if (item == null) {
+            statusOut[0] = NUX_MACHINE_OUT_OF_RANGE
+            return null
+        }
+        numberOut[0] = item.first
+        kindOut[0] = item.second
+        statusOut[0] = NUX_MACHINE_OK
+        return item.third.copyOf()
     }
 
-    override fun taken(handle: Long, bytes: ByteArray): Int = NUX_MACHINE_OK
+    override fun heldCopy(
+        handle: Long,
+        hasCopyOut: BooleanArray,
+        recordOut: LongArray,
+        generationOut: IntArray,
+        hasEntryOut: BooleanArray,
+        entryOut: IntArray,
+    ): Int {
+        val held = heldCopyResult
+        if (held == null) {
+            hasCopyOut[0] = false
+            return NUX_MACHINE_OK
+        }
+        hasCopyOut[0] = true
+        recordOut[0] = held.id.toLong()
+        generationOut[0] = held.generation.toInt()
+        val entry = held.entry
+        hasEntryOut[0] = entry != null
+        entryOut[0] = entry?.toInt() ?: 0
+        return NUX_MACHINE_OK
+    }
+
+    override fun takenNumber(handle: Long, takenNumber: Long): Int {
+        takenNumbers.add(takenNumber)
+        return NUX_MACHINE_OK
+    }
+
     override fun askIfCurrent(handle: Long, asksOut: BooleanArray, statusOut: IntArray): ByteArray? {
         asksOut[0] = false
         statusOut[0] = NUX_MACHINE_OK
@@ -573,15 +643,18 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
         return null
     }
 
-    override fun callArrival(
+    override fun callArrivalJson(
         handle: Long,
         record: Long,
         generation: Int,
         counter: Long,
-        statusOut: IntArray,
-    ): ByteArray {
-        statusOut[0] = callArrivalStatus
-        return if (callArrivalStatus == NUX_MACHINE_OK) callArrivalBytes else ByteArray(0)
+        outPair: Array<String?>,
+    ): Int {
+        if (callArrivalStatus == NUX_MACHINE_OK) {
+            outPair[0] = callArrivalSend
+            outPair[1] = callArrivalArgumentsJson
+        }
+        return callArrivalStatus
     }
 
     override fun asked(

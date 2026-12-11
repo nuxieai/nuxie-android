@@ -1,7 +1,13 @@
 package ai.nuxie.sdk.nux
 
+import ai.nuxie.sdk.sync.SyncCallResponse
+import ai.nuxie.sdk.sync.SyncHex
+import ai.nuxie.sdk.sync.SyncPlanAnswer
+import ai.nuxie.sdk.sync.SyncRecord
+import ai.nuxie.sdk.sync.SyncStateSnapshot
 import java.io.File
 import java.nio.file.Files
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
@@ -51,11 +57,11 @@ class NuxHostTest {
         val httpTransport = FakeHttpAssetTransport().apply {
             register(publication, planBytes, viewsBytes, mapOf("images/hero.png" to heroBytes))
         }
-        val askGate = CompletableDeferred<NuxReply>()
-        val nuxTransport = FakeNuxTransport { req, _ ->
-            if (req.kind == NuxRequest.Kind.ASK_IF_CURRENT) askGate.await() else NuxReply.Later("none")
+        val askGate = CompletableDeferred<SyncStateSnapshot>()
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_1").apply {
+            syncHandler = { _, _, _ -> askGate.await() }
         }
-        val services = testServices(tempDir, httpTransport = httpTransport, nuxTransport = nuxTransport, ioDispatcher = dispatcher)
+        val services = testServices(tempDir, httpTransport = httpTransport, syncChannel = syncChannel, ioDispatcher = dispatcher)
         val presenters = mutableListOf<FakeNuxRecordPresenter>()
 
         val host = NuxHost(
@@ -68,7 +74,8 @@ class NuxHostTest {
         )
 
         host.begin(services)
-        host.profile(listOf(publication), TEST_ASSET_BASE, person = 1L, admission = 1L)
+        host.personIs(person = 1L, distinctId = "user_1")
+        syncChannel.emitSnapshot(published = syncPublishedOf(listOf(publication)))
         runCurrent()
 
         // Plan, views, and background asset are fetched and verified into NuxFiles.
@@ -83,7 +90,18 @@ class NuxHostTest {
         assertEquals(0, host.recordsStarted)
 
         // Once launch ask answers, queued record starts automatically!
-        askGate.complete(NuxReply.Answer("current".encodeToByteArray()))
+        askGate.complete(
+            syncChannel.state.value.copy(
+                stateSequence = 10uL,
+                answersSyncSequence = 10uL,
+                answers = mapOf(
+                    publication.experienceId to SyncPlanAnswer(
+                        plan = publication.plan.sha256,
+                        answer = SyncHex.encode("current".encodeToByteArray()),
+                    ),
+                ),
+            ),
+        )
         advanceUntilIdle()
         assertEquals(1, host.recordsStarted)
         assertEquals(1, presenters.size)
@@ -164,14 +182,30 @@ class NuxHostTest {
         val views = "views-copy".encodeToByteArray()
         val pub = samplePublication("exp_copy", plan, views)
         val httpTransport = FakeHttpAssetTransport().apply { register(pub, plan, views) }
-        val nuxTransport = FakeNuxTransport { req, _ ->
-            when (req.kind) {
-                NuxRequest.Kind.ASK_IF_CURRENT -> NuxReply.Answer("current".encodeToByteArray())
-                NuxRequest.Kind.TAKE_COPY -> NuxReply.Answer("empty-copy".encodeToByteArray())
-                else -> NuxReply.Later("none")
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_1").apply {
+            syncHandler = { _, _, _ ->
+                state.value.copy(
+                    stateSequence = 10uL,
+                    answersSyncSequence = 10uL,
+                    answers = mapOf(
+                        pub.experienceId to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode("current".encodeToByteArray()),
+                        ),
+                    ),
+                    records = listOf(
+                        SyncRecord(
+                            experience = pub.experienceId,
+                            id = 1uL,
+                            generation = 1u,
+                            alive = true,
+                            copy = SyncHex.encode("empty-copy".encodeToByteArray()),
+                        ),
+                    ),
+                )
             }
         }
-        val services = testServices(tempDir, httpTransport = httpTransport, nuxTransport = nuxTransport, ioDispatcher = dispatcher)
+        val services = testServices(tempDir, httpTransport = httpTransport, syncChannel = syncChannel, ioDispatcher = dispatcher)
         val copyGate = CompletableDeferred<Unit>()
         val started = mutableListOf<NuxRecordStart>()
 
@@ -195,7 +229,8 @@ class NuxHostTest {
         )
 
         host.begin(services)
-        host.profile(listOf(pub), TEST_ASSET_BASE, person = 1L, admission = 1L)
+        host.personIs(person = 1L, distinctId = "user_1")
+        syncChannel.emitSnapshot(published = syncPublishedOf(listOf(pub)))
         runCurrent()
         assertEquals(1, started.size)
         assertTrue(started[0] is NuxRecordStart.Copy)
@@ -312,62 +347,6 @@ class NuxHostTest {
         assertNull(host.device("exp_w"))
         assertNull(services.files.stored(pub.plan.sha256))
 
-        host.end()
-    }
-
-    @Test
-    fun profileAsksCollectsCopiesAndProfileAnsweredFeedsForegroundReturn() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val plan = "plan-round".encodeToByteArray()
-        val views = "views-round".encodeToByteArray()
-        val pub = samplePublication("exp_round", plan, views)
-        val httpTransport = FakeHttpAssetTransport().apply { register(pub, plan, views) }
-        val copyAsk = nuxAskBytes(hasCopy = true, payload = byteArrayOf(0x7A))
-        val createdSessions = mutableListOf<FakeNuxMachineSession>()
-        val nuxTransport = FakeNuxTransport()
-        val services = testServices(tempDir, httpTransport = httpTransport, nuxTransport = nuxTransport, ioDispatcher = dispatcher)
-
-        val host = NuxHost(
-            sessionFactory = { _, _ ->
-                FakeNuxMachineSession().apply {
-                    askPayload = copyAsk
-                }.also { createdSessions.add(it) }
-            },
-            presenterFactory = { req -> FakeNuxRecordPresenter(req) },
-            askWaitMillis = 1_000L,
-            actorDispatcher = dispatcher,
-            ioDispatcher = dispatcher,
-        )
-
-        host.begin(services)
-        host.profile(listOf(pub), TEST_ASSET_BASE, person = 5L, admission = 1L)
-        advanceUntilIdle()
-
-        val asks = host.profileAsks(person = 5L)
-        assertNotNull(asks)
-        assertEquals(1, asks!!.copies.size)
-        assertEquals("exp_round", asks.copies.single().experienceId)
-        assertArrayEquals(copyAsk, asks.copies.single().body)
-        assertNull("profileAsks for another person must return null", host.profileAsks(person = 99L))
-
-        val directAsksBefore = nuxTransport.requests.count { it.first.kind == NuxRequest.Kind.ASK_IF_CURRENT }
-        host.presence(here = false)
-        advanceUntilIdle()
-        val returnAsks = host.profileAsks(person = 5L)!!
-        host.presence(here = true)
-        runCurrent()
-        host.profileAnswered(
-            answers = listOf(NuxProfileAnswer("exp_round", pub.plan.sha256, "round-answer".encodeToByteArray())),
-            to = returnAsks,
-        )
-        advanceUntilIdle()
-
-        assertEquals(
-            "Foreground return must consume profile round answer without posting direct ask_if_current",
-            directAsksBefore,
-            nuxTransport.requests.count { it.first.kind == NuxRequest.Kind.ASK_IF_CURRENT },
-        )
-        assertArrayEquals("round-answer".encodeToByteArray(), createdSessions.last().answersReceived.last())
         host.end()
     }
 
@@ -491,11 +470,11 @@ class NuxHostTest {
         val views = "views-timeout".encodeToByteArray()
         val pub = samplePublication("exp_timeout", plan, views)
         val httpTransport = FakeHttpAssetTransport().apply { register(pub, plan, views) }
-        val neverAnswers = CompletableDeferred<NuxReply>()
-        val nuxTransport = FakeNuxTransport { req, _ ->
-            if (req.kind == NuxRequest.Kind.ASK_IF_CURRENT) neverAnswers.await() else NuxReply.Later("none")
+        val neverAnswers = CompletableDeferred<SyncStateSnapshot>()
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_1").apply {
+            syncHandler = { _, _, _ -> neverAnswers.await() }
         }
-        val services = testServices(tempDir, httpTransport = httpTransport, nuxTransport = nuxTransport, ioDispatcher = dispatcher)
+        val services = testServices(tempDir, httpTransport = httpTransport, syncChannel = syncChannel, ioDispatcher = dispatcher)
 
         val host = NuxHost(
             sessionFactory = { _, _ -> FakeNuxMachineSession(starts = setOf("go")) },
@@ -507,7 +486,8 @@ class NuxHostTest {
         )
 
         host.begin(services)
-        host.profile(listOf(pub), TEST_ASSET_BASE, person = 1L, admission = 1L)
+        host.personIs(person = 1L, distinctId = "user_1")
+        syncChannel.emitSnapshot(published = syncPublishedOf(listOf(pub)))
         runCurrent()
 
         clock.set(70_100L)
@@ -533,16 +513,23 @@ class NuxHostTest {
         val pub = samplePublication("exp_letgo", plan, views)
         val httpTransport = FakeHttpAssetTransport().apply { register(pub, plan, views) }
         val askCount = AtomicLong(0L)
-        val nuxTransport = FakeNuxTransport { req, _ ->
-            when (req.kind) {
-                NuxRequest.Kind.ASK_IF_CURRENT -> {
-                    val n = askCount.incrementAndGet()
-                    NuxReply.Answer((if (n == 1L) "current" else "let-go").encodeToByteArray())
-                }
-                else -> NuxReply.Later("none")
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_1").apply {
+            syncHandler = { _, _, _ ->
+                val n = askCount.incrementAndGet()
+                val ans = if (n == 1L) "current" else "let-go"
+                state.value.copy(
+                    stateSequence = (n + 10L).toULong(),
+                    answersSyncSequence = (n + 10L).toULong(),
+                    answers = mapOf(
+                        pub.experienceId to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(ans.encodeToByteArray()),
+                        ),
+                    ),
+                )
             }
         }
-        val services = testServices(tempDir, httpTransport = httpTransport, nuxTransport = nuxTransport, ioDispatcher = dispatcher)
+        val services = testServices(tempDir, httpTransport = httpTransport, syncChannel = syncChannel, ioDispatcher = dispatcher)
         val presenters = mutableListOf<FakeNuxRecordPresenter>()
 
         val host = NuxHost(
@@ -561,7 +548,8 @@ class NuxHostTest {
         )
 
         host.begin(services)
-        host.profile(listOf(pub), TEST_ASSET_BASE, person = 1L, admission = 1L)
+        host.personIs(person = 1L, distinctId = "user_1")
+        syncChannel.emitSnapshot(published = syncPublishedOf(listOf(pub)))
         advanceUntilIdle()
 
         clock.set(80_100L)
@@ -593,15 +581,37 @@ class NuxHostTest {
         val pub = samplePublication("exp_epoch", plan, views)
         val httpTransport = FakeHttpAssetTransport().apply { register(pub, plan, views) }
         val callId = NuxMachineCallID(777L)
-        val nuxTransport = FakeNuxTransport { req, _ ->
-            when (req.kind) {
-                NuxRequest.Kind.ASK_IF_CURRENT -> NuxReply.Answer("current".encodeToByteArray())
-                NuxRequest.Kind.TAKE_COPY -> NuxReply.Answer("copy-1".encodeToByteArray())
-                NuxRequest.Kind.CALL_ARRIVAL -> NuxReply.Answer("call-ok".encodeToByteArray())
-                else -> NuxReply.Later("none")
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_1").apply {
+            syncHandler = { _, _, _ ->
+                state.value.copy(
+                    stateSequence = 10uL,
+                    answersSyncSequence = 10uL,
+                    answers = mapOf(
+                        pub.experienceId to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode("current".encodeToByteArray()),
+                        ),
+                    ),
+                    records = listOf(
+                        SyncRecord(
+                            experience = pub.experienceId,
+                            id = 1uL,
+                            generation = 1u,
+                            alive = true,
+                            copy = SyncHex.encode("copy-1".encodeToByteArray()),
+                        ),
+                    ),
+                )
+            }
+            callServerHandler = {
+                SyncCallResponse(
+                    nowMillis = 90_000L,
+                    asked = SyncHex.encode("call-ok".encodeToByteArray()),
+                    statusCode = 200,
+                )
             }
         }
-        val services = testServices(tempDir, httpTransport = httpTransport, nuxTransport = nuxTransport, ioDispatcher = dispatcher)
+        val services = testServices(tempDir, httpTransport = httpTransport, syncChannel = syncChannel, ioDispatcher = dispatcher)
         val priorEdgeCloseGate = CompletableDeferred<Unit>()
         val priorEdgeClosing = CompletableDeferred<Unit>()
         var secondPresenterRequest: NuxRecordPresenterRequest? = null
@@ -649,10 +659,10 @@ class NuxHostTest {
                     FakeNuxRecordPresenter(req) { presenter, _, edge ->
                         val s = edge.session as FakeNuxMachineSession
                         s.openRecord = true
-                        s.pendingCalls[callId] = "ask-777".encodeToByteArray() to "arrival-777".encodeToByteArray()
+                        s.pendingCalls[callId] = "ask-777".encodeToByteArray() to NuxMachineCallArrivalJson("do_777", "{}")
                         presenter.updateStatus(NuxRecordStatus.OPEN)
                         // Immediately issue a serverCall from the new presenter!
-                        req.serverCall(callId, "arrival-777".encodeToByteArray())
+                        req.serverCall(callId)
                     }
                 }
             },
@@ -663,7 +673,8 @@ class NuxHostTest {
         )
 
         host.begin(services)
-        host.profile(listOf(pub), TEST_ASSET_BASE, person = 1L, admission = 1L)
+        host.personIs(person = 1L, distinctId = "user_1")
+        syncChannel.emitSnapshot(published = syncPublishedOf(listOf(pub)))
         runCurrent()
         // Wait until first (copy) record finishes DID_NOT_START and its edge.close() is suspended in hand-back.
         priorEdgeClosing.await()
@@ -679,8 +690,8 @@ class NuxHostTest {
         advanceUntilIdle()
 
         assertTrue(
-            "New presenter's serverCall must use post-hand-back epoch and post CALL_ARRIVAL",
-            nuxTransport.requests.any { it.first.kind == NuxRequest.Kind.CALL_ARRIVAL },
+            "New presenter's serverCall must use post-hand-back epoch and post /v1/call",
+            syncChannel.serverCalls.any { it.send == "do_777" },
         )
         assertFalse(
             "Server call must be settled once CALL_ARRIVAL answered",

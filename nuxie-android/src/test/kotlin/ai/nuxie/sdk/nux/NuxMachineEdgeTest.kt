@@ -337,7 +337,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { orderLog.add("disk"); true },
             tracked = { orderLog.add("tracks") },
-            serverCall = { _, _ -> },
+            serverCall = { _ -> },
             onReport = { reports.add(it) },
             runtime = runtime,
             dispatcher = dispatcher,
@@ -461,7 +461,7 @@ class NuxMachineEdgeTest {
                 },
                 keepDisk = { true },
                 tracked = {},
-                serverCall = { _, _ -> },
+                serverCall = { _ -> },
                 onReport = {},
                 runtime = runtime,
                 rendererProvider = { renderer },
@@ -557,7 +557,7 @@ class NuxMachineEdgeTest {
             ),
         )
         val session = NuxMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), machineApi)
-        val serverCallsReceived = mutableListOf<Pair<NuxMachineCallID, ByteArray>>()
+        val serverCallsReceived = mutableListOf<NuxMachineCallID>()
         val storeCallsReceived = mutableListOf<String>()
         val eventOrder = mutableListOf<String>()
 
@@ -576,9 +576,9 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { eventOrder.add("disk"); true },
             tracked = { eventOrder.add("tracks") },
-            serverCall = { id, bytes ->
+            serverCall = { id ->
                 eventOrder.add("server:${id.counter}")
-                serverCallsReceived.add(id to bytes)
+                serverCallsReceived.add(id)
             },
             onReport = {},
             runtime = NuxieRuntime(FakeTypedRuntimeNative()),
@@ -591,7 +591,7 @@ class NuxMachineEdgeTest {
         assertEquals(listOf("restore"), storeCallsReceived)
         assertEquals(listOf(clientCallId), machineApi.replyCallIds)
         assertEquals(1, serverCallsReceived.size)
-        assertEquals(serverCallId, serverCallsReceived.single().first)
+        assertEquals(serverCallId, serverCallsReceived.single())
         assertTrue("Disk must persist before outbound store/server calls", eventOrder.indexOf("disk") < eventOrder.indexOf("store:restore"))
         assertTrue("Tracks must queue before outbound store/server calls", eventOrder.indexOf("tracks") < eventOrder.indexOf("store:restore"))
 
@@ -641,7 +641,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { true },
             tracked = {},
-            serverCall = { _, _ -> },
+            serverCall = { _ -> },
             onReport = {},
             runtime = NuxieRuntime(FakeTypedRuntimeNative()),
             dispatcher = dispatcher,
@@ -653,7 +653,7 @@ class NuxMachineEdgeTest {
         // Read-only server queries MUST NOT replay the retained Call row from `start`.
         val openDelivery = edge.server(nowMillis = 1100L, admitted = { true }) { it.recordOpen() }
         assertEquals(NuxEdgeDelivery.Delivered(true), openDelivery)
-        val arrivalDelivery = edge.server(nowMillis = 1200L, admitted = { true }) { it.callArrival(clientCallId) }
+        val arrivalDelivery = edge.server(nowMillis = 1200L, admitted = { true }) { it.callArrivalJson(clientCallId) }
         assertTrue(arrivalDelivery is NuxEdgeDelivery.Delivered)
         assertEquals(1, storePerformCount)
 
@@ -757,7 +757,7 @@ class NuxMachineEdgeTest {
                         },
                         keepDisk = { true },
                         tracked = {},
-                        serverCall = { _, _ -> },
+                        serverCall = { _ -> },
                         onReport = onReport,
                         runtime = NuxieRuntime(runtimeNative),
                         presenterDispatcher = presenterDispatcher,
@@ -836,7 +836,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { true },
             tracked = {},
-            serverCall = { _, _ -> },
+            serverCall = { _ -> },
             onReport = {},
             runtime = NuxieRuntime(runtimeNative),
             platformFontBytes = { byteArrayOf(99, 98) },
@@ -893,7 +893,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { true },
             tracked = {},
-            serverCall = { _, _ -> },
+            serverCall = { _ -> },
             onReport = { reports.add(it) },
             runtime = NuxieRuntime(FakeTypedRuntimeNative()),
             dispatcher = dispatcher,
@@ -961,7 +961,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { true },
             tracked = {},
-            serverCall = { _, _ -> serverPostCount++ },
+            serverCall = { _ -> serverPostCount++ },
             onReport = {},
             runtime = NuxieRuntime(FakeTypedRuntimeNative()),
             dispatcher = dispatcher,
@@ -998,7 +998,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { persistedDisks.add(it); true },
             tracked = { queuedTracks.add(it) },
-            serverCall = { _, _ -> },
+            serverCall = { _ -> },
             onReport = { reports.add(it) },
             runtime = NuxieRuntime(runtimeNative),
             dispatcher = dispatcher,
@@ -1102,7 +1102,7 @@ class NuxMachineEdgeTest {
                 },
                 keepDisk = { true },
                 tracked = {},
-                serverCall = { _, _ -> },
+                serverCall = { _ -> },
                 onReport = {},
                 runtime = NuxieRuntime(FakeTypedRuntimeNative()),
                 presenterDispatcher = deliveryDispatcher,
@@ -1191,7 +1191,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { true },
             tracked = {},
-            serverCall = { _, _ -> },
+            serverCall = { _ -> },
             onReport = {},
             runtime = NuxieRuntime(runtimeNative),
             videoPlaybackFactory = { player, sources, viewport, needsFrame ->
@@ -1270,7 +1270,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { true },
             tracked = {},
-            serverCall = { _, _ -> },
+            serverCall = { _ -> },
             onReport = {},
             runtime = runtime,
             rendererProvider = { renderer },
@@ -1340,7 +1340,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { true },
             tracked = {},
-            serverCall = { _, _ -> },
+            serverCall = { _ -> },
             onReport = {},
             runtime = NuxieRuntime(runtimeNative),
             dispatcher = dispatcher,
@@ -1419,7 +1419,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { true },
             tracked = {},
-            serverCall = { _, _ -> },
+            serverCall = { _ -> },
             onReport = {},
             runtime = NuxieRuntime(runtimeNative),
             onContentHeightMeasured = { id, height -> measured.add(id to height) },
@@ -1488,7 +1488,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { true },
             tracked = {},
-            serverCall = { _, _ -> },
+            serverCall = { _ -> },
             onReport = { reports.add(it) },
             runtime = NuxieRuntime(runtimeNative),
             dispatcher = dispatcher,
@@ -1561,7 +1561,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { persistedDisks.add(it); true },
             tracked = { queuedTracks.add(it) },
-            serverCall = { _, _ -> },
+            serverCall = { _ -> },
             onReport = { reports.add(it) },
             runtime = NuxieRuntime(runtimeNative),
             dispatcher = dispatcher,
@@ -1613,7 +1613,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { persistedDisks.add(it); true },
             tracked = {},
-            serverCall = { _, _ -> },
+            serverCall = { _ -> },
             onReport = { reports.add(it) },
             runtime = runtime,
             rendererProvider = { renderer },
@@ -1665,7 +1665,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { true },
             tracked = {},
-            serverCall = { _, _ -> },
+            serverCall = { _ -> },
             onReport = {},
             runtime = NuxieRuntime(runtimeNative),
             dispatcher = dispatcher,
@@ -1735,7 +1735,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { true },
             tracked = {},
-            serverCall = { _, _ -> },
+            serverCall = { _ -> },
             onReport = {},
             runtime = NuxieRuntime(runtimeNative),
             videoPlaybackFactory = { player, sources, viewport, needsFrame ->
@@ -1828,7 +1828,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { true },
             tracked = {},
-            serverCall = { _, _ -> },
+            serverCall = { _ -> },
             onReport = {},
             runtime = runtime,
             rendererProvider = { renderer },
@@ -1922,7 +1922,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { true },
             tracked = {},
-            serverCall = { _, _ -> },
+            serverCall = { _ -> },
             onReport = {},
             runtime = runtime,
             rendererProvider = { renderer },
@@ -2003,7 +2003,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { true },
             tracked = {},
-            serverCall = { _, _ -> },
+            serverCall = { _ -> },
             onReport = {},
             runtime = NuxieRuntime(runtimeNative),
             videoPlaybackFactory = { player, sources, viewport, needsFrame ->
@@ -2082,7 +2082,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { true },
             tracked = {},
-            serverCall = { _, _ -> },
+            serverCall = { _ -> },
             onReport = { reports.add(it) },
             runtime = NuxieRuntime(runtimeNative),
             dispatcher = dispatcher,
@@ -2161,7 +2161,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { true },
             tracked = {},
-            serverCall = { _, _ -> },
+            serverCall = { _ -> },
             onReport = {},
             runtime = runtime,
             rendererProvider = { renderer },
@@ -2246,7 +2246,7 @@ class NuxMachineEdgeTest {
             },
             keepDisk = { true },
             tracked = {},
-            serverCall = { _, _ -> },
+            serverCall = { _ -> },
             onReport = { reports.add(it) },
             runtime = NuxieRuntime(runtimeNative),
             dispatcher = dispatcher,
@@ -2276,6 +2276,70 @@ class NuxMachineEdgeTest {
         )
         assertFalse(edge.renderFrame(nowMillis = 1016L, elapsedSeconds = 0.016, monotonicSeconds = 1.016))
 
+        edge.close()
+    }
+
+    @Test
+    fun closedDeliversHostCloseToSessionAndEmitsEffects() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val shown = NuxMachineShown(journey = 1L, instance = 42L)
+        val machineApi = RecordingMachineNativeApi().apply {
+            presentedResult = arrayOf(presented(shown.journey, shown.instance, "home"))
+        }
+        val reports = mutableListOf<NuxMachineEdgeReport>()
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), machineApi)
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = { _ -> },
+            onReport = { reports.add(it) },
+            runtime = NuxieRuntime(FakeTypedRuntimeNative()),
+            dispatcher = dispatcher,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1000L)
+        advanceUntilIdle()
+        // Keep `shown` in presentedResult when closed() checks `readPresented()`,
+        // and simulate machine clearing presented + emitting End inside closed().
+        machineApi.effectsResult = arrayOf(
+            NativeMachineEffect(
+                kind = NUX_MACHINE_ROW_END,
+                route = null,
+                instance = 0L,
+                presentation = 0,
+                hasReason = false,
+                reason = null,
+                callRecord = 0L,
+                callGeneration = 0,
+                callCounter = 0L,
+                externName = null,
+                awaited = false,
+                place = 0,
+                hasMoment = false,
+                momentMillis = 0L,
+                endOrNoteCode = 1,
+                arguments = emptyArray(),
+            ),
+        )
+
+        edge.closed(shown, nowMillis = 2000L)
+        advanceUntilIdle()
+
+        assertEquals(listOf(42L), machineApi.closedInstances)
+        assertTrue(
+            reports.any { r ->
+                r is NuxMachineEdgeReport.Delivered &&
+                    r.rows.any { it is NuxMachineHostRow.End }
+            },
+        )
         edge.close()
     }
 }

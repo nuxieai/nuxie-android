@@ -9,7 +9,6 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -99,59 +98,5 @@ class NuxPublicationAndAnswersTest {
         assertTrue(NuxPublication.decodeEach(null).isEmpty())
         assertTrue(NuxPublication.decodeEach(JsonNull).isEmpty())
         assertTrue(NuxPublication.decodeEach(JsonPrimitive("not-a-list")).isEmpty())
-    }
-
-    @Test
-    fun profileAsksFiltersEmptyAndDuplicateExperiencesAndProfileAnswersDropsInvalidAndDuplicates() {
-        val asks = NuxProfileAsks(
-            round = 4L,
-            person = 99L,
-            open = true,
-            copies = listOf(
-                NuxProfileCopy("", shaA, byteArrayOf(1)),
-                NuxProfileCopy("exp_1", "", byteArrayOf(1)),
-                NuxProfileCopy("exp_1", shaA, byteArrayOf()),
-                NuxProfileCopy("exp_1", shaA, byteArrayOf(1, 2)),
-                NuxProfileCopy("exp_1", shaB, byteArrayOf(3, 4)), // duplicate experience dropped
-                NuxProfileCopy("exp_2", shaB, byteArrayOf(5)),
-            ),
-        )
-        assertEquals(listOf("exp_1", "exp_2"), asks.copies.map { it.experienceId })
-        assertArrayEquals(byteArrayOf(1, 2), asks.copies.first().body)
-
-        val answers = NuxProfileAnswer.decodeEach(
-            JsonArray(
-                listOf(
-                    buildJsonObject {
-                        put("experienceId", "exp_1")
-                        put("planSha256", shaA)
-                        put("body", "AQID") // [1, 2, 3]
-                    },
-                    buildJsonObject {
-                        put("experienceId", "exp_1") // duplicate dropped
-                        put("planSha256", shaB)
-                        put("body", "BAU=")
-                    },
-                    buildJsonObject {
-                        put("experienceId", "exp_bad_b64")
-                        put("planSha256", shaA)
-                        put("body", "not!base64")
-                    },
-                    buildJsonObject {
-                        put("experienceId", "exp_empty_b64")
-                        put("planSha256", shaA)
-                        put("body", "")
-                    },
-                    buildJsonObject {
-                        put("experienceId", "exp_2")
-                        put("planSha256", shaB)
-                        put("body", "Zm9v") // "foo"
-                    },
-                ),
-            ),
-        )
-        assertEquals(listOf("exp_1", "exp_2"), answers.map { it.experienceId })
-        assertArrayEquals(byteArrayOf(1, 2, 3), answers[0].body)
-        assertArrayEquals("foo".encodeToByteArray(), answers[1].body)
     }
 }

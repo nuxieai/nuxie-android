@@ -1,5 +1,7 @@
 package ai.nuxie.sdk.nux
 
+import ai.nuxie.sdk.sync.SyncNuxSaidKind
+
 /**
  * Pure-Kotlin seam representing one Nux machine session (`nux_machine.h`) so
  * host-side device/session orchestration (`NuxDevice`, `NuxHost`) can be
@@ -46,20 +48,33 @@ internal interface NuxMachineSession : AutoCloseable {
     /** Flushes unsaid device state into queued reports (`nux_machine_say`). */
     fun say()
 
-    /** Queued reports oldest-first (`nux_machine_report_count` / `nux_machine_report`). */
-    fun reports(): List<ByteArray>
+    /**
+     * Queued standalone `Said` reports oldest-first (`nux_machine_report_count` /
+     * `nux_machine_report_said`) for `apps/nuxie-device` `POST /v1/sync`.
+     */
+    fun reportSaids(): List<NuxMachineReportSaid>
 
-    /** Delivers the server's answer to the oldest report (`nux_machine_taken`). */
-    fun taken(bytes: ByteArray)
+    /**
+     * Live copy currently held by this session (`nux_machine_held_copy`),
+     * for `POST /v1/sync`'s `have` list, or `null` when no live copy is held.
+     */
+    fun heldCopy(): NuxMachineHeldCopy?
+
+    /**
+     * Retires every report at or below [through] and lets go of any `Said::Ending`
+     * copy among them (`nux_machine_taken_number`).
+     */
+    fun taken(through: ULong)
 
     /** Outgoing server-placed mutation call asks (`nux_machine_call_ask_count` / `nux_machine_call_ask`). */
     fun callAsks(): List<NuxMachineCallAsk>
 
     /**
-     * Arrival bytes for one outgoing server-placed call (`nux_machine_call_arrival`).
+     * Extern name and JSON arguments object for one pending server-placed call
+     * (`nux_machine_call_arrival_json`) for `POST /v1/call`.
      * Throws [NuxMachineError.UnknownCall] or [NuxMachineError.NoRecord] if the call is no longer open.
      */
-    fun callArrival(call: NuxMachineCallID): ByteArray
+    fun callArrivalJson(call: NuxMachineCallID): NuxMachineCallArrivalJson
 
     /**
      * Delivers a server answer to one outgoing call ask (`nux_machine_asked`).
@@ -81,6 +96,71 @@ internal interface NuxMachineSession : AutoCloseable {
 
     override fun close()
 }
+
+/** Standalone `Said` item kinds returned by `nux_machine_report_said` (`NUX_MACHINE_SAID_*`). */
+internal enum class NuxMachineSaidKind(val cKind: Int) {
+    WORD(1),
+    TOLD(2),
+    START(3),
+    OPENED(4),
+    SAVED(5),
+    NOTE(6),
+    SEND(7),
+    ENDING(8),
+    ;
+
+    /** Maps to `POST /v1/sync`'s [SyncNuxSaidKind], or `null` for [TOLD]. */
+    val deviceSyncKind: SyncNuxSaidKind?
+        get() = when (this) {
+            WORD -> SyncNuxSaidKind.WORD
+            TOLD -> null
+            START -> SyncNuxSaidKind.START
+            OPENED -> SyncNuxSaidKind.OPENED
+            SAVED -> SyncNuxSaidKind.SAVED
+            NOTE -> SyncNuxSaidKind.NOTE
+            SEND -> SyncNuxSaidKind.SEND
+            ENDING -> SyncNuxSaidKind.ENDING
+        }
+
+    companion object {
+        fun fromCKind(raw: Int): NuxMachineSaidKind? = entries.firstOrNull { it.cKind == raw }
+    }
+}
+
+/** One standalone `Said` report (`nux_machine_report_said`) for `POST /v1/sync`. */
+internal class NuxMachineReportSaid(
+    val number: ULong,
+    val kind: NuxMachineSaidKind,
+    bytes: ByteArray,
+) {
+    val bytes: ByteArray = bytes.copyOf()
+
+    override fun equals(other: Any?): Boolean =
+        this === other || (other is NuxMachineReportSaid &&
+            number == other.number &&
+            kind == other.kind &&
+            bytes.contentEquals(other.bytes))
+
+    override fun hashCode(): Int {
+        var result = number.hashCode()
+        result = 31 * result + kind.hashCode()
+        result = 31 * result + bytes.contentHashCode()
+        return result
+    }
+}
+
+/** Identity of the live copy currently held by a session (`nux_machine_held_copy`). */
+internal data class NuxMachineHeldCopy(
+    val id: ULong,
+    val generation: UInt,
+    val entry: UInt? = null,
+)
+
+/** Extern name and JSON arguments object for a pending server call (`nux_machine_call_arrival_json`). */
+internal data class NuxMachineCallArrivalJson(
+    val send: String,
+    val argumentsJson: String,
+)
 
 /** Opens a [NuxMachineSession] for a verified plan and views pair. */
 internal fun interface NuxMachineSessionFactory {

@@ -57,6 +57,7 @@ class NuxSdkWiringTest {
         val endCount = AtomicInteger(0)
         val dismissCount = AtomicInteger(0)
         val persons = CopyOnWriteArrayList<Long>()
+        val personDistinctIds = CopyOnWriteArrayList<Pair<Long, String>>()
         val presences = CopyOnWriteArrayList<Boolean>()
         val profiles = CopyOnWriteArrayList<Triple<List<NuxPublication>, URI, Long>>()
         val withdrawals = CopyOnWriteArrayList<Pair<Long, NuxWithdrawal>>()
@@ -69,6 +70,11 @@ class NuxSdkWiringTest {
 
         override fun personIs(person: Long) {
             persons.add(person)
+        }
+
+        override fun personIs(person: Long, distinctId: String) {
+            persons.add(person)
+            personDistinctIds.add(person to distinctId)
         }
 
         override suspend fun profile(
@@ -266,6 +272,15 @@ class NuxSdkWiringTest {
         )
         Nuxie.setup(context, config)
         val core = requireNotNull(Nuxie.core)
+        core.awaitNuxReady()
+        assertTrue(
+            "NuxieCore must wire DefaultNuxSyncChannel into NuxExperienceServices",
+            runner.services?.syncChannel is DefaultNuxSyncChannel,
+        )
+        assertTrue(
+            "NuxieCore must pass initial person + distinctId on startup",
+            runner.personDistinctIds.isNotEmpty(),
+        )
 
         // 1) Sync delivers published experiences to NuxExperienceRunner.
         Nuxie.syncForTesting()
@@ -279,6 +294,7 @@ class NuxSdkWiringTest {
         Nuxie.identify("alice")
         core.runFacadeOperation {}
         assertEquals("alice", core.identity.distinctId())
+        assertTrue(runner.personDistinctIds.any { it.second == "alice" })
         assertTrue(runner.withdrawals.any { it.second == NuxWithdrawal.SIGNED_IN })
 
         // 3) Identified -> identify("bob") rotates person and withdraws with PERSON_CHANGED.
@@ -287,6 +303,7 @@ class NuxSdkWiringTest {
         val bobPerson = requireNotNull(core.identity.distinctIdAndPerson().second)
         assertNotEquals(initialPerson, bobPerson)
         assertTrue(runner.persons.contains(bobPerson))
+        assertTrue(runner.personDistinctIds.any { it == (bobPerson to "bob") })
         assertTrue(runner.withdrawals.any { it.second == NuxWithdrawal.PERSON_CHANGED })
 
         // 4) Trigger offers scalar values to the runner.

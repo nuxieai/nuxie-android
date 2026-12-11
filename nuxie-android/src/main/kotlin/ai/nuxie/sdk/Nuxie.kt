@@ -298,8 +298,8 @@ object Nuxie {
                     core.nuxExperiences?.let { runner ->
                         core.awaitNuxReady()
                         val admission = core.nextNuxAdmission()
+                        runner.personIs(result.snapshot.personGeneration, trimmed)
                         if (result.personChanged) {
-                            runner.personIs(result.snapshot.personGeneration)
                             runner.withdraw(admission, NuxWithdrawal.PERSON_CHANGED)
                         } else {
                             runner.withdraw(admission, NuxWithdrawal.SIGNED_IN)
@@ -357,7 +357,7 @@ object Nuxie {
                     core.nuxExperiences?.let { runner ->
                         core.awaitNuxReady()
                         val admission = core.nextNuxAdmission()
-                        runner.personIs(snap.personGeneration)
+                        runner.personIs(snap.personGeneration, freshAnon)
                         runner.withdraw(admission, NuxWithdrawal.PERSON_CHANGED)
                     }
                     core.features.handleIdentityChanged(
@@ -397,6 +397,7 @@ object Nuxie {
     suspend fun dismiss() {
         val operation = lifecycle.admit() ?: return
         lifecycle.execute(operation) { core ->
+            core.awaitNuxReady()
             core.nuxExperiences?.dismiss()
         }
     }

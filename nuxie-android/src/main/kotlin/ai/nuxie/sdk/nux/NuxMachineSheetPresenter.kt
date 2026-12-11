@@ -64,6 +64,8 @@ internal interface NuxMachinePresenterEdge : NuxRecordEdge {
         nowMillis: Long,
     ): NuxMachineSwipeDid
 
+    suspend fun closed(shown: NuxMachineShown, nowMillis: Long) {}
+
     suspend fun navigate(address: String, nowMillis: Long): Boolean
     suspend fun refreshAssets()
     suspend fun hostFault(fault: NuxMachineHostFault, nowMillis: Long)
@@ -443,6 +445,20 @@ internal class NuxMachineSheetPresenter(
             }
             takeStartReports()
             readPlan()
+        }
+    }
+
+    override suspend fun dismissPresented() {
+        val root = withContext(mainDispatcher) {
+            if (isEnded() || activeEdge() == null || isLaneStopped()) null else state.wanted.firstOrNull()?.shown
+        } ?: return
+        // Deliver the machine's close event directly (`nux_machine_closed`) rather than a
+        // downward swipe gesture so host-initiated `Nuxie.dismiss()` never triggers an
+        // authored `swipe="control"` press handler that the user did not select.
+        runInLane(fallback = {}) {
+            runDelivery { currentEdge, now ->
+                currentEdge.closed(root, now)
+            }
         }
     }
 

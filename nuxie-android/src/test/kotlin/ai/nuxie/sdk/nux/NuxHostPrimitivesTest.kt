@@ -89,112 +89,24 @@ class NuxHostPrimitivesTest {
         assertNull(disk.read(bogusKey))
         assertTrue(File(dir, keptA1.name + NuxDisk.ABOUT_SUFFIX).isFile)
         assertFalse(File(dir, keptA2.name + NuxDisk.ABOUT_SUFFIX).exists())
-    }
 
-    // MARK: NuxProfileRounds
-
-    @Test
-    fun nuxProfileRoundsAskCarriesCopyAndAnswersHandInRule() {
-        val noCopy = byteArrayOf(0x4E, 0x55, 0x58, 0x43, 0x06, 0x00, 0x01, 0x00)
-        val withCopy = byteArrayOf(0x4E, 0x55, 0x58, 0x43, 0x06, 0x00, 0x01, 0x01, 0x2A)
-        val badNoCopyTrailing = byteArrayOf(0x4E, 0x55, 0x58, 0x43, 0x06, 0x00, 0x01, 0x00, 0xFF.toByte())
-        val badWithCopyEmpty = byteArrayOf(0x4E, 0x55, 0x58, 0x43, 0x06, 0x00, 0x01, 0x01)
-        val badMagic = byteArrayOf(0x00, 0x55, 0x58, 0x43, 0x06, 0x00, 0x01, 0x00)
-
-        assertEquals(false, NuxProfileRounds.askCarriesCopy(noCopy))
-        assertEquals(true, NuxProfileRounds.askCarriesCopy(withCopy))
-        assertNull(NuxProfileRounds.askCarriesCopy(badNoCopyTrailing))
-        assertNull(NuxProfileRounds.askCarriesCopy(badWithCopyEmpty))
-        assertNull(NuxProfileRounds.askCarriesCopy(badMagic))
-        assertNull(NuxProfileRounds.askCarriesCopy(ByteArray(4)))
-
-        val heldNoCopy = NuxProfileRounds.Held("planA", "ans".encodeToByteArray(), sent = null)
-        assertTrue(NuxProfileRounds.answers(heldNoCopy, "planA", noCopy))
-        assertFalse(NuxProfileRounds.answers(heldNoCopy, "planA", withCopy))
-        assertFalse(NuxProfileRounds.answers(heldNoCopy, "planB", noCopy))
-        assertFalse(NuxProfileRounds.answers(heldNoCopy, "planA", null))
-
-        val heldWithCopy = NuxProfileRounds.Held("planA", "ans".encodeToByteArray(), sent = withCopy)
-        assertTrue(NuxProfileRounds.answers(heldWithCopy, "planA", withCopy))
-        assertFalse(NuxProfileRounds.answers(heldWithCopy, "planA", noCopy))
-    }
-
-    @Test
-    fun nuxProfileRoundsEnforcesLiveRoundRetirementSupersededAsksAndKeepOnly() = runBlocking {
-        val rounds = NuxProfileRounds()
-        val kept = NuxDisk.Kept(person = 10L, experience = "exp_1", plan = "a".repeat(64))
-
-        // Round 1 retired by round 2: settling round 1 holds nothing and wakes nobody.
-        val r1 = rounds.begin(10L)
-        val ask1 = rounds.ask(kept)
-        val r2 = rounds.begin(10L)
-
-        val waiter1 = async { rounds.take(ask1) }
-        yield()
-        assertFalse(waiter1.isCompleted)
-
-        rounds.answered(
-            listOf(NuxProfileAnswer("exp_1", "a".repeat(64), "stale".encodeToByteArray())),
-            NuxProfileAsks(round = r1, person = 10L, open = true, copies = emptyList()),
-        )
-        yield()
-        assertFalse("retired round 1 must not wake waiter", waiter1.isCompleted)
-
-        // Superseding ask1 with ask2 wakes waiter1 with null and leaves held answer for ask2.
-        val ask2 = rounds.ask(kept)
-        assertNull(waiter1.await())
-
-        val waiter2 = async { rounds.take(ask2) }
-        yield()
-        assertFalse(waiter2.isCompleted)
-
-        // Settling round 2 with matching plan delivers once; mismatched copy plan is dropped.
-        val copySent = byteArrayOf(0x4E, 0x55, 0x58, 0x43, 0x06, 0x00, 0x01, 0x01, 0x07)
-        rounds.answered(
-            listOf(
-                NuxProfileAnswer("exp_1", "a".repeat(64), "fresh".encodeToByteArray()),
-                NuxProfileAnswer("exp_other", "b".repeat(64), "wrong-plan".encodeToByteArray()),
+        // describe() round-trips sessionId and installId via readAbout(), and remove() deletes both files.
+        val installId = UUID.fromString("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+        disk.describe(keptA1, views = "v1".repeat(32), sessionId = "sess_42", installId = installId)
+        val about = disk.readAbout(keptA1)
+        assertEquals(
+            NuxDisk.About(
+                experience = keptA1.experience,
+                plan = keptA1.plan,
+                views = "v1".repeat(32),
+                sessionId = "sess_42",
+                installId = installId,
             ),
-            NuxProfileAsks(
-                round = r2,
-                person = 10L,
-                open = true,
-                copies = listOf(
-                    NuxProfileCopy("exp_1", "a".repeat(64), copySent),
-                    NuxProfileCopy("exp_other", "c".repeat(64), copySent),
-                ),
-            ),
+            about,
         )
-        val taken = requireNotNull(waiter2.await())
-        assertArrayEquals("fresh".encodeToByteArray(), taken.body)
-        assertArrayEquals(copySent, taken.sent)
-        // Taking a second time returns null (taken at most once).
-        assertNull(rounds.take(ask2))
-        // Mismatched plan answer for exp_other was dropped.
-        val otherAsk = rounds.ask(NuxDisk.Kept(10L, "exp_other", "b".repeat(64)))
-        assertNull(rounds.take(otherAsk))
-
-        // keepOnly wakes waiters of other persons immediately.
-        rounds.begin(20L)
-        val askOtherPerson = rounds.ask(NuxDisk.Kept(20L, "exp_1", "a".repeat(64)))
-        val waiterOther = async { rounds.take(askOtherPerson) }
-        yield()
-        assertFalse(waiterOther.isCompleted)
-        rounds.keepOnly(10L)
-        assertNull(waiterOther.await())
-
-        // Cancelled waiter cleans up cleanly without consuming held answer.
-        val r3 = rounds.begin(10L)
-        val askCancel = rounds.ask(kept)
-        val cancelledJob = launch { rounds.take(askCancel) }
-        yield()
-        cancelledJob.cancelAndJoin()
-        val askAlive = rounds.ask(kept)
-        rounds.answered(
-            listOf(NuxProfileAnswer("exp_1", "a".repeat(64), "kept".encodeToByteArray())),
-            NuxProfileAsks(round = r3, person = 10L, open = true, copies = emptyList()),
-        )
-        assertArrayEquals("kept".encodeToByteArray(), requireNotNull(rounds.take(askAlive)).body)
+        disk.remove(keptA1)
+        assertNull(disk.read(keptA1))
+        assertNull(disk.readAbout(keptA1))
     }
 
     // MARK: NuxClock
@@ -272,32 +184,6 @@ class NuxHostPrimitivesTest {
         assertTrue(tracks.captured(listOf(t1, t2), "exp_1"))
         assertEquals(listOf("first", "second", "second"), seen.map { it.name })
         assertEquals("retry must reuse deterministic eventId", seen[1].eventId, seen[2].eventId)
-    }
-
-    @Test
-    fun nuxProfileRoundsTakeOnCancelledCoroutineDoesNotConsumeHeldAnswer() = runBlocking {
-        val rounds = NuxProfileRounds()
-        val kept = NuxDisk.Kept(person = 11L, experience = "exp_cancel", plan = "a".repeat(64))
-        val roundId = rounds.begin(11L)
-        val asks = NuxProfileAsks(round = roundId, person = 11L, open = true, copies = emptyList())
-        rounds.answered(
-            answers = listOf(NuxProfileAnswer("exp_cancel", "a".repeat(64), "held-bytes".encodeToByteArray())),
-            to = asks,
-        )
-        val ask = rounds.ask(kept)
-
-        val cancelledJob = kotlinx.coroutines.Job().apply { cancel() }
-        val caught = runCatching {
-            kotlinx.coroutines.withContext(cancelledJob) {
-                rounds.take(ask)
-            }
-        }.exceptionOrNull()
-        assertTrue("take on cancelled coroutine must throw CancellationException", caught is kotlinx.coroutines.CancellationException)
-
-        // Held answer must still be intact for an active take!
-        val taken = rounds.take(ask)
-        assertNotNull("Cancelled take must not destroy held answer", taken)
-        assertArrayEquals("held-bytes".encodeToByteArray(), taken!!.body)
     }
 
     @Test

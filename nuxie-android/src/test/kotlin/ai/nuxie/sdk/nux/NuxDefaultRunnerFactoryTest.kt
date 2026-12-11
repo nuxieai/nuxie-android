@@ -189,7 +189,7 @@ class NuxDefaultRunnerFactoryTest {
                 files = NuxFiles(File(tempDir, "files"), inertTransport, dispatcher),
                 keepDisk = { true },
                 tracked = {},
-                serverCall = { _, _ -> },
+                serverCall = { _ -> },
                 onDownloadChanged = {},
             )
             val presenter = presenterFactory.create(request) as NuxMachineSheetPresenter

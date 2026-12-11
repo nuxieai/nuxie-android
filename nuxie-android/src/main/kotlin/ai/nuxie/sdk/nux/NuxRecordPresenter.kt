@@ -129,6 +129,13 @@ internal interface NuxRecordPresenter {
         lend: ((NuxMachineSession) -> NuxRecordEdge) -> NuxRecordEdge,
     )
 
+    /**
+     * Programmatically dismisses the currently presented Experience through the
+     * machine so the session produces a normal `Said::Ending` report whenever
+     * the Experience accepts dismissal. Waits for the delivery turn to finish.
+     */
+    suspend fun dismissPresented() {}
+
     /** Immediately ends the record and dismisses any showing page. */
     fun end()
 }
@@ -144,7 +151,7 @@ internal data class NuxRecordPresenterRequest(
     val files: NuxFiles,
     val keepDisk: (ByteArray) -> Boolean,
     val tracked: (List<NuxMachineTrack>) -> Unit,
-    val serverCall: suspend (NuxMachineCallID, ByteArray) -> Unit,
+    val serverCall: suspend (NuxMachineCallID) -> Unit,
     val onDownloadChanged: (Boolean) -> Unit,
 )
 

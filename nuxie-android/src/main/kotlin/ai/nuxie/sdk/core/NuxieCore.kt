@@ -26,13 +26,14 @@ import ai.nuxie.sdk.identity.IdentityService
 import ai.nuxie.sdk.logging.NuxieLog as Log
 import ai.nuxie.sdk.network.HttpTransport
 import ai.nuxie.sdk.network.HttpUrlConnectionTransport
+import ai.nuxie.sdk.nux.DefaultNuxSyncChannel
 import ai.nuxie.sdk.nux.NuxDefaultRunnerFactory
 import ai.nuxie.sdk.nux.NuxEvent
 import ai.nuxie.sdk.nux.NuxExperienceRunner
 import ai.nuxie.sdk.nux.NuxExperienceServices
 import ai.nuxie.sdk.nux.NuxFiles
+import ai.nuxie.sdk.nux.NuxHost
 import ai.nuxie.sdk.nux.NuxInstall
-import ai.nuxie.sdk.nux.NuxNoServer
 import ai.nuxie.sdk.nux.NuxPublication
 import ai.nuxie.sdk.nux.NuxWithdrawal
 import ai.nuxie.sdk.nux.NuxieStoreService
@@ -420,42 +421,63 @@ internal class NuxieCore(
                     contextBuilder = contextBuilder,
                     onCaptured = { nuxEvent -> runner.offer(nuxEvent) },
                 ),
-                transport = NuxNoServer,
+                syncChannel = DefaultNuxSyncChannel(
+                    coordinator = syncCoordinator,
+                    fallbackAssetBaseUrl = apiEndpoint,
+                ),
             )
-            val defaultEnv = syncCoordinator.defaultPublicationEnvironment
-            val cachedSnapshot = initialSnapshot
-            nuxObserverJob = scope.launch {
+            // Serialize initial identity + runner.begin on the FIFO facade lane before
+            // SdkLifecycle publishes `graph` so an immediate post-setup `identify()` or
+            // `reset()` always runs strictly after startup bootstrap.
+            val enqueued = enqueueFacadeOperation {
                 try {
+                    val currentId = identity.snapshot()
                     runner.presence(true)
-                    runner.personIs(identity.snapshot().personGeneration)
+                    runner.personIs(currentId.personGeneration, currentId.distinctId)
                     runner.begin(services)
                 } finally {
                     nuxReady.complete(Unit)
                 }
-
-                val updates = syncCoordinator.stateUpdates(replayCurrent = true)
-                var lastDelivered: Triple<Long, Long?, String>? = null
-                cachedSnapshot.published?.let { cachedPub ->
-                    val scopeNow = identity.captureScope()
-                    lastDelivered = Triple(scopeNow.revision, scopeNow.person, cachedPub.tag)
-                    deliverPublications(cachedPub, cachedSnapshot.assetBaseUrl, runner, defaultEnv)
-                }
-
-                updates.collect { snap ->
-                    if (snap.isTombstoned) {
-                        lastDelivered = null
-                        runner.withdraw(nextNuxAdmission(), NuxWithdrawal.CLEARED)
-                        return@collect
+            }
+            if (!enqueued) {
+                nuxReady.complete(Unit)
+            }
+            val defaultEnv = syncCoordinator.defaultPublicationEnvironment
+            // `NuxHost` subscribes directly to `DefaultNuxSyncChannel.stateUpdates(replayCurrent = true)`
+            // in strict monotonic `stateSequence` order for both publications and `410` tombstones.
+            // Only keep the legacy observer bridge for custom/test `NuxExperienceRunner` implementations.
+            if (runner !is NuxHost) {
+                val cachedSnapshot = initialSnapshot
+                nuxObserverJob = scope.launch {
+                    nuxReady.await()
+                    val updates = syncCoordinator.stateUpdates(replayCurrent = true)
+                    var lastDelivered: Triple<Long, Long?, String>? = null
+                    cachedSnapshot.published?.let { cachedPub ->
+                        val scopeNow = identity.captureScope()
+                        lastDelivered = Triple(scopeNow.revision, scopeNow.person, cachedPub.tag)
+                        deliverPublications(cachedPub, cachedSnapshot.assetBaseUrl, runner, defaultEnv)
                     }
-                    val pub = snap.published ?: return@collect
-                    val scopeNow = identity.captureScope()
-                    if (snap.distinctId != null && snap.distinctId != scopeNow.distinctId) {
-                        return@collect
-                    }
-                    val key = Triple(scopeNow.revision, scopeNow.person, pub.tag)
-                    if (lastDelivered != key) {
-                        lastDelivered = key
-                        deliverPublications(pub, snap.assetBaseUrl, runner, defaultEnv)
+
+                    updates.collect { snap ->
+                        if (snap.isTombstoned) {
+                            lastDelivered = null
+                            val liveInstall = syncCoordinator.installState()
+                            if (!liveInstall.isTombstoned || snap.installId != liveInstall.installId) {
+                                return@collect
+                            }
+                            runner.withdraw(nextNuxAdmission(), NuxWithdrawal.CLEARED)
+                            return@collect
+                        }
+                        val pub = snap.published ?: return@collect
+                        val scopeNow = identity.captureScope()
+                        if (snap.distinctId != null && snap.distinctId != scopeNow.distinctId) {
+                            return@collect
+                        }
+                        val key = Triple(scopeNow.revision, scopeNow.person, pub.tag)
+                        if (lastDelivered != key) {
+                            lastDelivered = key
+                            deliverPublications(pub, snap.assetBaseUrl, runner, defaultEnv)
+                        }
                     }
                 }
             }
