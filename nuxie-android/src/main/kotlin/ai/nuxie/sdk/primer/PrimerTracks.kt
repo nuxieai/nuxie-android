@@ -47,6 +47,22 @@ internal class PrimerTracks(
         settled: ((Boolean) -> Unit)? = null,
     ) {
         val made = toTracks(listed, experience, person)
+        enqueueTracks(made, settled)
+    }
+
+    /**
+     * Enqueues one host-emitted non-fatal Experience event (such as `island.unplaced`,
+     * UNIV-7301) onto the same serialized, launch-deduplicated capture lane without
+     * ending or dismissing the Experience.
+     */
+    fun handHostTrack(track: PrimerTrack, settled: ((Boolean) -> Unit)? = null) {
+        enqueueTracks(listOf(track), settled)
+    }
+
+    private fun enqueueTracks(
+        made: List<PrimerTrack>,
+        settled: ((Boolean) -> Unit)? = null,
+    ) {
         val ids = made.map { it.eventId }
         synchronized(lock) {
             val fresh = made.filter { handed.add(it.eventId) }

@@ -1,6 +1,7 @@
 package ai.nuxie.sdk.primer
 
 import ai.nuxie.sdk.logging.NuxieLog
+import ai.nuxie.sdk.runtime.NuxieSceneObject
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
@@ -76,6 +77,14 @@ internal interface PrimerMachinePresenterEdge : PrimerRecordEdge {
         elapsedSeconds: Double,
         monotonicSeconds: Double,
     ): Boolean = false
+
+    suspend fun control(
+        shown: PrimerMachineShown,
+        field: NuxieSceneObject,
+        event: PrimerMachineControlEvent,
+        text: String?,
+        nowMillis: Long,
+    ): PrimerMachineControlDid = PrimerMachineControlDid.DROPPED
 }
 
 /**
@@ -105,6 +114,7 @@ internal interface PrimerMachineSegmentHost {
     fun updateReachable(reachable: PrimerMachineShown?) {}
     fun updateAssets(assets: PrimerMachineAssets) {}
     fun updateContentHeight(shown: PrimerMachineShown, contentHeightDp: Float?) {}
+    fun updatePageFrame(shown: PrimerMachineShown, frame: PrimerMachinePageFrame) {}
     fun currentPlaces(shown: List<PrimerMachineShown>): List<Pair<PrimerMachineShown, PrimerMachineScreenPlace?>> =
         emptyList()
 
@@ -176,6 +186,7 @@ internal class PrimerMachineSheetPresenter(
     ) -> PrimerMachinePresenterEdge,
     private val addressRouter: PrimerMachineAddressRouter? = null,
     private val onSheetStatus: ((PrimerMachineSheetStatus) -> Unit)? = null,
+    private val onIslandUnplaced: ((PrimerMachineUnplacedIsland) -> Unit)? = null,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val clockMillis: () -> Long = { System.currentTimeMillis() },
 ) : PrimerRecordPresenter, PrimerMachineAddressTaker {
@@ -227,6 +238,7 @@ internal class PrimerMachineSheetPresenter(
         plan = null,
         record = PrimerMachineSheetStatus.Record.NotStarted,
     )
+    private val reportedUnplacedIslands = HashSet<PrimerMachineIslandId>()
     private var fillsAddressSlot = false
     private var canTakeAddresses = false
     private var pagesGoing = 0
@@ -593,6 +605,63 @@ internal class PrimerMachineSheetPresenter(
             if (!isEnded() && activeEdge() != null) {
                 segmentHost.requestFrame()
             }
+        }
+    }
+
+    /**
+     * Emits a non-fatal `island.unplaced` Experience event once per `(showing, island)`
+     * without ending or dismissing the Experience (UNIV-7301).
+     */
+    fun onIslandUnplaced(event: PrimerMachineUnplacedIsland) {
+        val id = PrimerMachineIslandId(shown = event.shown, objectKey = event.objectKey)
+        val isNew = synchronized(lock) {
+            if (ended) return@synchronized false
+            reportedUnplacedIslands.add(id)
+        }
+        if (isNew) {
+            onIslandUnplaced?.invoke(event)
+        }
+    }
+
+    /**
+     * Serializes one native island field edit/submit onto the presenter lane in strict
+     * FIFO order without merging, guaranteeing [onDone] runs even if dropped or stopped.
+     * Field text is never logged.
+     */
+    fun onIslandControl(
+        shown: PrimerMachineShown,
+        field: NuxieSceneObject,
+        control: PrimerMachineControl,
+        onDone: () -> Unit,
+    ) {
+        if (isEnded() || isLaneStopped()) {
+            onDone()
+            return
+        }
+        var finished = false
+        fun finishOnce() {
+            if (finished) return
+            finished = true
+            onDone()
+        }
+        val posted = postToLane(
+            onCancelled = { scope.launch { finishOnce() } },
+        ) {
+            try {
+                runDelivery { currentEdge, now ->
+                    val event = when (control) {
+                        is PrimerMachineControl.Change -> PrimerMachineControlEvent.CHANGE
+                        PrimerMachineControl.Submit -> PrimerMachineControlEvent.SUBMIT
+                    }
+                    val text = (control as? PrimerMachineControl.Change)?.text
+                    currentEdge.control(shown, field, event, text, now)
+                }
+            } finally {
+                finishOnce()
+            }
+        }
+        if (!posted) {
+            finishOnce()
         }
     }
 
@@ -1048,9 +1117,12 @@ internal class PrimerMachineSheetPresenter(
         }
     }
 
-    private fun postToLane(block: suspend () -> Unit): Boolean {
+    private fun postToLane(
+        onCancelled: (Throwable) -> Unit = {},
+        block: suspend () -> Unit,
+    ): Boolean {
         ensureLaneWorkerStarted()
-        return laneChannel.trySend(LaneItem(run = block)).isSuccess
+        return laneChannel.trySend(LaneItem(run = block, onCancelled = onCancelled)).isSuccess
     }
 
     private suspend fun <T> runInLane(

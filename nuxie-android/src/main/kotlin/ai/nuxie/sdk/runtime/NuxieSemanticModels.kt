@@ -60,6 +60,8 @@ internal interface NuxieSemanticNative {
     fun semanticNode(snapshot: Long, index: Int): NativeCallResult<NativeSemanticNode> = error("semanticNode is not implemented")
     fun semanticNodeForTextRun(player: Long, snapshot: Long, name: String): NativeCallResult<Long> =
         error("semanticNodeForTextRun is not implemented")
+    fun semanticNodeForObject(player: Long, snapshot: Long, sceneObject: NuxieSceneObject): NativeCallResult<Long> =
+        NativeCallResult(3, null)
     fun fieldStringCopy(player: Long, snapshot: Long, nodeId: Long, name: String): NativeCallResult<ByteArray> =
         error("fieldStringCopy is not implemented")
     fun textInputGeometry(player: Long, snapshot: Long, nodeId: Long, name: String): NativeCallResult<NativeTextInputGeometry> =
@@ -159,6 +161,15 @@ internal class NuxieSemanticSnapshot private constructor(
         return checkNotNull(tree.nodes.singleOrNull { it.id == id && it.role == NativeSemanticRole.TEXT_FIELD }) {
             "Native semantic association returned an absent or non-field node"
         }
+    }
+
+    /** Missing means no visible semantic node for [sceneObject] in this capture. */
+    fun nodeForObject(player: Long, sceneObject: NuxieSceneObject): NativeSemanticNode? {
+        val result = native.semanticNodeForObject(player, requireHandle(), sceneObject)
+        if (result.status == 3) return null
+        if (result.status != 0) throw NuxieRuntimeCallException("associate semantic object", result.status)
+        val id = result.value ?: return null
+        return tree.nodes.singleOrNull { it.id == id }
     }
 
     fun close() {

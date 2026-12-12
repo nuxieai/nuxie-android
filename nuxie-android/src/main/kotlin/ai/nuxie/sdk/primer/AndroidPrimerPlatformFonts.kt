@@ -30,6 +30,40 @@ internal class AndroidPrimerPlatformFonts(
 ) {
     private val lock = Any()
     private val cache = HashMap<Boolean, ByteArray?>()
+    private val typefaceCache = HashMap<String, Typeface?>()
+
+    fun resolvePlatformTypeface(italic: Boolean): Typeface {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            Typeface.create(Typeface.DEFAULT, 400, italic)
+        } else {
+            Typeface.create(Typeface.DEFAULT, if (italic) Typeface.ITALIC else Typeface.NORMAL)
+        }
+    }
+
+    fun resolveFontTypeface(pathKey: String, bytes: ByteArray, cacheDir: File? = null): Typeface? {
+        if (bytes.isEmpty()) return null
+        synchronized(lock) {
+            if (typefaceCache.containsKey(pathKey)) return typefaceCache[pathKey]
+        }
+        val resolved = runCatching {
+            val dir = cacheDir?.apply { mkdirs() }
+            val temp = if (dir != null) {
+                File.createTempFile("nux-font-", ".ttf", dir)
+            } else {
+                File.createTempFile("nux-font-", ".ttf")
+            }
+            try {
+                temp.writeBytes(bytes)
+                Typeface.createFromFile(temp)
+            } finally {
+                runCatching { temp.delete() }
+            }
+        }.getOrNull()
+        synchronized(lock) {
+            typefaceCache[pathKey] = resolved
+        }
+        return resolved
+    }
 
     fun load(italic: Boolean): ByteArray? {
         synchronized(lock) {

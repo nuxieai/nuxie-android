@@ -447,6 +447,64 @@ typedef struct NuxExtPlayerSwipe {
   size_t row_key_count;
 } NuxExtPlayerSwipe;
 
+typedef struct NuxExtIslandFrame {
+  uint32_t struct_size;
+  uint64_t render_revision;
+  float world_transform[6];
+  float frame_min_x;
+  float frame_min_y;
+  float frame_max_x;
+  float frame_max_y;
+  float content_min_x;
+  float content_min_y;
+  float content_max_x;
+  float content_max_y;
+  uint32_t visible;
+  float opacity;
+  uint32_t clip_first;
+  uint32_t clip_count;
+  uint32_t placeable;
+} NuxExtIslandFrame;
+
+typedef struct NuxExtIslandClip {
+  uint32_t struct_size;
+  float transform[6];
+  uint32_t bounded_x;
+  uint32_t bounded_y;
+  float min_x;
+  float min_y;
+  float max_x;
+  float max_y;
+  float radii[8];
+} NuxExtIslandClip;
+
+typedef struct NuxExtTextFieldObjects {
+  uint32_t struct_size;
+  PrimerMachineSceneObject field;
+  uint32_t has_placeholder;
+  PrimerMachineSceneObject placeholder;
+} NuxExtTextFieldObjects;
+
+typedef struct NuxExtTextFieldLook {
+  uint32_t struct_size;
+  uint64_t render_revision;
+  uint32_t font_asset;
+  uint32_t font_from_host;
+  float font_size;
+  uint32_t has_weight;
+  float weight;
+  float letter_spacing;
+  uint32_t color;
+  uint32_t has_placeholder;
+  uint32_t placeholder_color;
+  uint32_t align;
+  uint32_t obscured;
+  uint32_t max_characters;
+  uint32_t disabled;
+  size_t value_length;
+  size_t placeholder_length;
+} NuxExtTextFieldLook;
+
 #ifdef __cplusplus
 }
 #endif

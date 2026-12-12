@@ -1,5 +1,7 @@
 package ai.nuxie.sdk.primer
 
+import ai.nuxie.sdk.runtime.NuxieIslandFrame
+import ai.nuxie.sdk.runtime.NuxieSceneObject
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Application
@@ -8,6 +10,7 @@ import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.RectF
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -22,6 +25,7 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowInsets
+import android.view.WindowInsetsAnimation
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
@@ -53,6 +57,15 @@ internal interface AndroidPrimerSegmentCallbacks {
     fun onExitTapped()
     fun onEnvironmentChanged()
     fun onHostDestroyed() {}
+    fun onIslandControl(
+        shown: PrimerMachineShown,
+        field: NuxieSceneObject,
+        control: PrimerMachineControl,
+        onDone: () -> Unit,
+    ) {
+        onDone()
+    }
+    fun onIslandUnplaced(event: PrimerMachineUnplacedIsland) {}
 }
 
 /**
@@ -69,6 +82,8 @@ internal class AndroidPrimerPageView(
     private val onExit: () -> Unit = {},
     contentView: View? = null,
     backgroundColor: Int = Color.TRANSPARENT,
+    private val onIslandControl: (PrimerMachineShown, NuxieSceneObject, PrimerMachineControl, () -> Unit) -> Unit = { _, _, _, done -> done() },
+    private val onIslandUnplaced: (PrimerMachineUnplacedIsland) -> Unit = {},
 ) : FrameLayout(context) {
 
     var presented: PrimerMachinePresented = presented
@@ -85,18 +100,36 @@ internal class AndroidPrimerPageView(
             if (field == value) return
             field = value
             if (!value) {
-                islandsView.focusedField?.blur()
+                val focused = islandsView.focusedField
+                if (focused != null) {
+                    val owner = fieldOwners[focused.islandId] ?: focused.islandId.shown
+                    owedFocus = focused.islandId to owner
+                    focused.blur()
+                }
+            } else {
+                payOwedFocus()
             }
         }
 
     var assets: PrimerMachineAssets = initialAssets
         private set
 
+    /** Container holding surface + islands so 12dp keyboard rise shifts both in lockstep. */
+    internal val contentContainer: FrameLayout = FrameLayout(context)
+
     val islandsView: PrimerMachineIslandsView = PrimerMachineIslandsView(context).apply {
         reach = { this@AndroidPrimerPageView.reachable }
+        onUnplacedIsland = { event -> this@AndroidPrimerPageView.onIslandUnplaced(event) }
     }
 
     val loadingView: ExperienceLoadingView = ExperienceLoadingView(context, backgroundColor)
+
+    /** Notified by hosted island fields when typing begins (`true`) or ends (`false`). */
+    internal var onEditingChanged: ((Boolean) -> Unit)? = null
+
+    /** Optional TalkBack focus/scroll hooks wired to [AndroidPrimerScreenReaderScrollBridge]. */
+    internal var onAccessibilityFocusChanged: ((Long, Boolean) -> Unit)? = null
+    internal var onAccessibilityScroll: ((Long, Int) -> Boolean)? = null
 
     private var recoveryView: View? = null
     private val handler = Handler(Looper.getMainLooper())
@@ -104,6 +137,19 @@ internal class AndroidPrimerPageView(
     private var waitingStartedUptimeMillis: Long? = null
     private val pageBackgroundColor = backgroundColor
     internal val pageContentView: View? = contentView
+
+    private val fields = LinkedHashMap<PrimerMachineIslandId, PrimerMachineIslandField>()
+    private val fieldOwners = LinkedHashMap<PrimerMachineIslandId, PrimerMachineShown>()
+    private val islandFrames = LinkedHashMap<PrimerMachineIslandId, PrimerMachineIslandFrame>()
+    private var focusedIslandId: PrimerMachineIslandId? = null
+    private var owedFocus: Pair<PrimerMachineIslandId, PrimerMachineShown>? = null
+    private var imeBottomInsetPx: Int = 0
+
+    internal val currentKeyboardRisePx: Float
+        get() = (-contentContainer.translationY).coerceAtLeast(0f)
+
+    internal val owedFocusIslandId: PrimerMachineIslandId?
+        get() = owedFocus?.first
 
     val isLoadingVisible: Boolean
         get() = loadingView.visibility == View.VISIBLE
@@ -113,11 +159,251 @@ internal class AndroidPrimerPageView(
 
     init {
         if (contentView != null) {
-            addView(contentView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+            contentContainer.addView(
+                contentView,
+                LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
+            )
+            if (contentView is AndroidPrimerPageSurfaceView) {
+                contentView.takesTap = { x, y -> islandsView.takesTap(x, y) }
+                contentView.onTap = { pointerId, x, y -> islandsView.tapped(pointerId, x, y) }
+            }
         }
-        addView(islandsView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        contentContainer.addView(
+            islandsView,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
+        )
+        addView(contentContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(loadingView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        installKeyboardInsetsHandling()
         applyAssets(initialAssets)
+    }
+
+    /** Returns the active [PrimerMachineIslandField] for [islandId], if any. */
+    internal fun fieldFor(islandId: PrimerMachineIslandId): PrimerMachineIslandField? = fields[islandId]
+
+    /**
+     * Applies one stepped frame snapshot from [PrimerMachineEdge]: places native
+     * island fields, arbitrates surface tap-vs-scroll focus, and releases lifted
+     * surface pointer IDs.
+     */
+    fun applyFrame(frame: PrimerMachinePageFrame) {
+        if (frame.placed) {
+            placeFields(frame.islands, frame.covered)
+        }
+        islandsView.heard(
+            pointers = frame.pointers,
+            takenByScroll = frame.takenPointers,
+            placed = frame.placed,
+            forwarded = frame.touchesForwarded,
+        )
+        (pageContentView as? AndroidPrimerPageSurfaceView)?.released(frame.pointers)
+    }
+
+    /** Places, updates, or removes native [PrimerMachineIslandField] views for [reads]. */
+    internal fun placeFields(
+        reads: List<PrimerMachineIslandRead>,
+        covered: Set<PrimerMachineShown> = emptySet(),
+    ) {
+        val density = resources.displayMetrics.density.takeIf { it.isFinite() && it > 0f } ?: 1f
+        val incomingIds = reads.mapTo(HashSet(reads.size)) { read ->
+            PrimerMachineIslandId(shown = read.shown, objectKey = read.island.box.islandObjectKey())
+        }
+
+        // Capture owed focus when a focused field disappears because its presentation
+        // is covered by an in-page row (or pending writes).
+        val activeFocusId = focusedIslandId
+        if (activeFocusId != null && activeFocusId !in incomingIds) {
+            val focusedField = fields[activeFocusId]
+            val owner = fieldOwners[activeFocusId]
+            if (focusedField != null && focusedField.isFocused && owner != null && owner in covered) {
+                owedFocus = activeFocusId to owner
+            }
+        }
+        // Discard owed focus if its presentation is uncovered yet the island is gone.
+        val claim = owedFocus
+        if (claim != null && claim.first !in incomingIds && claim.second !in covered) {
+            owedFocus = null
+        }
+
+        val staleIds = fields.keys.filter { it !in incomingIds }
+        for (staleId in staleIds) {
+            fields.remove(staleId)
+            fieldOwners.remove(staleId)
+            islandFrames.remove(staleId)
+            if (focusedIslandId == staleId) {
+                focusedIslandId = null
+            }
+        }
+
+        val placed = ArrayList<PrimerMachinePlacedIsland>(reads.size)
+        islandFrames.clear()
+        for (read in reads) {
+            val islandId = PrimerMachineIslandId(
+                shown = read.shown,
+                objectKey = read.island.box.islandObjectKey(),
+            )
+            val field = fields.getOrPut(islandId) {
+                makeIslandField(islandId, read.shown, read.island.field)
+            }
+            fieldOwners[islandId] = read.shown
+            field.fieldSceneObject = read.island.field
+            field.applyLook(
+                look = PrimerMachineTextFieldLook(
+                    fontSizeSp = read.look.fontSize,
+                    weight = read.look.weight,
+                    letterSpacing = read.look.letterSpacing,
+                    colorArgb = read.look.color,
+                    placeholderColorArgb = read.look.placeholderColor,
+                    align = read.look.align,
+                    obscured = read.look.obscured,
+                    disabled = read.look.disabled,
+                    maxCharacters = read.look.maxCharacters,
+                ),
+                placeholder = read.placeholder,
+                kind = read.island.kind,
+                typeface = read.typeface,
+            )
+            field.applySemantics(
+                nodeId = read.semanticNodeId,
+                label = read.semanticLabel,
+            )
+            field.takeFocusPolicy(read.focus)
+            field.write(read.text)
+            val pxFrame = read.frame.toPxIslandFrame(density)
+            islandFrames[islandId] = pxFrame
+            placed.add(PrimerMachinePlacedIsland(islandId = islandId, field = field, frame = pxFrame))
+        }
+        islandsView.place(placed)
+        updateKeyboardRise()
+        payOwedFocus()
+    }
+
+    private fun makeIslandField(
+        islandId: PrimerMachineIslandId,
+        ownerShown: PrimerMachineShown,
+        initialFieldObject: NuxieSceneObject,
+    ): PrimerMachineIslandField {
+        lateinit var field: PrimerMachineIslandField
+        field = PrimerMachineIslandField(
+            context = context,
+            islandId = islandId,
+            onControl = { control, done ->
+                val targetObj = field.fieldSceneObject ?: initialFieldObject
+                onIslandControl(ownerShown, targetObj, control, done)
+            },
+        )
+        field.fieldSceneObject = initialFieldObject
+        field.onEditingChanged = { began -> handleFieldEditingChanged(islandId, began) }
+        field.onAccessibilityFocusChanged = { nodeId, focused ->
+            onAccessibilityFocusChanged?.invoke(nodeId, focused)
+        }
+        field.onAccessibilityScroll = { nodeId, action ->
+            onAccessibilityScroll?.invoke(nodeId, action) == true
+        }
+        return field
+    }
+
+    private fun handleFieldEditingChanged(islandId: PrimerMachineIslandId, began: Boolean) {
+        if (began) {
+            focusedIslandId = islandId
+            owedFocus = null
+        } else if (focusedIslandId == islandId) {
+            focusedIslandId = null
+        }
+        updateKeyboardRise()
+        onEditingChanged?.invoke(began)
+    }
+
+    private fun payOwedFocus() {
+        val claim = owedFocus ?: return
+        if (!reachable) return
+        val field = fields[claim.first] ?: return
+        if (fieldOwners[claim.first] != claim.second) return
+        val frame = islandFrames[claim.first]
+        if (frame == null || !frame.visible || !frame.placeable) return
+        if (islandsView.focusedIsland != null) {
+            owedFocus = null
+            return
+        }
+        owedFocus = null
+        field.focusAt()
+    }
+
+    private fun installKeyboardInsetsHandling() {
+        setOnApplyWindowInsetsListener { view, insets ->
+            onKeyboardInsetChanged(readImeBottomInsetPx(insets))
+            view.onApplyWindowInsets(insets)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Api30ImeAnimation.install(this) { imeBottom ->
+                onKeyboardInsetChanged(imeBottom)
+            }
+        }
+    }
+
+    /** Updates the IME bottom inset (in px) and translates [contentContainer] by the 12dp rise. */
+    internal fun onKeyboardInsetChanged(bottomInsetPx: Int) {
+        val clamped = bottomInsetPx.coerceAtLeast(0)
+        if (imeBottomInsetPx == clamped) return
+        imeBottomInsetPx = clamped
+        updateKeyboardRise()
+    }
+
+    internal fun updateKeyboardRise() {
+        val focusId = focusedIslandId
+        if (imeBottomInsetPx <= 0 || focusId == null || height <= 0) {
+            if (contentContainer.translationY != 0f) {
+                contentContainer.translationY = 0f
+            }
+            return
+        }
+        val box = islandsView.boxInOverlay(focusId)
+        if (box == null) {
+            if (contentContainer.translationY != 0f) {
+                contentContainer.translationY = 0f
+            }
+            return
+        }
+        val density = resources.displayMetrics.density.takeIf { it.isFinite() && it > 0f } ?: 1f
+        val keyboardTopPx = (height - imeBottomInsetPx).toFloat()
+        val risePx = computeKeyboardRisePx(
+            focusedBoxBottomPx = box.bottom,
+            keyboardTopPx = keyboardTopPx,
+            density = density,
+        )
+        contentContainer.translationY = if (risePx > 0f) -risePx else 0f
+    }
+
+    private fun readImeBottomInsetPx(insets: WindowInsets): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            insets.getInsets(WindowInsets.Type.ime()).bottom
+        } else {
+            @Suppress("DEPRECATION")
+            (insets.systemWindowInsetBottom - insets.stableInsetBottom).coerceAtLeast(0)
+        }
+
+    @SuppressLint("NewApi")
+    private object Api30ImeAnimation {
+        fun install(view: View, onImeBottomPx: (Int) -> Unit) {
+            view.setWindowInsetsAnimationCallback(
+                object : WindowInsetsAnimation.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                    override fun onProgress(
+                        insets: WindowInsets,
+                        runningAnimations: MutableList<WindowInsetsAnimation>,
+                    ): WindowInsets {
+                        onImeBottomPx(insets.getInsets(WindowInsets.Type.ime()).bottom)
+                        return insets
+                    }
+
+                    override fun onEnd(animation: WindowInsetsAnimation) {
+                        val current = view.rootWindowInsets
+                        if (current != null) {
+                            onImeBottomPx(current.getInsets(WindowInsets.Type.ime()).bottom)
+                        }
+                    }
+                },
+            )
+        }
     }
 
     fun follow(next: PrimerMachinePresented) {
@@ -190,7 +476,14 @@ internal class AndroidPrimerPageView(
     fun dispose() {
         waitingStartedUptimeMillis = null
         cancelRecoveryDelay()
+        owedFocus = null
+        focusedIslandId = null
+        imeBottomInsetPx = 0
+        contentContainer.translationY = 0f
         islandsView.focusedField?.blur()
+        fields.clear()
+        fieldOwners.clear()
+        islandFrames.clear()
         (pageContentView as? AndroidPrimerPageSurfaceView)?.dispose()
         loadingView.close()
         removeRecovery()
@@ -241,6 +534,59 @@ internal class AndroidPrimerPageView(
 
     companion object {
         const val DEFAULT_RECOVERY_DELAY_MILLIS: Long = 5_000L
+        const val KEYBOARD_RISE_CLEARANCE_DP: Float = 12f
+
+        /**
+         * Distance (in px) to translate the page upward so the focused field's
+         * lowest corner sits 12 dp above [keyboardTopPx], and never downward.
+         */
+        internal fun computeKeyboardRisePx(
+            focusedBoxBottomPx: Float,
+            keyboardTopPx: Float,
+            density: Float,
+        ): Float {
+            if (!focusedBoxBottomPx.isFinite() || !keyboardTopPx.isFinite()) return 0f
+            val safeDensity = if (density.isFinite() && density > 0f) density else 1f
+            return (focusedBoxBottomPx + KEYBOARD_RISE_CLEARANCE_DP * safeDensity - keyboardTopPx)
+                .coerceAtLeast(0f)
+        }
+
+        internal fun NuxieIslandFrame.toPxIslandFrame(density: Float): PrimerMachineIslandFrame {
+            val s = if (density.isFinite() && density > 0f) density else 1f
+            val wt = worldTransform
+            return PrimerMachineIslandFrame(
+                visible = visible,
+                placeable = placeable,
+                frame = RectF(frameMinX * s, frameMinY * s, frameMaxX * s, frameMaxY * s),
+                content = RectF(contentMinX * s, contentMinY * s, contentMaxX * s, contentMaxY * s),
+                worldTransform = PrimerMachineAffine2D(
+                    a = wt[0],
+                    b = wt[1],
+                    c = wt[2],
+                    d = wt[3],
+                    tx = wt[4] * s,
+                    ty = wt[5] * s,
+                ),
+                opacity = opacity,
+                clips = clips.map { clip ->
+                    val ct = clip.transform
+                    PrimerMachineIslandClip(
+                        rect = RectF(clip.minX * s, clip.minY * s, clip.maxX * s, clip.maxY * s),
+                        transform = PrimerMachineAffine2D(
+                            a = ct[0],
+                            b = ct[1],
+                            c = ct[2],
+                            d = ct[3],
+                            tx = ct[4] * s,
+                            ty = ct[5] * s,
+                        ),
+                        boundedX = clip.boundedX,
+                        boundedY = clip.boundedY,
+                        cornerRadii = FloatArray(8) { idx -> clip.radii[idx] * s },
+                    )
+                },
+            )
+        }
 
         internal fun buildRecoveryOverlay(
             context: Context,
@@ -444,6 +790,7 @@ internal class AndroidPrimerSegmentDialog(
             val policy = this@AndroidPrimerSegmentDialog.bottom.swipeDown
             activeDragSwipeDown = policy
             dragging = true
+            this@AndroidPrimerSegmentDialog.personMovedTheSheet()
             if (policy == PrimerMachineSwipeWould.CLOSES) {
                 callbacks.onSwipeBegan(segmentId)
             }
@@ -524,9 +871,73 @@ internal class AndroidPrimerSegmentDialog(
     private val pageContainer = SheetDragContainer(hostActivity)
     private var backInvokedCallback: Any? = null
     private var measuredContentHeightPx: Int? = null
+    private val typingHandler = Handler(Looper.getMainLooper())
+    private var typingSpellActive: Boolean = false
+    private var typingMovedByUser: Boolean = false
+    private var typingRestoreRunnable: Runnable? = null
 
     internal val sheetContentContainer: ViewGroup
         get() = pageContainer
+
+    internal val isRaisedForTyping: Boolean
+        get() = isSheet && typingSpellActive && !typingMovedByUser
+
+    internal var currentWindowHeightPx: Int? = null
+        private set
+
+    /**
+     * Expands a bottom sheet to its tallest detent when a field begins editing,
+     * remembering the resting detent for the whole typing spell so switching
+     * between fields keeps the sheet raised. Covers do nothing.
+     */
+    fun raiseForTyping() {
+        cancelTypingRestore()
+        if (!isSheet) return
+        if (!typingSpellActive) {
+            typingSpellActive = true
+            typingMovedByUser = false
+        }
+        if (typingMovedByUser) return
+        applyWindowLayout()
+    }
+
+    /**
+     * Schedules restoring the sheet to its resting detent on the next main-looper
+     * turn once editing ends, unless another field starts typing or the user
+     * manually dragged the sheet.
+     */
+    fun typingEnded() {
+        if (!typingSpellActive) return
+        cancelTypingRestore()
+        val runnable = Runnable {
+            typingRestoreRunnable = null
+            restoreAfterTyping()
+        }
+        typingRestoreRunnable = runnable
+        typingHandler.post(runnable)
+    }
+
+    /** Marks that the user dragged/moved the sheet during typing, suppressing automatic restore. */
+    fun personMovedTheSheet() {
+        if (typingSpellActive) {
+            typingMovedByUser = true
+        }
+    }
+
+    private fun restoreAfterTyping() {
+        if (!typingSpellActive) return
+        val moved = typingMovedByUser
+        typingSpellActive = false
+        typingMovedByUser = false
+        if (!moved) {
+            applyWindowLayout()
+        }
+    }
+
+    private fun cancelTypingRestore() {
+        typingRestoreRunnable?.let { typingHandler.removeCallbacks(it) }
+        typingRestoreRunnable = null
+    }
 
     val isModalInPresentation: Boolean
         get() = modalReasons.isNotEmpty()
@@ -693,6 +1104,9 @@ internal class AndroidPrimerSegmentDialog(
     }
 
     fun dismissProgrammatically() {
+        cancelTypingRestore()
+        typingSpellActive = false
+        typingMovedByUser = false
         unregisterBackInvokedCallback()
         if (isShowing) {
             runCatching { dismiss() }
@@ -705,6 +1119,9 @@ internal class AndroidPrimerSegmentDialog(
             val page = _pages[index]
             (page.parent as? ViewGroup)?.removeView(page)
             page.visibility = if (index == _pages.lastIndex) View.VISIBLE else View.GONE
+            page.onEditingChanged = { began ->
+                if (began) raiseForTyping() else typingEnded()
+            }
             pageContainer.addView(
                 page,
                 FrameLayout.LayoutParams(
@@ -733,20 +1150,38 @@ internal class AndroidPrimerSegmentDialog(
     private fun applyWindowLayout() {
         val win = window ?: return
         win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        val softInputMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        }
+        win.setSoftInputMode(softInputMode)
         val metrics = hostActivity.resources.displayMetrics
         val maxHeightPx = metrics.heightPixels.coerceAtLeast(1)
         if (isSheet) {
-            val targetHeight = resolveDetentHeightPx(
-                detents = bottom.detents,
-                maxSheetHeightPx = maxHeightPx,
-                density = metrics.density,
-                contentHeightPx = measuredContentHeightPx,
-            )
+            val targetHeight = if (isRaisedForTyping) {
+                resolveTallestDetentHeightPx(
+                    detents = bottom.detents,
+                    maxSheetHeightPx = maxHeightPx,
+                    density = metrics.density,
+                    contentHeightPx = measuredContentHeightPx,
+                )
+            } else {
+                resolveDetentHeightPx(
+                    detents = bottom.detents,
+                    maxSheetHeightPx = maxHeightPx,
+                    density = metrics.density,
+                    contentHeightPx = measuredContentHeightPx,
+                )
+            }
+            currentWindowHeightPx = targetHeight
             win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, targetHeight)
             win.setGravity(Gravity.BOTTOM)
             win.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
             win.setDimAmount(0.4f)
         } else {
+            currentWindowHeightPx = ViewGroup.LayoutParams.MATCH_PARENT
             win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             win.setGravity(Gravity.FILL)
             win.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
@@ -766,17 +1201,44 @@ internal class AndroidPrimerSegmentDialog(
             contentHeightPx: Int? = null,
         ): Int {
             val safeMax = maxSheetHeightPx.coerceAtLeast(1)
-            val safeDensity = if (density.isFinite() && density > 0f) density else 1f
             val first = detents.firstOrNull() ?: return safeMax
-            val rawPx = when (first) {
+            return resolveSingleDetentHeightPx(first, safeMax, density, contentHeightPx)
+        }
+
+        /**
+         * Resolves the tallest detent height (in px) for a sheet raised during typing,
+         * clamped to `[1, maxSheetHeightPx]`, defaulting to full sheet height when no
+         * detents are specified.
+         */
+        fun resolveTallestDetentHeightPx(
+            detents: List<PrimerMachineDetent>,
+            maxSheetHeightPx: Int,
+            density: Float,
+            contentHeightPx: Int? = null,
+        ): Int {
+            val safeMax = maxSheetHeightPx.coerceAtLeast(1)
+            if (detents.isEmpty()) return safeMax
+            return detents.maxOf { detent ->
+                resolveSingleDetentHeightPx(detent, safeMax, density, contentHeightPx)
+            }
+        }
+
+        private fun resolveSingleDetentHeightPx(
+            detent: PrimerMachineDetent,
+            safeMax: Int,
+            density: Float,
+            contentHeightPx: Int?,
+        ): Int {
+            val safeDensity = if (density.isFinite() && density > 0f) density else 1f
+            val rawPx = when (detent) {
                 PrimerMachineDetent.Medium -> (safeMax * 0.5).roundToInt()
                 PrimerMachineDetent.Large -> safeMax
                 is PrimerMachineDetent.Fraction -> {
-                    val f = if (first.value.isFinite()) first.value.coerceIn(0.0, 1.0) else 1.0
+                    val f = if (detent.value.isFinite()) detent.value.coerceIn(0.0, 1.0) else 1.0
                     (safeMax * f).roundToInt()
                 }
                 is PrimerMachineDetent.Points -> {
-                    val pts = if (first.value.isFinite()) first.value.coerceAtLeast(0.0) else 0.0
+                    val pts = if (detent.value.isFinite()) detent.value.coerceAtLeast(0.0) else 0.0
                     (pts * safeDensity).roundToInt()
                 }
                 PrimerMachineDetent.FitContent -> {
@@ -863,6 +1325,14 @@ internal class AndroidPrimerSegmentHost(
             override fun onExitTapped() = presenter.onExitTapped()
             override fun onEnvironmentChanged() = presenter.onEnvironmentChanged()
             override fun onHostDestroyed() = presenter.onHostDestroyed()
+            override fun onIslandControl(
+                shown: PrimerMachineShown,
+                field: NuxieSceneObject,
+                control: PrimerMachineControl,
+                onDone: () -> Unit,
+            ) = presenter.onIslandControl(shown, field, control, onDone)
+            override fun onIslandUnplaced(event: PrimerMachineUnplacedIsland) =
+                presenter.onIslandUnplaced(event)
         }
     }
 
@@ -1027,6 +1497,10 @@ internal class AndroidPrimerSegmentHost(
         }
     }
 
+    override fun updatePageFrame(shown: PrimerMachineShown, frame: PrimerMachinePageFrame) {
+        pages[shown]?.applyFrame(frame)
+    }
+
     override fun requestFrame() {
         onRequestFrame()
     }
@@ -1065,6 +1539,12 @@ internal class AndroidPrimerSegmentHost(
             onRefresh = { callbacks.onRefreshTapped() },
             onExit = { callbacks.onExitTapped() },
             contentView = pageContentFactory(hostActivity, presented),
+            onIslandControl = { shown, field, control, done ->
+                callbacks.onIslandControl(shown, field, control, done)
+            },
+            onIslandUnplaced = { event ->
+                callbacks.onIslandUnplaced(event)
+            },
         )
         pages[presented.shown] = created
         return created
