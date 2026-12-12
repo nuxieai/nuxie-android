@@ -1,6 +1,6 @@
 package ai.nuxie.sdk.sync
 
-import ai.nuxie.sdk.nux.NuxPublication
+import ai.nuxie.sdk.primer.PrimerPublication
 import java.net.URL
 import java.util.UUID
 import kotlinx.serialization.json.JsonArray
@@ -79,9 +79,9 @@ class SyncModelsTest {
 
     @Test
     fun syncHexRoundTripsAndRejectsInvalidInput() {
-        val raw = byteArrayOf(0x00, 0x0f, 0x4e, 0x55, 0x58, 0x43, 0xff.toByte())
+        val raw = byteArrayOf(0x00, 0x0f, 0x50, 0x52, 0x4d, 0x43, 0xff.toByte())
         val hex = SyncHex.encode(raw)
-        assertEquals("000f4e555843ff", hex)
+        assertEquals("000f50524d43ff", hex)
         assertArrayEquals(raw, SyncHex.decode(hex))
         assertArrayEquals(raw, SyncHex.decode(hex.uppercase()))
         assertNull(SyncHex.decode("abc"))
@@ -101,7 +101,7 @@ class SyncModelsTest {
         assertEquals(7.toByte(), SyncNuxSaidKind.SEND.wireTag)
         assertEquals(8.toByte(), SyncNuxSaidKind.ENDING.wireTag)
 
-        val saidBytes = byteArrayOf(0x4e, 0x55, 0x58, 0x43, 1, 5, 0, 3, 0x2a)
+        val saidBytes = byteArrayOf(0x50, 0x52, 0x4d, 0x43, 1, 5, 0, 3, 0x2a)
         val items = listOf(
             SyncItem(
                 n = 1L,
@@ -270,14 +270,14 @@ class SyncModelsTest {
         assertEquals("exp_good_1", published.experiences[0].experience)
         assertEquals("exp_good_2", published.experiences[1].experience)
 
-        val pub1 = NuxPublication.fromSyncEntry(published.experiences[0], defaultEnvironment = "live")
+        val pub1 = PrimerPublication.fromSyncEntry(published.experiences[0], defaultEnvironment = "live")
         assertNotNull(pub1)
         assertEquals("live", pub1!!.environment)
         assertEquals("android", pub1.appPlatformId)
         assertEquals("ver_1", pub1.buildId)
         assertEquals(1, pub1.versionNumber)
 
-        val pub2 = NuxPublication.fromSyncEntry(published.experiences[1], defaultEnvironment = "live")
+        val pub2 = PrimerPublication.fromSyncEntry(published.experiences[1], defaultEnvironment = "live")
         assertNotNull(pub2)
         assertEquals("test", pub2!!.environment)
         assertEquals("plat_android", pub2.appPlatformId)
@@ -289,14 +289,14 @@ class SyncModelsTest {
         val mismatched = published.experiences[0].copy(
             manifest = published.experiences[0].manifest.copy(experienceId = "other_exp"),
         )
-        assertNull(NuxPublication.fromSyncEntry(mismatched, defaultEnvironment = "live"))
+        assertNull(PrimerPublication.fromSyncEntry(mismatched, defaultEnvironment = "live"))
 
         val badSha = published.experiences[0].copy(
             manifest = published.experiences[0].manifest.copy(
                 plan = SyncPublishedFile(key = "k", sha256 = "not-a-sha", sizeBytes = 10),
             ),
         )
-        assertNull(NuxPublication.fromSyncEntry(badSha, defaultEnvironment = "live"))
+        assertNull(PrimerPublication.fromSyncEntry(badSha, defaultEnvironment = "live"))
     }
 
     @Test

@@ -1,0 +1,560 @@
+package ai.nuxie.sdk.primer
+
+import ai.nuxie.sdk.billing.ActivePurchasesResult
+import ai.nuxie.sdk.billing.BillingUnavailableException
+import ai.nuxie.sdk.billing.NuxieTestStore
+import ai.nuxie.sdk.billing.PlayBillingGateway
+import ai.nuxie.sdk.billing.PlayOneTimePurchaseOffer
+import ai.nuxie.sdk.billing.PlayPricingPhase
+import ai.nuxie.sdk.billing.PlayProductDetails
+import ai.nuxie.sdk.billing.PlayRecurrenceMode
+import ai.nuxie.sdk.billing.PlaySubscriptionOffer
+import ai.nuxie.sdk.billing.ProductDetailsQuery
+import ai.nuxie.sdk.billing.ProductDetailsQueryResult
+import ai.nuxie.sdk.billing.ProductQuery
+import ai.nuxie.sdk.billing.PurchaseContext
+import ai.nuxie.sdk.billing.PurchaseResult
+import ai.nuxie.sdk.billing.PurchaseService
+import ai.nuxie.sdk.billing.RestoreResult
+import ai.nuxie.sdk.billing.StoreProduct
+import ai.nuxie.sdk.billing.StoredPurchaseState
+import ai.nuxie.sdk.identity.IdentityProvider
+import ai.nuxie.sdk.logging.NuxieLog
+import android.app.Activity
+import com.android.billingclient.api.BillingClient
+import java.math.BigDecimal
+import java.math.RoundingMode
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.text.NumberFormat
+import java.util.Currency
+import java.util.Locale
+import kotlinx.coroutines.CancellationException
+
+/**
+ * The SDK's own store as a Nux Experience reaches it on Android: queries Google
+ * Play product details through [ProductDetailsQuery], inspects active ownership
+ * through [PlayBillingGateway], and routes purchases and restores through
+ * [PurchaseService] (so a configured `NuxiePurchaseDelegate` or `NuxieTestStore`
+ * is honored identically to standard SDK checkouts).
+ *
+ * Product IDs may be either a plain Play SKU (`"pro_monthly"`) or a composite
+ * subscription base plan reference (`"pro_sub:monthly"`). Mirrors iOS
+ * `NuxieStoreService`.
+ */
+internal class NuxieStoreService(
+    private val productDetailsQuery: ProductDetailsQuery,
+    private val billingGateway: PlayBillingGateway,
+    private val purchases: PurchaseService,
+    private val identity: IdentityProvider,
+    private val activityProvider: () -> Activity?,
+    private val localeProvider: () -> Locale = Locale::getDefault,
+    private val testStore: NuxieTestStore? = null,
+) : PrimerStoreService {
+
+    internal data class ParsedProductId(
+        val storeProductId: String,
+        val basePlanId: String?,
+    )
+
+    internal data class ParsedIsoPeriod(
+        val unit: String,
+        val count: Int,
+    )
+
+    override suspend fun product(id: String): PrimerStoreProduct? {
+        val parsed = parseProductId(id) ?: return null
+        val activeTestStore = testStore
+        if (activeTestStore != null) {
+            val owned = activeTestStore.isOwned(identity.distinctId(), id)
+            return PrimerStoreProduct(
+                id = id,
+                title = parsed.storeProductId,
+                price = "",
+                period = "",
+                perMonth = null,
+                owned = owned,
+                offer = null,
+            )
+        }
+        val matched = queryProduct(parsed) ?: return null
+        val owned = isOwned(matched.productId, matched.productType)
+        return projectProduct(id, parsed, matched, owned, localeProvider())
+    }
+
+    override suspend fun purchase(
+        id: String,
+        person: Long,
+        publication: PrimerPublication,
+    ): PrimerPurchaseStatus {
+        val initialIdentity = identity.distinctIdAndPerson()
+        if (initialIdentity.second != person) {
+            NuxieLog.i(
+                LOG_TAG,
+                "Nux purchase refused because its person is no longer on this device",
+                null,
+                NuxieLog.sensitive("productId", id),
+            )
+            return PrimerPurchaseStatus.FAILED
+        }
+        val activity = activityProvider()
+        if (activity == null) {
+            NuxieLog.w(
+                LOG_TAG,
+                "Nux purchase failed because no foreground Activity is available",
+                null,
+                NuxieLog.sensitive("productId", id),
+            )
+            return PrimerPurchaseStatus.FAILED
+        }
+        val parsed = parseProductId(id) ?: return PrimerPurchaseStatus.FAILED
+        val storeProduct = if (testStore != null) {
+            buildTestStoreProduct(id, parsed, publication)
+        } else {
+            val matched = try {
+                queryProduct(parsed)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                NuxieLog.w(LOG_TAG, "Nux purchase product lookup failed", error, NuxieLog.sensitive("productId", id))
+                return PrimerPurchaseStatus.FAILED
+            } ?: run {
+                NuxieLog.w(LOG_TAG, "Nux purchase failed because the store has no matching product", null, NuxieLog.sensitive("productId", id))
+                return PrimerPurchaseStatus.FAILED
+            }
+            buildStoreProduct(id, parsed, matched, publication)
+        }
+
+        // Capture ownerDistinctId atomically with the person check immediately
+        // before launching checkout so a departing person can never charge an
+        // arriving customer.
+        val (ownerDistinctId, currentPerson) = identity.distinctIdAndPerson()
+        if (currentPerson != person) {
+            NuxieLog.i(
+                LOG_TAG,
+                "Nux purchase refused because its person changed before checkout began",
+                null,
+                NuxieLog.sensitive("productId", id),
+            )
+            return PrimerPurchaseStatus.FAILED
+        }
+
+        val result = try {
+            purchases.purchase(
+                activity = activity,
+                product = storeProduct,
+                replacement = null,
+                expectedOwnerDistinctId = ownerDistinctId,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            NuxieLog.w(LOG_TAG, "Nux purchase threw an unexpected error", error, NuxieLog.sensitive("productId", id))
+            return PrimerPurchaseStatus.FAILED
+        }
+        return when (result) {
+            is PurchaseResult.Purchased -> PrimerPurchaseStatus.COMPLETED
+            is PurchaseResult.Cancelled -> PrimerPurchaseStatus.CANCELLED
+            is PurchaseResult.Pending -> PrimerPurchaseStatus.PENDING
+            is PurchaseResult.Failed -> {
+                NuxieLog.w(LOG_TAG, "Nux purchase failed", result.cause, NuxieLog.sensitive("productId", id))
+                PrimerPurchaseStatus.FAILED
+            }
+        }
+    }
+
+    override suspend fun restore(person: Long): PrimerPurchaseStatus {
+        val (ownerDistinctId, currentPerson) = identity.distinctIdAndPerson()
+        if (currentPerson != person) {
+            NuxieLog.i(LOG_TAG, "Nux restore refused because its person is no longer on this device")
+            return PrimerPurchaseStatus.FAILED
+        }
+        val result = try {
+            purchases.restorePurchases(expectedOwnerDistinctId = ownerDistinctId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            NuxieLog.w(LOG_TAG, "Nux restore threw an unexpected error", error)
+            return PrimerPurchaseStatus.FAILED
+        }
+        return when (result) {
+            is RestoreResult.Restored -> PrimerPurchaseStatus.COMPLETED
+            is RestoreResult.NoPurchases -> {
+                NuxieLog.i(LOG_TAG, "Nux restore found no purchases")
+                PrimerPurchaseStatus.FAILED
+            }
+            is RestoreResult.Failed -> {
+                NuxieLog.w(LOG_TAG, "Nux restore failed", result.cause)
+                PrimerPurchaseStatus.FAILED
+            }
+        }
+    }
+
+    private suspend fun queryProduct(parsed: ParsedProductId): PlayProductDetails? {
+        val types = if (parsed.basePlanId != null) {
+            listOf(BillingClient.ProductType.SUBS)
+        } else {
+            listOf(BillingClient.ProductType.SUBS, BillingClient.ProductType.INAPP)
+        }
+        var lastFailure: PrimerStoreFailure? = null
+        for (type in types) {
+            val result = try {
+                productDetailsQuery.query(listOf(ProductQuery(parsed.storeProductId, type)))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                throw classifyStoreError(error)
+            }
+            when (result) {
+                is ProductDetailsQueryResult.Success -> {
+                    val found = result.products.firstOrNull {
+                        it.productId == parsed.storeProductId && it.productType == type
+                    }
+                    if (found != null) return found
+                }
+                is ProductDetailsQueryResult.Failed -> {
+                    lastFailure = classifyBillingCode(result.responseCode, result.debugMessage)
+                }
+            }
+        }
+        lastFailure?.let { throw it }
+        return null
+    }
+
+    private suspend fun isOwned(storeProductId: String, productType: String): Boolean {
+        val active = try {
+            billingGateway.queryActive(productType)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            return false
+        }
+        return when (active) {
+            is ActivePurchasesResult.Success -> active.purchases.any { purchase ->
+                purchase.state == StoredPurchaseState.PURCHASED && storeProductId in purchase.products
+            }
+            is ActivePurchasesResult.Failed -> false
+        }
+    }
+
+    private fun buildTestStoreProduct(
+        id: String,
+        parsed: ParsedProductId,
+        publication: PrimerPublication,
+    ): StoreProduct = StoreProduct(
+        productId = id,
+        storeProductId = parsed.storeProductId,
+        basePlanId = parsed.basePlanId,
+        purchaseOptionId = null,
+        offerId = null,
+        placementId = null,
+        rawProduct = null,
+        offerToken = null,
+        isOfferPersonalized = false,
+        productType = if (parsed.basePlanId != null) {
+            BillingClient.ProductType.SUBS
+        } else {
+            BillingClient.ProductType.INAPP
+        },
+        consumable = false,
+        purchaseContext = PurchaseContext(
+            experienceId = publication.experienceId,
+            experienceVersion = publication.experienceVersionId,
+        ),
+    )
+
+    internal fun buildStoreProduct(
+        id: String,
+        parsed: ParsedProductId,
+        details: PlayProductDetails,
+        publication: PrimerPublication,
+    ): StoreProduct {
+        if (details.productType == BillingClient.ProductType.SUBS) {
+            val selectedOffer = selectSubscriptionOffer(details, parsed.basePlanId)
+            return StoreProduct(
+                productId = id,
+                storeProductId = details.productId,
+                basePlanId = selectedOffer?.basePlanId ?: parsed.basePlanId,
+                purchaseOptionId = null,
+                offerId = selectedOffer?.offerId,
+                placementId = null,
+                rawProduct = details.rawProduct,
+                offerToken = selectedOffer?.offerToken,
+                isOfferPersonalized = false,
+                productType = details.productType,
+                consumable = false,
+                purchaseContext = PurchaseContext(
+                    experienceId = publication.experienceId,
+                    experienceVersion = publication.experienceVersionId,
+                ),
+            )
+        }
+        val selectedOneTimeOffer = selectOneTimeOffer(details)
+        val offerToken = selectedOneTimeOffer?.offerToken ?: details.oneTimePurchaseOfferToken
+        val offerId = selectedOneTimeOffer?.offerId
+            ?: details.rawProduct?.oneTimePurchaseOfferDetails?.offerId
+        val purchaseOptionId = selectedOneTimeOffer?.purchaseOptionId
+            ?: details.rawProduct?.oneTimePurchaseOfferDetails?.purchaseOptionId
+        return StoreProduct(
+            productId = id,
+            storeProductId = details.productId,
+            basePlanId = null,
+            purchaseOptionId = purchaseOptionId,
+            offerId = offerId,
+            placementId = null,
+            rawProduct = details.rawProduct,
+            offerToken = offerToken,
+            isOfferPersonalized = false,
+            productType = details.productType,
+            consumable = false,
+            purchaseContext = PurchaseContext(
+                experienceId = publication.experienceId,
+                experienceVersion = publication.experienceVersionId,
+            ),
+        )
+    }
+
+    companion object {
+        private const val LOG_TAG = "Nuxie"
+        private const val MICROS_SCALE = 6
+        private const val IGNORE_OFFER_TAG = "-ignore-offer"
+        private val ISO_PERIOD_DAYS_PATTERN = Regex("P(?:(\\d+)Y)?(?:(\\d+)M)?(?:(\\d+)W)?(?:(\\d+)D)?")
+
+        internal fun parseProductId(id: String): ParsedProductId? {
+            val trimmed = id.trim()
+            if (trimmed.isEmpty()) return null
+            val colonIndex = trimmed.indexOf(':')
+            if (colonIndex < 0) return ParsedProductId(trimmed, null)
+            val sku = trimmed.substring(0, colonIndex).trim()
+            val basePlan = trimmed.substring(colonIndex + 1).trim()
+            if (sku.isEmpty() || basePlan.isEmpty()) return null
+            return ParsedProductId(sku, basePlan)
+        }
+
+        internal fun parseIsoPeriod(iso: String): ParsedIsoPeriod? {
+            val match = ISO_PERIOD_PATTERN.matchEntire(iso.trim()) ?: return null
+            val count = match.groupValues[1].toIntOrNull()?.takeIf { it > 0 } ?: return null
+            val unit = when (match.groupValues[2]) {
+                "D" -> "day"
+                "W" -> "week"
+                "M" -> "month"
+                "Y" -> "year"
+                else -> return null
+            }
+            return ParsedIsoPeriod(unit = unit, count = count)
+        }
+
+        internal fun perMonth(
+            priceAmountMicros: Long,
+            currencyCode: String?,
+            isoPeriod: String,
+            locale: Locale = Locale.getDefault(),
+        ): String? {
+            val parsed = parseIsoPeriod(isoPeriod) ?: return null
+            val months = when (parsed.unit) {
+                "month" -> parsed.count
+                "year" -> 12 * parsed.count
+                else -> return null
+            }
+            if (months <= 0) return null
+            val code = currencyCode?.takeIf { it.isNotBlank() } ?: return null
+            val currency = runCatching { Currency.getInstance(code) }.getOrNull() ?: return null
+            val monthly = BigDecimal.valueOf(priceAmountMicros, MICROS_SCALE)
+                .divide(BigDecimal.valueOf(months.toLong()), 6, RoundingMode.HALF_UP)
+            val formatter = NumberFormat.getCurrencyInstance(locale)
+            formatter.currency = currency
+            return formatter.format(monthly)
+        }
+
+        internal fun selectOneTimeOffer(details: PlayProductDetails): PlayOneTimePurchaseOffer? {
+            if (details.productType != BillingClient.ProductType.INAPP) return null
+            val defaultToken = details.oneTimePurchaseOfferToken
+            if (defaultToken != null) {
+                details.oneTimePurchaseOffers.firstOrNull { it.offerToken == defaultToken }?.let { return it }
+            }
+            return details.oneTimePurchaseOffers.firstOrNull { it.offerToken != null }
+                ?: details.oneTimePurchaseOffers.firstOrNull()
+        }
+
+        internal fun selectSubscriptionOffer(
+            details: PlayProductDetails,
+            basePlanId: String?,
+        ): PlaySubscriptionOffer? {
+            if (details.productType != BillingClient.ProductType.SUBS) return null
+            val matching = if (basePlanId != null) {
+                details.subscriptionOffers.filter { it.basePlanId == basePlanId }
+            } else {
+                details.subscriptionOffers
+            }
+            if (matching.isEmpty()) return null
+            val eligible = matching.filter { offer ->
+                offer.offerId != null &&
+                    offer.offerTags.none { tag -> IGNORE_OFFER_TAG in tag } &&
+                    offer.hasTimeOrderedPricingPhases &&
+                    offer.pricingPhases.size > 1
+            }
+            val freeTrials = eligible.mapNotNull { offer ->
+                offer.pricingPhases.dropLast(1)
+                    .firstOrNull { it.priceAmountMicros == 0L }
+                    ?.let { offer to it }
+            }
+            if (freeTrials.isNotEmpty()) {
+                return freeTrials.sortedWith(
+                    compareByDescending<Pair<PlaySubscriptionOffer, PlayPricingPhase>> { (_, phase) ->
+                        billingPeriodDays(phase.billingPeriod) * phase.billingCycleCount.coerceAtLeast(1)
+                    }.thenBy { it.first.offerId }
+                        .thenBy { it.first.offerToken },
+                ).first().first
+            }
+            val paidIntro = eligible.mapNotNull { offer ->
+                offer.pricingPhases.dropLast(1).firstOrNull()?.let { offer to it }
+            }.filter { it.second.priceAmountMicros > 0L }
+                .sortedWith(
+                    compareBy<Pair<PlaySubscriptionOffer, PlayPricingPhase>> { it.second.priceAmountMicros }
+                        .thenBy { it.first.offerId }
+                        .thenBy { it.first.offerToken },
+                )
+                .firstOrNull()
+                ?.first
+            return paidIntro
+                ?: matching.firstOrNull { it.offerId == null }
+                ?: matching.firstOrNull { offer -> offer.offerTags.none { tag -> IGNORE_OFFER_TAG in tag } }
+                ?: matching.first()
+        }
+
+        private val PlaySubscriptionOffer.hasTimeOrderedPricingPhases: Boolean
+            get() = pricingPhases.isNotEmpty() &&
+                pricingPhases.last().recurrenceMode == PlayRecurrenceMode.INFINITE &&
+                pricingPhases.dropLast(1).none { it.recurrenceMode == PlayRecurrenceMode.INFINITE }
+
+        private fun billingPeriodDays(period: String): Long {
+            val match = ISO_PERIOD_DAYS_PATTERN.matchEntire(period) ?: return 0L
+            fun value(group: Int): Long = match.groupValues[group].toLongOrNull() ?: 0L
+            return value(1) * 365L + value(2) * 30L + value(3) * 7L + value(4)
+        }
+
+        internal fun projectProduct(
+            id: String,
+            parsed: ParsedProductId,
+            details: PlayProductDetails,
+            owned: Boolean,
+            locale: Locale = Locale.getDefault(),
+        ): PrimerStoreProduct? {
+            val raw = details.rawProduct
+            val title = raw?.name?.takeIf { it.isNotBlank() }
+                ?: raw?.title?.takeIf { it.isNotBlank() }
+                ?: details.productId
+            if (details.productType == BillingClient.ProductType.SUBS) {
+                val offer = selectSubscriptionOffer(details, parsed.basePlanId) ?: return null
+                val phases = offer.pricingPhases
+                val recurringPhase = phases.lastOrNull() ?: return null
+                val rawOffer = raw?.subscriptionOfferDetails
+                    ?.firstOrNull { it.offerToken == offer.offerToken }
+                val rawPhases = rawOffer?.pricingPhases?.pricingPhaseList.orEmpty()
+                val rawRecurring = rawPhases.lastOrNull()
+                val displayPrice = rawRecurring?.formattedPrice
+                    ?: formatMicros(recurringPhase.priceAmountMicros, rawRecurring?.priceCurrencyCode, locale)
+                val currencyCode = rawRecurring?.priceCurrencyCode
+                val parsedRecurring = parseIsoPeriod(recurringPhase.billingPeriod)
+                val renews = recurringPhase.recurrenceMode == PlayRecurrenceMode.INFINITE
+                val period = if (renews) parsedRecurring?.unit.orEmpty() else ""
+                val monthly = if (renews) {
+                    perMonth(
+                        priceAmountMicros = recurringPhase.priceAmountMicros,
+                        currencyCode = currencyCode,
+                        isoPeriod = recurringPhase.billingPeriod,
+                        locale = locale,
+                    )
+                } else {
+                    null
+                }
+                val introOffer = if (phases.size > 1) {
+                    projectIntroOffer(phases.first(), rawPhases.firstOrNull()?.formattedPrice)
+                } else {
+                    null
+                }
+                return PrimerStoreProduct(
+                    id = id,
+                    title = title,
+                    price = displayPrice,
+                    period = period,
+                    perMonth = monthly,
+                    owned = owned,
+                    offer = introOffer,
+                )
+            }
+
+            val rawOneTime = raw?.oneTimePurchaseOfferDetails
+            val displayPrice = rawOneTime?.formattedPrice ?: ""
+            return PrimerStoreProduct(
+                id = id,
+                title = title,
+                price = displayPrice,
+                period = "",
+                perMonth = null,
+                owned = owned,
+                offer = null,
+            )
+        }
+
+        private fun projectIntroOffer(
+            introPhase: PlayPricingPhase,
+            formattedPrice: String?,
+        ): PrimerStoreOffer {
+            val parsed = parseIsoPeriod(introPhase.billingPeriod)
+            val kind = when {
+                introPhase.priceAmountMicros == 0L -> PrimerStoreOffer.Kind.FREE_TRIAL
+                introPhase.billingCycleCount > 1 -> PrimerStoreOffer.Kind.PAY_AS_YOU_GO
+                else -> PrimerStoreOffer.Kind.PAY_UP_FRONT
+            }
+            return PrimerStoreOffer(
+                kind = kind,
+                price = formattedPrice,
+                period = parsed?.unit,
+                units = parsed?.count?.toDouble(),
+                periods = introPhase.billingCycleCount.takeIf { it > 0 }?.toDouble(),
+                eligible = true,
+            )
+        }
+
+        private fun formatMicros(micros: Long, currencyCode: String?, locale: Locale): String {
+            val code = currencyCode?.takeIf { it.isNotBlank() } ?: return BigDecimal.valueOf(micros, MICROS_SCALE).toPlainString()
+            val currency = runCatching { Currency.getInstance(code) }.getOrNull()
+                ?: return BigDecimal.valueOf(micros, MICROS_SCALE).toPlainString()
+            val formatter = NumberFormat.getCurrencyInstance(locale)
+            formatter.currency = currency
+            return formatter.format(BigDecimal.valueOf(micros, MICROS_SCALE))
+        }
+
+        @Suppress("DEPRECATION")
+        internal fun classifyBillingCode(responseCode: Int, debugMessage: String): PrimerStoreFailure =
+            when (responseCode) {
+                BillingClient.BillingResponseCode.NETWORK_ERROR,
+                BillingClient.BillingResponseCode.SERVICE_DISCONNECTED,
+                BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE,
+                -> PrimerStoreFailure.Offline
+                BillingClient.BillingResponseCode.SERVICE_TIMEOUT -> PrimerStoreFailure.Timeout
+                else -> PrimerStoreFailure.Other(
+                    debugMessage.ifBlank { "Play Billing error ($responseCode)" },
+                )
+            }
+
+        internal fun classifyStoreError(error: Throwable): PrimerStoreFailure = when (error) {
+            is PrimerStoreFailure -> error
+            is BillingUnavailableException -> classifyBillingCode(error.responseCode, error.debugMessage)
+            is SocketTimeoutException -> PrimerStoreFailure.Timeout
+            is UnknownHostException -> PrimerStoreFailure.Offline
+            else -> {
+                val cause = error.cause
+                if (cause != null && cause !== error) {
+                    val nested = classifyStoreError(cause)
+                    if (nested !is PrimerStoreFailure.Other) nested else PrimerStoreFailure.Other(error.message ?: error.toString())
+                } else {
+                    PrimerStoreFailure.Other(error.message ?: error.toString())
+                }
+            }
+        }
+
+        private val ISO_PERIOD_PATTERN = Regex("^P(\\d+)([DWMY])$")
+    }
+}

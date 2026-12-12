@@ -26,7 +26,7 @@
 #include "nuxie_logging_policy.h"
 #include "nuxie_host_installs.h"
 #include "nuxie_jni_attachment.h"
-#include "nuxie_machine_abi.h"
+#include "primer_machine_abi.h"
 
 static void *resolve_nux_capi_ext_symbol(const char *name) {
   void *sym = dlsym(RTLD_DEFAULT, name);

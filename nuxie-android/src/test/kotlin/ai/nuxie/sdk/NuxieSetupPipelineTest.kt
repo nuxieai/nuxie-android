@@ -1,7 +1,7 @@
 package ai.nuxie.sdk
 
 import ai.nuxie.sdk.core.NuxieCore
-import ai.nuxie.sdk.nux.NuxInstall
+import ai.nuxie.sdk.primer.PrimerInstall
 import ai.nuxie.sdk.sync.SyncStore
 import ai.nuxie.sdk.testsupport.FakeTransport
 import ai.nuxie.sdk.testsupport.InertBillingClientAdapter
@@ -95,7 +95,7 @@ class NuxieSetupPipelineTest {
             first.stopAndAwait()
         }
 
-        val dbFile = NuxInstall.syncDatabaseFile(storageDirectory, apiKey, endpoint)
+        val dbFile = PrimerInstall.syncDatabaseFile(storageDirectory, apiKey, endpoint)
         val reopened = SyncStore(dbFile)
         try {
             assertEquals(firstInstallId, reopened.installStateSync().installId)

@@ -1762,7 +1762,7 @@ internal class SyncStore(
         db: SQLiteConnection,
         distinctId: String,
     ): SyncInstallState {
-        // Preserve personGeneration through an anonymous user's first sign-in (matching NuxExperienceRunner contract);
+        // Preserve personGeneration through an anonymous user's first sign-in (matching PrimerExperienceRunner contract);
         // only advance when switching from one already-identified person to a different distinct ID.
         val wasAlreadyIdentified = cachedInstall.currentDistinctId != cachedInstall.initialDistinctId &&
             !cachedInstall.currentDistinctId.startsWith("\$anon_")

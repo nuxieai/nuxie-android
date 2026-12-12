@@ -9,7 +9,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * One Nux `video` asset resolved from a published manifest (`NUX_MACHINE_ASSET_VIDEO = 6`),
+ * One Nux `video` asset resolved from a published manifest (`PRIMER_MACHINE_ASSET_VIDEO = 6`),
  * keyed by its scene asset ordinal ([assetId]).
  */
 internal data class NuxieMachineVideoSource(

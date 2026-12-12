@@ -3,7 +3,7 @@ package ai.nuxie.sdk
 import ai.nuxie.sdk.core.NuxieCore
 import ai.nuxie.sdk.features.FeatureInfo
 import ai.nuxie.sdk.network.HttpTransport
-import ai.nuxie.sdk.nux.NuxInstall
+import ai.nuxie.sdk.primer.PrimerInstall
 import ai.nuxie.sdk.sync.SyncFactAccess
 import ai.nuxie.sdk.sync.SyncFacts
 import ai.nuxie.sdk.sync.SyncStore
@@ -162,7 +162,7 @@ class NuxieTest {
         val endpoint = URL("https://device.nuxie.test")
         val apiKey = "pk_test_frame0_setup"
 
-        val dbFile = NuxInstall.syncDatabaseFile(storageDir, apiKey, endpoint)
+        val dbFile = PrimerInstall.syncDatabaseFile(storageDir, apiKey, endpoint)
         val seedStore = SyncStore(dbFile)
         try {
             val install = seedStore.installStateSync()

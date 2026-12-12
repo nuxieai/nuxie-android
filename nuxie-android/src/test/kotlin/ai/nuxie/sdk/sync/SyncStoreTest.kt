@@ -33,7 +33,7 @@ class SyncStoreTest {
     val temp = TemporaryFolder()
 
     private fun validSaid(kind: SyncNuxSaidKind, extra: Byte = 0x11): ByteArray = byteArrayOf(
-        0x4e, 0x55, 0x58, 0x43, // "NUXC"
+        0x50, 0x52, 0x4d, 0x43, // "PRMC"
         1, // said kind byte
         5, 0, // version 5 LE
         kind.wireTag,
@@ -410,7 +410,7 @@ class SyncStoreTest {
         val store = SyncStore(databaseFile = dbFile, initialDistinctId = "u1", installId = installId)
         try {
             // Rejects mismatched tag (e.g. TOLD tag 2 passed as START)
-            val badTag = byteArrayOf(0x4e, 0x55, 0x58, 0x43, 1, 5, 0, SyncNuxSaidKind.TOLD_WIRE_TAG, 0x00)
+            val badTag = byteArrayOf(0x50, 0x52, 0x4d, 0x43, 1, 5, 0, SyncNuxSaidKind.TOLD_WIRE_TAG, 0x00)
             val badErr = runCatching {
                 store.enqueueNuxReport(
                     sessionId = "s1",

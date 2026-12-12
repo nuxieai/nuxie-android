@@ -448,16 +448,16 @@ class HelperAfter { }
                          ["ai.nuxie.example.FirstOwner", "ai.nuxie.example.SecondOwner"])
 
     def test_suite_preserves_loading_view_cases(self):
-        source = ROOT / "nuxie-android/src/test/kotlin/ai/nuxie/sdk/nux/ExperienceLoadingViewTest.kt"
-        self.assertEqual(suite.classes([source]), ["ai.nuxie.sdk.nux.ExperienceLoadingViewTest"])
+        source = ROOT / "nuxie-android/src/test/kotlin/ai/nuxie/sdk/primer/ExperienceLoadingViewTest.kt"
+        self.assertEqual(suite.classes([source]), ["ai.nuxie.sdk.primer.ExperienceLoadingViewTest"])
 
     def test_ordinary_suite_excludes_live_native_smoke_and_preserves_host_option_tests(self):
         paths = list((ROOT / "nuxie-android/src/test").rglob("*.kt")) + list((ROOT / "nuxie-android/src/test").rglob("*.java"))
         selected = suite.classes(paths)
         self.assertNotIn("ai.nuxie.sdk.hostrender.HostRenderSmokeTest", selected)
-        self.assertNotIn("ai.nuxie.sdk.runtime.NuxMachineNativeHostTest", selected)
-        self.assertIn("ai.nuxie.sdk.runtime.NuxMachineNativeSessionTest", selected)
-        self.assertIn("ai.nuxie.sdk.nux.NuxMachineEdgeTest", selected)
+        self.assertNotIn("ai.nuxie.sdk.runtime.PrimerMachineNativeHostTest", selected)
+        self.assertIn("ai.nuxie.sdk.runtime.PrimerMachineNativeSessionTest", selected)
+        self.assertIn("ai.nuxie.sdk.primer.PrimerMachineEdgeTest", selected)
         self.assertIn("ai.nuxie.sdk.hostrender.HostRenderOptionsTest", selected)
         self.assertIn("ai.nuxie.sdk.NuxieListenerJavaInteropTest", selected)
 
@@ -465,12 +465,12 @@ class HelperAfter { }
         import re
         build_bazel = (ROOT / "BUILD.bazel").read_text()
         self.assertGreaterEqual(
-            build_bazel.count('"nuxie-android/src/main/cpp/nuxie_machine_jni.c"'),
+            build_bazel.count('"nuxie-android/src/main/cpp/primer_machine_jni.c"'),
             2,
-            "Both Android and host Bazel JNI shim targets must compile nuxie_machine_jni.c",
+            "Both Android and host Bazel JNI shim targets must compile primer_machine_jni.c",
         )
         rules = (ROOT / "nuxie-android/consumer-rules.pro").read_text()
-        for shim_name in ("nuxie_runtime_android.c", "nuxie_machine_jni.c", "nuxie_executor_jni.c"):
+        for shim_name in ("nuxie_runtime_android.c", "primer_machine_jni.c", "nuxie_executor_jni.c"):
             shim_source = (ROOT / "nuxie-android/src/main/cpp" / shim_name).read_text()
             for internal_name in sorted(set(re.findall(r'FindClass\s*\(\s*[^,]+,\s*"(ai/nuxie/sdk/[^"]+)"', shim_source))):
                 dotted = internal_name.replace("/", ".")
@@ -479,7 +479,7 @@ class HelperAfter { }
                     rules,
                     f"consumer-rules.pro is missing a -keep rule for JNI FindClass {dotted} from {shim_name}",
                 )
-        for required_member in ("nextTimeOfDay", "NuxMachineNativeBridge", "NuxImageDecoder", "DecodedImage"):
+        for required_member in ("nextTimeOfDay", "PrimerMachineNativeBridge", "NuxImageDecoder", "DecodedImage"):
             self.assertIn(required_member, rules)
 
     def test_local_runtime_header_and_libraries_are_verified_together(self):
