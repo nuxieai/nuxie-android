@@ -1091,12 +1091,8 @@ internal class PrimerMachineEdge(
     private fun isShownLive(shown: PrimerMachineShown): Boolean =
         session.readPresented().any { it.isPage && it.shown == shown }
 
-    private fun takesEdits(shown: PrimerMachineShown): Boolean {
-        val presented = session.readPresented()
-        val entry = presented.firstOrNull { it.shown == shown } ?: return false
-        if (entry.page !in pages) return false
-        return presented.lastOrNull()?.shown == shown
-    }
+    private fun takesEdits(shown: PrimerMachineShown): Boolean =
+        session.readPresented().any { it.shown == shown && it.page in pages }
 
     private fun stepPlayerWithFaultCheck(
         page: PageRuntime,

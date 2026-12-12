@@ -398,8 +398,8 @@ class PrimerMachineIslandEdgeTest {
         assertEquals(PrimerMachineControlDid.DELIVERED, did)
         assertEquals("new@example.co", nativeApi.lastControlText)
 
-        // When an in-page row is mounted over pageShown, pageShown is marked covered and
-        // stale edits targeting the covered presentation are dropped without faulting.
+        // When an in-page row is mounted over pageShown, pageShown is marked covered, yet
+        // blur-committed IME edits targeting the still-shown page continue to deliver cleanly.
         nativeApi.presentedResult = arrayOf(
             NativeMachinePresented(1L, 10L, "form", 2, emptyArray(), 0, null, 0, 0, 1L, 10L),
             NativeMachinePresented(1L, 11L, "modal", 3, emptyArray(), 0, null, 0, 0, 1L, 10L),
@@ -409,8 +409,9 @@ class PrimerMachineIslandEdgeTest {
         edge.stepPage(pageShown, nowMillis = 1_100L)
         assertTrue(pageShown in frames.last().second.covered)
 
-        val droppedCovered = edge.control(pageShown, fieldObj, PrimerMachineControlEvent.CHANGE, "stale", 1_150L)
-        assertEquals(PrimerMachineControlDid.DROPPED, droppedCovered)
+        val deliveredCovered = edge.control(pageShown, fieldObj, PrimerMachineControlEvent.CHANGE, "blur-committed@example.co", 1_150L)
+        assertEquals(PrimerMachineControlDid.DELIVERED, deliveredCovered)
+        assertEquals("blur-committed@example.co", nativeApi.lastControlText)
         val deliveredTopRow = edge.control(rowShown, fieldObj, PrimerMachineControlEvent.CHANGE, "modal@example.co", 1_200L)
         assertEquals(PrimerMachineControlDid.DELIVERED, deliveredTopRow)
         assertEquals("modal@example.co", nativeApi.lastControlText)
