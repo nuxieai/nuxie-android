@@ -87,7 +87,7 @@
 -keep class ai.nuxie.sdk.runtime.NativeViewModelSnapshotValue { *; }
 
 # Nux machine JNI bridge, JNI-constructed records, and clock callback (UNIV-8360).
--keep class ai.nuxie.sdk.runtime.NuxMachineNativeBridge {
+-keep class ai.nuxie.sdk.runtime.PrimerMachineNativeBridge {
     native <methods>;
 }
 -keep class ai.nuxie.sdk.runtime.NativeMachineSceneObject { *; }

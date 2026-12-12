@@ -1,0 +1,2036 @@
+package ai.nuxie.sdk.primer
+
+import ai.nuxie.sdk.runtime.PrimerMachineNativeAvailability
+import ai.nuxie.sdk.runtime.PrimerMachineNativeSession
+import ai.nuxie.sdk.runtime.PrimerMachineNativeSessionFactory
+import ai.nuxie.sdk.runtime.PrimerMachineStartOutcome
+import ai.nuxie.sdk.runtime.NuxieAndroidVulkanRenderer
+import ai.nuxie.sdk.runtime.NuxieMachineEffectRow
+import ai.nuxie.sdk.runtime.NuxieMachineSceneAsset
+import ai.nuxie.sdk.runtime.NuxieMachineVideoPlayback
+import ai.nuxie.sdk.runtime.NuxieMachineVideoSource
+import ai.nuxie.sdk.runtime.NuxieMachineVideoSuspensionReason
+import ai.nuxie.sdk.runtime.NuxiePlayerPointerEvent
+import ai.nuxie.sdk.runtime.NuxiePlayerPress
+import ai.nuxie.sdk.runtime.NuxiePlayerPressKind
+import ai.nuxie.sdk.runtime.NuxiePlayerStepOutcome
+import ai.nuxie.sdk.runtime.NuxiePlayerSwipe
+import ai.nuxie.sdk.runtime.NuxieRuntime
+import ai.nuxie.sdk.runtime.NuxieRuntimeArtboard
+import ai.nuxie.sdk.runtime.NuxieRuntimeFile
+import ai.nuxie.sdk.runtime.NuxieRuntimePlayer
+import ai.nuxie.sdk.runtime.NuxieRuntimeWindow
+import ai.nuxie.sdk.runtime.NuxieSceneObject
+import ai.nuxie.sdk.runtime.VideoViewport
+import android.app.Activity
+import android.content.Context
+import android.view.Surface
+import java.io.File
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.Locale
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * Concrete [PrimerMachinePresenterEdge] driving a native [PrimerMachineNativeSession]
+ * alongside [NuxieRuntime], [NuxieMachineVideoPlayback] ([UNIV-8050]),
+ * `nux_machine_scene_press` / `nux_machine_scene_swipe` forwarding ([UNIV-8200]),
+ * zero-`.riv` empty surfaces with ordinal-ordered asset registration, and
+ * [PrimerStore] extern calls.
+ *
+ * Mirrors iOS `NuxieMachineEdge`:
+ * - Serializes every access onto the lent [PrimerMachineNativeSession] (including
+ *   synchronous [navigateWould]) under [sessionLock] with zero suspension while
+ *   the lock is held, so `nux_machine.h`'s single-thread-at-a-time rule is never
+ *   violated.
+ * - Executes all native runtime/player creation, stepping, rendering, and
+ *   teardown on [presenterDispatcher] (or [scheduleOnPresenter] when owned by
+ *   [PrimerMachineSheetPresenter]) while awaiting store, server, and byte-source
+ *   work off-lane on [workDispatcher].
+ * - Persists disk bytes before queuing tracks after every delivery (including
+ *   terminal `PRIMER_MACHINE_FAULTED` deliveries).
+ */
+internal class PrimerMachineEdge(
+    private val session: PrimerMachineNativeSession,
+    private val store: PrimerMachineStore,
+    private val byteSource: PrimerMachineByteSource,
+    private val keepDisk: (ByteArray) -> Boolean,
+    private val tracked: (List<PrimerMachineTrack>) -> Unit,
+    private val serverCall: suspend (PrimerMachineCallID) -> Unit,
+    private val onReport: (PrimerMachineEdgeReport) -> Unit,
+    private val runtime: NuxieRuntime = NuxieRuntime.shared,
+    private val rendererProvider: () -> NuxieAndroidVulkanRenderer? = { null },
+    private val rendererFactory: ((pixelWidth: Int, pixelHeight: Int) -> NuxieAndroidVulkanRenderer?)? = null,
+    private val platformFontBytes: (italic: Boolean) -> ByteArray? = { null },
+    private val videoPlaybackFactory: (
+        player: NuxieRuntimePlayer,
+        sources: List<NuxieMachineVideoSource>,
+        viewport: VideoViewport,
+        onNeedsFrame: () -> Unit,
+    ) -> NuxieMachineVideoPlayback? = { _, _, _, _ -> null },
+    private val videoCacheDirectory: File? = null,
+    private val onNeedsFrame: () -> Unit = {},
+    private val onContentHeightMeasured: (PrimerMachineShown, Float?) -> Unit = { _, _ -> },
+    private val clockMillis: () -> Long = { System.currentTimeMillis() },
+    private val dispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val presenterDispatcher: CoroutineDispatcher = dispatcher,
+    private val workDispatcher: CoroutineDispatcher = dispatcher,
+    private val scheduleOnPresenter: ((suspend () -> Unit) -> Unit)? = null,
+) : PrimerMachinePresenterEdge {
+
+    internal class PageRuntime(
+        val shown: PrimerMachineShown,
+        var presented: PrimerMachinePresented,
+        val file: NuxieRuntimeFile,
+        val artboard: NuxieRuntimeArtboard,
+        val player: NuxieRuntimePlayer,
+        val canvasArgb: Int,
+        val videoPlayback: NuxieMachineVideoPlayback?,
+        private val tempFiles: MutableList<File>,
+    ) : AutoCloseable {
+        var openedFromEmptySurface: Boolean = false
+        var needsStep: Boolean = true
+        var needsRender: Boolean = true
+        var videoActive: Boolean = false
+        var lastRenderedOrder: Long = 0L
+
+        internal fun trackTempFile(file: File) {
+            tempFiles.add(file)
+        }
+
+        override fun close() {
+            runCatching { videoPlayback?.close() }
+            runCatching { player.close() }
+            runCatching { artboard.close() }
+            runCatching { file.close() }
+            for (temp in tempFiles) {
+                runCatching { temp.delete() }
+            }
+        }
+    }
+
+    private data class SurfaceAttachment(
+        val window: NuxieRuntimeWindow,
+        var pixelWidth: Int,
+        var pixelHeight: Int,
+        var density: Float,
+        var pendingPresentation: Boolean = false,
+    )
+
+    private data class SettleResult(
+        val settledAny: Boolean,
+        val keepGoing: Boolean,
+    )
+
+    private val sessionLock = Any()
+    private val pointerLock = Any()
+    private val presenterScope = CoroutineScope(SupervisorJob() + presenterDispatcher)
+    private val workScope = CoroutineScope(SupervisorJob() + workDispatcher)
+    private val pages = LinkedHashMap<PrimerMachineShown, PageRuntime>()
+    private val surfaces = LinkedHashMap<PrimerMachineShown, SurfaceAttachment>()
+    private val detachedSurfaces = HashSet<PrimerMachineShown>()
+    private val pendingPointers = LinkedHashMap<PrimerMachineShown, MutableList<NuxiePlayerPointerEvent>>()
+    private val knownPlaces = LinkedHashMap<PrimerMachineShown, PrimerMachineScreenPlace>()
+    private val unansweredCalls = LinkedHashSet<PrimerMachineCallID>()
+    private val pendingAsyncDispatches = ArrayList<() -> Unit>()
+    private val suppliedBytes = LinkedHashMap<String, ByteArray>()
+    private val suppliedFiles = LinkedHashMap<String, File>()
+    private val failedAssets = LinkedHashMap<String, PrimerMachineAssetFailureReason>()
+    private val fetchingAssets = LinkedHashSet<String>()
+
+    private var ownedRenderer: NuxieAndroidVulkanRenderer? = null
+    private var nextRenderOrder: Long = 0L
+    private var isAppHere: Boolean = true
+    private var closed = false
+    private var faulted: PrimerMachineEdgeFault? = null
+    private var lastAssetsState: PrimerMachineAssets? = null
+
+    /** Number of currently opened native page runtimes (for tests/diagnostics). */
+    val openPageCount: Int
+        get() = synchronized(sessionLock) { pages.size }
+
+    /** Whether a live renderer (injected or lazily owned) is currently available. */
+    internal val hasRenderer: Boolean
+        get() = synchronized(sessionLock) { (rendererProvider() ?: ownedRenderer) != null }
+
+    /** Returns the active [PageRuntime] for [shown], if open. */
+    internal fun pageRuntime(shown: PrimerMachineShown): PageRuntime? = synchronized(sessionLock) { pages[shown] }
+
+    override suspend fun start(
+        event: String,
+        values: Map<String, PrimerEventValue>,
+        nowMillis: Long,
+    ) = inTurn {
+        try {
+            when (val outcome = session.startWith(event, values, nowMillis)) {
+                is PrimerMachineStartOutcome.Declined -> {
+                    if (outcome.isWrong) {
+                        stopWithFault(
+                            PrimerMachineEdgeFault(
+                                code = "machine.declined",
+                                detail = outcome.reason.ifEmpty { "start declined with wrong reason" },
+                            ),
+                            persistDisk = true,
+                        )
+                    } else {
+                        persistAndReportTracks()
+                        onReport(PrimerMachineEdgeReport.NotStarted(outcome.reason.ifEmpty { null }))
+                    }
+                }
+                is PrimerMachineStartOutcome.Started -> {
+                    finishDelivery(outcome.rows, nowMillis)
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "start($event)", nowMillis)
+        }
+    }
+
+    override suspend fun copy(bytes: ByteArray, nowMillis: Long) = inTurn {
+        try {
+            val rows = session.copy(bytes, nowMillis)
+            finishDelivery(rows, nowMillis)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "copy", nowMillis)
+        }
+    }
+
+    override suspend fun wake(nowMillis: Long) = inTurn {
+        try {
+            val rows = session.wake(nowMillis)
+            finishDelivery(rows, nowMillis)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "wake", nowMillis)
+        }
+    }
+
+    override suspend fun presence(here: Boolean, nowMillis: Long) = inTurn {
+        try {
+            isAppHere = here
+            val rows = session.setPresenceWithEffects(here, nowMillis)
+            for (page in pages.values) {
+                page.videoPlayback?.setSuspended(NuxieMachineVideoSuspensionReason.BACKGROUND, !here)
+            }
+            finishDelivery(rows, nowMillis)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "presence($here)", nowMillis)
+        }
+    }
+
+    override suspend fun world(word: PrimerMachineWorldWord, nowMillis: Long) = inTurn {
+        try {
+            val rows = when (word) {
+                is PrimerMachineWorldWord.Clock -> session.setClockWithEffects(word.clock, nowMillis)
+                is PrimerMachineWorldWord.Online -> session.setOnlineWithEffects(word.online, nowMillis)
+                is PrimerMachineWorldWord.Clear -> session.setClearWithEffects(word.clear, nowMillis)
+            }
+            finishDelivery(rows, nowMillis)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "world", nowMillis)
+        }
+    }
+
+    override suspend fun environment(environment: PrimerMachineEnvironment, nowMillis: Long) = inTurn {
+        try {
+            val rows = session.setEnvironment(environment, nowMillis)
+            finishDelivery(rows, nowMillis)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "environment", nowMillis)
+        }
+    }
+
+    override suspend fun place(
+        place: PrimerMachineScreenPlace,
+        shown: PrimerMachineShown,
+        nowMillis: Long,
+    ) = inTurn {
+        try {
+            knownPlaces[shown] = place
+            val rows = session.setPlace(shown.instance, place, nowMillis)
+            pages[shown]?.let { page ->
+                if (place.width > 0f && place.height > 0f) {
+                    runCatching { page.player.setLayoutSize(place.width, place.height) }
+                    page.videoPlayback?.setViewport(
+                        VideoViewport(0f, 0f, place.width, place.height),
+                    )
+                }
+            }
+            finishDelivery(rows, nowMillis)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "place(${shown.instance})", nowMillis)
+        }
+    }
+
+    override suspend fun swipe(
+        gesture: PrimerMachineSwipeGesture,
+        shown: PrimerMachineShown,
+        nowMillis: Long,
+    ): PrimerMachineSwipeDid = inTurnResult(PrimerMachineSwipeDid.Stopped) {
+        try {
+            val presented = session.readPresented()
+            val index = presented.indexOfFirst { it.shown == shown }
+            if (index < 0) return@inTurnResult PrimerMachineSwipeDid.Dropped
+            val (would, rows) = session.swipe(index, gesture, nowMillis)
+            if (would != PrimerMachineSwipeWould.STAYS) {
+                finishDelivery(rows, nowMillis)
+            }
+            PrimerMachineSwipeDid.Delivered(would)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "swipe($gesture)", nowMillis)
+            PrimerMachineSwipeDid.Stopped
+        }
+    }
+
+    override suspend fun closed(shown: PrimerMachineShown, nowMillis: Long) = inTurn {
+        try {
+            val presented = session.readPresented()
+            if (presented.none { it.shown == shown }) return@inTurn
+            val rows = session.closed(shown.instance, nowMillis)
+            finishDelivery(rows, nowMillis)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "closed(${shown.instance})", nowMillis)
+        }
+    }
+
+    override suspend fun navigate(address: String, nowMillis: Long): Boolean = inTurnResult(false) {
+        try {
+            val (taken, rows) = session.navigate(address, nowMillis)
+            if (taken) {
+                finishDelivery(rows, nowMillis)
+            }
+            taken
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "navigate", nowMillis)
+            false
+        }
+    }
+
+    override fun navigateWould(address: String): Boolean = synchronized(sessionLock) {
+        if (closed || faulted != null) return false
+        runCatching { session.navigateWould(address) }.getOrDefault(false)
+    }
+
+    override suspend fun refreshAssets() = inTurn {
+        try {
+            failedAssets.clear()
+            val shown = runCatching { session.readPresented() }.getOrElse { emptyList() }
+            val hostRows = mutableListOf<PrimerMachineHostRow>()
+            reconcilePagesAndAssets(shown, hostRows)
+            if (faulted == null) {
+                markAllPagesDirty()
+                flushPendingAsyncDispatches()
+                onReport(PrimerMachineEdgeReport.Delivered(shown = shown, rows = hostRows))
+                if (pages.isNotEmpty()) onNeedsFrame()
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "refreshAssets", clockMillis())
+        }
+    }
+
+    override suspend fun hostFault(fault: PrimerMachineHostFault, nowMillis: Long) = inTurn {
+        try {
+            val rows = session.hostFault(fault)
+            finishDelivery(rows, nowMillis)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "hostFault($fault)", nowMillis)
+        }
+    }
+
+    override suspend fun <T> server(
+        nowMillis: Long,
+        admitted: () -> Boolean,
+        block: (PrimerMachineSession) -> T,
+    ): PrimerEdgeDelivery<T> = inTurnResult(PrimerEdgeDelivery.Dropped) {
+        if (!admitted()) return@inTurnResult PrimerEdgeDelivery.Dropped
+        try {
+            // Capture ONLY effect rows produced by mutating deliveries inside [block];
+            // read-only queries (`recordOpen`, `callArrival`, etc.) yield an empty list
+            // so prior delivery effects are never replayed (UNIV-8360 P1 #5).
+            val (result, rows) = session.captureDeliveryEffects { block(session) }
+            finishDelivery(rows, nowMillis)
+            PrimerEdgeDelivery.Delivered(result)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "server", nowMillis)
+            PrimerEdgeDelivery.Dropped
+        }
+    }
+
+    /**
+     * Binds an Android [Surface] to [shown] on the presenter lane, acquiring an
+     * `ANativeWindow` handle and requesting a frame to render immediately.
+     */
+    suspend fun attachSurface(
+        shown: PrimerMachineShown,
+        surface: Surface,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        density: Float,
+    ) = inTurn {
+        val window = runtime.acquireWindow(surface) ?: return@inTurn
+        attachWindowLocked(shown, window, pixelWidth, pixelHeight, density)
+    }
+
+    internal suspend fun attachWindow(
+        shown: PrimerMachineShown,
+        window: NuxieRuntimeWindow,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        density: Float,
+    ) = inTurn {
+        attachWindowLocked(shown, window, pixelWidth, pixelHeight, density)
+    }
+
+    private fun attachWindowLocked(
+        shown: PrimerMachineShown,
+        window: NuxieRuntimeWindow,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        density: Float,
+    ) {
+        val safeWidth = pixelWidth.coerceAtLeast(1)
+        val safeHeight = pixelHeight.coerceAtLeast(1)
+        val safeDensity = if (density.isFinite() && density > 0f) density else 1f
+        surfaces.remove(shown)?.let { previous ->
+            val active = activeRenderer(safeWidth, safeHeight)
+            runCatching { active?.detachSurface(previous.window) }
+            runCatching { previous.window.close() }
+        }
+        surfaces[shown] = SurfaceAttachment(
+            window = window,
+            pixelWidth = safeWidth,
+            pixelHeight = safeHeight,
+            density = safeDensity,
+        )
+        detachedSurfaces.remove(shown)
+        pages[shown]?.let { page ->
+            val widthDp = safeWidth / safeDensity
+            val heightDp = safeHeight / safeDensity
+            if (widthDp > 0f && heightDp > 0f) {
+                runCatching { page.player.setLayoutSize(widthDp, heightDp) }
+                page.videoPlayback?.setViewport(VideoViewport(0f, 0f, widthDp, heightDp))
+            }
+            page.needsStep = true
+            page.needsRender = true
+            runCatching { session.readPresented() }.getOrNull()?.let(::syncVideoSuspension)
+        }
+        onNeedsFrame()
+    }
+
+    /** Updates the pixel dimensions of [shown]'s bound [Surface] on the presenter lane. */
+    suspend fun resizeSurface(
+        shown: PrimerMachineShown,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        density: Float,
+    ) = inTurn {
+        val safeWidth = pixelWidth.coerceAtLeast(1)
+        val safeHeight = pixelHeight.coerceAtLeast(1)
+        val safeDensity = if (density.isFinite() && density > 0f) density else 1f
+        surfaces[shown]?.let { attachment ->
+            attachment.pixelWidth = safeWidth
+            attachment.pixelHeight = safeHeight
+            attachment.density = safeDensity
+        }
+        pages[shown]?.let { page ->
+            val widthDp = safeWidth / safeDensity
+            val heightDp = safeHeight / safeDensity
+            if (widthDp > 0f && heightDp > 0f) {
+                runCatching { page.player.setLayoutSize(widthDp, heightDp) }
+                page.videoPlayback?.setViewport(VideoViewport(0f, 0f, widthDp, heightDp))
+            }
+            page.needsStep = true
+            page.needsRender = true
+        }
+        onNeedsFrame()
+    }
+
+    /**
+     * Detaches and closes [shown]'s bound [NuxieRuntimeWindow] on the presenter lane
+     * and suspends any active video playback with [NuxieMachineVideoSuspensionReason.HIDDEN]
+     * while the surface is absent, even if detachment fires before [openPage] completes
+     * (UNIV-8360 r4 P2).
+     */
+    suspend fun detachSurface(shown: PrimerMachineShown) = withContext(presenterDispatcher) {
+        synchronized(sessionLock) {
+            val attachment = surfaces.remove(shown)
+            if (attachment != null) {
+                val active = rendererProvider() ?: ownedRenderer
+                runCatching { active?.detachSurface(attachment.window) }
+                runCatching { attachment.window.close() }
+            }
+            if (!closed && faulted == null) {
+                detachedSurfaces.add(shown)
+                pages[shown]?.videoPlayback?.setSuspended(NuxieMachineVideoSuspensionReason.HIDDEN, true)
+            }
+        }
+    }
+
+    /**
+     * Buffers touch/pointer events for [shown] and asks the frame loop for a tick.
+     * Drops touches arriving before [shown] has an open native player (for example
+     * while waiting on required assets) or after it closes (UNIV-8360 r3 P1 #4).
+     */
+    fun queuePointers(shown: PrimerMachineShown, pointers: List<NuxiePlayerPointerEvent>) {
+        if (pointers.isEmpty()) return
+        synchronized(sessionLock) {
+            val page = pages[shown]
+            if (closed || faulted != null || page == null) return
+            page.needsStep = true
+            page.needsRender = true
+            synchronized(pointerLock) {
+                pendingPointers.getOrPut(shown) { mutableListOf() }.addAll(pointers)
+            }
+        }
+        onNeedsFrame()
+    }
+
+    /**
+     * Steps every open page with its queued pointers, forwards committed swipes
+     * and tap presses, settles held writes, ticks active video playback, renders
+     * & presents every page with an attached [Surface], and reports fit-content
+     * height updates for sheet segments.
+     */
+    override suspend fun renderFrame(
+        nowMillis: Long,
+        elapsedSeconds: Double,
+        monotonicSeconds: Double,
+    ): Boolean = inTurnResult(false) {
+        if (pages.isEmpty()) return@inTurnResult false
+        val hostRows = mutableListOf<PrimerMachineHostRow>()
+        var mutated = false
+        val polledThisTick = HashSet<PrimerMachineShown>()
+        val deferredRender = HashSet<PrimerMachineShown>()
+        try {
+            // Phase 1: Poll any previously submitted Vulkan frame BEFORE stepping or
+            // drawing. Following ExperienceSurfaceHost semantics ("A tick with a frame
+            // still submitted only polls it: no step, no new drawing"), a page whose
+            // poll completes (1/2) yields this tick so idle static pages stop spinning
+            // and sibling pages in a multi-segment stack can claim the shared renderer
+            // without starvation (UNIV-8360 r4 P1).
+            val pollSnapshot = pages.entries.toList().asReversed()
+            for ((shown, page) in pollSnapshot) {
+                if (faulted != null) break
+                val attachment = surfaces[shown] ?: continue
+                if (!attachment.pendingPresentation) continue
+                if (pages[shown] !== page || !isShownLive(shown)) {
+                    attachment.pendingPresentation = false
+                    dropQueuedPointers(shown)
+                    continue
+                }
+                val renderer = activeRenderer(attachment.pixelWidth, attachment.pixelHeight) ?: continue
+                val polled = renderer.renderAndPresent(
+                    player = page.player,
+                    window = attachment.window,
+                    clearColor = page.canvasArgb,
+                    layoutScaleFactor = attachment.density,
+                    pixelWidth = attachment.pixelWidth,
+                    pixelHeight = attachment.pixelHeight,
+                )
+                when {
+                    polled < 0 -> {
+                        attachment.pendingPresentation = false
+                        stopWithFault(
+                            PrimerMachineEdgeFault(
+                                code = "engine.render",
+                                detail = "Presentation failed with status ${-polled}",
+                            ),
+                            persistDisk = true,
+                        )
+                        break
+                    }
+                    polled == 4 -> {
+                        // Prior GPU submission still pending; keep queued pointers intact.
+                        deferredRender.add(shown)
+                    }
+                    polled == 0 || polled == 3 -> {
+                        // Surface retired (REATTACH) or deferred; retry next frame without
+                        // losing queued pointers.
+                        attachment.pendingPresentation = false
+                        page.needsRender = true
+                        deferredRender.add(shown)
+                    }
+                    else -> {
+                        // 1 (PRESENTED) or 2 (SUBOPTIMAL): prior frame delivered.
+                        attachment.pendingPresentation = false
+                        polledThisTick.add(shown)
+                    }
+                }
+            }
+
+            // Phase 2: Step eligible open pages that need stepping (initial mount,
+            // previous step keepGoing, queued pointers, held writes, or state mutations).
+            val openSnapshot = pages.entries.map { it.key to it.value }
+            for ((shown, page) in openSnapshot) {
+                if (faulted != null) break
+                if (shown in polledThisTick || shown in deferredRender) continue
+                if (pages[shown] !== page || !isShownLive(shown)) {
+                    dropQueuedPointers(shown)
+                    continue
+                }
+                val attachment = surfaces[shown]
+                val renderer = if (attachment != null) {
+                    activeRenderer(attachment.pixelWidth, attachment.pixelHeight)
+                } else {
+                    rendererProvider() ?: ownedRenderer
+                }
+                if (attachment != null && renderer != null && renderer.isPresentingAnotherWindow(attachment.window)) {
+                    // Another window owns an in-flight frame on this shared renderer.
+                    // Leave this page's pointers queued and retry on the next tick.
+                    deferredRender.add(shown)
+                    continue
+                }
+                if (!page.needsStep && !hasQueuedPointers(shown) && !session.sceneHoldsWrites(shown)) {
+                    continue
+                }
+
+                val pagePointers = drainQueuedPointers(shown)
+                session.setNow(nowMillis)
+                val outcome = stepPlayerWithFaultCheck(
+                    page = page,
+                    pointers = pagePointers,
+                    elapsedSeconds = elapsedSeconds,
+                    nowMillis = nowMillis,
+                    hostRows = hostRows,
+                    doing = "renderFrame(${shown.instance})",
+                ) ?: break
+                page.needsStep = outcome.keepGoing
+                page.needsRender = true
+                if (pagePointers.isNotEmpty() || outcome.presses.isNotEmpty() || outcome.swipes.isNotEmpty()) {
+                    mutated = true
+                }
+                val initialRows = session.readEffects()
+                if (initialRows.isNotEmpty()) {
+                    mutated = true
+                    applyEffectRows(initialRows, nowMillis, hostRows)
+                }
+                if (faulted != null) break
+                if (outcome.swipes.isNotEmpty()) {
+                    forwardSwipes(outcome.swipes, shown, nowMillis, hostRows)
+                }
+                if (faulted != null) break
+                if (outcome.presses.isNotEmpty()) {
+                    forwardPresses(outcome.presses, shown, nowMillis, hostRows)
+                }
+                if (faulted != null) break
+                val settled = settleHeldWrites(nowMillis, hostRows)
+                if (settled.settledAny) mutated = true
+            }
+
+            if (faulted == null) {
+                val latestShown = session.readPresented()
+                val presentedChanged = latestShown.asSequence().filter { it.isPage }.map { it.shown }.toList() != pages.keys.toList()
+                if (mutated || hostRows.isNotEmpty() || presentedChanged) {
+                    reconcilePagesAndAssets(latestShown, hostRows)
+                    if (faulted == null && persistAndReportTracks()) {
+                        flushPendingAsyncDispatches()
+                        onReport(PrimerMachineEdgeReport.Delivered(shown = latestShown, rows = hostRows))
+                    }
+                }
+                if (faulted == null) {
+                    // Phase 3: Tick video playback after scene/settling steps and propagate
+                    // its active flag so the frame loop stays alive while videos play (UNIV-8360 r3 P1 #2).
+                    for ((shown, page) in pages.entries.toList()) {
+                        if (faulted != null) break
+                        if (shown in polledThisTick || shown in deferredRender) continue
+                        val playback = page.videoPlayback ?: continue
+                        val attachment = surfaces[shown]
+                        val renderer = activeRenderer(
+                            attachment?.pixelWidth ?: DEFAULT_SURFACE_WIDTH.toInt(),
+                            attachment?.pixelHeight ?: DEFAULT_SURFACE_HEIGHT.toInt(),
+                        )
+                        val wasVideoActive = page.videoActive
+                        val framesBefore = playback.deliveredFrameCount
+                        val videoActive = if (renderer != null) {
+                            playback.tick(renderer, monotonicSeconds)
+                        } else {
+                            playback.tick(monotonicSeconds)
+                        }
+                        page.videoActive = videoActive
+                        if (videoActive || wasVideoActive || playback.deliveredFrameCount != framesBefore) {
+                            page.needsRender = true
+                        }
+                    }
+
+                    // Measure fit-content height from each sheet segment's visible top page
+                    // using nux_player_content_height (UNIV-8360 r3 P2 #5).
+                    for (segment in PrimerMachineSheetState.cut(latestShown)) {
+                        val bottom = segment.first()
+                        if (bottom.presentation != PrimerMachinePresentation.SHEET) continue
+                        if (!bottom.detents.contains(PrimerMachineDetent.FitContent)) continue
+                        val topPage = pages[segment.last().shown] ?: continue
+                        val measuredHeight = runCatching { topPage.player.contentHeight() }.getOrNull()
+                        if (measuredHeight != null && measuredHeight.isFinite() && measuredHeight > 0f) {
+                            onContentHeightMeasured(bottom.shown, measuredHeight)
+                        }
+                    }
+
+                    // Phase 4: Render & present eligible pages fairly across segments:
+                    // never-rendered pages first (top-to-bottom so the visible top sheet
+                    // paints immediately), then oldest lastRenderedOrder first (round-robin
+                    // fairness across multi-segment stacks sharing one Vulkan renderer).
+                    val renderOrder = pages.entries.toList().asReversed().sortedWith(
+                        compareBy<Map.Entry<PrimerMachineShown, PageRuntime>> { it.value.lastRenderedOrder != 0L }
+                            .thenBy { it.value.lastRenderedOrder },
+                    )
+                    for ((shown, page) in renderOrder) {
+                        if (faulted != null) break
+                        if (shown in polledThisTick || shown in deferredRender) continue
+                        if (!page.needsRender) continue
+                        val attachment = surfaces[shown] ?: continue
+                        val renderer = activeRenderer(attachment.pixelWidth, attachment.pixelHeight) ?: continue
+                        if (renderer.isPresentingAnotherWindow(attachment.window)) {
+                            continue
+                        }
+                        val disposition = renderer.renderAndPresent(
+                            player = page.player,
+                            window = attachment.window,
+                            clearColor = page.canvasArgb,
+                            layoutScaleFactor = attachment.density,
+                            pixelWidth = attachment.pixelWidth,
+                            pixelHeight = attachment.pixelHeight,
+                        )
+                        when {
+                            disposition < 0 -> {
+                                attachment.pendingPresentation = false
+                                stopWithFault(
+                                    PrimerMachineEdgeFault(
+                                        code = "engine.render",
+                                        detail = "Presentation failed with status ${-disposition}",
+                                    ),
+                                    persistDisk = true,
+                                )
+                                break
+                            }
+                            disposition == 4 -> {
+                                attachment.pendingPresentation = true
+                                page.needsRender = false
+                                page.lastRenderedOrder = ++nextRenderOrder
+                            }
+                            disposition == 0 || disposition == 3 -> {
+                                attachment.pendingPresentation = false
+                                page.needsRender = true
+                            }
+                            else -> {
+                                attachment.pendingPresentation = false
+                                page.needsRender = false
+                                page.lastRenderedOrder = ++nextRenderOrder
+                            }
+                        }
+                    }
+                }
+            }
+            if (faulted != null) {
+                false
+            } else {
+                pages.entries.any { (shown, page) -> hasPendingFrameWork(shown, page) }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "renderFrame", nowMillis)
+            false
+        }
+    }
+
+    /**
+     * Advances one presented native page by [elapsedSeconds] with [pointers],
+     * forwards every committed DragSource swipe (`nux_machine_scene_swipe`) and
+     * tap press (`nux_machine_scene_press`, [UNIV-8200]), settles any held writes
+     * with zero-time steps, and ticks [NuxieMachineVideoPlayback] ([UNIV-8050]).
+     */
+    suspend fun stepPage(
+        shown: PrimerMachineShown,
+        pointers: List<NuxiePlayerPointerEvent> = emptyList(),
+        elapsedSeconds: Double = 0.0,
+        nowMillis: Long = clockMillis(),
+        monotonicSeconds: Double = nowMillis / 1000.0,
+    ): NuxiePlayerStepOutcome? = inTurnResult(null) {
+        val page = pages[shown] ?: return@inTurnResult null
+        if (!isShownLive(shown)) return@inTurnResult null
+        try {
+            val hostRows = mutableListOf<PrimerMachineHostRow>()
+            session.setNow(nowMillis)
+            val outcome = stepPlayerWithFaultCheck(
+                page = page,
+                pointers = pointers,
+                elapsedSeconds = elapsedSeconds,
+                nowMillis = nowMillis,
+                hostRows = hostRows,
+                doing = "stepPage(${shown.instance})",
+            ) ?: return@inTurnResult null
+            val initialRows = session.readEffects()
+            applyEffectRows(initialRows, nowMillis, hostRows)
+
+            // Forward committed CSS DragSource swipes one by one, applying each call's rows immediately.
+            if (faulted == null) {
+                forwardSwipes(outcome.swipes, shown, nowMillis, hostRows)
+            }
+
+            // Forward tap presses from nux_player_step_result_press to nux_machine_scene_press (UNIV-8200).
+            if (faulted == null) {
+                forwardPresses(outcome.presses, shown, nowMillis, hostRows)
+            }
+
+            // Settle held writes with zero-time steps so resulting writes land in this frame.
+            val settled = if (faulted == null) {
+                settleHeldWrites(nowMillis, hostRows)
+            } else {
+                SettleResult(settledAny = false, keepGoing = false)
+            }
+
+            var videoActive = false
+            if (faulted == null) {
+                val updatedShown = session.readPresented()
+                reconcilePagesAndAssets(updatedShown, hostRows)
+                if (faulted == null) {
+                    val livePage = pages[shown]
+                    if (livePage === page) {
+                        val attachment = surfaces[shown]
+                        val renderer = activeRenderer(
+                            attachment?.pixelWidth ?: DEFAULT_SURFACE_WIDTH.toInt(),
+                            attachment?.pixelHeight ?: DEFAULT_SURFACE_HEIGHT.toInt(),
+                        )
+                        videoActive = livePage.videoPlayback?.let { playback ->
+                            if (renderer != null) {
+                                playback.tick(renderer, monotonicSeconds)
+                            } else {
+                                playback.tick(monotonicSeconds)
+                            }
+                        } ?: false
+                    }
+                }
+                if (faulted == null && persistAndReportTracks()) {
+                    flushPendingAsyncDispatches()
+                    onReport(PrimerMachineEdgeReport.Delivered(shown = updatedShown, rows = hostRows))
+                    if (outcome.keepGoing || settled.keepGoing || videoActive) {
+                        onNeedsFrame()
+                    }
+                }
+            }
+            outcome
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "stepPage(${shown.instance})", nowMillis)
+            null
+        }
+    }
+
+    /**
+     * Test seam matching iOS `forwardStepPresses`: forwards synthetic step presses
+     * directly through `nux_machine_scene_press`, reads/applies each call's effect rows,
+     * and settles held writes with a zero-time step on any open page.
+     */
+    internal suspend fun forwardStepPresses(
+        presses: List<NuxiePlayerPress>,
+        shown: PrimerMachineShown,
+        nowMillis: Long = clockMillis(),
+    ) = inTurn {
+        try {
+            val hostRows = mutableListOf<PrimerMachineHostRow>()
+            forwardPresses(presses, shown, nowMillis, hostRows)
+            val settled = settleHeldWrites(nowMillis, hostRows)
+            if (faulted == null) {
+                val updatedShown = session.readPresented()
+                reconcilePagesAndAssets(updatedShown, hostRows)
+                if (faulted == null && persistAndReportTracks()) {
+                    markAllPagesDirty()
+                    flushPendingAsyncDispatches()
+                    onReport(PrimerMachineEdgeReport.Delivered(shown = updatedShown, rows = hostRows))
+                    if (settled.keepGoing || pages.isNotEmpty()) {
+                        onNeedsFrame()
+                    }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "forwardStepPresses", nowMillis)
+        }
+    }
+
+    /** Delivers a native island field edit/submit (`nux_machine_control`). */
+    suspend fun control(
+        shown: PrimerMachineShown,
+        field: NuxieSceneObject,
+        event: PrimerMachineControlEvent,
+        text: String?,
+        nowMillis: Long = clockMillis(),
+    ): PrimerMachineControlDid = inTurnResult(PrimerMachineControlDid.STOPPED) {
+        try {
+            val rows = session.sceneControl(shown, field, event, text, nowMillis)
+            val hostRows = mutableListOf<PrimerMachineHostRow>()
+            applyEffectRows(rows, nowMillis, hostRows)
+            val settled = settleHeldWrites(nowMillis, hostRows)
+            if (faulted == null) {
+                val updatedShown = session.readPresented()
+                reconcilePagesAndAssets(updatedShown, hostRows)
+                if (faulted == null && persistAndReportTracks()) {
+                    markAllPagesDirty()
+                    flushPendingAsyncDispatches()
+                    onReport(PrimerMachineEdgeReport.Delivered(shown = updatedShown, rows = hostRows))
+                    if (settled.keepGoing || pages.isNotEmpty()) {
+                        onNeedsFrame()
+                    }
+                }
+            }
+            PrimerMachineControlDid.DELIVERED
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "control", nowMillis)
+            PrimerMachineControlDid.STOPPED
+        }
+    }
+
+    override suspend fun close() {
+        withContext(presenterDispatcher) {
+            synchronized(sessionLock) {
+                if (closed) return@withContext
+                closed = true
+                pendingAsyncDispatches.clear()
+                unansweredCalls.clear()
+                knownPlaces.clear()
+                fetchingAssets.clear()
+                detachedSurfaces.clear()
+                closeAllPagesAndSurfaces()
+                closeOwnedRenderer()
+            }
+        }
+        synchronized(pointerLock) { pendingPointers.clear() }
+        workScope.cancel()
+        presenterScope.cancel()
+    }
+
+    private suspend inline fun inTurn(crossinline block: () -> Unit) {
+        withContext(presenterDispatcher) {
+            synchronized(sessionLock) {
+                if (closed || faulted != null) return@withContext
+                block()
+            }
+        }
+    }
+
+    private suspend inline fun <T> inTurnResult(stoppedValue: T, crossinline block: () -> T): T =
+        withContext(presenterDispatcher) {
+            synchronized(sessionLock) {
+                if (closed || faulted != null) return@withContext stoppedValue
+                block()
+            }
+        }
+
+    private fun dispatchOnPresenter(work: suspend () -> Unit) {
+        val scheduler = scheduleOnPresenter
+        if (scheduler != null) {
+            scheduler(work)
+        } else {
+            presenterScope.launch { work() }
+        }
+    }
+
+    private fun hasQueuedPointers(shown: PrimerMachineShown): Boolean =
+        synchronized(pointerLock) {
+            pendingPointers[shown]?.isNotEmpty() == true
+        }
+
+    private fun drainQueuedPointers(shown: PrimerMachineShown): List<NuxiePlayerPointerEvent> =
+        synchronized(pointerLock) {
+            pendingPointers.remove(shown)?.toList().orEmpty()
+        }
+
+    private fun dropQueuedPointers(shown: PrimerMachineShown) {
+        synchronized(pointerLock) {
+            pendingPointers.remove(shown)
+        }
+    }
+
+    private fun markAllPagesDirty() {
+        for (page in pages.values) {
+            page.needsStep = true
+            page.needsRender = true
+        }
+    }
+
+    private fun hasPendingFrameWork(shown: PrimerMachineShown, page: PageRuntime): Boolean {
+        if (page.needsStep || page.videoActive || hasQueuedPointers(shown) || session.sceneHoldsWrites(shown)) {
+            return true
+        }
+        val attachment = surfaces[shown] ?: return false
+        return attachment.pendingPresentation || page.needsRender
+    }
+
+    private fun isShownLive(shown: PrimerMachineShown): Boolean =
+        session.readPresented().any { it.isPage && it.shown == shown }
+
+    private fun stepPlayerWithFaultCheck(
+        page: PageRuntime,
+        pointers: List<NuxiePlayerPointerEvent>,
+        elapsedSeconds: Double,
+        nowMillis: Long,
+        hostRows: MutableList<PrimerMachineHostRow>,
+        doing: String,
+    ): NuxiePlayerStepOutcome? {
+        return try {
+            page.player.stepTyped(
+                pointers = pointers,
+                elapsedSeconds = elapsedSeconds,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            val rows = runCatching { session.readEffects() }.getOrElse { emptyList() }
+            if (rows.isNotEmpty()) {
+                applyEffectRows(rows, nowMillis, hostRows)
+            }
+            if (faulted == null) {
+                stopWithFault(toFault(error, doing), persistDisk = true)
+            }
+            null
+        }
+    }
+
+    private fun finishDelivery(rows: List<NuxieMachineEffectRow>, nowMillis: Long) {
+        val hostRows = mutableListOf<PrimerMachineHostRow>()
+        applyEffectRows(rows, nowMillis, hostRows)
+        if (faulted != null) return
+        val shown = session.readPresented()
+        reconcilePagesAndAssets(shown, hostRows)
+        if (faulted != null) return
+        if (!persistAndReportTracks()) return
+        markAllPagesDirty()
+        flushPendingAsyncDispatches()
+        onReport(PrimerMachineEdgeReport.Delivered(shown = shown, rows = hostRows))
+        if (pages.isNotEmpty()) {
+            onNeedsFrame()
+        }
+    }
+
+    private fun applyEffectRows(
+        rows: List<NuxieMachineEffectRow>,
+        nowMillis: Long,
+        hostRows: MutableList<PrimerMachineHostRow>,
+    ) {
+        for (row in rows) {
+            if (faulted != null) return
+            when (row) {
+                is NuxieMachineEffectRow.Dismiss -> hostRows.add(PrimerMachineHostRow.Dismiss(row.reason))
+                is NuxieMachineEffectRow.WakeAt -> hostRows.add(PrimerMachineHostRow.WakeAt(row.momentMillis))
+                is NuxieMachineEffectRow.End -> {
+                    unansweredCalls.clear()
+                    if (row.faultCode != null) {
+                        stopWithFault(
+                            PrimerMachineEdgeFault(code = "machine.fault", detail = row.faultCode),
+                            persistDisk = true,
+                        )
+                        return
+                    }
+                    if (row.ending != null) {
+                        hostRows.add(PrimerMachineHostRow.End(row.ending))
+                    }
+                }
+                is NuxieMachineEffectRow.Call -> dispatchExternCall(row, nowMillis)
+                is NuxieMachineEffectRow.Present,
+                is NuxieMachineEffectRow.Pop,
+                is NuxieMachineEffectRow.Note,
+                is NuxieMachineEffectRow.HandOver,
+                is NuxieMachineEffectRow.Save -> Unit
+            }
+        }
+    }
+
+    private fun dispatchExternCall(call: NuxieMachineEffectRow.Call, nowMillis: Long) {
+        unansweredCalls.add(call.id)
+        if (call.isServer) {
+            if (!call.awaited) {
+                pendingAsyncDispatches.add {
+                    dispatchOnPresenter {
+                        deliverCallReply(call, Result.success(offlineFailureReply()), maxOf(nowMillis, clockMillis()))
+                    }
+                }
+                return
+            }
+            val arrival = try {
+                session.callArrivalJson(call.id)
+            } catch (_: PrimerMachineError.NoRecord) {
+                unansweredCalls.remove(call.id)
+                return
+            } catch (_: Throwable) {
+                null
+            }
+            if (arrival == null || arrival.send.isEmpty()) {
+                // Live awaited server call with no arrival JSON (e.g. prepared server read
+                // such as `assigned`): settle offline on the presenter lane. If the call
+                // was genuinely retired, `session.reply` throws UnknownCall/NoRecord and drops cleanly.
+                pendingAsyncDispatches.add {
+                    dispatchOnPresenter {
+                        deliverCallReply(call, Result.success(offlineFailureReply()), maxOf(nowMillis, clockMillis()))
+                    }
+                }
+                return
+            }
+            pendingAsyncDispatches.add {
+                workScope.launch {
+                    runCatching { serverCall(call.id) }
+                }
+            }
+            return
+        }
+        pendingAsyncDispatches.add {
+            val deferred = store.perform(
+                PrimerMachineCall(externName = call.externName, arguments = call.arguments),
+            )
+            workScope.launch {
+                val outcome = try {
+                    Result.success(deferred.await())
+                } catch (cancelled: CancellationException) {
+                    return@launch
+                } catch (error: Throwable) {
+                    Result.failure(error)
+                }
+                // Switch back to the presenter lane so native players are reconciled on the
+                // owning thread and presenter reports are drained immediately (UNIV-8360 P2 #7).
+                dispatchOnPresenter {
+                    deliverCallReply(call, outcome, maxOf(nowMillis, clockMillis()))
+                }
+            }
+        }
+    }
+
+    private fun flushPendingAsyncDispatches() {
+        if (pendingAsyncDispatches.isEmpty()) return
+        val toRun = pendingAsyncDispatches.toList()
+        pendingAsyncDispatches.clear()
+        for (dispatch in toRun) {
+            dispatch()
+        }
+    }
+
+    private suspend fun deliverCallReply(
+        call: NuxieMachineEffectRow.Call,
+        outcome: Result<PrimerMachineReply>,
+        nowMillis: Long,
+    ) = inTurn {
+        if (!unansweredCalls.remove(call.id)) return@inTurn
+        val reply = outcome.getOrElse { error ->
+            when (error) {
+                is PrimerMachineStoreFault.UnknownExtern -> {
+                    stopWithFault(
+                        PrimerMachineEdgeFault(
+                            code = "store.unknown-extern",
+                            detail = error.message ?: call.externName,
+                        ),
+                    )
+                    return@inTurn
+                }
+                else -> PrimerMachineReply.Failure(
+                    PrimerMachineFailure(
+                        code = PrimerMachineFailure.Code.ERROR,
+                        reason = "store.error",
+                        message = error.message ?: "Store call failed",
+                    ),
+                )
+            }
+        }
+        if (!call.awaited) return@inTurn
+        try {
+            val rows = session.reply(call.id, reply, nowMillis)
+            finishDelivery(rows, nowMillis)
+        } catch (_: PrimerMachineError.UnknownCall) {
+            // Late reply to a call the machine already retired: drop cleanly.
+        } catch (_: PrimerMachineError.NoRecord) {
+            // Record already ended before the reply arrived: drop cleanly.
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "reply(${call.externName})", nowMillis)
+        }
+    }
+
+    private fun forwardSwipes(
+        swipes: List<NuxiePlayerSwipe>,
+        shown: PrimerMachineShown,
+        nowMillis: Long,
+        hostRows: MutableList<PrimerMachineHostRow>,
+    ) {
+        for (swipe in swipes) {
+            if (faulted != null) return
+            if (!isShownLive(shown)) return
+            val rows = session.sceneSwipe(shown, swipe.sceneObject, swipe.direction, nowMillis)
+            applyEffectRows(rows, nowMillis, hostRows)
+        }
+    }
+
+    private fun forwardPresses(
+        presses: List<NuxiePlayerPress>,
+        shown: PrimerMachineShown,
+        nowMillis: Long,
+        hostRows: MutableList<PrimerMachineHostRow>,
+    ) {
+        for (press in presses) {
+            if (press.kind != NuxiePlayerPressKind.TAP) continue
+            if (faulted != null) return
+            if (!isShownLive(shown)) return
+            val rows = session.scenePress(shown, press.sceneObject, nowMillis)
+            applyEffectRows(rows, nowMillis, hostRows)
+        }
+    }
+
+    private fun settleHeldWrites(
+        nowMillis: Long,
+        hostRows: MutableList<PrimerMachineHostRow>,
+    ): SettleResult {
+        var settledAny = false
+        var keepGoing = false
+        var passes = 0
+        while (faulted == null && passes < MAX_SETTLE_PASSES) {
+            val liveIds = session.readPresented()
+                .asSequence()
+                .filter { it.isPage }
+                .map { it.shown }
+                .toHashSet()
+            val dirty = pages.entries
+                .filter { (shown, _) -> shown in liveIds && session.sceneHoldsWrites(shown) }
+                .map { (shown, page) -> shown to page }
+            if (dirty.isEmpty()) break
+            settledAny = true
+            passes++
+            session.setNow(nowMillis)
+            for ((shown, page) in dirty) {
+                if (faulted != null) return SettleResult(settledAny, keepGoing)
+                if (pages[shown] !== page || !isShownLive(shown)) continue
+                val outcome = stepPlayerWithFaultCheck(
+                    page = page,
+                    pointers = emptyList(),
+                    elapsedSeconds = 0.0,
+                    nowMillis = nowMillis,
+                    hostRows = hostRows,
+                    doing = "settle(${shown.instance})",
+                ) ?: return SettleResult(settledAny, keepGoing)
+                page.needsRender = true
+                if (outcome.keepGoing) {
+                    page.needsStep = true
+                    keepGoing = true
+                }
+                val rows = session.readEffects()
+                applyEffectRows(rows, nowMillis, hostRows)
+                if (faulted != null) return SettleResult(settledAny, keepGoing)
+            }
+        }
+        if (faulted == null && passes >= MAX_SETTLE_PASSES) {
+            val liveIds = session.readPresented()
+                .asSequence()
+                .filter { it.isPage }
+                .map { it.shown }
+                .toHashSet()
+            for ((id, page) in pages) {
+                if (id in liveIds && session.sceneHoldsWrites(id)) {
+                    page.needsStep = true
+                    keepGoing = true
+                }
+            }
+        }
+        return SettleResult(settledAny, keepGoing)
+    }
+
+    private fun reconcilePagesAndAssets(
+        shown: List<PrimerMachinePresented>,
+        hostRows: MutableList<PrimerMachineHostRow>,
+    ) {
+        val activePagesById = shown.filter { it.isPage }.associateBy { it.shown }
+        val toClose = pages.keys.filter { it !in activePagesById }
+        for (id in toClose) {
+            pages.remove(id)?.close()
+            knownPlaces.remove(id)
+            detachedSurfaces.remove(id)
+            dropQueuedPointers(id)
+        }
+        detachedSurfaces.retainAll(activePagesById.keys)
+        for ((id, presented) in activePagesById) {
+            pages[id]?.presented = presented
+        }
+        val missingPages = shown.filter { it.isPage && it.shown !in pages }
+        if (missingPages.isNotEmpty()) {
+            val assets = session.sceneAssets()
+            if (checkAssetsAndStartDownloads(assets, hostRows)) {
+                for (presented in missingPages) {
+                    if (faulted != null) return
+                    openPage(presented, assets)
+                }
+            }
+        }
+        syncVideoSuspension(shown)
+    }
+
+    private fun syncVideoSuspension(shown: List<PrimerMachinePresented>) {
+        val topShown = shown.lastOrNull { it.isPage }?.shown
+        for ((id, page) in pages) {
+            val playback = page.videoPlayback ?: continue
+            val hidden = (topShown != null && id != topShown) || id in detachedSurfaces
+            playback.setSuspended(NuxieMachineVideoSuspensionReason.HIDDEN, hidden)
+            playback.setSuspended(NuxieMachineVideoSuspensionReason.BACKGROUND, !isAppHere)
+        }
+    }
+
+    /**
+     * Checks cached readiness for required non-video assets and schedules any
+     * missing required or optional video downloads asynchronously off-lane so
+     * [PrimerMachineAssets.Waiting] is published immediately before fetches finish
+     * and optional videos never block first paint (UNIV-8360 P2 #9).
+     */
+    private fun checkAssetsAndStartDownloads(
+        assets: List<NuxieMachineSceneAsset>,
+        hostRows: MutableList<PrimerMachineHostRow>,
+    ): Boolean {
+        val requiredNonVideoPaths = assets.mapNotNull { asset ->
+            when (asset) {
+                is NuxieMachineSceneAsset.Picture -> asset.path.takeIf { it.isNotEmpty() }
+                is NuxieMachineSceneAsset.Font -> asset.path
+                is NuxieMachineSceneAsset.Script -> asset.path
+                is NuxieMachineSceneAsset.Shader -> asset.path
+                is NuxieMachineSceneAsset.PlatformFont,
+                is NuxieMachineSceneAsset.Video -> null
+            }
+        }.distinct()
+        val videoPaths = assets.filterIsInstance<NuxieMachineSceneAsset.Video>()
+            .map { it.path }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+        for (path in requiredNonVideoPaths) {
+            if (path !in suppliedBytes && path !in failedAssets && fetchingAssets.add(path)) {
+                pendingAsyncDispatches.add { launchAssetFetch(path, isVideo = false) }
+            }
+        }
+        for (path in videoPaths) {
+            if (path !in suppliedFiles && path !in suppliedBytes && path !in failedAssets && fetchingAssets.add(path)) {
+                pendingAsyncDispatches.add { launchAssetFetch(path, isVideo = true) }
+            }
+        }
+
+        val requiredFailures = requiredNonVideoPaths.mapNotNull { path ->
+            failedAssets[path]?.let { reason -> PrimerMachineAssetFailure(path, reason) }
+        }
+        if (requiredFailures.isNotEmpty()) {
+            emitAssetsState(PrimerMachineAssets.Failed(requiredFailures), hostRows)
+            return false
+        }
+        val pendingRequired = requiredNonVideoPaths.filter { it !in suppliedBytes }
+        if (pendingRequired.isNotEmpty()) {
+            emitAssetsState(PrimerMachineAssets.Waiting(pendingRequired), hostRows)
+            return false
+        }
+        if (requiredNonVideoPaths.isNotEmpty() || lastAssetsState is PrimerMachineAssets.Waiting ||
+            lastAssetsState is PrimerMachineAssets.Failed
+        ) {
+            emitAssetsState(PrimerMachineAssets.Ready, hostRows)
+        }
+        return true
+    }
+
+    private fun launchAssetFetch(path: String, isVideo: Boolean) {
+        workScope.launch {
+            var fetchedBytes: ByteArray? = null
+            var fetchedFile: File? = null
+            var failureReason: PrimerMachineAssetFailureReason? = null
+            try {
+                if (isVideo) {
+                    val diskFile = byteSource.file(path)
+                    if (diskFile != null) {
+                        fetchedFile = diskFile
+                    } else {
+                        fetchedBytes = byteSource.bytes(path)
+                    }
+                } else {
+                    fetchedBytes = byteSource.bytes(path)
+                }
+            } catch (cancelled: CancellationException) {
+                return@launch
+            } catch (error: Throwable) {
+                failureReason = classifyAssetFailure(error)
+            }
+            dispatchOnPresenter {
+                onAssetFetchFinished(
+                    path = path,
+                    bytes = fetchedBytes,
+                    file = fetchedFile,
+                    failureReason = failureReason,
+                    nowMillis = clockMillis(),
+                )
+            }
+        }
+    }
+
+    private suspend fun onAssetFetchFinished(
+        path: String,
+        bytes: ByteArray?,
+        file: File?,
+        failureReason: PrimerMachineAssetFailureReason?,
+        nowMillis: Long,
+    ) = inTurn {
+        fetchingAssets.remove(path)
+        if (failureReason != null) {
+            failedAssets[path] = failureReason
+            for (page in pages.values) {
+                page.videoPlayback?.updateSource(path, file = null, fetchFailed = true)
+            }
+        } else {
+            if (file != null) suppliedFiles[path] = file
+            if (bytes != null) suppliedBytes[path] = bytes
+            if (pages.isNotEmpty() && (file != null || bytes != null)) {
+                for (page in pages.values) {
+                    val playback = page.videoPlayback ?: continue
+                    val resolvedFile = file ?: bytes?.let { data ->
+                        val dir = videoCacheDirectory
+                        val temp = if (dir != null) {
+                            dir.mkdirs()
+                            File.createTempFile("nux-video-late-", ".bin", dir)
+                        } else {
+                            File.createTempFile("nux-video-late-", ".bin")
+                        }
+                        temp.writeBytes(data)
+                        page.trackTempFile(temp)
+                        temp
+                    }
+                    playback.updateSource(path, file = resolvedFile, fetchFailed = false)
+                }
+            }
+        }
+        try {
+            val previousOpenCount = pages.size
+            val shown = session.readPresented()
+            val hostRows = mutableListOf<PrimerMachineHostRow>()
+            reconcilePagesAndAssets(shown, hostRows)
+            if (faulted == null) {
+                markAllPagesDirty()
+                flushPendingAsyncDispatches()
+                if (hostRows.isNotEmpty() || pages.size != previousOpenCount) {
+                    onReport(PrimerMachineEdgeReport.Delivered(shown = shown, rows = hostRows))
+                }
+                if (pages.isNotEmpty()) {
+                    onNeedsFrame()
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "assetFetch($path)", nowMillis)
+        }
+    }
+
+    private fun emitAssetsState(state: PrimerMachineAssets, hostRows: MutableList<PrimerMachineHostRow>) {
+        if (lastAssetsState == state) return
+        lastAssetsState = state
+        hostRows.add(PrimerMachineHostRow.Assets(state))
+    }
+
+    private fun activeRenderer(pixelWidth: Int, pixelHeight: Int): NuxieAndroidVulkanRenderer? {
+        rendererProvider()?.let { return it }
+        ownedRenderer?.let { return it }
+        val factory = rendererFactory ?: return null
+        return factory(pixelWidth.coerceAtLeast(1), pixelHeight.coerceAtLeast(1))?.also {
+            ownedRenderer = it
+        }
+    }
+
+    private fun openPage(
+        presented: PrimerMachinePresented,
+        assets: List<NuxieMachineSceneAsset>,
+    ) {
+        val records = session.sceneRecords()
+        val artboardIndex = session.sceneArtboard(presented.shown)
+        val canvasArgb = session.sceneCanvas(presented.shown)
+        val knownPlace = knownPlaces[presented.shown]
+        val surfaceAttachment = surfaces[presented.shown]
+        val initialWidth = knownPlace?.width?.takeIf { it > 0f }
+            ?: surfaceAttachment?.let { it.pixelWidth / it.density }?.takeIf { it > 0f }
+            ?: DEFAULT_SURFACE_WIDTH
+        val initialHeight = knownPlace?.height?.takeIf { it > 0f }
+            ?: surfaceAttachment?.let { it.pixelHeight / it.density }?.takeIf { it > 0f }
+            ?: DEFAULT_SURFACE_HEIGHT
+        val renderer = activeRenderer(
+            surfaceAttachment?.pixelWidth ?: initialWidth.toInt(),
+            surfaceAttachment?.pixelHeight ?: initialHeight.toInt(),
+        )
+
+        val external = LinkedHashMap<Int, ByteArray>()
+        val videoSources = mutableListOf<NuxieMachineVideoSource>()
+        val tempFiles = mutableListOf<File>()
+
+        for (asset in assets) {
+            when (asset) {
+                is NuxieMachineSceneAsset.PlatformFont -> {
+                    val bytes = platformFontBytes(asset.italic)
+                    if (bytes != null) external[asset.ordinal] = bytes
+                }
+                is NuxieMachineSceneAsset.Picture -> {
+                    if (asset.path.isNotEmpty()) {
+                        val bytes = suppliedBytes[asset.path]
+                            ?: throw PrimerMachineEdgeFault("edge.unsupplied-asset", "Missing picture ${asset.path}")
+                        external[asset.ordinal] = bytes
+                    }
+                }
+                is NuxieMachineSceneAsset.Font -> {
+                    val bytes = suppliedBytes[asset.path]
+                        ?: throw PrimerMachineEdgeFault("edge.unsupplied-asset", "Missing font ${asset.path}")
+                    external[asset.ordinal] = bytes
+                }
+                is NuxieMachineSceneAsset.Script -> {
+                    val bytes = suppliedBytes[asset.path]
+                        ?: throw PrimerMachineEdgeFault("edge.unsupplied-asset", "Missing script ${asset.path}")
+                    external[asset.ordinal] = bytes
+                }
+                is NuxieMachineSceneAsset.Shader -> {
+                    val bytes = suppliedBytes[asset.path]
+                        ?: throw PrimerMachineEdgeFault("edge.unsupplied-asset", "Missing shader ${asset.path}")
+                    external[asset.ordinal] = bytes
+                }
+                is NuxieMachineSceneAsset.Video -> {
+                    val isEmptyPath = asset.path.isEmpty()
+                    val directFile = if (isEmptyPath) null else suppliedFiles[asset.path]
+                    val materializedFile = directFile ?: if (isEmptyPath) null else suppliedBytes[asset.path]?.let { bytes ->
+                        val dir = videoCacheDirectory
+                        val temp = if (dir != null) {
+                            dir.mkdirs()
+                            File.createTempFile("nux-video-${asset.ordinal}-", ".bin", dir)
+                        } else {
+                            File.createTempFile("nux-video-${asset.ordinal}-", ".bin")
+                        }
+                        temp.writeBytes(bytes)
+                        tempFiles.add(temp)
+                        temp
+                    }
+                    videoSources.add(
+                        NuxieMachineVideoSource(
+                            assetId = asset.ordinal.toLong(),
+                            path = asset.path,
+                            file = materializedFile,
+                            contentType = guessVideoMimeType(asset.path),
+                            fetchFailed = !isEmptyPath && asset.path in failedAssets,
+                            fetchPending = !isEmptyPath && materializedFile == null && asset.path !in failedAssets,
+                        ),
+                    )
+                }
+            }
+        }
+
+        val openedEmpty = records.isEmpty()
+        val file: NuxieRuntimeFile = if (openedEmpty) {
+            val emptyFile = runtime.newEmptyFile(renderer, initialWidth, initialHeight)
+                ?: throw PrimerMachineEdgeFault("engine.open", "Failed to create empty surface for ${presented.route}")
+            try {
+                // Register all declared assets in exact machine ordinal order before
+                // creating the artboard/player (UNIV-8360 P2 #8).
+                registerEmptySurfaceAssets(emptyFile, assets, external)
+                emptyFile
+            } catch (error: Throwable) {
+                runCatching { emptyFile.close() }
+                for (temp in tempFiles) runCatching { temp.delete() }
+                throw error
+            }
+        } else {
+            val activeRenderer = renderer
+                ?: throw PrimerMachineEdgeFault("engine.open", "No renderer available to import ${presented.route}")
+            val expected = runtime.inspectFileAssets(records)
+                ?: throw PrimerMachineEdgeFault("engine.open", "Failed to inspect assets for ${presented.route}")
+            val unnamed = expected.firstOrNull { it.ordinal >= assets.size }
+            if (unnamed != null) {
+                throw PrimerMachineEdgeFault(
+                    "edge.unsupplied-asset",
+                    "Records hold asset ${unnamed.ordinal} (${unnamed.name}) not listed by the session",
+                )
+            }
+            runtime.importFile(
+                renderer = activeRenderer,
+                bytes = records,
+                expectedAssets = expected,
+                externalAssets = external,
+                videoEnabled = videoSources.isNotEmpty(),
+            ) ?: throw PrimerMachineEdgeFault("engine.open", "Failed to import records for ${presented.route}")
+        }
+
+        var artboard: NuxieRuntimeArtboard? = null
+        var player: NuxieRuntimePlayer? = null
+        var videoPlayback: NuxieMachineVideoPlayback? = null
+        try {
+            artboard = if (openedEmpty && artboardIndex == 0) {
+                file.newArtboard()
+            } else {
+                file.newArtboardAt(artboardIndex)
+            } ?: throw PrimerMachineEdgeFault("engine.open", "Failed to open artboard $artboardIndex for ${presented.route}")
+
+            player = artboard.newPlayer()
+                ?: throw PrimerMachineEdgeFault("engine.open", "Failed to create player for ${presented.route}")
+
+            session.attachSceneDriver(presented.shown, player)
+            player.enableSemantics()
+
+            if (knownPlace != null && knownPlace.width > 0f && knownPlace.height > 0f) {
+                runCatching { player.setLayoutSize(knownPlace.width, knownPlace.height) }
+            } else if (surfaceAttachment != null) {
+                runCatching { player.setLayoutSize(initialWidth, initialHeight) }
+            }
+
+            if (videoSources.isNotEmpty()) {
+                videoPlayback = videoPlaybackFactory(
+                    player,
+                    videoSources,
+                    VideoViewport(0f, 0f, initialWidth, initialHeight),
+                    onNeedsFrame,
+                )?.apply {
+                    if (presented.shown in detachedSurfaces) {
+                        setSuspended(NuxieMachineVideoSuspensionReason.HIDDEN, true)
+                    }
+                    if (!isAppHere) {
+                        setSuspended(NuxieMachineVideoSuspensionReason.BACKGROUND, true)
+                    }
+                }
+            }
+
+            val pageRuntime = PageRuntime(
+                shown = presented.shown,
+                presented = presented,
+                file = file,
+                artboard = artboard,
+                player = player,
+                canvasArgb = canvasArgb,
+                videoPlayback = videoPlayback,
+                tempFiles = tempFiles,
+            ).apply {
+                openedFromEmptySurface = openedEmpty
+            }
+            pages[presented.shown] = pageRuntime
+        } catch (error: Throwable) {
+            runCatching { videoPlayback?.close() }
+            runCatching { player?.close() }
+            runCatching { artboard?.close() }
+            runCatching { file.close() }
+            for (temp in tempFiles) runCatching { temp.delete() }
+            throw error
+        }
+    }
+
+    private fun registerEmptySurfaceAssets(
+        file: NuxieRuntimeFile,
+        assets: List<NuxieMachineSceneAsset>,
+        external: Map<Int, ByteArray>,
+    ) {
+        for (asset in assets.sortedBy { it.ordinal }) {
+            when (asset) {
+                is NuxieMachineSceneAsset.PlatformFont -> {
+                    val bytes = external[asset.ordinal]
+                        ?: throw PrimerMachineEdgeFault(
+                            "edge.unsupplied-asset",
+                            "Missing platform font bytes at ordinal ${asset.ordinal}",
+                        )
+                    val name = if (asset.italic) "System Italic" else "System"
+                    file.registerFont(name, bytes)
+                }
+                is NuxieMachineSceneAsset.Font -> {
+                    val bytes = external[asset.ordinal]
+                        ?: throw PrimerMachineEdgeFault("edge.unsupplied-asset", "Missing font ${asset.path}")
+                    file.registerFont(asset.path, bytes)
+                }
+                is NuxieMachineSceneAsset.Picture -> {
+                    if (asset.path.isEmpty()) {
+                        // Real nuxie-runtime rejects empty names and empty bytes with 0x0
+                        // dimensions; register a 1x1 placeholder with empty bytes so
+                        // render_image() stays None and has_poster() stays false (UNIV-8370).
+                        file.registerImage("__nux_empty_picture_${asset.ordinal}", ByteArray(0), 1f, 1f)
+                    } else {
+                        val bytes = external[asset.ordinal]
+                            ?: throw PrimerMachineEdgeFault("edge.unsupplied-asset", "Missing picture ${asset.path}")
+                        file.registerImage(asset.path, bytes, 0f, 0f)
+                    }
+                }
+                is NuxieMachineSceneAsset.Script -> {
+                    val bytes = external[asset.ordinal]
+                        ?: throw PrimerMachineEdgeFault("edge.unsupplied-asset", "Missing script ${asset.path}")
+                    file.registerScript(asset.path, bytes)
+                }
+                is NuxieMachineSceneAsset.Shader -> {
+                    val bytes = external[asset.ordinal]
+                        ?: throw PrimerMachineEdgeFault("edge.unsupplied-asset", "Missing shader ${asset.path}")
+                    file.registerShader(asset.path, bytes)
+                }
+                is NuxieMachineSceneAsset.Video -> {
+                    if (asset.path.isEmpty()) {
+                        // Preserve exact ordinal with a non-empty placeholder name and 1x1
+                        // dimensions while keeping sourceKey = "" and bytes = null so
+                        // isEmptySource() skips decoding cleanly (UNIV-8370).
+                        file.registerVideo(
+                            name = "__nux_empty_video_${asset.ordinal}",
+                            bytes = null,
+                            sourceKey = "",
+                            contentType = "",
+                            width = 1f,
+                            height = 1f,
+                        )
+                    } else {
+                        file.registerVideo(
+                            name = asset.path,
+                            bytes = null,
+                            sourceKey = asset.path,
+                            contentType = guessVideoMimeType(asset.path),
+                            width = 0f,
+                            height = 0f,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleDeliveryError(error: Throwable, doing: String, nowMillis: Long) {
+        if (error is PrimerMachineError.Fault && error.rows.isNotEmpty()) {
+            val hostRows = mutableListOf<PrimerMachineHostRow>()
+            applyEffectRows(error.rows, nowMillis, hostRows)
+            if (faulted == null) {
+                stopWithFault(toFault(error, doing), persistDisk = true)
+            }
+            return
+        }
+        stopWithFault(toFault(error, doing), persistDisk = error is PrimerMachineError.Fault)
+    }
+
+    private fun persistAndReportTracks(): Boolean {
+        val diskBytes = session.disk()
+        if (!keepDisk(diskBytes)) {
+            stopWithFault(PrimerMachineEdgeFault("edge.disk-write", "Could not persist Nux machine disk bytes"))
+            return false
+        }
+        tracked(session.tracks())
+        return true
+    }
+
+    private fun persistAndReportTracksBestEffort() {
+        runCatching {
+            val diskBytes = session.disk()
+            if (keepDisk(diskBytes)) {
+                tracked(session.tracks())
+            }
+        }
+    }
+
+    private fun stopWithFault(fault: PrimerMachineEdgeFault, persistDisk: Boolean = false) {
+        if (faulted != null) return
+        faulted = fault
+        if (persistDisk) {
+            persistAndReportTracksBestEffort()
+        }
+        pendingAsyncDispatches.clear()
+        unansweredCalls.clear()
+        knownPlaces.clear()
+        fetchingAssets.clear()
+        detachedSurfaces.clear()
+        synchronized(pointerLock) { pendingPointers.clear() }
+        closeAllPagesAndSurfaces()
+        closeOwnedRenderer()
+        onReport(PrimerMachineEdgeReport.Fault(fault))
+    }
+
+    private fun closeAllPagesAndSurfaces() {
+        val openPages = pages.values.toList()
+        pages.clear()
+        for (page in openPages.asReversed()) {
+            page.close()
+        }
+        val active = rendererProvider() ?: ownedRenderer
+        val openSurfaces = surfaces.values.toList()
+        surfaces.clear()
+        for (attachment in openSurfaces.asReversed()) {
+            runCatching { active?.detachSurface(attachment.window) }
+            runCatching { attachment.window.close() }
+        }
+    }
+
+    private fun closeOwnedRenderer() {
+        val renderer = ownedRenderer ?: return
+        ownedRenderer = null
+        runCatching { renderer.close() }
+    }
+
+    private fun classifyAssetFailure(error: Throwable): PrimerMachineAssetFailureReason = when (error) {
+        is UnknownHostException, is SocketTimeoutException -> PrimerMachineAssetFailureReason.OFFLINE
+        else -> PrimerMachineAssetFailureReason.UNAVAILABLE
+    }
+
+    private fun toFault(error: Throwable, doing: String): PrimerMachineEdgeFault = when (error) {
+        is PrimerMachineEdgeFault -> error
+        is PrimerMachineError -> PrimerMachineEdgeFault(code = "machine.error", detail = "$doing: ${error.message}")
+        else -> PrimerMachineEdgeFault(code = "engine.error", detail = "$doing: ${error.message ?: error::class.simpleName}")
+    }
+
+    companion object {
+        private const val DEFAULT_SURFACE_WIDTH = 390f
+        private const val DEFAULT_SURFACE_HEIGHT = 844f
+        private const val MAX_SETTLE_PASSES = 16
+
+        private fun offlineFailureReply(): PrimerMachineReply.Failure = PrimerMachineReply.Failure(
+            PrimerMachineFailure(
+                code = PrimerMachineFailure.Code.OFFLINE,
+                reason = "offline",
+                message = "You're offline. Try again when you're connected.",
+            ),
+        )
+
+        private fun guessVideoMimeType(path: String): String {
+            val lower = path.lowercase(Locale.ROOT)
+            return when {
+                lower.endsWith(".mp4") || lower.endsWith(".m4v") -> "video/mp4"
+                lower.endsWith(".mov") -> "video/quicktime"
+                lower.endsWith(".webm") -> "video/webm"
+                else -> "video/mp4"
+            }
+        }
+    }
+}
+
+/**
+ * Factory wiring the default native [PrimerHost] when `libnux_machine_capi` and
+ * Stage 8 scene writers are available on the device. Connects each presented
+ * page to an [AndroidPrimerPageSurfaceView], a real [NuxieAndroidVulkanRenderer],
+ * an [AndroidPrimerFrameLoop], and touch/surface forwarding (UNIV-8360 P1 #3).
+ */
+internal object PrimerDefaultRunnerFactory {
+    fun createIfAvailable(
+        appContext: Context,
+        currentActivity: () -> Activity?,
+        addressRouter: PrimerMachineAddressRouter = PrimerMachineAddressRouter(),
+        runtime: NuxieRuntime = NuxieRuntime.shared,
+        rendererFactory: (pixelWidth: Int, pixelHeight: Int) -> NuxieAndroidVulkanRenderer? = { w, h ->
+            runtime.newAndroidVulkanRenderer(w, h)
+        },
+        frameScheduler: ((callback: (Long) -> Unit) -> Unit)? = null,
+        mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+        workDispatcher: CoroutineDispatcher = Dispatchers.Default,
+        onNeedsFrame: (() -> Unit)? = null,
+    ): PrimerExperienceRunner? {
+        if (!PrimerMachineNativeAvailability.isRuntimeReady) return null
+        return create(
+            appContext = appContext,
+            currentActivity = currentActivity,
+            sessionFactory = PrimerMachineNativeSessionFactory(),
+            addressRouter = addressRouter,
+            runtime = runtime,
+            rendererFactory = rendererFactory,
+            frameScheduler = frameScheduler,
+            mainDispatcher = mainDispatcher,
+            workDispatcher = workDispatcher,
+            onNeedsFrame = onNeedsFrame,
+        )
+    }
+
+    /**
+     * Testable core wiring shared by [createIfAvailable] and unit tests: builds
+     * a complete [PrimerHost] with real [AndroidPrimerSegmentHost],
+     * [AndroidPrimerPageSurfaceView], [AndroidPrimerFrameLoop], renderer factory,
+     * platform font loader, and presenter-lane scheduling.
+     */
+    internal fun create(
+        appContext: Context,
+        currentActivity: () -> Activity?,
+        sessionFactory: PrimerMachineSessionFactory,
+        addressRouter: PrimerMachineAddressRouter = PrimerMachineAddressRouter(),
+        runtime: NuxieRuntime = NuxieRuntime.shared,
+        rendererFactory: (pixelWidth: Int, pixelHeight: Int) -> NuxieAndroidVulkanRenderer? = { w, h ->
+            runtime.newAndroidVulkanRenderer(w, h)
+        },
+        platformFontBytes: (italic: Boolean) -> ByteArray? = defaultPlatformFontBytes(),
+        frameScheduler: ((callback: (Long) -> Unit) -> Unit)? = null,
+        mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+        workDispatcher: CoroutineDispatcher = Dispatchers.Default,
+        onNeedsFrame: (() -> Unit)? = null,
+        onSegmentHostCreated: ((AndroidPrimerSegmentHost) -> Unit)? = null,
+        onEdgeCreated: ((PrimerMachineEdge) -> Unit)? = null,
+    ): PrimerExperienceRunner {
+        val presenterFactory = createPresenterFactory(
+            appContext = appContext,
+            currentActivity = currentActivity,
+            addressRouter = addressRouter,
+            runtime = runtime,
+            rendererFactory = rendererFactory,
+            platformFontBytes = platformFontBytes,
+            frameScheduler = frameScheduler,
+            mainDispatcher = mainDispatcher,
+            workDispatcher = workDispatcher,
+            onNeedsFrame = onNeedsFrame,
+            onSegmentHostCreated = onSegmentHostCreated,
+            onEdgeCreated = onEdgeCreated,
+        )
+        return PrimerHost(
+            sessionFactory = sessionFactory,
+            presenterFactory = presenterFactory,
+            connectionWatcher = AndroidPrimerConnectionWatcher(appContext),
+            timeZoneWatcher = AndroidPrimerTimeZoneWatcher(appContext),
+        )
+    }
+
+    internal fun createPresenterFactory(
+        appContext: Context,
+        currentActivity: () -> Activity?,
+        addressRouter: PrimerMachineAddressRouter = PrimerMachineAddressRouter(),
+        runtime: NuxieRuntime = NuxieRuntime.shared,
+        rendererFactory: (pixelWidth: Int, pixelHeight: Int) -> NuxieAndroidVulkanRenderer? = { w, h ->
+            runtime.newAndroidVulkanRenderer(w, h)
+        },
+        platformFontBytes: (italic: Boolean) -> ByteArray? = defaultPlatformFontBytes(),
+        frameScheduler: ((callback: (Long) -> Unit) -> Unit)? = null,
+        mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+        workDispatcher: CoroutineDispatcher = Dispatchers.Default,
+        onNeedsFrame: (() -> Unit)? = null,
+        onSegmentHostCreated: ((AndroidPrimerSegmentHost) -> Unit)? = null,
+        onEdgeCreated: ((PrimerMachineEdge) -> Unit)? = null,
+    ): PrimerRecordPresenterFactory {
+        return PrimerRecordPresenterFactory { request ->
+            val activity = currentActivity() ?: return@PrimerRecordPresenterFactory null
+            var activeEdge: PrimerMachineEdge? = null
+            lateinit var presenter: PrimerMachineSheetPresenter
+            lateinit var frameLoop: AndroidPrimerFrameLoop
+
+            val requestNextFrame = {
+                onNeedsFrame?.invoke()
+                frameLoop.requestFrame()
+            }
+
+            val loopScope = CoroutineScope(SupervisorJob() + mainDispatcher)
+            frameLoop = AndroidPrimerFrameLoop(
+                onFrame = { frameTimeNanos, elapsedSeconds ->
+                    loopScope.launch {
+                        val keepGoing = presenter.onFrameTick(
+                            elapsedSeconds = elapsedSeconds,
+                            monotonicSeconds = frameTimeNanos / 1_000_000_000.0,
+                        )
+                        if (keepGoing) {
+                            frameLoop.requestFrame()
+                        }
+                    }
+                },
+                scheduleFrame = frameScheduler ?: AndroidPrimerFrameLoop.defaultChoreographerScheduler(),
+            )
+
+            val segmentHost = AndroidPrimerSegmentHost(
+                activity = activity,
+                pageContentFactory = { ctx, presented ->
+                    AndroidPrimerPageSurfaceView(
+                        context = ctx,
+                        shown = presented.shown,
+                        onSurfaceAvailable = { shown, surface, w, h, density ->
+                            presenter.scheduleEdgeTurn {
+                                activeEdge?.attachSurface(shown, surface, w, h, density)
+                            }
+                        },
+                        onSurfaceSizeChanged = { shown, w, h, density ->
+                            presenter.scheduleEdgeTurn {
+                                activeEdge?.resizeSurface(shown, w, h, density)
+                            }
+                        },
+                        onSurfaceDestroyed = { shown ->
+                            presenter.scheduleEdgeTurn {
+                                activeEdge?.detachSurface(shown)
+                            }
+                        },
+                        onPointers = { shown, pointers ->
+                            activeEdge?.queuePointers(shown, pointers)
+                        },
+                    )
+                },
+                onRequestFrame = requestNextFrame,
+            )
+            onSegmentHostCreated?.invoke(segmentHost)
+
+            val byteSource = PrimerByteSource(
+                publication = request.publication,
+                base = request.assetBase,
+                files = request.files,
+                onAskingChanged = request.onDownloadChanged,
+            )
+
+            val managedHost = object : PrimerMachineSegmentHost by segmentHost {
+                override fun onReleased() {
+                    frameLoop.stop()
+                    loopScope.cancel()
+                    segmentHost.onReleased()
+                }
+            }
+
+            presenter = PrimerMachineSheetPresenter(
+                segmentHost = managedHost,
+                edgeBuilder = { rawSession, onReport ->
+                    val nativeSession = rawSession as? PrimerMachineNativeSession
+                        ?: error("Expected PrimerMachineNativeSession for native PrimerMachineEdge")
+                    val created = PrimerMachineEdge(
+                        session = nativeSession,
+                        store = request.store,
+                        byteSource = byteSource,
+                        keepDisk = request.keepDisk,
+                        tracked = request.tracked,
+                        serverCall = request.serverCall,
+                        onReport = onReport,
+                        runtime = runtime,
+                        rendererFactory = rendererFactory,
+                        platformFontBytes = platformFontBytes,
+                        videoPlaybackFactory = { player, sources, viewport, needsFrame ->
+                            NuxieMachineVideoPlayback(
+                                context = appContext,
+                                player = player,
+                                sources = sources,
+                                initialViewport = viewport,
+                                onNeedsFrame = needsFrame,
+                            )
+                        },
+                        videoCacheDirectory = File(appContext.cacheDir, "nuxie/nux-videos"),
+                        onNeedsFrame = requestNextFrame,
+                        onContentHeightMeasured = { shown, heightDp ->
+                            segmentHost.updateContentHeight(shown, heightDp)
+                        },
+                        dispatcher = mainDispatcher,
+                        presenterDispatcher = mainDispatcher,
+                        workDispatcher = workDispatcher,
+                        scheduleOnPresenter = { work -> presenter.scheduleEdgeTurn(work) },
+                    )
+                    activeEdge = created
+                    onEdgeCreated?.invoke(created)
+                    created
+                },
+                addressRouter = addressRouter,
+                mainDispatcher = mainDispatcher,
+            )
+            segmentHost.attach(presenter)
+            presenter
+        }
+    }
+
+    private fun defaultPlatformFontBytes(): (italic: Boolean) -> ByteArray? =
+        AndroidPrimerPlatformFonts.shared::load
+}

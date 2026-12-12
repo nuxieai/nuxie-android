@@ -553,25 +553,25 @@ val runtimeBoundary by tasks.registering {
       "ai.nuxie.sdk.runtime",
     )
     val packagePattern = Regex("(?m)^\\s*package\\s+([A-Za-z0-9_.]+)")
-    val simpleBridgePattern = Regex("(?<![A-Za-z0-9_.])(?:NuxieRuntimeBridge|NuxMachineNativeBridge)\\b")
-    val qualifiedBridgePattern = Regex("\\bai\\.nuxie\\.sdk\\.runtime\\.(?:NuxieRuntimeBridge|NuxMachineNativeBridge)\\b")
+    val simpleBridgePattern = Regex("(?<![A-Za-z0-9_.])(?:NuxieRuntimeBridge|PrimerMachineNativeBridge)\\b")
+    val qualifiedBridgePattern = Regex("\\bai\\.nuxie\\.sdk\\.runtime\\.(?:NuxieRuntimeBridge|PrimerMachineNativeBridge)\\b")
     val bridgeImportPattern = Regex(
-      "(?m)^\\s*import\\s+ai\\.nuxie\\.sdk\\.runtime\\.(?:NuxieRuntimeBridge|NuxMachineNativeBridge)(?:\\s+as\\s+[A-Za-z0-9_]+)?\\s*$",
+      "(?m)^\\s*import\\s+ai\\.nuxie\\.sdk\\.runtime\\.(?:NuxieRuntimeBridge|PrimerMachineNativeBridge)(?:\\s+as\\s+[A-Za-z0-9_]+)?\\s*$",
     )
     val bridgeTypeAliasPattern = Regex(
       "\\btypealias\\s+[A-Za-z_][A-Za-z0-9_]*(?:\\s*<[^>]+>)?\\s*=\\s*" +
-        "(?:ai\\.nuxie\\.sdk\\.runtime\\.)?(?:NuxieRuntimeBridge|NuxMachineNativeBridge)\\b",
+        "(?:ai\\.nuxie\\.sdk\\.runtime\\.)?(?:NuxieRuntimeBridge|PrimerMachineNativeBridge)\\b",
     )
     val bridgeImportAliasPattern = Regex(
-      "(?m)^\\s*import\\s+ai\\.nuxie\\.sdk\\.runtime\\.(?:NuxieRuntimeBridge|NuxMachineNativeBridge)\\s+as\\s+" +
+      "(?m)^\\s*import\\s+ai\\.nuxie\\.sdk\\.runtime\\.(?:NuxieRuntimeBridge|PrimerMachineNativeBridge)\\s+as\\s+" +
         "([A-Za-z_][A-Za-z0-9_]*)\\s*$",
     )
     val cSymbolPattern = Regex("\\bnux_[A-Za-z0-9_]+\\b")
     val runtimeShims = setOf(
       file("nuxie-android/src/main/cpp/nuxie_runtime_android.c").canonicalFile,
       file("nuxie-android/src/main/cpp/nuxie_executor_jni.c").canonicalFile,
-      file("nuxie-android/src/main/cpp/nuxie_machine_jni.c").canonicalFile,
-      file("nuxie-android/src/main/cpp/nuxie_machine_abi.h").canonicalFile,
+      file("nuxie-android/src/main/cpp/primer_machine_jni.c").canonicalFile,
+      file("nuxie-android/src/main/cpp/primer_machine_abi.h").canonicalFile,
     )
 
     val violations = buildList {

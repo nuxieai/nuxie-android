@@ -578,7 +578,7 @@ internal enum class SyncNuxSaidKind(
     ;
 
     companion object {
-        val CONVERSATION_MAGIC: ByteArray = byteArrayOf(0x4e, 0x55, 0x58, 0x43) // "NUXC"
+        val CONVERSATION_MAGIC: ByteArray = byteArrayOf(0x50, 0x52, 0x4d, 0x43) // "PRMC"
         const val CONVERSATION_SAID_KIND_BYTE: Byte = 1
         const val CONVERSATION_VERSION: Int = 5
         const val CONVERSATION_HEADER_LENGTH: Int = 7

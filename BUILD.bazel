@@ -15,7 +15,7 @@ cc_binary(
     name = "libnuxie_runtime_android.so",
     srcs = [
         "nuxie-android/src/main/cpp/nuxie_runtime_android.c",
-        "nuxie-android/src/main/cpp/nuxie_machine_jni.c",
+        "nuxie-android/src/main/cpp/primer_machine_jni.c",
         "nuxie-android/src/main/cpp/nuxie_executor_jni.c",
         "nuxie-android/src/main/cpp/nuxie_jni_attachment.c",
     ] + glob(["nuxie-android/src/main/cpp/*.h"]),
@@ -111,7 +111,7 @@ cc_binary(
     name = "libnuxie_runtime_android_host.so",
     srcs = [
         "nuxie-android/src/main/cpp/nuxie_runtime_android.c",
-        "nuxie-android/src/main/cpp/nuxie_machine_jni.c",
+        "nuxie-android/src/main/cpp/primer_machine_jni.c",
         "nuxie-android/src/main/cpp/nuxie_executor_jni.c",
         "nuxie-android/src/main/cpp/nuxie_jni_attachment.c",
     ] + glob(["nuxie-android/src/main/cpp/*.h"]),

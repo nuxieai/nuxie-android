@@ -87,7 +87,7 @@ internal class SyncCoordinator(
     backgroundDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val nowMillis: () -> Long = System::currentTimeMillis,
 ) {
-    /** Default environment for `NuxPublication` manifests that omit `environment`. */
+    /** Default environment for `PrimerPublication` manifests that omit `environment`. */
     val defaultPublicationEnvironment: String
         get() = if (api.apiKey.startsWith("pk_test_")) "test" else "live"
 
