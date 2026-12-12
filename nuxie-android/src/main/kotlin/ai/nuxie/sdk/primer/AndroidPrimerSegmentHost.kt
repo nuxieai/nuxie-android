@@ -158,6 +158,11 @@ internal class AndroidPrimerPageView(
         get() = recoveryView != null
 
     init {
+        // Act as a non-IME focus sink so Dialog/Activity windows do not auto-focus
+        // newly added island EditTexts or immediately re-focus them on clearFocus().
+        isFocusable = true
+        isFocusableInTouchMode = true
+        descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
         if (contentView != null) {
             contentContainer.addView(
                 contentView,
@@ -249,7 +254,7 @@ internal class AndroidPrimerPageView(
             field.fieldSceneObject = read.island.field
             field.applyLook(
                 look = PrimerMachineTextFieldLook(
-                    fontSizeSp = read.look.fontSize,
+                    fontSizeDp = read.look.fontSize,
                     weight = read.look.weight,
                     letterSpacing = read.look.letterSpacing,
                     colorArgb = read.look.color,
@@ -307,8 +312,11 @@ internal class AndroidPrimerPageView(
         if (began) {
             focusedIslandId = islandId
             owedFocus = null
-        } else if (focusedIslandId == islandId) {
-            focusedIslandId = null
+        } else {
+            islandsView.clearFocusTapHistory(islandId)
+            if (focusedIslandId == islandId) {
+                focusedIslandId = null
+            }
         }
         updateKeyboardRise()
         onEditingChanged?.invoke(began)

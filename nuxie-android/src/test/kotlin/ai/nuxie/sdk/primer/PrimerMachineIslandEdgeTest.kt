@@ -22,14 +22,18 @@ import ai.nuxie.sdk.runtime.NuxieTextFieldLook
 import ai.nuxie.sdk.runtime.NuxieTextFieldObjects
 import ai.nuxie.sdk.runtime.NuxieTypedRuntimeNative
 import ai.nuxie.sdk.runtime.PRIMER_MACHINE_ASSET_PLATFORM_FONT
+import ai.nuxie.sdk.runtime.PRIMER_MACHINE_NOT_AN_ISLAND
+import ai.nuxie.sdk.runtime.PRIMER_MACHINE_UNKNOWN_INSTANCE
 import ai.nuxie.sdk.runtime.PrimerMachineIsland
 import ai.nuxie.sdk.runtime.PrimerMachineNativeSession
 import ai.nuxie.sdk.runtime.RecordingMachineNativeApi
 import android.app.Activity
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.RectF
 import android.os.Looper
+import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
@@ -389,7 +393,13 @@ class PrimerMachineIslandEdgeTest {
         assertEquals("Work email", read.semanticLabel)
         assertNotNull(read.typeface)
 
-        // When an in-page row is mounted over pageShown, pageShown is marked covered.
+        // Control edit routes through session.sceneControl cleanly while pageShown is editable.
+        val did = edge.control(pageShown, fieldObj, PrimerMachineControlEvent.CHANGE, "new@example.co", 1_075L)
+        assertEquals(PrimerMachineControlDid.DELIVERED, did)
+        assertEquals("new@example.co", nativeApi.lastControlText)
+
+        // When an in-page row is mounted over pageShown, pageShown is marked covered and
+        // stale edits targeting the covered presentation are dropped without faulting.
         nativeApi.presentedResult = arrayOf(
             NativeMachinePresented(1L, 10L, "form", 2, emptyArray(), 0, null, 0, 0, 1L, 10L),
             NativeMachinePresented(1L, 11L, "modal", 3, emptyArray(), 0, null, 0, 0, 1L, 10L),
@@ -399,10 +409,11 @@ class PrimerMachineIslandEdgeTest {
         edge.stepPage(pageShown, nowMillis = 1_100L)
         assertTrue(pageShown in frames.last().second.covered)
 
-        // Control edit routes through session.sceneControl cleanly.
-        val did = edge.control(pageShown, fieldObj, PrimerMachineControlEvent.CHANGE, "new@example.co", 1_200L)
-        assertEquals(PrimerMachineControlDid.DELIVERED, did)
-        assertEquals("new@example.co", nativeApi.lastControlText)
+        val droppedCovered = edge.control(pageShown, fieldObj, PrimerMachineControlEvent.CHANGE, "stale", 1_150L)
+        assertEquals(PrimerMachineControlDid.DROPPED, droppedCovered)
+        val deliveredTopRow = edge.control(rowShown, fieldObj, PrimerMachineControlEvent.CHANGE, "modal@example.co", 1_200L)
+        assertEquals(PrimerMachineControlDid.DELIVERED, deliveredTopRow)
+        assertEquals("modal@example.co", nativeApi.lastControlText)
 
         edge.close()
         session.close()
@@ -992,4 +1003,496 @@ class PrimerMachineIslandEdgeTest {
         )
         assertEquals(1, doneCalls)
     }
+
+    @Test
+    fun controlDropsStalePresentationAndNotAnIslandWithoutFaulting() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val pageShown = PrimerMachineShown(1L, 10L)
+        val staleShown = PrimerMachineShown(1L, 99L)
+        val fieldObj = NuxieSceneObject(NUX_SCENE_COMMAND_OBJECT_ID, 0L, 501L)
+        val nativeApi = RecordingMachineNativeApi().apply {
+            presentedResult = arrayOf(
+                NativeMachinePresented(1L, 10L, "form", 2, emptyArray(), 0, null, 0, 0, 1L, 10L),
+            )
+            sceneAssetsResult = emptyArray()
+        }
+        val runtimeNative = FakeIslandRuntimeNative()
+        val session = PrimerMachineNativeSession.open(ByteArray(4), ByteArray(4), nativeApi)
+        val faults = mutableListOf<PrimerMachineEdgeFault>()
+        val edge = PrimerMachineEdge(
+            session = session,
+            store = object : PrimerMachineStore {
+                override fun perform(call: PrimerMachineCall): Deferred<PrimerMachineReply> =
+                    CompletableDeferred(PrimerMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : PrimerMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = {},
+            onReport = { report ->
+                if (report is PrimerMachineEdgeReport.Fault) faults.add(report.fault)
+            },
+            runtime = NuxieRuntime(runtimeNative),
+            dispatcher = dispatcher,
+            presenterDispatcher = dispatcher,
+            workDispatcher = dispatcher,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1_000L)
+
+        // 1. Stale/unknown presentation is dropped before touching native sceneControl, with no fault.
+        assertEquals(
+            PrimerMachineControlDid.DROPPED,
+            edge.control(staleShown, fieldObj, PrimerMachineControlEvent.CHANGE, "stale", 1_010L),
+        )
+        assertTrue(nativeApi.controlCalls.isEmpty())
+        assertTrue(faults.isEmpty())
+
+        // 2. Native NOT_AN_ISLAND (31) maps to DROPPED without faulting.
+        nativeApi.nextSceneControlStatus = PRIMER_MACHINE_NOT_AN_ISLAND
+        assertEquals(
+            PrimerMachineControlDid.DROPPED,
+            edge.control(pageShown, fieldObj, PrimerMachineControlEvent.CHANGE, "gone-island", 1_020L),
+        )
+        assertTrue(faults.isEmpty())
+
+        // 3. Native UNKNOWN_INSTANCE (12) maps to DROPPED without faulting.
+        nativeApi.nextSceneControlStatus = PRIMER_MACHINE_UNKNOWN_INSTANCE
+        assertEquals(
+            PrimerMachineControlDid.DROPPED,
+            edge.control(pageShown, fieldObj, PrimerMachineControlEvent.SUBMIT, null, 1_030L),
+        )
+        assertTrue(faults.isEmpty())
+
+        // 4. Subsequent normal edit still delivers cleanly (edge never faulted or stopped).
+        assertEquals(
+            PrimerMachineControlDid.DELIVERED,
+            edge.control(pageShown, fieldObj, PrimerMachineControlEvent.CHANGE, "alive", 1_040L),
+        )
+        assertTrue(faults.isEmpty())
+
+        edge.close()
+        session.close()
+    }
+
+    @Test
+    fun presenterOnIslandControlRunsDoneWhenScopeCancelsQueuedEdit() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val shown = PrimerMachineShown(1L, 1L)
+        val presented = PrimerMachinePresented(shown, "form", PrimerMachinePresentation.COVER)
+        val firstEditStarted = CompletableDeferred<Unit>()
+        val firstEditRelease = CompletableDeferred<Unit>()
+        val segmentHost = object : PrimerMachineSegmentHost {
+            override fun present(pages: List<PrimerMachinePresented>, over: PrimerMachineShown?, onResult: (PrimerMachineSegmentPresentResult) -> Unit) =
+                onResult(PrimerMachineSegmentPresentResult.Presented)
+            override fun setPages(segmentId: PrimerMachineShown, pages: List<PrimerMachinePresented>, onComplete: () -> Unit) = onComplete()
+            override fun dismiss(segmentId: PrimerMachineShown, animated: Boolean, onComplete: () -> Unit) = onComplete()
+        }
+        val presenter = PrimerMachineSheetPresenter(
+            segmentHost = segmentHost,
+            edgeBuilder = { s, onReport ->
+                object : PrimerMachinePresenterEdge {
+                    override suspend fun start(event: String, values: Map<String, PrimerEventValue>, nowMillis: Long) {
+                        onReport(PrimerMachineEdgeReport.Delivered(listOf(presented), emptyList()))
+                    }
+                    override suspend fun copy(bytes: ByteArray, nowMillis: Long) = Unit
+                    override suspend fun wake(nowMillis: Long) = Unit
+                    override suspend fun presence(here: Boolean, nowMillis: Long) = Unit
+                    override suspend fun world(word: PrimerMachineWorldWord, nowMillis: Long) = Unit
+                    override suspend fun environment(environment: PrimerMachineEnvironment, nowMillis: Long) = Unit
+                    override suspend fun place(place: PrimerMachineScreenPlace, shown: PrimerMachineShown, nowMillis: Long) = Unit
+                    override suspend fun swipe(gesture: PrimerMachineSwipeGesture, shown: PrimerMachineShown, nowMillis: Long) =
+                        PrimerMachineSwipeDid.Dropped
+                    override suspend fun navigate(address: String, nowMillis: Long) = false
+                    override suspend fun refreshAssets() = Unit
+                    override suspend fun hostFault(fault: PrimerMachineHostFault, nowMillis: Long) = Unit
+                    override suspend fun control(
+                        shown: PrimerMachineShown,
+                        field: NuxieSceneObject,
+                        event: PrimerMachineControlEvent,
+                        text: String?,
+                        nowMillis: Long,
+                    ): PrimerMachineControlDid {
+                        firstEditStarted.complete(Unit)
+                        firstEditRelease.await()
+                        return PrimerMachineControlDid.DELIVERED
+                    }
+                    override suspend fun <T> server(
+                        nowMillis: Long,
+                        admitted: () -> Boolean,
+                        block: (PrimerMachineSession) -> T,
+                    ): PrimerEdgeDelivery<T> = PrimerEdgeDelivery.Delivered(block(s))
+                    override suspend fun close() = Unit
+                }
+            },
+            mainDispatcher = dispatcher,
+        )
+        presenter.start(PrimerRecordStart.Event("go", emptyMap())) { makeEdge ->
+            makeEdge(FakePrimerMachineSession(starts = setOf("go")))
+        }
+        advanceUntilIdle()
+
+        var firstDoneCalls = 0
+        var queuedDoneCalls = 0
+        val fieldObj = NuxieSceneObject(NUX_SCENE_COMMAND_OBJECT_ID, 0L, 1L)
+        presenter.onIslandControl(shown, fieldObj, PrimerMachineControl.Change("a")) { firstDoneCalls++ }
+        testScheduler.runCurrent()
+        assertTrue(firstEditStarted.isCompleted)
+
+        // Queue a second edit behind the suspended first edit, then cancel the presenter scope.
+        presenter.onIslandControl(shown, fieldObj, PrimerMachineControl.Change("ab")) { queuedDoneCalls++ }
+        presenter.closeScope()
+        advanceUntilIdle()
+
+        assertEquals(1, firstDoneCalls)
+        assertEquals(1, queuedDoneCalls)
+    }
+
+    @Test
+    fun applyLookUsesDipNotSpWhenFontScaleDiffersFromOne() {
+        val baseContext = RuntimeEnvironment.getApplication()
+        val scaledConfig = Configuration(baseContext.resources.configuration).apply {
+            fontScale = 1.75f
+        }
+        val scaledContext = baseContext.createConfigurationContext(scaledConfig)
+        val dm = scaledContext.resources.displayMetrics
+        val expectedDipPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 18f, dm)
+        val spPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 18f, dm)
+        assertNotEquals(expectedDipPx, spPx, 0.01f)
+
+        val field = PrimerMachineIslandField(
+            context = scaledContext,
+            islandId = PrimerMachineIslandId(PrimerMachineShown(1L, 1L), "scaled"),
+            onControl = { _, done -> done() },
+        )
+        field.applyLook(
+            look = PrimerMachineTextFieldLook(fontSizeDp = 18f),
+            placeholder = null,
+            kind = PrimerMachineFieldKind.TEXT,
+        )
+        assertEquals(expectedDipPx, field.textSize, 0.01f)
+    }
+
+    @Test
+    fun doubleTapWordSelectionClearsHistoryOnBlurOffTargetAndMultiTouchAndChecksTimeoutOnDown() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        var nowMillis = 1_000L
+        val pageShown = PrimerMachineShown(1L, 1L)
+        val pageView = AndroidPrimerPageView(
+            context = activity,
+            presented = PrimerMachinePresented(pageShown, "form", PrimerMachinePresentation.COVER),
+            initialAssets = PrimerMachineAssets.Ready,
+            onIslandControl = { _, _, _, done -> done() },
+            onIslandUnplaced = {},
+        )
+        activity.setContentView(pageView)
+        pageView.reachable = true
+        pageView.measure(
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY),
+        )
+        pageView.layout(0, 0, 400, 800)
+
+        val read = makeIslandRead(
+            shown = pageShown,
+            boxCreatedId = 200L,
+            fieldCreatedId = 201L,
+            text = "hello world",
+            boxRectDp = RectF(0f, 0f, 300f, 60f),
+        )
+        pageView.applyFrame(PrimerMachinePageFrame(islands = listOf(read)))
+        pageView.measure(
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY),
+        )
+        pageView.layout(0, 0, 400, 800)
+        val overlay = pageView.islandsView
+        overlay.uptimeMillisProvider = { nowMillis }
+        overlay.doubleTapTimeoutMillis = 300L
+        overlay.doubleTapSlopPx = 40f
+        overlay.touchSlopPx = 12f
+        val field = overlay.findFieldByText("hello world")!!
+        val helloTapX = field.paddingLeft.toFloat() + field.paint.measureText("he")
+
+        fun tap1Focus(pointerId: Int, x: Float, atMillis: Long) {
+            nowMillis = atMillis
+            overlay.tapped(pointerId = pointerId, x = x, y = 30f)
+            overlay.heard(
+                pointers = listOf(
+                    PrimerMachinePointerEvent(pointerId, PrimerMachinePointerKind.DOWN),
+                    PrimerMachinePointerEvent(pointerId, PrimerMachinePointerKind.UP),
+                ),
+                takenByScroll = emptyList(),
+                placed = true,
+                forwarded = true,
+            )
+            assertTrue(field.isFocused)
+        }
+
+        // A. Focus -> blur -> refocus -> single tap within timeout does NOT select the word.
+        tap1Focus(pointerId = 1, x = helloTapX, atMillis = 1_000L)
+        field.blur()
+        assertFalse(field.isFocused)
+        assertTrue(field.focusAt(caretOffset = 2))
+        assertTrue(field.isFocused)
+        nowMillis = 1_100L
+        val downA = MotionEvent.obtain(nowMillis, nowMillis, MotionEvent.ACTION_DOWN, helloTapX, 30f, 0)
+        val upA = MotionEvent.obtain(nowMillis, nowMillis + 20L, MotionEvent.ACTION_UP, helloTapX, 30f, 0)
+        assertTrue(overlay.dispatchTouchEvent(downA))
+        assertTrue(overlay.dispatchTouchEvent(upA))
+        downA.recycle(); upA.recycle()
+        assertEquals(field.selectionStart, field.selectionEnd)
+
+        // B. Tap 2 DOWN before timeout (250ms), UP after timeout (350ms, within slop) -> selects word!
+        field.blur()
+        tap1Focus(pointerId = 2, x = helloTapX, atMillis = 2_000L)
+        nowMillis = 2_250L
+        val downB = MotionEvent.obtain(nowMillis, nowMillis, MotionEvent.ACTION_DOWN, helloTapX, 30f, 0)
+        assertTrue(overlay.dispatchTouchEvent(downB))
+        nowMillis = 2_380L // past 300ms doubleTapTimeoutMillis on UP, but DOWN was within timeout!
+        val upB = MotionEvent.obtain(2_250L, nowMillis, MotionEvent.ACTION_UP, helloTapX + 1f, 30f, 0)
+        assertTrue(overlay.dispatchTouchEvent(upB))
+        downB.recycle(); upB.recycle()
+        assertEquals("hello", field.text.substring(field.selectionStart, field.selectionEnd))
+
+        // C. Tap 2 DOWN before timeout, UP jumps past touchSlopPx (even without MOVE) -> does NOT select!
+        field.blur()
+        tap1Focus(pointerId = 3, x = helloTapX, atMillis = 3_000L)
+        nowMillis = 3_100L
+        val downC = MotionEvent.obtain(nowMillis, nowMillis, MotionEvent.ACTION_DOWN, helloTapX, 30f, 0)
+        val upC = MotionEvent.obtain(nowMillis, nowMillis + 20L, MotionEvent.ACTION_UP, helloTapX + 30f, 30f, 0)
+        assertTrue(overlay.dispatchTouchEvent(downC))
+        assertTrue(overlay.dispatchTouchEvent(upC))
+        downC.recycle(); upC.recycle()
+        assertEquals(field.selectionStart, field.selectionEnd)
+
+        // D. Tap 1 focus -> ACTION_DOWN off the focused island clears recentFocusTap.
+        field.blur()
+        tap1Focus(pointerId = 4, x = helloTapX, atMillis = 4_000L)
+        nowMillis = 4_050L
+        val offDown = MotionEvent.obtain(nowMillis, nowMillis, MotionEvent.ACTION_DOWN, 350f, 500f, 0)
+        assertFalse(overlay.dispatchTouchEvent(offDown))
+        offDown.recycle()
+        nowMillis = 4_100L
+        val downD = MotionEvent.obtain(nowMillis, nowMillis, MotionEvent.ACTION_DOWN, helloTapX, 30f, 0)
+        val upD = MotionEvent.obtain(nowMillis, nowMillis + 20L, MotionEvent.ACTION_UP, helloTapX, 30f, 0)
+        assertTrue(overlay.dispatchTouchEvent(downD))
+        assertTrue(overlay.dispatchTouchEvent(upD))
+        downD.recycle(); upD.recycle()
+        assertEquals(field.selectionStart, field.selectionEnd)
+
+        // E. Second finger ACTION_POINTER_DOWN invalidates pendingDirectTap.
+        field.blur()
+        tap1Focus(pointerId = 5, x = helloTapX, atMillis = 5_000L)
+        nowMillis = 5_100L
+        val downE = MotionEvent.obtain(nowMillis, nowMillis, MotionEvent.ACTION_DOWN, helloTapX, 30f, 0)
+        val pointerDownProps = arrayOf(
+            MotionEvent.PointerProperties().apply { id = 0 },
+            MotionEvent.PointerProperties().apply { id = 1 },
+        )
+        val pointerDownCoords = arrayOf(
+            MotionEvent.PointerCoords().apply { x = helloTapX; y = 30f },
+            MotionEvent.PointerCoords().apply { x = helloTapX + 20f; y = 30f },
+        )
+        val ptrDownE = MotionEvent.obtain(
+            nowMillis,
+            nowMillis + 10L,
+            MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            2,
+            pointerDownProps,
+            pointerDownCoords,
+            0,
+            0,
+            1f,
+            1f,
+            0,
+            0,
+            0,
+            0,
+        )
+        val upE = MotionEvent.obtain(nowMillis, nowMillis + 20L, MotionEvent.ACTION_UP, helloTapX, 30f, 0)
+        assertTrue(overlay.dispatchTouchEvent(downE))
+        overlay.dispatchTouchEvent(ptrDownE)
+        assertTrue(overlay.dispatchTouchEvent(upE))
+        downE.recycle(); ptrDownE.recycle(); upE.recycle()
+        assertEquals(field.selectionStart, field.selectionEnd)
+
+        controller.destroy()
+    }
+
+    @Test
+    fun overlappingDisabledTransparentAndRoundedClippedIslandsDoNotStealTouchesFromFocusedIsland() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val overlay = PrimerMachineIslandsView(activity).apply {
+            measure(
+                View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            )
+            layout(0, 0, 400, 400)
+        }
+        activity.setContentView(overlay)
+        val shown = PrimerMachineShown(1L, 1L)
+
+        var focusedReceivedDown = 0
+        var focusedReceivedUp = 0
+        var overlayStolenTouches = 0
+
+        val focusedField = PrimerMachineIslandField(
+            context = activity,
+            islandId = PrimerMachineIslandId(shown, "focused"),
+            onControl = { _, done -> done() },
+        ).apply {
+            write("hello")
+            setOnTouchListener { _, ev ->
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN) focusedReceivedDown++
+                if (ev.actionMasked == MotionEvent.ACTION_UP) focusedReceivedUp++
+                false
+            }
+        }
+        val disabledOverlay = PrimerMachineIslandField(
+            context = activity,
+            islandId = PrimerMachineIslandId(shown, "disabled"),
+            onControl = { _, done -> done() },
+        ).apply {
+            applyLook(PrimerMachineTextFieldLook(disabled = true), null, PrimerMachineFieldKind.TEXT)
+            setOnTouchListener { _, _ ->
+                overlayStolenTouches++
+                true
+            }
+        }
+        val transparentOverlay = PrimerMachineIslandField(
+            context = activity,
+            islandId = PrimerMachineIslandId(shown, "transparent"),
+            onControl = { _, done -> done() },
+        ).apply {
+            setOnTouchListener { _, _ ->
+                overlayStolenTouches++
+                true
+            }
+        }
+        val roundedClippedOverlay = PrimerMachineIslandField(
+            context = activity,
+            islandId = PrimerMachineIslandId(shown, "rounded"),
+            onControl = { _, done -> done() },
+        ).apply {
+            setOnTouchListener { _, _ ->
+                overlayStolenTouches++
+                true
+            }
+        }
+
+        val box = RectF(0f, 0f, 200f, 80f)
+        val roundedClip = PrimerMachineIslandClip(
+            rect = box,
+            cornerRadii = floatArrayOf(40f, 40f, 0f, 0f, 0f, 0f, 0f, 0f),
+        )
+        overlay.place(
+            listOf(
+                PrimerMachinePlacedIsland(
+                    islandId = focusedField.islandId,
+                    field = focusedField,
+                    frame = PrimerMachineIslandFrame(visible = true, placeable = true, frame = box, content = box, opacity = 1f),
+                ),
+                PrimerMachinePlacedIsland(
+                    islandId = disabledOverlay.islandId,
+                    field = disabledOverlay,
+                    frame = PrimerMachineIslandFrame(visible = true, placeable = true, frame = box, content = box, opacity = 1f),
+                ),
+                PrimerMachinePlacedIsland(
+                    islandId = transparentOverlay.islandId,
+                    field = transparentOverlay,
+                    frame = PrimerMachineIslandFrame(visible = true, placeable = true, frame = box, content = box, opacity = 0f),
+                ),
+                PrimerMachinePlacedIsland(
+                    islandId = roundedClippedOverlay.islandId,
+                    field = roundedClippedOverlay,
+                    frame = PrimerMachineIslandFrame(
+                        visible = true,
+                        placeable = true,
+                        frame = box,
+                        content = box,
+                        opacity = 1f,
+                        clips = listOf(roundedClip),
+                    ),
+                ),
+            ),
+        )
+        overlay.measure(
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+        )
+        overlay.layout(0, 0, 400, 400)
+        assertTrue(focusedField.focusAt())
+
+        // Point (4, 4) lies inside focusedField, disabledOverlay, and transparentOverlay,
+        // and OUTSIDE the top-left rounded corner (radius 40) of roundedClippedOverlay.
+        assertSame(focusedField, overlay.focusTarget(4f, 4f))
+
+        // Direct test on PrimerMachineIslandHolder: rejects ACTION_DOWN in clipped-out corner.
+        val holder = overlay.holdersFor(roundedClippedOverlay.islandId).single()
+        val holderCornerDown = MotionEvent.obtain(10L, 10L, MotionEvent.ACTION_DOWN, 4f, 4f, 0)
+        assertFalse(holder.dispatchTouchEvent(holderCornerDown))
+        holderCornerDown.recycle()
+
+        // Touch on (4, 4) dispatches directly to focusedField; none of the 3 overlays steal it!
+        val down = MotionEvent.obtain(100L, 100L, MotionEvent.ACTION_DOWN, 4f, 4f, 0)
+        val up = MotionEvent.obtain(100L, 120L, MotionEvent.ACTION_UP, 4f, 4f, 0)
+        assertTrue(overlay.dispatchTouchEvent(down))
+        assertTrue(overlay.dispatchTouchEvent(up))
+        down.recycle(); up.recycle()
+
+        assertEquals(1, focusedReceivedDown)
+        assertEquals(1, focusedReceivedUp)
+        assertEquals(0, overlayStolenTouches)
+
+        controller.destroy()
+    }
+
+    @Test
+    fun surfaceNonFiniteUpDoesNotLeakEnginePointerId() {
+        val context = RuntimeEnvironment.getApplication()
+        val forwarded = mutableListOf<List<NuxiePlayerPointerEvent>>()
+        val surface = AndroidPrimerPageSurfaceView(
+            context = context,
+            shown = PrimerMachineShown(1L, 1L),
+            onSurfaceAvailable = { _, _, _, _, _ -> },
+            onSurfaceSizeChanged = { _, _, _, _ -> },
+            onSurfaceDestroyed = {},
+            onPointers = { _, batch -> forwarded.add(batch) },
+        )
+
+        // Repeat 70 times (> MAX_ACTIVE_POINTERS = 64) without ever calling released():
+        // non-finite UP must free the active pointer ID without adding it to liftedPointerIds.
+        repeat(70) { i ->
+            val t = (i * 100L) + 10L
+            val down = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, 20f, 30f, 0)
+            surface.onTouchEvent(down)
+            down.recycle()
+
+            val nanUp = MotionEvent.obtain(t, t + 10L, MotionEvent.ACTION_UP, Float.NaN, Float.NaN, 0)
+            surface.onTouchEvent(nanUp)
+            nanUp.recycle()
+        }
+
+        // Every DOWN emitted pointerId == 1 (never exhausted or leaked into liftedPointerIds).
+        assertEquals(70, forwarded.size)
+        assertTrue(forwarded.all { batch -> batch.size == 1 && batch[0].pointerId == 1 })
+    }
+}
+
+private fun PrimerMachineIslandsView.findFieldByText(target: String): PrimerMachineIslandField? {
+    fun search(view: View): PrimerMachineIslandField? {
+        if (view is PrimerMachineIslandField && view.text?.toString() == target) return view
+        if (view is android.view.ViewGroup) {
+            for (i in 0 until view.childCount) {
+                search(view.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
+    }
+    return search(this)
 }

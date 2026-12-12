@@ -39,7 +39,7 @@ class PrimerMachineIslandFieldAndPlacementTest {
 
         field.applyLook(
             look = PrimerMachineTextFieldLook(
-                fontSizeSp = 18f,
+                fontSizeDp = 18f,
                 weight = 600f,
                 colorArgb = Color.BLUE,
                 placeholderColorArgb = Color.GRAY,

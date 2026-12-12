@@ -4,6 +4,7 @@ import ai.nuxie.sdk.runtime.NuxieSceneObject
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
@@ -60,7 +61,7 @@ internal data class PrimerMachineIslandId(
 
 /** Visual and behavioral properties read from the runtime for one `input` island. */
 internal data class PrimerMachineTextFieldLook(
-    val fontSizeSp: Float = 16f,
+    val fontSizeDp: Float = 16f,
     val weight: Float? = null,
     val letterSpacing: Float = 0f,
     val colorArgb: Int = Color.BLACK,
@@ -98,6 +99,14 @@ internal class PrimerMachineIslandField(
 
     override val isInteractiveIsland: Boolean
         get() = isEnabled
+
+    override var focusGeneration: Int = 0
+        private set
+
+    override fun onFocusChanged(focused: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
+        focusGeneration += 1
+        super.onFocusChanged(focused, direction, previouslyFocusedRect)
+    }
 
     /** Latest runtime scene object for the editable field (updated on every placed frame). */
     var fieldSceneObject: NuxieSceneObject? = null
@@ -337,6 +346,17 @@ internal class PrimerMachineIslandField(
     override fun blur() {
         if (isFocused) {
             clearFocus()
+            if (isFocused) {
+                // Android's View.clearFocus() invokes rootViewRequestFocus(), which can
+                // immediately re-focus this EditText when no ancestor claims focus first.
+                val wasFocusable = isFocusable
+                val wasFocusableInTouchMode = isFocusableInTouchMode
+                isFocusable = false
+                isFocusableInTouchMode = false
+                clearFocus()
+                isFocusable = wasFocusable
+                isFocusableInTouchMode = wasFocusableInTouchMode
+            }
         }
         hideSoftInput()
     }
@@ -377,11 +397,13 @@ internal class PrimerMachineIslandField(
         if (keyboardChanged) {
             applyKeyboard(kind, look.obscured)
         }
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, look.fontSizeSp.coerceAtLeast(1f))
+        // PrimerMachineEnvironment already applies Android fontScale into scene layout/text sizing,
+        // so text sizes from the runtime are artboard dp and must not be scaled a second time via SP.
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, look.fontSizeDp.coerceAtLeast(1f))
         // Apply authored typeface AFTER setInputType() so password inputType cannot reset it.
         setTypeface(resolveTypeface(typeface, look.weight))
         setTextColor(look.colorArgb)
-        letterSpacing = if (look.fontSizeSp > 0f) look.letterSpacing / look.fontSizeSp else 0f
+        letterSpacing = if (look.fontSizeDp > 0f) look.letterSpacing / look.fontSizeDp else 0f
         gravity = when (look.align) {
             1 -> Gravity.END or Gravity.CENTER_VERTICAL
             2 -> Gravity.CENTER

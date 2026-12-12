@@ -983,7 +983,11 @@ internal class PrimerMachineEdge(
         nowMillis: Long,
     ): PrimerMachineControlDid = inTurnResult(PrimerMachineControlDid.STOPPED) {
         try {
+            if (!takesEdits(shown)) {
+                return@inTurnResult PrimerMachineControlDid.DROPPED
+            }
             val rows = session.sceneControl(shown, field, event, text, nowMillis)
+                ?: return@inTurnResult PrimerMachineControlDid.DROPPED
             val hostRows = mutableListOf<PrimerMachineHostRow>()
             applyEffectRows(rows, nowMillis, hostRows)
             val settled = settleHeldWrites(nowMillis, hostRows)
@@ -999,7 +1003,7 @@ internal class PrimerMachineEdge(
                     }
                 }
             }
-            PrimerMachineControlDid.DELIVERED
+            if (faulted != null) PrimerMachineControlDid.STOPPED else PrimerMachineControlDid.DELIVERED
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
@@ -1086,6 +1090,13 @@ internal class PrimerMachineEdge(
 
     private fun isShownLive(shown: PrimerMachineShown): Boolean =
         session.readPresented().any { it.isPage && it.shown == shown }
+
+    private fun takesEdits(shown: PrimerMachineShown): Boolean {
+        val presented = session.readPresented()
+        val entry = presented.firstOrNull { it.shown == shown } ?: return false
+        if (entry.page !in pages) return false
+        return presented.lastOrNull()?.shown == shown
+    }
 
     private fun stepPlayerWithFaultCheck(
         page: PageRuntime,
