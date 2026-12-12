@@ -201,8 +201,16 @@ internal class PrimerMachineEdge(
     )
 
     private sealed class DrawnFieldAction {
-        data class Edits(val edits: List<NuxiePlayerTextEdit>) : DrawnFieldAction()
-        data object SubmitEnter : DrawnFieldAction()
+        abstract val onDone: (() -> Unit)?
+
+        data class Edits(
+            val edits: List<NuxiePlayerTextEdit>,
+            override val onDone: (() -> Unit)? = null,
+        ) : DrawnFieldAction()
+
+        data class SubmitEnter(
+            override val onDone: (() -> Unit)? = null,
+        ) : DrawnFieldAction()
     }
 
     private val sessionLock = Any()
@@ -599,21 +607,34 @@ internal class PrimerMachineEdge(
         pageShown: PrimerMachineShown,
         edits: List<NuxiePlayerTextEdit>,
         submitEnter: Boolean,
-    ) = inTurn {
-        if (edits.isEmpty() && !submitEnter) return@inTurn
-        val page = pages[pageShown] ?: return@inTurn
-        page.needsStep = true
-        page.needsRender = true
-        synchronized(pointerLock) {
-            val queue = pendingDrawnActions.getOrPut(pageShown) { mutableListOf() }
-            if (edits.isNotEmpty()) {
-                queue.add(DrawnFieldAction.Edits(edits))
+        onDone: () -> Unit,
+    ) {
+        var enqueued = false
+        try {
+            inTurn {
+                if (edits.isEmpty() && !submitEnter) return@inTurn
+                val page = pages[pageShown] ?: return@inTurn
+                page.needsStep = true
+                page.needsRender = true
+                synchronized(pointerLock) {
+                    val queue = pendingDrawnActions.getOrPut(pageShown) { mutableListOf() }
+                    if (edits.isNotEmpty() && submitEnter) {
+                        queue.add(DrawnFieldAction.Edits(edits))
+                        queue.add(DrawnFieldAction.SubmitEnter(onDone))
+                    } else if (edits.isNotEmpty()) {
+                        queue.add(DrawnFieldAction.Edits(edits, onDone))
+                    } else {
+                        queue.add(DrawnFieldAction.SubmitEnter(onDone))
+                    }
+                }
+                enqueued = true
+                onNeedsFrame()
             }
-            if (submitEnter) {
-                queue.add(DrawnFieldAction.SubmitEnter)
+        } finally {
+            if (!enqueued) {
+                onDone()
             }
         }
-        onNeedsFrame()
     }
 
     override suspend fun setIslandNaturalSize(
@@ -726,6 +747,7 @@ internal class PrimerMachineEdge(
         val steppedPointersByPage = LinkedHashMap<PrimerMachineShown, List<NuxiePlayerPointerEvent>>()
         val takenPointersByPage = LinkedHashMap<PrimerMachineShown, LinkedHashSet<Int>>()
         val forwardedPages = HashSet<PrimerMachineShown>()
+        val completedDrawnActions = mutableListOf<DrawnFieldAction>()
         try {
             // Phase 1: Poll any previously submitted Vulkan frame BEFORE stepping or
             // drawing. Following ExperienceSurfaceHost semantics ("A tick with a frame
@@ -813,6 +835,7 @@ internal class PrimerMachineEdge(
 
                 val pagePointers = drainQueuedPointers(shown)
                 val drawnActions = drainQueuedDrawnActions(shown)
+                completedDrawnActions.addAll(drawnActions)
                 if (pagePointers.isNotEmpty()) {
                     steppedPointersByPage[shown] = pagePointers
                     forwardedPages.add(shown)
@@ -958,6 +981,8 @@ internal class PrimerMachineEdge(
         } catch (error: Throwable) {
             handleDeliveryError(error, "renderFrame", nowMillis)
             false
+        } finally {
+            finishDrawnActions(completedDrawnActions)
         }
     }
 
@@ -976,6 +1001,7 @@ internal class PrimerMachineEdge(
     ): NuxiePlayerStepOutcome? = inTurnResult(null) {
         val page = pages[shown] ?: return@inTurnResult null
         if (!isShownLive(shown)) return@inTurnResult null
+        val drawnActions = mutableListOf<DrawnFieldAction>()
         try {
             val hostRows = mutableListOf<PrimerMachineHostRow>()
             val steppedPages = LinkedHashSet<PrimerMachineShown>()
@@ -986,7 +1012,7 @@ internal class PrimerMachineEdge(
                 steppedPointersByPage[shown] = pointers
                 forwardedPages.add(shown)
             }
-            val drawnActions = drainQueuedDrawnActions(shown)
+            drawnActions.addAll(drainQueuedDrawnActions(shown))
             val pureTextEdits = if (drawnActions.all { it is DrawnFieldAction.Edits }) {
                 drawnActions.flatMap { (it as DrawnFieldAction.Edits).edits }
             } else {
@@ -1087,6 +1113,8 @@ internal class PrimerMachineEdge(
         } catch (error: Throwable) {
             handleDeliveryError(error, "stepPage(${shown.instance})", nowMillis)
             null
+        } finally {
+            finishDrawnActions(drawnActions)
         }
     }
 
@@ -1186,10 +1214,13 @@ internal class PrimerMachineEdge(
                 reportedNaturalSizes.clear()
             }
         }
-        synchronized(pointerLock) {
+        val droppedDrawn = synchronized(pointerLock) {
             pendingPointers.clear()
+            val all = pendingDrawnActions.values.flatten()
             pendingDrawnActions.clear()
+            all
         }
+        finishDrawnActions(droppedDrawn)
         workScope.cancel()
         presenterScope.cancel()
     }
@@ -1231,9 +1262,16 @@ internal class PrimerMachineEdge(
         }
 
     private fun dropQueuedPointers(shown: PrimerMachineShown) {
-        synchronized(pointerLock) {
+        val dropped = synchronized(pointerLock) {
             pendingPointers.remove(shown)
-            pendingDrawnActions.remove(shown)
+            pendingDrawnActions.remove(shown)?.toList().orEmpty()
+        }
+        finishDrawnActions(dropped)
+    }
+
+    private fun finishDrawnActions(actions: List<DrawnFieldAction>) {
+        for (action in actions) {
+            action.onDone?.let { cb -> runCatching { cb() } }
         }
     }
 
@@ -1364,7 +1402,7 @@ internal class PrimerMachineEdge(
         for (action in drawnActions) {
             when (action) {
                 is DrawnFieldAction.Edits -> pendingBatch.addAll(action.edits)
-                DrawnFieldAction.SubmitEnter -> {
+                is DrawnFieldAction.SubmitEnter -> {
                     if (first || pendingBatch.isNotEmpty()) {
                         val pointers = if (first) pagePointers else emptyList()
                         val dt = if (first) elapsedSeconds else 0.0
@@ -2514,10 +2552,13 @@ internal class PrimerMachineEdge(
         knownPlaces.clear()
         fetchingAssets.clear()
         detachedSurfaces.clear()
-        synchronized(pointerLock) {
+        val droppedDrawn = synchronized(pointerLock) {
             pendingPointers.clear()
+            val all = pendingDrawnActions.values.flatten()
             pendingDrawnActions.clear()
+            all
         }
+        finishDrawnActions(droppedDrawn)
         reportedNaturalSizes.clear()
         closeAllPagesAndSurfaces()
         closeOwnedRenderer()

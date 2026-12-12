@@ -501,4 +501,196 @@ class PrimerMachineIslandControlsTest {
         dialog.dismissProgrammatically()
         controller.destroy()
     }
+
+    @Test
+    fun buttonNaturalSizeIsInvariantAcrossContentInsetsAndResetsOnZeroInsets() {
+        val context = RuntimeEnvironment.getApplication()
+        val button = PrimerMachineIslandButton(
+            context = context,
+            islandId = PrimerMachineIslandId(shown, "btn-pad"),
+            onControl = { _, done -> done() },
+        )
+        val initialLeft = button.paddingLeft
+        val initialTop = button.paddingTop
+        val initialRight = button.paddingRight
+        val initialBottom = button.paddingBottom
+        button.applyState(
+            state = PrimerMachineIslandState(
+                controlKind = PrimerMachineIslandControlKind.BUTTON,
+                label = "Save",
+            ),
+            semanticNodeId = null,
+            semanticLabel = null,
+        )
+        val before = button.measureNaturalSizeDp(2f)
+
+        button.setContentInsets(40, 24, 40, 24)
+        assertEquals(40, button.paddingLeft)
+        assertEquals(24, button.paddingTop)
+        assertEquals(40, button.paddingRight)
+        assertEquals(24, button.paddingBottom)
+
+        val during = button.measureNaturalSizeDp(2f)
+        assertEquals(before, during)
+        // Measuring intrinsic size restores the active CSS insets on the Button itself.
+        assertEquals(40, button.paddingLeft)
+        assertEquals(24, button.paddingTop)
+
+        // Zero insets restore the Button's original intrinsic defaults.
+        button.setContentInsets(0, 0, 0, 0)
+        assertEquals(initialLeft, button.paddingLeft)
+        assertEquals(initialTop, button.paddingTop)
+        assertEquals(initialRight, button.paddingRight)
+        assertEquals(initialBottom, button.paddingBottom)
+        assertEquals(before, button.measureNaturalSizeDp(2f))
+    }
+
+    @Test
+    fun sliderClearsTrackingTouchWhenDisabledMidDragOrDetached() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val disallowCalls = mutableListOf<Boolean>()
+        val host = object : FrameLayout(activity) {
+            override fun requestDisallowInterceptTouchEvent(disallowIntercept: Boolean) {
+                disallowCalls.add(disallowIntercept)
+                super.requestDisallowInterceptTouchEvent(disallowIntercept)
+            }
+        }
+        val slider = PrimerMachineIslandSlider(
+            context = activity,
+            islandId = PrimerMachineIslandId(shown, "slider-disable"),
+            onControl = { _, done -> done() },
+        )
+        host.addView(slider, FrameLayout.LayoutParams(200, 60))
+        activity.setContentView(host)
+        host.measure(
+            View.MeasureSpec.makeMeasureSpec(200, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(60, View.MeasureSpec.EXACTLY),
+        )
+        host.layout(0, 0, 200, 60)
+
+        slider.applyState(
+            state = PrimerMachineIslandState(
+                controlKind = PrimerMachineIslandControlKind.SLIDER,
+                sliderValue = 0.2,
+                sliderMin = 0.0,
+                sliderMax = 1.0,
+            ),
+            semanticNodeId = null,
+            semanticLabel = null,
+        )
+
+        // Begin active touch drag.
+        val down = MotionEvent.obtain(10L, 10L, MotionEvent.ACTION_DOWN, 40f, 30f, 0)
+        assertTrue(slider.onTouchEvent(down))
+        down.recycle()
+        assertTrue(slider.isTrackingTouch)
+
+        // Disabling mid-drag clears tracking, releases parent disallow-intercept, and reconciles value.
+        disallowCalls.clear()
+        slider.applyState(
+            state = PrimerMachineIslandState(
+                controlKind = PrimerMachineIslandControlKind.SLIDER,
+                disabled = true,
+                sliderValue = 0.8,
+                sliderMin = 0.0,
+                sliderMax = 1.0,
+            ),
+            semanticNodeId = null,
+            semanticLabel = null,
+        )
+        assertFalse(slider.isEnabled)
+        assertFalse(slider.isTrackingTouch)
+        assertEquals(listOf(false), disallowCalls)
+        assertEquals(8000, slider.progress)
+
+        // Re-enable, begin touch drag again, and detach from window -> tracking clears cleanly.
+        slider.applyState(
+            state = PrimerMachineIslandState(
+                controlKind = PrimerMachineIslandControlKind.SLIDER,
+                disabled = false,
+                sliderValue = 0.5,
+                sliderMin = 0.0,
+                sliderMax = 1.0,
+            ),
+            semanticNodeId = null,
+            semanticLabel = null,
+        )
+        val down2 = MotionEvent.obtain(20L, 20L, MotionEvent.ACTION_DOWN, 100f, 30f, 0)
+        assertTrue(slider.onTouchEvent(down2))
+        down2.recycle()
+        assertTrue(slider.isTrackingTouch)
+
+        disallowCalls.clear()
+        host.removeView(slider)
+        assertFalse(slider.isTrackingTouch)
+        assertTrue(disallowCalls.contains(false))
+
+        controller.destroy()
+    }
+
+    @Test
+    fun selectDismissesActivePopupMenuWhenDisabledOrEmptied() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val select = PrimerMachineIslandSelect(
+            context = activity,
+            islandId = PrimerMachineIslandId(shown, "sel-dismiss"),
+            onControl = { _, done -> done() },
+        )
+        activity.setContentView(select)
+        val options = listOf(
+            PrimerMachineIslandOption("a", "Alpha", disabled = false),
+            PrimerMachineIslandOption("b", "Beta", disabled = false),
+        )
+        select.applyState(
+            state = PrimerMachineIslandState(
+                controlKind = PrimerMachineIslandControlKind.SELECT,
+                options = options,
+                selectValue = "a",
+            ),
+            semanticNodeId = null,
+            semanticLabel = null,
+        )
+
+        assertNotNull(select.showOptionsMenu())
+        assertNotNull(select.activePopupMenu)
+        select.applyState(
+            state = PrimerMachineIslandState(
+                controlKind = PrimerMachineIslandControlKind.SELECT,
+                disabled = true,
+                options = options,
+                selectValue = "a",
+            ),
+            semanticNodeId = null,
+            semanticLabel = null,
+        )
+        assertNull(select.activePopupMenu)
+
+        // Re-enable, reopen menu, then empty options -> popup dismissed.
+        select.applyState(
+            state = PrimerMachineIslandState(
+                controlKind = PrimerMachineIslandControlKind.SELECT,
+                disabled = false,
+                options = options,
+                selectValue = "a",
+            ),
+            semanticNodeId = null,
+            semanticLabel = null,
+        )
+        assertNotNull(select.showOptionsMenu())
+        assertNotNull(select.activePopupMenu)
+        select.applyState(
+            state = PrimerMachineIslandState(
+                controlKind = PrimerMachineIslandControlKind.SELECT,
+                disabled = false,
+                options = emptyList(),
+                selectValue = null,
+            ),
+            semanticNodeId = null,
+            semanticLabel = null,
+        )
+        assertNull(select.activePopupMenu)
+        controller.destroy()
+    }
 }

@@ -119,6 +119,10 @@ internal class PrimerMachineIslandButton(
     override var onAccessibilityFocusChanged: ((Long, Boolean) -> Unit)? = null
     override var onAccessibilityScroll: ((Long, Int) -> Boolean)? = null
 
+    private val intrinsicPaddingLeft: Int = paddingLeft
+    private val intrinsicPaddingTop: Int = paddingTop
+    private val intrinsicPaddingRight: Int = paddingRight
+    private val intrinsicPaddingBottom: Int = paddingBottom
     private var lastAppliedInsets: IntArray = intArrayOf(0, 0, 0, 0)
 
     init {
@@ -167,11 +171,31 @@ internal class PrimerMachineIslandButton(
         lastAppliedInsets = intArrayOf(l, t, r, b)
         if (l > 0 || t > 0 || r > 0 || b > 0) {
             setPadding(l, t, r, b)
+        } else {
+            setPadding(intrinsicPaddingLeft, intrinsicPaddingTop, intrinsicPaddingRight, intrinsicPaddingBottom)
         }
     }
 
-    override fun measureNaturalSizeDp(density: Float): Pair<Float, Float> =
-        measureViewNaturalSizeDp(this, density)
+    override fun measureNaturalSizeDp(density: Float): Pair<Float, Float> {
+        val curL = paddingLeft
+        val curT = paddingTop
+        val curR = paddingRight
+        val curB = paddingBottom
+        val needsRestore = curL != intrinsicPaddingLeft ||
+            curT != intrinsicPaddingTop ||
+            curR != intrinsicPaddingRight ||
+            curB != intrinsicPaddingBottom
+        if (needsRestore) {
+            setPadding(intrinsicPaddingLeft, intrinsicPaddingTop, intrinsicPaddingRight, intrinsicPaddingBottom)
+        }
+        return try {
+            measureViewNaturalSizeDp(this, density)
+        } finally {
+            if (needsRestore) {
+                setPadding(curL, curT, curR, curB)
+            }
+        }
+    }
 
     override fun focusAt(caretOffset: Int?): Boolean = false
     override fun focusAtPoint(localX: Float, localY: Float): Boolean = false
@@ -351,6 +375,10 @@ internal class PrimerMachineIslandSlider(
     ) {
         this.semanticNodeId = semanticNodeId
         isEnabled = !state.disabled
+        if (state.disabled && isTrackingTouch) {
+            isTrackingTouch = false
+            parent?.requestDisallowInterceptTouchEvent(false)
+        }
         val description = semanticLabel?.takeIf { it.isNotBlank() }
             ?: state.label.takeIf { it.isNotBlank() }
         if (contentDescription?.toString() != description) {
@@ -396,6 +424,14 @@ internal class PrimerMachineIslandSlider(
         } finally {
             suppressListener = false
         }
+    }
+
+    override fun onDetachedFromWindow() {
+        if (isTrackingTouch) {
+            isTrackingTouch = false
+            parent?.requestDisallowInterceptTouchEvent(false)
+        }
+        super.onDetachedFromWindow()
     }
 
     override fun setContentInsets(leftPx: Int, topPx: Int, rightPx: Int, bottomPx: Int) = Unit
@@ -527,6 +563,9 @@ internal class PrimerMachineIslandSelect(
         options = state.options
         placeholderText = state.placeholder
         labelText = state.label
+        if (state.disabled || state.options.isEmpty()) {
+            dismissOptionsMenu()
+        }
         if (editsWaiting > 0) {
             deferredSelectedValue = state.selectValue
             hasDeferredSelection = true
