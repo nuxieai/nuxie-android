@@ -285,6 +285,34 @@ internal object NuxieRuntimeBridge {
 
     external fun nativePlayerSemanticNodeForTextRun(player: Long, snapshot: Long, name: ByteArray, statusOut: IntArray): Long
 
+    external fun nativePlayerSemanticNodeForObject(
+        player: Long,
+        snapshot: Long,
+        sceneObject: NativeMachineSceneObject,
+        statusOut: IntArray,
+    ): Long
+
+    external fun nativePlayerIslandFrames(
+        player: Long,
+        boxes: Array<NativeMachineSceneObject>,
+        statusOut: IntArray,
+    ): Array<NativeIslandFrame>?
+
+    external fun nativePlayerTextFields(
+        player: Long,
+        fields: Array<NativeMachineSceneObject>,
+        placeholders: Array<NativeMachineSceneObject?>,
+        statusOut: IntArray,
+    ): Array<NativeTextFieldLook>?
+
+    external fun nativePlayerSceneTextCopy(
+        player: Long,
+        sceneObject: NativeMachineSceneObject,
+        statusOut: IntArray,
+    ): String?
+
+    external fun nativePlayerTrustPointerTimes(player: Long): Int
+
     external fun nativePlayerFieldStringCopy(player: Long, snapshot: Long, nodeId: Long, name: ByteArray, statusOut: IntArray): ByteArray?
 
     external fun nativePlayerTextInputGeometry(player: Long, snapshot: Long, nodeId: Long, name: ByteArray, statusOut: IntArray): NativeTextInputGeometry?

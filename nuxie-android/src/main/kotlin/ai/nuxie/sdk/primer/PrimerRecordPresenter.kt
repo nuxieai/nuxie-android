@@ -153,6 +153,7 @@ internal data class PrimerRecordPresenterRequest(
     val tracked: (List<PrimerMachineTrack>) -> Unit,
     val serverCall: suspend (PrimerMachineCallID) -> Unit,
     val onDownloadChanged: (Boolean) -> Unit,
+    val onIslandUnplaced: (PrimerMachineUnplacedIsland) -> Unit = {},
 )
 
 /** Creates a [PrimerRecordPresenter] for a record, or returns `null` if no host UI is available. */

@@ -520,6 +520,23 @@ internal interface NuxieTypedRuntimeNative : NuxieSemanticNative {
 
     fun playerContentHeight(playerHandle: Long): Float? = null
 
+    fun playerIslandFrames(
+        playerHandle: Long,
+        boxes: List<NuxieSceneObject>,
+    ): NativeCallResult<List<NuxieIslandFrame>> = NativeCallResult(0, emptyList())
+
+    fun playerTextFields(
+        playerHandle: Long,
+        fields: List<NuxieTextFieldObjects>,
+    ): NativeCallResult<List<NuxieTextFieldLook>> = NativeCallResult(0, emptyList())
+
+    fun playerSceneTextCopy(
+        playerHandle: Long,
+        sceneObject: NuxieSceneObject,
+    ): NativeCallResult<String> = NativeCallResult(0, "")
+
+    fun playerTrustPointerTimes(playerHandle: Long): Int = 0
+
     fun freePlayer(handle: Long): Unit = error("freePlayer is not implemented")
 
     fun newAndroidVulkanRenderer(pixelWidth: Int, pixelHeight: Int): Long =
@@ -826,6 +843,61 @@ internal object JniNuxieTypedRuntimeNative : NuxieTypedRuntimeNative {
         val id = NuxieRuntimeBridge.nativePlayerSemanticNodeForTextRun(player, snapshot, name.encodeToByteArray(), status)
         return NativeCallResult(status.single(), id.takeIf { status.single() == 0 })
     }
+    override fun semanticNodeForObject(
+        player: Long,
+        snapshot: Long,
+        sceneObject: NuxieSceneObject,
+    ): NativeCallResult<Long> {
+        val status = intArrayOf(4)
+        val id = NuxieRuntimeBridge.nativePlayerSemanticNodeForObject(
+            player,
+            snapshot,
+            sceneObject.toNativeSceneObject(),
+            status,
+        )
+        return NativeCallResult(status.single(), id.takeIf { status.single() == 0 })
+    }
+    override fun playerIslandFrames(
+        playerHandle: Long,
+        boxes: List<NuxieSceneObject>,
+    ): NativeCallResult<List<NuxieIslandFrame>> {
+        if (boxes.isEmpty()) return NativeCallResult(NUX_STATUS_OK, emptyList())
+        val status = intArrayOf(4)
+        val raw = NuxieRuntimeBridge.nativePlayerIslandFrames(
+            playerHandle,
+            Array(boxes.size) { boxes[it].toNativeSceneObject() },
+            status,
+        )
+        return NativeCallResult(status.single(), raw?.map(NativeIslandFrame::toIslandFrame))
+    }
+    override fun playerTextFields(
+        playerHandle: Long,
+        fields: List<NuxieTextFieldObjects>,
+    ): NativeCallResult<List<NuxieTextFieldLook>> {
+        if (fields.isEmpty()) return NativeCallResult(NUX_STATUS_OK, emptyList())
+        val status = intArrayOf(4)
+        val raw = NuxieRuntimeBridge.nativePlayerTextFields(
+            playerHandle,
+            Array(fields.size) { fields[it].field.toNativeSceneObject() },
+            Array(fields.size) { fields[it].placeholder?.toNativeSceneObject() },
+            status,
+        )
+        return NativeCallResult(status.single(), raw?.map(NativeTextFieldLook::toTextFieldLook))
+    }
+    override fun playerSceneTextCopy(
+        playerHandle: Long,
+        sceneObject: NuxieSceneObject,
+    ): NativeCallResult<String> {
+        val status = intArrayOf(4)
+        val text = NuxieRuntimeBridge.nativePlayerSceneTextCopy(
+            playerHandle,
+            sceneObject.toNativeSceneObject(),
+            status,
+        )
+        return NativeCallResult(status.single(), text)
+    }
+    override fun playerTrustPointerTimes(playerHandle: Long): Int =
+        NuxieRuntimeBridge.nativePlayerTrustPointerTimes(playerHandle)
     override fun freeSemantics(snapshot: Long) = NuxieRuntimeBridge.nativeSemanticSnapshotFree(snapshot)
     override fun fieldStringCopy(player: Long, snapshot: Long, nodeId: Long, name: String): NativeCallResult<ByteArray> {
         val status = intArrayOf(4)

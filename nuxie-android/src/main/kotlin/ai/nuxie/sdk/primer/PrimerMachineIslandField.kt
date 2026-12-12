@@ -1,10 +1,12 @@
 package ai.nuxie.sdk.primer
 
+import ai.nuxie.sdk.runtime.NuxieSceneObject
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Build
+import android.os.Bundle
 import android.text.Editable
 import android.text.InputType
 import android.text.Selection
@@ -12,12 +14,17 @@ import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.View
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputConnectionWrapper
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import java.text.BreakIterator
+import java.util.Locale
 
 /** Input keyboard/semantics kind for one `input` island. */
 internal enum class PrimerMachineFieldKind {
@@ -81,7 +88,29 @@ internal class PrimerMachineIslandField(
     context: Context,
     var islandId: PrimerMachineIslandId,
     private val onControl: (PrimerMachineControl, () -> Unit) -> Unit,
-) : EditText(context) {
+) : EditText(context), PrimerMachineIslandView {
+
+    override val view: View
+        get() = this
+
+    override val isFocusedIsland: Boolean
+        get() = isFocused
+
+    override val isInteractiveIsland: Boolean
+        get() = isEnabled
+
+    /** Latest runtime scene object for the editable field (updated on every placed frame). */
+    var fieldSceneObject: NuxieSceneObject? = null
+
+    /** Semantic node identity associated with this island box for TalkBack, if any. */
+    var semanticNodeId: Long? = null
+        private set
+
+    /** TalkBack accessibility focus callback (`nodeId`, `focused`). */
+    var onAccessibilityFocusChanged: ((Long, Boolean) -> Unit)? = null
+
+    /** TalkBack accessibility scroll callback (`nodeId`, `action`) -> handled. */
+    var onAccessibilityScroll: ((Long, Int) -> Boolean)? = null
 
     private data class AppliedStyle(
         val look: PrimerMachineTextFieldLook,
@@ -165,6 +194,54 @@ internal class PrimerMachineIslandField(
         setOnFocusChangeListener { _, hasFocus ->
             onEditingChanged?.invoke(hasFocus)
         }
+
+        accessibilityDelegate = object : AccessibilityDelegate() {
+            override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                if (appliedStyle?.look?.obscured == true) {
+                    info.isPassword = true
+                }
+            }
+
+            override fun sendAccessibilityEventUnchecked(host: View, event: AccessibilityEvent) {
+                super.sendAccessibilityEventUnchecked(host, event)
+                val nodeId = semanticNodeId ?: return
+                when (event.eventType) {
+                    AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED ->
+                        onAccessibilityFocusChanged?.invoke(nodeId, true)
+                    AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED ->
+                        onAccessibilityFocusChanged?.invoke(nodeId, false)
+                }
+            }
+
+            override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean {
+                val nodeId = semanticNodeId
+                if (nodeId != null) {
+                    when (action) {
+                        AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS ->
+                            onAccessibilityFocusChanged?.invoke(nodeId, true)
+                        AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS ->
+                            onAccessibilityFocusChanged?.invoke(nodeId, false)
+                        AccessibilityNodeInfo.ACTION_SCROLL_FORWARD,
+                        AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD,
+                        -> {
+                            if (onAccessibilityScroll?.invoke(nodeId, action) == true) return true
+                        }
+                        else -> {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                                (action == android.R.id.accessibilityActionScrollUp ||
+                                    action == android.R.id.accessibilityActionScrollDown ||
+                                    action == android.R.id.accessibilityActionScrollLeft ||
+                                    action == android.R.id.accessibilityActionScrollRight)
+                            ) {
+                                if (onAccessibilityScroll?.invoke(nodeId, action) == true) return true
+                            }
+                        }
+                    }
+                }
+                return super.performAccessibilityAction(host, action, args)
+            }
+        }
     }
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
@@ -208,7 +285,7 @@ internal class PrimerMachineIslandField(
     }
 
     /** Attempts to focus this field (honoring [presentationFocus] and [isEnabled]). */
-    fun focusAt(caretOffset: Int? = null): Boolean {
+    override fun focusAt(caretOffset: Int?): Boolean {
         if (!isEnabled || presentationFocus != PrimerMachineFieldFocus.OPEN) return false
         isFocusable = true
         isFocusableInTouchMode = true
@@ -222,23 +299,49 @@ internal class PrimerMachineIslandField(
     }
 
     /** Attempts to focus this field at a local `(x, y)` coordinate using `getOffsetForPosition`. */
-    fun focusAtPoint(localX: Float, localY: Float): Boolean {
-        val offset = if (layout != null) {
-            getOffsetForPosition(localX, localY).takeIf { it >= 0 }
-        } else {
-            null
-        }
+    override fun focusAtPoint(localX: Float, localY: Float): Boolean {
+        val offset = resolveOffsetForPoint(localX, localY)
         return focusAt(caretOffset = offset)
     }
 
-    fun blur() {
+    /**
+     * Selects the word under `(localX, localY)` (UNIV-7536 double-tap on an
+     * unfocused field). Obscured fields select all text rather than leaking
+     * word boundaries.
+     */
+    override fun selectWordAtPoint(localX: Float, localY: Float): Boolean {
+        if (!isFocused && !focusAtPoint(localX, localY)) return false
+        val content = text?.toString().orEmpty()
+        if (content.isEmpty()) return false
+        if (appliedStyle?.look?.obscured == true) {
+            setSelection(0, content.length)
+            return true
+        }
+        val offset = resolveOffsetForPoint(localX, localY)
+            ?: selectionStart.takeIf { it >= 0 }
+            ?: 0
+        val (start, end) = wordRangeAt(content, offset) ?: return false
+        setSelection(start, end)
+        return true
+    }
+
+    /** Associates TalkBack semantic node identity and label (never exposing password text). */
+    fun applySemantics(nodeId: Long?, label: String?) {
+        semanticNodeId = nodeId
+        val nextDescription = label?.takeIf { it.isNotBlank() }
+        if (contentDescription?.toString() != nextDescription) {
+            contentDescription = nextDescription
+        }
+    }
+
+    override fun blur() {
         if (isFocused) {
             clearFocus()
         }
         hideSoftInput()
     }
 
-    fun setContentInsets(leftPx: Int, topPx: Int, rightPx: Int, bottomPx: Int) {
+    override fun setContentInsets(leftPx: Int, topPx: Int, rightPx: Int, bottomPx: Int) {
         val l = leftPx.coerceAtLeast(0)
         val t = topPx.coerceAtLeast(0)
         val r = rightPx.coerceAtLeast(0)
@@ -496,6 +599,33 @@ internal class PrimerMachineIslandField(
         }
     }
 
+    private fun resolveOffsetForPoint(localX: Float, localY: Float): Int? {
+        if (layout != null) {
+            return getOffsetForPosition(localX, localY).takeIf { it >= 0 }
+        }
+        val content = text?.toString().orEmpty()
+        if (content.isEmpty()) return 0
+        val textX = (localX - totalPaddingLeft).coerceAtLeast(0f)
+        val measured = paint.measureText(content)
+        if (!measured.isFinite() || measured <= 0f) return null
+        if (textX <= 0f) return 0
+        if (textX >= measured) return content.length
+        var bestOffset = 0
+        var bestDist = Float.MAX_VALUE
+        var offset = 0
+        while (offset <= content.length) {
+            val widthAt = paint.measureText(content, 0, offset)
+            val dist = kotlin.math.abs(widthAt - textX)
+            if (dist < bestDist) {
+                bestDist = dist
+                bestOffset = offset
+            }
+            if (offset == content.length) break
+            offset += Character.charCount(content.codePointAt(offset))
+        }
+        return bestOffset
+    }
+
     private fun showSoftInput() {
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
@@ -565,6 +695,65 @@ internal class PrimerMachineIslandField(
                 offset += Character.charCount(cp)
             }
             return out
+        }
+
+        /**
+         * Returns the `[start, end)` UTF-16 range of the word enclosing [offset]
+         * in [text], matching native Android `EditText` double-tap word selection.
+         */
+        internal fun wordRangeAt(
+            text: CharSequence,
+            offset: Int,
+            locale: Locale = Locale.getDefault(),
+        ): Pair<Int, Int>? {
+            val str = text.toString()
+            if (str.isEmpty()) return null
+            val clamped = offset.coerceIn(0, str.length)
+            val probe = if (clamped == str.length) (str.length - 1).coerceAtLeast(0) else clamped
+            val iterator = BreakIterator.getWordInstance(locale)
+            iterator.setText(str)
+
+            fun segmentAt(pos: Int): Pair<Int, Int>? {
+                if (pos < 0 || pos >= str.length) return null
+                val start = if (iterator.isBoundary(pos)) pos else iterator.preceding(pos)
+                if (start == BreakIterator.DONE) return null
+                val end = iterator.following(start)
+                if (end == BreakIterator.DONE || end <= start) return null
+                return start to end
+            }
+
+            fun isWordSegment(start: Int, end: Int): Boolean {
+                var i = start
+                while (i < end) {
+                    val cp = str.codePointAt(i)
+                    if (Character.isLetterOrDigit(cp) || cp == '_'.code) return true
+                    i += Character.charCount(cp)
+                }
+                return false
+            }
+
+            val direct = segmentAt(probe)
+            if (direct != null && isWordSegment(direct.first, direct.second)) {
+                return direct
+            }
+            // If tapped on whitespace/boundary right after a word, select the adjacent word.
+            if (probe > 0) {
+                val before = segmentAt(probe - 1)
+                if (before != null && isWordSegment(before.first, before.second)) {
+                    return before
+                }
+            }
+            if (probe + 1 < str.length) {
+                val after = segmentAt(probe + 1)
+                if (after != null && isWordSegment(after.first, after.second)) {
+                    return after
+                }
+            }
+            // Non-whitespace punctuation run tapped directly.
+            if (direct != null && str.substring(direct.first, direct.second).any { !it.isWhitespace() }) {
+                return direct
+            }
+            return null
         }
     }
 }

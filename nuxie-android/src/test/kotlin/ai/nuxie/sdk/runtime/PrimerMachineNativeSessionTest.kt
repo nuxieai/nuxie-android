@@ -10,6 +10,7 @@ import ai.nuxie.sdk.primer.PrimerMachineDetent
 import ai.nuxie.sdk.primer.PrimerMachineEnding
 import ai.nuxie.sdk.primer.PrimerMachineError
 import ai.nuxie.sdk.primer.PrimerMachineFailure
+import ai.nuxie.sdk.primer.PrimerMachineFieldKind
 import ai.nuxie.sdk.primer.PrimerMachineHeldCopy
 import ai.nuxie.sdk.primer.PrimerMachinePresentation
 import ai.nuxie.sdk.primer.PrimerMachineReply
@@ -27,6 +28,106 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PrimerMachineNativeSessionTest {
+
+    @Test
+    fun sceneIslandsDecodesLoadedAndCommandCreatedObjectsAndRejectsMalformedEntries() {
+        val api = RecordingMachineNativeApi()
+        val session = PrimerMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), api)
+        val shown = PrimerMachineShown(3L, 9L)
+
+        // 1. Loaded objectKind (1) with path, rowKey, placeholder, and EMAIL kind (1).
+        val loadedBox = NativeMachineSceneObject(
+            objectKind = NUX_SCENE_COMMAND_OBJECT_LOADED,
+            localId = 10L,
+            createdId = 0L,
+            pathArtboards = intArrayOf(7),
+            pathLocals = longArrayOf(2L),
+            rowKeyArtboards = intArrayOf(7),
+            rowKeyHosts = longArrayOf(4L),
+            rowKeyBytes = arrayOf(byteArrayOf(0x0a, 0x1b)),
+        )
+        // 2. Command-created objectKind (2) with fieldCreatedId & placeholderCreatedId and PASSWORD kind (2).
+        val createdBox = NativeMachineSceneObject(
+            objectKind = NUX_SCENE_COMMAND_OBJECT_ID,
+            localId = 0L,
+            createdId = 500L,
+            pathArtboards = intArrayOf(8),
+            pathLocals = longArrayOf(3L),
+            rowKeyArtboards = intArrayOf(),
+            rowKeyHosts = longArrayOf(),
+            rowKeyBytes = emptyArray(),
+        )
+        api.sceneIslandsResult = arrayOf(
+            NativeMachineIsland(
+                box = loadedBox,
+                field = 11,
+                hasPlaceholder = true,
+                placeholder = 12,
+                kind = 1,
+                fieldCreatedId = 0L,
+                placeholderCreatedId = 0L,
+            ),
+            NativeMachineIsland(
+                box = createdBox,
+                field = 0,
+                hasPlaceholder = true,
+                placeholder = 0,
+                kind = 2,
+                fieldCreatedId = 501L,
+                placeholderCreatedId = 502L,
+            ),
+        )
+
+        val decoded = session.sceneIslands(shown)
+        assertEquals(2, decoded.size)
+
+        val first = decoded[0]
+        assertEquals(PrimerMachineFieldKind.EMAIL, first.kind)
+        assertEquals(10L, first.box.localId)
+        assertEquals(11L, first.field.localId)
+        assertEquals(0L, first.field.createdId)
+        assertEquals(NUX_SCENE_COMMAND_OBJECT_LOADED, first.field.objectKind)
+        assertEquals(first.box.path, first.field.path)
+        assertEquals(first.box.rowKeys, first.field.rowKeys)
+        assertEquals(12L, first.placeholder?.localId)
+        assertEquals("7:2/7@4[0a1b]/10", first.box.islandObjectKey())
+
+        val second = decoded[1]
+        assertEquals(PrimerMachineFieldKind.PASSWORD, second.kind)
+        assertEquals(500L, second.box.createdId)
+        assertEquals(0L, second.field.localId)
+        assertEquals(501L, second.field.createdId)
+        assertEquals(NUX_SCENE_COMMAND_OBJECT_ID, second.field.objectKind)
+        assertEquals(second.box.path, second.field.path)
+        assertEquals(502L, second.placeholder?.createdId)
+        assertEquals(NUX_SCENE_COMMAND_OBJECT_ID, second.placeholder?.objectKind)
+        assertEquals("8:3/c500", second.box.islandObjectKey())
+
+        // Missing fieldCreatedId for objectKind == 2 faults.
+        api.sceneIslandsResult = arrayOf(
+            NativeMachineIsland(
+                box = createdBox,
+                field = 0,
+                hasPlaceholder = false,
+                placeholder = 0,
+                kind = 0,
+                fieldCreatedId = 0L,
+                placeholderCreatedId = 0L,
+            ),
+        )
+        var failed = false
+        try {
+            session.sceneIslands(shown)
+        } catch (_: PrimerMachineError.Fault) {
+            failed = true
+        }
+        assertTrue("Expected Fault when command-created island lacks fieldCreatedId", failed)
+
+        // Unknown instance returns empty list cleanly.
+        api.sceneIslandsStatus = PRIMER_MACHINE_UNKNOWN_INSTANCE
+        assertEquals(emptyList<PrimerMachineIsland>(), session.sceneIslands(shown))
+        session.close()
+    }
 
     @Test
     fun bridgeIsUnavailableCleanlyInPlainJvmUnitTests() {
@@ -426,6 +527,10 @@ internal class RecordingMachineNativeApi : PrimerMachineNativeApi {
     var swipeCallCount: Int = 0
     var lastSwipeDirection: Int = -1
     var lastControlText: String? = null
+    val controlCalls = mutableListOf<Triple<PrimerMachineShown, Int, String>>()
+    var sceneIslandsResult: Array<NativeMachineIsland> = emptyArray()
+    var sceneIslandsByInstance: MutableMap<PrimerMachineShown, Array<NativeMachineIsland>> = LinkedHashMap()
+    var sceneIslandsStatus: Int = PRIMER_MACHINE_OK
     var attachDriverCount: Int = 0
     var replyCallIds = mutableListOf<PrimerMachineCallID>()
     var replyFailureCodes = mutableListOf<Int?>()
@@ -786,7 +891,9 @@ internal class RecordingMachineNativeApi : PrimerMachineNativeApi {
         textUtf8: ByteArray,
         nowMillis: Long,
     ): Int {
-        lastControlText = textUtf8.decodeToString()
+        val decoded = textUtf8.decodeToString()
+        lastControlText = decoded
+        controlCalls.add(Triple(PrimerMachineShown(journey, instance), event, decoded))
         return PRIMER_MACHINE_OK
     }
 
@@ -834,8 +941,9 @@ internal class RecordingMachineNativeApi : PrimerMachineNativeApi {
         instance: Long,
         statusOut: IntArray,
     ): Array<NativeMachineIsland> {
-        statusOut[0] = PRIMER_MACHINE_OK
-        return emptyArray()
+        statusOut[0] = sceneIslandsStatus
+        if (sceneIslandsStatus != PRIMER_MACHINE_OK) return emptyArray()
+        return sceneIslandsByInstance[PrimerMachineShown(journey, instance)] ?: sceneIslandsResult
     }
 }
 

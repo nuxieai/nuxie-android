@@ -816,6 +816,43 @@ internal class NuxieRuntimePlayer internal constructor(
     fun contentHeight(): Float? =
         native.playerContentHeight(requireHandle())?.takeIf { it.isFinite() && it > 0f }
 
+    /** Read island frames and ancestor clip chains from the player's last committed step. */
+    fun islandFrames(boxes: List<NuxieSceneObject>): List<NuxieIslandFrame> {
+        if (boxes.isEmpty()) return emptyList()
+        val result = native.playerIslandFrames(requireHandle(), boxes)
+        if (result.status != NUX_STATUS_OK) {
+            throw NuxieRuntimeCallException("read island frames", result.status)
+        }
+        return checkNotNull(result.value) { "Native runtime returned no island frames" }
+    }
+
+    /** Read text-field looks from the player's last committed step. */
+    fun textFields(fields: List<NuxieTextFieldObjects>): List<NuxieTextFieldLook> {
+        if (fields.isEmpty()) return emptyList()
+        val result = native.playerTextFields(requireHandle(), fields)
+        if (result.status != NUX_STATUS_OK) {
+            throw NuxieRuntimeCallException("read text fields", result.status)
+        }
+        return checkNotNull(result.value) { "Native runtime returned no text field looks" }
+    }
+
+    /** Copy UTF-8 text of a scene text-input or text object from the last committed step. */
+    fun sceneText(sceneObject: NuxieSceneObject): String {
+        val result = native.playerSceneTextCopy(requireHandle(), sceneObject)
+        if (result.status != NUX_STATUS_OK) {
+            throw NuxieRuntimeCallException("copy scene text", result.status)
+        }
+        return checkNotNull(result.value) { "Native runtime returned no scene text" }
+    }
+
+    /** Tell the player that host pointer timestamps use a steady gesture clock. */
+    fun trustPointerTimes(): Boolean {
+        val status = native.playerTrustPointerTimes(requireHandle())
+        if (status == NUX_STATUS_OK) return true
+        if (status == 3) return false // NUX_STATUS_NOT_FOUND (static/unrouted player or pre-Stage 8 runtime)
+        throw NuxieRuntimeCallException("trust pointer times", status)
+    }
+
     fun videoSetCaptions(component: Long, language: String, cues: List<NuxieVideoCaptionCue>) {
         require(component >= 0)
         val status = native.videoSetCaptions(requireHandle(), component, language, cues)
@@ -977,6 +1014,7 @@ internal class NuxieRuntimePlayer internal constructor(
                 focusState = focusPlayer?.readFocusState(),
                 presses = primary.presses + interaction.presses,
                 swipes = primary.swipes + interaction.swipes,
+                takenPointers = (primary.takenPointers + interaction.takenPointers).distinct(),
             )
         } catch (error: Throwable) {
             // Native mutations cannot be rolled back after a partial composite step.

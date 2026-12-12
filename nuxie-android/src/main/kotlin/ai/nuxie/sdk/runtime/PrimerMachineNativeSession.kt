@@ -1235,6 +1235,18 @@ internal class PrimerMachineNativeSession internal constructor(
         return finishDeliveryStatus(status, "sceneControl")
     }
 
+    /**
+     * Reads all active `input` islands declared for [shown] (`primer_machine_scene_island_*`),
+     * handling both loaded (`objectKind` 0/1) and command-created (`objectKind` 2) objects.
+     */
+    fun sceneIslands(shown: PrimerMachineShown): List<PrimerMachineIsland> {
+        val status = intArrayOf(PRIMER_MACHINE_OK)
+        val raw = api.sceneIslands(requireHandle(), shown.journey, shown.instance, status)
+        if (status[0] == PRIMER_MACHINE_UNKNOWN_INSTANCE) return emptyList()
+        checkStatus(status[0], "sceneIslands")
+        return raw.orEmpty().map { it.toMachineIsland() }
+    }
+
     override fun close() {
         val current = handle
         if (current == 0L) return

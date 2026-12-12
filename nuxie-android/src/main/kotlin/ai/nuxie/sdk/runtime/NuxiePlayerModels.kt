@@ -209,6 +209,7 @@ internal data class NuxiePlayerStepOutcome(
     val focusState: NuxieFocusState? = null,
     val presses: List<NuxiePlayerPress> = emptyList(),
     val swipes: List<NuxiePlayerSwipe> = emptyList(),
+    val takenPointers: List<Int> = emptyList(),
 )
 
 /** JNI construction shapes copied from one owned `NuxPlayerStepResult`. */
@@ -222,6 +223,7 @@ internal data class NativePlayerStepOutcome(
     val focusResults: BooleanArray = booleanArrayOf(),
     val presses: Array<NativePlayerPress> = emptyArray(),
     val swipes: Array<NativePlayerSwipe> = emptyArray(),
+    val takenPointers: IntArray = intArrayOf(),
 )
 
 internal data class NativeHostCommand(
@@ -326,6 +328,7 @@ internal fun NativePlayerStepOutcome.toPlayerStepOutcome(): NuxiePlayerStepOutco
         focusResults = focusResults.toList(),
         presses = presses.map(NativePlayerPress::toPlayerPress),
         swipes = swipes.map(NativePlayerSwipe::toPlayerSwipe),
+        takenPointers = takenPointers.toList(),
     )
 
 private fun NativeHostValue.toHostValue(): NuxieHostValue = when (kind) {
@@ -379,3 +382,230 @@ private fun Long.checkedNativeIndex(label: String): Int {
 private const val NUX_PLAYER_INPUT_KIND_BOOLEAN = 0
 private const val NUX_PLAYER_INPUT_KIND_NUMBER = 1
 private const val NUX_PLAYER_INPUT_KIND_TRIGGER = 2
+
+// ============================================================================
+// Stage 8 island frames, clips, and text-field looks
+// ============================================================================
+
+internal class NativeIslandClip(
+    val transform: FloatArray,
+    val boundedX: Boolean,
+    val boundedY: Boolean,
+    val minX: Float,
+    val minY: Float,
+    val maxX: Float,
+    val maxY: Float,
+    val radii: FloatArray,
+)
+
+internal class NativeIslandFrame(
+    val renderRevision: Long,
+    val worldTransform: FloatArray,
+    val frameMinX: Float,
+    val frameMinY: Float,
+    val frameMaxX: Float,
+    val frameMaxY: Float,
+    val contentMinX: Float,
+    val contentMinY: Float,
+    val contentMaxX: Float,
+    val contentMaxY: Float,
+    val visible: Boolean,
+    val opacity: Float,
+    val placeable: Boolean,
+    val clips: Array<NativeIslandClip>,
+)
+
+internal class NativeTextFieldLook(
+    val renderRevision: Long,
+    val fontAsset: Int,
+    val fontFromHost: Boolean,
+    val fontSize: Float,
+    val hasWeight: Boolean,
+    val weight: Float,
+    val letterSpacing: Float,
+    val color: Int,
+    val hasPlaceholder: Boolean,
+    val placeholderColor: Int,
+    val align: Int,
+    val obscured: Boolean,
+    val maxCharacters: Int,
+    val disabled: Boolean,
+    val valueLength: Long,
+    val placeholderLength: Long,
+)
+
+internal class NuxieIslandClip(
+    transform: FloatArray,
+    val boundedX: Boolean,
+    val boundedY: Boolean,
+    val minX: Float,
+    val minY: Float,
+    val maxX: Float,
+    val maxY: Float,
+    radii: FloatArray,
+) {
+    val transform: FloatArray = FloatArray(6) { idx ->
+        if (idx < transform.size) transform[idx] else if (idx == 0 || idx == 3) 1f else 0f
+    }
+    val radii: FloatArray = FloatArray(8) { idx ->
+        if (idx < radii.size) radii[idx].coerceAtLeast(0f) else 0f
+    }
+
+    override fun equals(other: Any?): Boolean =
+        this === other || (other is NuxieIslandClip &&
+            transform.contentEquals(other.transform) &&
+            boundedX == other.boundedX &&
+            boundedY == other.boundedY &&
+            minX == other.minX &&
+            minY == other.minY &&
+            maxX == other.maxX &&
+            maxY == other.maxY &&
+            radii.contentEquals(other.radii))
+
+    override fun hashCode(): Int {
+        var result = transform.contentHashCode()
+        result = 31 * result + boundedX.hashCode()
+        result = 31 * result + boundedY.hashCode()
+        result = 31 * result + minX.hashCode()
+        result = 31 * result + minY.hashCode()
+        result = 31 * result + maxX.hashCode()
+        result = 31 * result + maxY.hashCode()
+        result = 31 * result + radii.contentHashCode()
+        return result
+    }
+}
+
+internal class NuxieIslandFrame(
+    val renderRevision: Long,
+    worldTransform: FloatArray,
+    val frameMinX: Float,
+    val frameMinY: Float,
+    val frameMaxX: Float,
+    val frameMaxY: Float,
+    val contentMinX: Float,
+    val contentMinY: Float,
+    val contentMaxX: Float,
+    val contentMaxY: Float,
+    val visible: Boolean,
+    val opacity: Float,
+    val placeable: Boolean,
+    val clips: List<NuxieIslandClip> = emptyList(),
+) {
+    val worldTransform: FloatArray = FloatArray(6) { idx ->
+        if (idx < worldTransform.size) worldTransform[idx] else if (idx == 0 || idx == 3) 1f else 0f
+    }
+
+    override fun equals(other: Any?): Boolean =
+        this === other || (other is NuxieIslandFrame &&
+            renderRevision == other.renderRevision &&
+            worldTransform.contentEquals(other.worldTransform) &&
+            frameMinX == other.frameMinX &&
+            frameMinY == other.frameMinY &&
+            frameMaxX == other.frameMaxX &&
+            frameMaxY == other.frameMaxY &&
+            contentMinX == other.contentMinX &&
+            contentMinY == other.contentMinY &&
+            contentMaxX == other.contentMaxX &&
+            contentMaxY == other.contentMaxY &&
+            visible == other.visible &&
+            opacity == other.opacity &&
+            placeable == other.placeable &&
+            clips == other.clips)
+
+    override fun hashCode(): Int {
+        var result = renderRevision.hashCode()
+        result = 31 * result + worldTransform.contentHashCode()
+        result = 31 * result + frameMinX.hashCode()
+        result = 31 * result + frameMinY.hashCode()
+        result = 31 * result + frameMaxX.hashCode()
+        result = 31 * result + frameMaxY.hashCode()
+        result = 31 * result + contentMinX.hashCode()
+        result = 31 * result + contentMinY.hashCode()
+        result = 31 * result + contentMaxX.hashCode()
+        result = 31 * result + contentMaxY.hashCode()
+        result = 31 * result + visible.hashCode()
+        result = 31 * result + opacity.hashCode()
+        result = 31 * result + placeable.hashCode()
+        result = 31 * result + clips.hashCode()
+        return result
+    }
+}
+
+internal data class NuxieTextFieldObjects(
+    val field: NuxieSceneObject,
+    val placeholder: NuxieSceneObject?,
+)
+
+internal data class NuxieTextFieldLook(
+    val renderRevision: Long,
+    val fontAsset: Int?,
+    val fontFromHost: Boolean,
+    val fontSize: Float,
+    val weight: Float?,
+    val letterSpacing: Float,
+    val color: Int,
+    val placeholderColor: Int?,
+    val align: Int,
+    val obscured: Boolean,
+    val maxCharacters: Int,
+    val disabled: Boolean,
+    val valueLength: Long,
+    val placeholderLength: Long,
+)
+
+internal fun NativeIslandClip.toIslandClip(): NuxieIslandClip = NuxieIslandClip(
+    transform = transform.copyOf(),
+    boundedX = boundedX,
+    boundedY = boundedY,
+    minX = minX,
+    minY = minY,
+    maxX = maxX,
+    maxY = maxY,
+    radii = radii.copyOf(),
+)
+
+internal fun NativeIslandFrame.toIslandFrame(): NuxieIslandFrame = NuxieIslandFrame(
+    renderRevision = renderRevision,
+    worldTransform = worldTransform.copyOf(),
+    frameMinX = frameMinX,
+    frameMinY = frameMinY,
+    frameMaxX = frameMaxX,
+    frameMaxY = frameMaxY,
+    contentMinX = contentMinX,
+    contentMinY = contentMinY,
+    contentMaxX = contentMaxX,
+    contentMaxY = contentMaxY,
+    visible = visible,
+    opacity = opacity,
+    placeable = placeable,
+    clips = clips.map(NativeIslandClip::toIslandClip),
+)
+
+internal fun NativeTextFieldLook.toTextFieldLook(): NuxieTextFieldLook = NuxieTextFieldLook(
+    renderRevision = renderRevision,
+    fontAsset = if (fontAsset == -1 || fontFromHost) null else fontAsset,
+    fontFromHost = fontFromHost,
+    fontSize = fontSize,
+    weight = if (hasWeight) weight else null,
+    letterSpacing = letterSpacing,
+    color = color,
+    placeholderColor = if (hasPlaceholder) placeholderColor else null,
+    align = align,
+    obscured = obscured,
+    maxCharacters = maxCharacters.coerceAtLeast(0),
+    disabled = disabled,
+    valueLength = valueLength.coerceAtLeast(0L),
+    placeholderLength = placeholderLength.coerceAtLeast(0L),
+)
+
+internal fun NuxieSceneObject.toNativeSceneObject(): NativeMachineSceneObject =
+    NativeMachineSceneObject(
+        objectKind = objectKind,
+        localId = localId,
+        createdId = createdId,
+        pathArtboards = IntArray(path.size) { path[it].artboardGlobalId },
+        pathLocals = LongArray(path.size) { path[it].localId },
+        rowKeyArtboards = IntArray(rowKeys.size) { rowKeys[it].artboardGlobalId },
+        rowKeyHosts = LongArray(rowKeys.size) { rowKeys[it].hostLocalId },
+        rowKeyBytes = Array(rowKeys.size) { rowKeys[it].key },
+    )

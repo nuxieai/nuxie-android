@@ -8,9 +8,11 @@ import android.graphics.Matrix
 import android.graphics.Path
 import android.graphics.RectF
 import android.os.Build
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import kotlin.math.abs
@@ -197,12 +199,44 @@ internal data class PrimerMachineIslandFrame(
     val clips: List<PrimerMachineIslandClip> = emptyList(),
 )
 
+/**
+ * Lightweight native island view abstraction hosted inside [PrimerMachineIslandsView],
+ * implemented by [PrimerMachineIslandField] now and ready for platform controls and
+ * drawn fields in Wave 3 without rewriting placement.
+ */
+internal interface PrimerMachineIslandView {
+    val view: View
+    val isFocusedIsland: Boolean
+    val isInteractiveIsland: Boolean
+    fun setContentInsets(leftPx: Int, topPx: Int, rightPx: Int, bottomPx: Int)
+    fun focusAt(caretOffset: Int? = null): Boolean
+    fun focusAtPoint(localX: Float, localY: Float): Boolean
+    fun blur()
+    fun selectWordAtPoint(localX: Float, localY: Float): Boolean = false
+}
+
+/** Structured non-fatal report emitted once per `(showing, island)` when an island box cannot be placed. */
+internal data class PrimerMachineUnplacedIsland(
+    val shown: PrimerMachineShown,
+    val objectKey: String,
+)
+
 /** One island entry handed to [PrimerMachineIslandsView.place] in bottom-first order. */
 internal data class PrimerMachinePlacedIsland(
     val islandId: PrimerMachineIslandId,
-    val field: PrimerMachineIslandField,
+    val islandView: PrimerMachineIslandView,
     val frame: PrimerMachineIslandFrame,
-)
+) {
+    /** Convenience accessor when [islandView] is a [PrimerMachineIslandField]. */
+    val field: PrimerMachineIslandField?
+        get() = islandView as? PrimerMachineIslandField
+
+    constructor(
+        islandId: PrimerMachineIslandId,
+        field: PrimerMachineIslandField,
+        frame: PrimerMachineIslandFrame,
+    ) : this(islandId = islandId, islandView = field as PrimerMachineIslandView, frame = frame)
+}
 
 /** Pointer phase reported by the surface to [PrimerMachineIslandsView.heard]. */
 internal enum class PrimerMachinePointerKind {
@@ -373,9 +407,10 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
 
     private class PlacedEntry(
         val islandId: PrimerMachineIslandId,
-        val field: PrimerMachineIslandField,
+        val islandView: PrimerMachineIslandView,
         val transformWrapper: FrameLayout,
         val holders: MutableList<PrimerMachineIslandHolder> = mutableListOf(),
+        var fieldToWorld: PrimerMachineAffine2D? = null,
         var worldToField: PrimerMachineAffine2D? = null,
         var holderTransforms: List<Pair<PrimerMachineIslandHolder, PrimerMachineAffine2D>> = emptyList(),
         var boxWidth: Float = 0f,
@@ -388,6 +423,20 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
         val y: Float,
     )
 
+    private data class RecentFocusTap(
+        val islandId: PrimerMachineIslandId,
+        val x: Float,
+        val y: Float,
+        val atMillis: Long,
+    )
+
+    private data class PendingDirectTap(
+        val islandId: PrimerMachineIslandId,
+        val downX: Float,
+        val downY: Float,
+        var movedPastSlop: Boolean = false,
+    )
+
     /** Whether the owning Screen is currently reachable (not covered by another segment). */
     var reach: () -> Boolean = { true }
 
@@ -396,57 +445,122 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
         NuxieLog.w(LOG_TAG, "Nux island could not be placed", null, NuxieLog.sensitive("island", line))
     }
 
+    /** Structured non-fatal report emitted once per `(showing, island)` (UNIV-7301). */
+    var onUnplacedIsland: ((PrimerMachineUnplacedIsland) -> Unit)? = null
+
+    /** Injectable clock/thresholds for UNIV-7536 double-tap word selection. */
+    internal var uptimeMillisProvider: () -> Long = { SystemClock.uptimeMillis() }
+    internal var doubleTapTimeoutMillis: Long = ViewConfiguration.getDoubleTapTimeout().toLong()
+    internal var doubleTapSlopPx: Float = ViewConfiguration.get(context).scaledDoubleTapSlop.toFloat()
+    internal var touchSlopPx: Float = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+
     private val placed = LinkedHashMap<PrimerMachineIslandId, PlacedEntry>()
     private val zOrder = mutableListOf<PrimerMachineIslandId>()
     private val reportedUnplaced = HashSet<PrimerMachineIslandId>()
     private var heldTap: HeldTap? = null
     private val takenPointers = HashSet<Int>()
-    private var touchCapturedField: PrimerMachineIslandField? = null
+    private var touchCapturedIsland: PrimerMachineIslandView? = null
+    private var recentFocusTap: RecentFocusTap? = null
+    private var pendingDirectTap: PendingDirectTap? = null
 
     init {
         clipChildren = true
         clipToPadding = false
     }
 
-    /** Currently focused field inside this overlay, if any. */
+    /** Currently focused island view inside this overlay, if any. */
+    val focusedIsland: PrimerMachineIslandView?
+        get() = placed.values.firstOrNull { it.islandView.isFocusedIsland }?.islandView
+
+    /** Currently focused text field inside this overlay, if any. */
     val focusedField: PrimerMachineIslandField?
-        get() = placed.values.firstOrNull { it.field.isFocused }?.field
+        get() = focusedIsland as? PrimerMachineIslandField
 
     fun holdersFor(islandId: PrimerMachineIslandId): List<PrimerMachineIslandHolder> =
         placed[islandId]?.holders?.toList().orEmpty()
 
     /**
-     * Direct touches hit ONLY the currently focused field while [reach] is true.
-     * Once `ACTION_DOWN` targets the focused field, subsequent `MOVE`/`UP`/`CANCEL`
+     * Bounding rectangle of [islandId]'s four transformed corners in this overlay's
+     * un-risen coordinate space (px), or `null` when not currently placed.
+     */
+    fun boxInOverlay(islandId: PrimerMachineIslandId): RectF? {
+        val entry = placed[islandId] ?: return null
+        val toWorld = entry.fieldToWorld ?: return null
+        val w = entry.boxWidth
+        val h = entry.boxHeight
+        val c0 = toWorld.mapPoint(0f, 0f)
+        val c1 = toWorld.mapPoint(w, 0f)
+        val c2 = toWorld.mapPoint(w, h)
+        val c3 = toWorld.mapPoint(0f, h)
+        val minX = minOf(c0.first, c1.first, c2.first, c3.first)
+        val maxX = maxOf(c0.first, c1.first, c2.first, c3.first)
+        val minY = minOf(c0.second, c1.second, c2.second, c3.second)
+        val maxY = maxOf(c0.second, c1.second, c2.second, c3.second)
+        if (!minX.isFinite() || !minY.isFinite() || !maxX.isFinite() || !maxY.isFinite()) return null
+        return RectF(minX, minY, maxX, maxY)
+    }
+
+    /**
+     * Direct touches hit ONLY the currently focused island while [reach] is true.
+     * Once `ACTION_DOWN` targets the focused island, subsequent `MOVE`/`UP`/`CANCEL`
      * events continue to dispatch to it even if the pointer drags outside its box
      * (supporting text selection drags). Any other touch passes through (`false`).
+     *
+     * When a clean second tap arrives within Android's double-tap timeout and slop
+     * right after Tap 1 focused an unfocused field (UNIV-7536), selects the word at
+     * the tap offset so double-tapping an unfocused field matches native `EditText`.
      */
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         val action = ev.actionMasked
         if (action == MotionEvent.ACTION_DOWN) {
-            touchCapturedField = null
+            touchCapturedIsland = null
+            pendingDirectTap = null
             if (!reach()) return false
-            val focused = focusedField ?: return false
-            val target = focusTarget(ev.x, ev.y)
-            if (target !== focused) return false
-            touchCapturedField = focused
+            val focused = focusedIsland ?: return false
+            val targetEntry = focusTargetEntry(ev.x, ev.y)
+            if (targetEntry == null || targetEntry.islandView !== focused) return false
+            touchCapturedIsland = focused
+            if (isDoubleTapFollowup(targetEntry.islandId, ev.x, ev.y, uptimeMillisProvider())) {
+                pendingDirectTap = PendingDirectTap(
+                    islandId = targetEntry.islandId,
+                    downX = ev.x,
+                    downY = ev.y,
+                )
+            } else {
+                recentFocusTap = null
+            }
             val handled = super.dispatchTouchEvent(ev)
             if (!handled) {
-                touchCapturedField = null
+                touchCapturedIsland = null
+                pendingDirectTap = null
             }
             return handled
         }
-        val captured = touchCapturedField ?: return false
+        val captured = touchCapturedIsland ?: return false
+        val capturedView = captured.view
         val isTerminal = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
-        if (isTerminal) {
-            touchCapturedField = null
+        if (action == MotionEvent.ACTION_MOVE) {
+            pendingDirectTap?.let { pending ->
+                if (!pending.movedPastSlop &&
+                    hypot((ev.x - pending.downX).toDouble(), (ev.y - pending.downY).toDouble()) > touchSlopPx
+                ) {
+                    pending.movedPastSlop = true
+                }
+            }
         }
-        if (!reach() || !captured.isFocused || captured.parent == null || captured.visibility != View.VISIBLE) {
-            touchCapturedField = null
+        if (isTerminal) {
+            touchCapturedIsland = null
+        }
+        if (!reach() || !captured.isFocusedIsland || capturedView.parent == null ||
+            capturedView.visibility != View.VISIBLE
+        ) {
+            touchCapturedIsland = null
+            pendingDirectTap = null
+            recentFocusTap = null
             if (action == MotionEvent.ACTION_CANCEL) {
                 return super.dispatchTouchEvent(ev)
             }
-            if (captured.parent != null) {
+            if (capturedView.parent != null) {
                 val cancel = MotionEvent.obtain(ev).apply {
                     this.action = MotionEvent.ACTION_CANCEL
                 }
@@ -458,20 +572,53 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
             }
             return false
         }
-        return super.dispatchTouchEvent(ev)
+        val handled = super.dispatchTouchEvent(ev)
+        if (action == MotionEvent.ACTION_CANCEL) {
+            pendingDirectTap = null
+            recentFocusTap = null
+        } else if (action == MotionEvent.ACTION_UP) {
+            val pending = pendingDirectTap
+            pendingDirectTap = null
+            if (pending != null && !pending.movedPastSlop &&
+                isDoubleTapFollowup(pending.islandId, ev.x, ev.y, uptimeMillisProvider()) &&
+                captured.isFocusedIsland
+            ) {
+                recentFocusTap = null
+                val entry = placed[pending.islandId]
+                val invWorld = entry?.worldToField
+                if (invWorld != null) {
+                    val (localX, localY) = invWorld.mapPoint(ev.x, ev.y)
+                    captured.selectWordAtPoint(localX, localY)
+                }
+            } else {
+                recentFocusTap = null
+            }
+        }
+        return handled
     }
+
+    /**
+     * Returns the frontmost visible, interactive, non-transparent island view whose
+     * box and ancestor clips contain `(x, y)` in this view's coordinates, or `null`.
+     */
+    fun focusTargetIsland(x: Float, y: Float): PrimerMachineIslandView? =
+        focusTargetEntry(x, y)?.islandView
 
     /**
      * Returns the frontmost visible, enabled, non-transparent field whose box and
      * ancestor clips contain `(x, y)` in this view's coordinates, or `null`.
      */
-    fun focusTarget(x: Float, y: Float): PrimerMachineIslandField? {
+    fun focusTarget(x: Float, y: Float): PrimerMachineIslandField? =
+        focusTargetIsland(x, y) as? PrimerMachineIslandField
+
+    private fun focusTargetEntry(x: Float, y: Float): PlacedEntry? {
         if (!reach()) return null
         if (x < 0f || y < 0f || x > width.toFloat() || y > height.toFloat()) return null
         for (idx in zOrder.lastIndex downTo 0) {
             val entry = placed[zOrder[idx]] ?: continue
-            val field = entry.field
-            if (field.visibility != View.VISIBLE || !field.isEnabled || field.alpha < 0.01f) continue
+            val islandView = entry.islandView
+            val view = islandView.view
+            if (view.visibility != View.VISIBLE || !islandView.isInteractiveIsland || view.alpha < 0.01f) continue
             val invWorld = entry.worldToField ?: continue
             val (localX, localY) = invWorld.mapPoint(x, y)
             if (localX < 0f || localY < 0f || localX > entry.boxWidth || localY > entry.boxHeight) continue
@@ -479,14 +626,14 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
                 val (hx, hy) = worldToHolderLocal.mapPoint(x, y)
                 holder.containsLocalPoint(hx, hy)
             }
-            if (insideAllClips) return field
+            if (insideAllClips) return entry
         }
         return null
     }
 
-    /** Whether a touch at `(x, y)` could focus a field or blur the currently focused one. */
+    /** Whether a touch at `(x, y)` could focus an island or blur the currently focused one. */
     fun takesTap(x: Float, y: Float): Boolean =
-        focusTarget(x, y) != null || focusedField != null
+        focusTargetIsland(x, y) != null || focusedIsland != null
 
     /** Records a recognized surface tap waiting for the engine frame that carries its lift. */
     fun tapped(pointerId: Int, x: Float, y: Float) {
@@ -519,18 +666,39 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
                     if (placed && forwarded && event.kind == PrimerMachinePointerKind.UP &&
                         event.pointerId !in takenPointers
                     ) {
-                        val target = focusTarget(hold.x, hold.y)
-                        if (target != null) {
-                            val entry = this.placed.values.firstOrNull { it.field === target }
-                            val invWorld = entry?.worldToField
-                            if (invWorld != null) {
-                                val (localX, localY) = invWorld.mapPoint(hold.x, hold.y)
-                                target.focusAtPoint(localX, localY)
+                        val targetEntry = focusTargetEntry(hold.x, hold.y)
+                        if (targetEntry != null) {
+                            val target = targetEntry.islandView
+                            val invWorld = targetEntry.worldToField
+                            val now = uptimeMillisProvider()
+                            val wasFocused = target.isFocusedIsland
+                            if (wasFocused && isDoubleTapFollowup(targetEntry.islandId, hold.x, hold.y, now)) {
+                                recentFocusTap = null
+                                if (invWorld != null) {
+                                    val (localX, localY) = invWorld.mapPoint(hold.x, hold.y)
+                                    target.selectWordAtPoint(localX, localY)
+                                }
                             } else {
-                                target.focusAt()
+                                val didFocus = if (invWorld != null) {
+                                    val (localX, localY) = invWorld.mapPoint(hold.x, hold.y)
+                                    target.focusAtPoint(localX, localY)
+                                } else {
+                                    target.focusAt()
+                                }
+                                recentFocusTap = if (!wasFocused && didFocus) {
+                                    RecentFocusTap(
+                                        islandId = targetEntry.islandId,
+                                        x = hold.x,
+                                        y = hold.y,
+                                        atMillis = now,
+                                    )
+                                } else {
+                                    null
+                                }
                             }
                         } else {
-                            focusedField?.blur()
+                            recentFocusTap = null
+                            focusedIsland?.blur()
                         }
                     }
                 }
@@ -539,16 +707,33 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
         }
     }
 
-    /** Places, updates, or removes fields for every island in [islands] (bottom first). */
+    private fun isDoubleTapFollowup(
+        islandId: PrimerMachineIslandId,
+        x: Float,
+        y: Float,
+        nowMillis: Long,
+    ): Boolean {
+        val recent = recentFocusTap ?: return false
+        if (recent.islandId != islandId) return false
+        val elapsed = nowMillis - recent.atMillis
+        if (elapsed < 0L || elapsed > doubleTapTimeoutMillis) return false
+        val dist = hypot((x - recent.x).toDouble(), (y - recent.y).toDouble())
+        return dist <= doubleTapSlopPx
+    }
+
+    /** Places, updates, or removes views for every island in [islands] (bottom first). */
     fun place(islands: List<PrimerMachinePlacedIsland>) {
         val incomingIds = islands.mapTo(HashSet()) { it.islandId }
         val iterator = placed.entries.iterator()
         while (iterator.hasNext()) {
             val (id, gone) = iterator.next()
             if (id !in incomingIds) {
-                if (touchCapturedField === gone.field) touchCapturedField = null
-                if (gone.field.isFocused) gone.field.blur()
-                (gone.field.parent as? ViewGroup)?.removeView(gone.field)
+                if (touchCapturedIsland === gone.islandView) touchCapturedIsland = null
+                if (recentFocusTap?.islandId == id) recentFocusTap = null
+                if (pendingDirectTap?.islandId == id) pendingDirectTap = null
+                if (gone.islandView.isFocusedIsland) gone.islandView.blur()
+                val goneView = gone.islandView.view
+                (goneView.parent as? ViewGroup)?.removeView(goneView)
                 (gone.transformWrapper.parent as? ViewGroup)?.removeView(gone.transformWrapper)
                 for (holder in gone.holders.asReversed()) {
                     (holder.parent as? ViewGroup)?.removeView(holder)
@@ -576,17 +761,19 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
                 clipChildren = false
                 clipToPadding = false
             }
-            if (island.field.parent !== wrapper) {
-                (island.field.parent as? ViewGroup)?.removeView(island.field)
-                wrapper.addView(island.field)
+            val childView = island.islandView.view
+            if (childView.parent !== wrapper) {
+                (childView.parent as? ViewGroup)?.removeView(childView)
+                wrapper.addView(childView)
             }
             PlacedEntry(
                 islandId = island.islandId,
-                field = island.field,
+                islandView = island.islandView,
                 transformWrapper = wrapper,
             )
         }
-        val field = entry.field
+        val islandView = entry.islandView
+        val childView = islandView.view
         val frame = island.frame
         if (!frame.visible) {
             hideField(entry)
@@ -597,6 +784,12 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
             if (reportedUnplaced.add(island.islandId)) {
                 val shown = island.islandId.shown
                 onUnplaced("machine.island.unplaced ${shown.journey}.${shown.instance} ${island.islandId.objectKey}")
+                onUnplacedIsland?.invoke(
+                    PrimerMachineUnplacedIsland(
+                        shown = shown,
+                        objectKey = island.islandId.objectKey,
+                    ),
+                )
             }
             return
         }
@@ -648,7 +841,7 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
 
         val box = frame.frame
         val content = frame.content
-        field.setContentInsets(
+        islandView.setContentInsets(
             leftPx = (content.left - box.left).roundToInt(),
             topPx = (content.top - box.top).roundToInt(),
             rightPx = (box.right - content.right).roundToInt(),
@@ -671,9 +864,9 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
             (wrapper.parent as? ViewGroup)?.removeView(wrapper)
             parent.addView(wrapper)
         }
-        if (field.parent !== wrapper) {
-            (field.parent as? ViewGroup)?.removeView(field)
-            wrapper.addView(field)
+        if (childView.parent !== wrapper) {
+            (childView.parent as? ViewGroup)?.removeView(childView)
+            wrapper.addView(childView)
         }
 
         val boxWidthPx = box.width().coerceAtLeast(0f).roundToInt()
@@ -689,14 +882,14 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
             wrapper.scaleX = svd.scaleX
             wrapper.scaleY = svd.scaleY
 
-            applyPhysicalLayoutParams(field, boxWidthPx, boxHeightPx)
-            field.pivotX = 0f
-            field.pivotY = 0f
-            field.translationX = svd.innerTx
-            field.translationY = svd.innerTy
-            field.rotation = svd.innerRotationDeg
-            field.scaleX = 1f
-            field.scaleY = 1f
+            applyPhysicalLayoutParams(childView, boxWidthPx, boxHeightPx)
+            childView.pivotX = 0f
+            childView.pivotY = 0f
+            childView.translationX = svd.innerTx
+            childView.translationY = svd.innerTy
+            childView.rotation = svd.innerRotationDeg
+            childView.scaleX = 1f
+            childView.scaleY = 1f
         } else {
             applyViewPlacement(
                 view = wrapper,
@@ -706,18 +899,19 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
                 ty = localInParent.ty,
                 linear = localInParent,
             )
-            applyPhysicalLayoutParams(field, boxWidthPx, boxHeightPx)
-            field.pivotX = 0f
-            field.pivotY = 0f
-            field.translationX = 0f
-            field.translationY = 0f
-            field.rotation = 0f
-            field.scaleX = 1f
-            field.scaleY = 1f
+            applyPhysicalLayoutParams(childView, boxWidthPx, boxHeightPx)
+            childView.pivotX = 0f
+            childView.pivotY = 0f
+            childView.translationX = 0f
+            childView.translationY = 0f
+            childView.rotation = 0f
+            childView.scaleX = 1f
+            childView.scaleY = 1f
         }
-        field.alpha = frame.opacity.coerceIn(0f, 1f)
-        field.visibility = View.VISIBLE
+        childView.alpha = frame.opacity.coerceIn(0f, 1f)
+        childView.visibility = View.VISIBLE
 
+        entry.fieldToWorld = fieldToWorld
         entry.worldToField = fieldToWorld.inverted()
         entry.holderTransforms = holderInvList
         entry.boxWidth = box.width().coerceAtLeast(0f)
@@ -728,7 +922,8 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
         if (entry.transformWrapper.parent == null) {
             addView(entry.transformWrapper)
         }
-        entry.field.visibility = View.GONE
+        entry.islandView.view.visibility = View.GONE
+        entry.fieldToWorld = null
         entry.worldToField = null
         entry.holderTransforms = emptyList()
     }

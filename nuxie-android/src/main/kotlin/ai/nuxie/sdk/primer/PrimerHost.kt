@@ -19,6 +19,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /** Active connectivity observation handle created by [PrimerConnectionWatcher]. */
 internal interface PrimerConnectionHandle {
@@ -852,6 +854,11 @@ internal class PrimerHost(
                         }
                     }
                 },
+                onIslandUnplaced = { event ->
+                    actorScope.launch {
+                        emitNonFatalIslandUnplaced(record, event)
+                    }
+                },
             ),
         )
         if (presenter == null) {
@@ -910,6 +917,36 @@ internal class PrimerHost(
         }
         record.startJob = startJob
         return true
+    }
+
+    private fun emitNonFatalIslandUnplaced(
+        record: PrimerRecord,
+        event: PrimerMachineUnplacedIsland,
+    ) {
+        val activeServices = services ?: return
+        val activeTracks = tracks ?: return
+        // Non-fatal Experience event (UNIV-7301): carries only structural identifiers
+        // (never field text) and ends/dismisses nothing.
+        val propertiesJson = buildJsonObject {
+            put("code", "island.unplaced")
+            put("journey", event.shown.journey)
+            put("instance", event.shown.instance)
+            put("object_key", event.objectKey)
+        }.toString()
+        val eventId = PrimerTrackID.version5(
+            "nux-host-event:v1:${activeServices.install}:${record.id}:island.unplaced:" +
+                "${event.shown.journey}.${event.shown.instance}:${event.objectKey}",
+        )
+        activeTracks.handHostTrack(
+            PrimerTrack(
+                name = "island.unplaced",
+                properties = propertiesJson,
+                experienceId = record.id,
+                eventId = eventId,
+                atMillis = clockMillis(),
+                person = record.person,
+            ),
+        )
     }
 
     private fun giveTheScreen() {

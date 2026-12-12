@@ -3,6 +3,8 @@ package ai.nuxie.sdk.runtime
 import ai.nuxie.sdk.primer.PrimerMachineCallID
 import ai.nuxie.sdk.primer.PrimerMachineDetent
 import ai.nuxie.sdk.primer.PrimerMachineEnding
+import ai.nuxie.sdk.primer.PrimerMachineError
+import ai.nuxie.sdk.primer.PrimerMachineFieldKind
 import ai.nuxie.sdk.primer.PrimerMachinePresentation
 import ai.nuxie.sdk.primer.PrimerMachinePresented
 import ai.nuxie.sdk.primer.PrimerMachineShown
@@ -96,6 +98,11 @@ internal const val PRIMER_MACHINE_ASKED_OFFLINE = 2
 internal const val NUX_PLAYER_PRESS_TAP = 0
 internal const val NUX_PLAYER_PRESS_CHANGE = 1
 internal const val NUX_PLAYER_PRESS_SUBMIT = 2
+
+// Scene command object kinds matching NUX_SCENE_COMMAND_OBJECT_*.
+internal const val NUX_SCENE_COMMAND_OBJECT_NONE = 0
+internal const val NUX_SCENE_COMMAND_OBJECT_LOADED = 1
+internal const val NUX_SCENE_COMMAND_OBJECT_ID = 2
 
 // Declined threshold separating quiet declines (< 64) from fault declines (>= 64).
 internal const val PRIMER_MACHINE_DECLINED_WRONG = 64
@@ -254,7 +261,122 @@ internal data class NuxieSceneObject(
     val createdId: Long,
     val path: List<NuxieScenePathSegment> = emptyList(),
     val rowKeys: List<NuxieSceneRowKey> = emptyList(),
+) {
+    /**
+     * Stable object path key matching iOS `unplaced(_:of:)`:
+     * `<artboardGlobalId>:<localId>/.../<localId|c<createdId>>`, disambiguated
+     * with row keys when hosted inside a dynamic list row.
+     */
+    fun islandObjectKey(): String {
+        val leaf = if (objectKind == NUX_SCENE_COMMAND_OBJECT_ID) "c$createdId" else "$localId"
+        if (path.isEmpty() && rowKeys.isEmpty()) return leaf
+        return buildString {
+            for (segment in path) {
+                append(segment.artboardGlobalId)
+                append(':')
+                append(segment.localId)
+                append('/')
+            }
+            if (rowKeys.isNotEmpty()) {
+                for (row in rowKeys) {
+                    append(row.artboardGlobalId)
+                    append('@')
+                    append(row.hostLocalId)
+                    append('[')
+                    for (b in row.key) {
+                        val v = b.toInt() and 0xFF
+                        append(HEX_CHARS[v ushr 4])
+                        append(HEX_CHARS[v and 0x0F])
+                    }
+                    append("]/")
+                }
+            }
+            append(leaf)
+        }
+    }
+
+    private companion object {
+        const val HEX_CHARS = "0123456789abcdef"
+    }
+}
+
+/** Decoded `input` island returned by [PrimerMachineNativeSession.sceneIslands]. */
+internal data class PrimerMachineIsland(
+    val box: NuxieSceneObject,
+    val field: NuxieSceneObject,
+    val placeholder: NuxieSceneObject?,
+    val kind: PrimerMachineFieldKind,
 )
+
+internal fun NativeMachineIsland.toMachineIsland(): PrimerMachineIsland {
+    val decodedBox = box.toSceneObject()
+    val decodedKind = when (kind) {
+        0 -> PrimerMachineFieldKind.TEXT
+        1 -> PrimerMachineFieldKind.EMAIL
+        2 -> PrimerMachineFieldKind.PASSWORD
+        3 -> PrimerMachineFieldKind.SEARCH
+        4 -> PrimerMachineFieldKind.TEL
+        5 -> PrimerMachineFieldKind.URL
+        6 -> PrimerMachineFieldKind.NUMBER
+        else -> throw PrimerMachineError.Fault("Unknown Nux machine island field kind: $kind")
+    }
+    if (decodedBox.objectKind == NUX_SCENE_COMMAND_OBJECT_ID) {
+        if (fieldCreatedId == 0L) {
+            throw PrimerMachineError.Fault("Nux machine island missing fieldCreatedId")
+        }
+        if (hasPlaceholder && placeholderCreatedId == 0L) {
+            throw PrimerMachineError.Fault("Nux machine island missing placeholderCreatedId")
+        }
+        val fieldObj = NuxieSceneObject(
+            objectKind = NUX_SCENE_COMMAND_OBJECT_ID,
+            localId = 0L,
+            createdId = fieldCreatedId,
+            path = decodedBox.path,
+            rowKeys = decodedBox.rowKeys,
+        )
+        val placeholderObj = if (hasPlaceholder) {
+            NuxieSceneObject(
+                objectKind = NUX_SCENE_COMMAND_OBJECT_ID,
+                localId = 0L,
+                createdId = placeholderCreatedId,
+                path = decodedBox.path,
+                rowKeys = decodedBox.rowKeys,
+            )
+        } else {
+            null
+        }
+        return PrimerMachineIsland(
+            box = decodedBox,
+            field = fieldObj,
+            placeholder = placeholderObj,
+            kind = decodedKind,
+        )
+    }
+    val fieldObj = NuxieSceneObject(
+        objectKind = decodedBox.objectKind,
+        localId = field.toLong() and 0xFFFF_FFFFL,
+        createdId = 0L,
+        path = decodedBox.path,
+        rowKeys = decodedBox.rowKeys,
+    )
+    val placeholderObj = if (hasPlaceholder) {
+        NuxieSceneObject(
+            objectKind = decodedBox.objectKind,
+            localId = placeholder.toLong() and 0xFFFF_FFFFL,
+            createdId = 0L,
+            path = decodedBox.path,
+            rowKeys = decodedBox.rowKeys,
+        )
+    } else {
+        null
+    }
+    return PrimerMachineIsland(
+        box = decodedBox,
+        field = fieldObj,
+        placeholder = placeholderObj,
+        kind = decodedKind,
+    )
+}
 
 internal enum class NuxiePlayerPressKind(val nativeValue: Int) {
     TAP(NUX_PLAYER_PRESS_TAP),
