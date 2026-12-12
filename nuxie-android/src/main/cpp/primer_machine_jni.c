@@ -140,6 +140,16 @@ typedef struct {
                                  uint64_t instance, size_t *out_count);
   uint32_t (*scene_island)(const PrimerMachineSession *session, uint64_t journey, uint64_t instance,
                            size_t index, PrimerMachineIsland *out);
+  uint32_t (*scene_island_state)(const PrimerMachineSession *session, uint64_t journey,
+                                 uint64_t instance, size_t index,
+                                 PrimerMachineIslandState *out_state);
+  uint32_t (*scene_island_option)(const PrimerMachineSession *session, uint64_t journey,
+                                  uint64_t instance, size_t island_index, size_t option_index,
+                                  PrimerMachineIslandOption *out_option);
+  uint32_t (*scene_drawn_field_count)(const PrimerMachineSession *session, uint64_t journey,
+                                      uint64_t instance, size_t *out_count);
+  uint32_t (*scene_drawn_field)(const PrimerMachineSession *session, uint64_t journey,
+                                uint64_t instance, size_t index, PrimerMachineDrawnField *out);
   uint32_t (*control)(PrimerMachineSession *session, uint64_t journey, uint64_t instance,
                       const PrimerMachineSceneObject *field, uint32_t event, const uint8_t *text,
                       size_t text_len, int64_t now);
@@ -147,6 +157,8 @@ typedef struct {
                           const PrimerMachineSceneObject *object, uint32_t direction, int64_t now);
   uint32_t (*scene_press)(PrimerMachineSession *session, uint64_t journey, uint64_t instance,
                           const PrimerMachineSceneObject *object, int64_t now);
+  uint32_t (*scene_slide)(PrimerMachineSession *session, uint64_t journey, uint64_t instance,
+                          const PrimerMachineSceneObject *object, double normalized, int64_t now);
   bool ready;
 } MachineApi;
 
@@ -263,9 +275,14 @@ static bool populate_machine_api_locked(void *handle) {
   RESOLVE_REQ(handle, api.scene_row_left, "primer_machine_scene_row_left");
   RESOLVE_REQ(handle, api.scene_island_count, "primer_machine_scene_island_count");
   RESOLVE_REQ(handle, api.scene_island, "primer_machine_scene_island");
+  RESOLVE_OPT(handle, api.scene_island_state, "primer_machine_scene_island_state");
+  RESOLVE_OPT(handle, api.scene_island_option, "primer_machine_scene_island_option");
+  RESOLVE_OPT(handle, api.scene_drawn_field_count, "primer_machine_scene_drawn_field_count");
+  RESOLVE_OPT(handle, api.scene_drawn_field, "primer_machine_scene_drawn_field");
   RESOLVE_REQ(handle, api.control, "primer_machine_control");
   RESOLVE_OPT(handle, api.scene_swipe, "primer_machine_scene_swipe");
   RESOLVE_OPT(handle, api.scene_press, "primer_machine_scene_press");
+  RESOLVE_OPT(handle, api.scene_slide, "primer_machine_scene_slide");
   api.ready = true;
   g_machine_api = api;
   return true;
@@ -2652,7 +2669,7 @@ Java_ai_nuxie_sdk_runtime_PrimerMachineNativeBridge_nativeSceneIslands(
     return NULL;
   }
   jmethodID ctor = (*env)->GetMethodID(env, cls, "<init>",
-                                       "(Lai/nuxie/sdk/runtime/NativeMachineSceneObject;IZIIJJ)V");
+                                       "(Lai/nuxie/sdk/runtime/NativeMachineSceneObject;IZIIJJI)V");
   jobjectArray out = (ctor != NULL) ? (*env)->NewObjectArray(env, (jsize)count, cls, NULL) : NULL;
   if (clear_jni_exception(env) || out == NULL) {
     (*env)->DeleteLocalRef(env, cls);
@@ -2664,6 +2681,11 @@ Java_ai_nuxie_sdk_runtime_PrimerMachineNativeBridge_nativeSceneIslands(
     memset(&island, 0, sizeof(island));
     island.struct_size = (uint32_t)sizeof(island);
     status = api->scene_island(box->session, (uint64_t)journey, (uint64_t)instance, i, &island);
+    if (status == PRIMER_MACHINE_ISLAND_DOES_NOT_FIT) {
+      memset(&island, 0, sizeof(island));
+      island.struct_size = (uint32_t)offsetof(PrimerMachineIsland, control_kind);
+      status = api->scene_island(box->session, (uint64_t)journey, (uint64_t)instance, i, &island);
+    }
     if (status != PRIMER_MACHINE_OK) {
       (*env)->DeleteLocalRef(env, out);
       (*env)->DeleteLocalRef(env, cls);
@@ -2676,7 +2698,8 @@ Java_ai_nuxie_sdk_runtime_PrimerMachineNativeBridge_nativeSceneIslands(
                                            island.has_placeholder != 0 ? JNI_TRUE : JNI_FALSE,
                                            (jint)island.placeholder, (jint)island.kind,
                                            (jlong)island.field_created_id,
-                                           (jlong)island.placeholder_created_id)
+                                           (jlong)island.placeholder_created_id,
+                                           (jint)island.control_kind)
                        : NULL;
     if (box_obj != NULL) (*env)->DeleteLocalRef(env, box_obj);
     if (clear_jni_exception(env) || item == NULL) {
@@ -2692,4 +2715,228 @@ Java_ai_nuxie_sdk_runtime_PrimerMachineNativeBridge_nativeSceneIslands(
   (*env)->DeleteLocalRef(env, cls);
   set_status_out(env, status_out, PRIMER_MACHINE_OK);
   return out;
+}
+
+JNIEXPORT jobject JNICALL
+Java_ai_nuxie_sdk_runtime_PrimerMachineNativeBridge_nativeSceneIslandState(
+    JNIEnv *env, jobject self, jlong handle, jlong journey, jlong instance, jint index,
+    jintArray status_out) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->scene_island_state == NULL) {
+    set_status_out(env, status_out, PRIMER_MACHINE_JNI_UNAVAILABLE);
+    return NULL;
+  }
+  if (handle == 0) {
+    set_status_out(env, status_out, PRIMER_MACHINE_NOT_A_SESSION);
+    return NULL;
+  }
+  if (index < 0) {
+    set_status_out(env, status_out, PRIMER_MACHINE_OUT_OF_RANGE);
+    return NULL;
+  }
+  SessionBox *box = from_box_handle(handle);
+  PrimerMachineIslandState state;
+  memset(&state, 0, sizeof(state));
+  state.struct_size = (uint32_t)sizeof(state);
+  uint32_t status = api->scene_island_state(box->session, (uint64_t)journey, (uint64_t)instance,
+                                            (size_t)index, &state);
+  if (status != PRIMER_MACHINE_OK || state.option_count > (size_t)INT32_MAX) {
+    set_status_out(env, status_out,
+                   status != PRIMER_MACHINE_OK ? status : PRIMER_MACHINE_OUT_OF_RANGE);
+    return NULL;
+  }
+  jclass state_cls = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativeMachineIslandState");
+  jclass opt_cls = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativeMachineIslandOption");
+  if (clear_jni_exception(env) || state_cls == NULL || opt_cls == NULL) {
+    if (opt_cls != NULL) (*env)->DeleteLocalRef(env, opt_cls);
+    if (state_cls != NULL) (*env)->DeleteLocalRef(env, state_cls);
+    set_status_out(env, status_out, PRIMER_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
+  jmethodID state_ctor = (*env)->GetMethodID(
+      env, state_cls, "<init>",
+      "(IZZZDDDDLjava/lang/String;Ljava/lang/String;Ljava/lang/String;"
+      "[Lai/nuxie/sdk/runtime/NativeMachineIslandOption;)V");
+  jmethodID opt_ctor =
+      (*env)->GetMethodID(env, opt_cls, "<init>", "(Ljava/lang/String;Ljava/lang/String;Z)V");
+  if (clear_jni_exception(env) || state_ctor == NULL || opt_ctor == NULL) {
+    (*env)->DeleteLocalRef(env, opt_cls);
+    (*env)->DeleteLocalRef(env, state_cls);
+    set_status_out(env, status_out, PRIMER_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
+
+  PrimerMachineStr label_str = {state.label, state.label_len};
+  PrimerMachineStr ph_str = {state.placeholder, state.placeholder_len};
+  PrimerMachineStr sel_str = {state.select_value, state.select_value_len};
+  jstring jlabel = copy_utf8_string(env, label_str);
+  jstring jph = (state.placeholder != NULL && state.placeholder_len > 0)
+                    ? copy_utf8_string(env, ph_str)
+                    : NULL;
+  jstring jsel = (state.select_value != NULL && state.select_value_len > 0)
+                     ? copy_utf8_string(env, sel_str)
+                     : NULL;
+
+  jsize opt_count = (api->scene_island_option != NULL) ? (jsize)state.option_count : 0;
+  jobjectArray joptions = (*env)->NewObjectArray(env, opt_count, opt_cls, NULL);
+  bool ok = !clear_jni_exception(env) && jlabel != NULL && joptions != NULL;
+  for (jsize oi = 0; ok && oi < opt_count; oi++) {
+    PrimerMachineIslandOption opt;
+    memset(&opt, 0, sizeof(opt));
+    opt.struct_size = (uint32_t)sizeof(opt);
+    status = api->scene_island_option(box->session, (uint64_t)journey, (uint64_t)instance,
+                                      (size_t)index, (size_t)oi, &opt);
+    if (status != PRIMER_MACHINE_OK) {
+      ok = false;
+      break;
+    }
+    PrimerMachineStr oval = {opt.value, opt.value_len};
+    PrimerMachineStr olbl = {opt.label, opt.label_len};
+    jstring joval = copy_utf8_string(env, oval);
+    jstring jolbl = copy_utf8_string(env, olbl);
+    jobject jopt = (joval != NULL && jolbl != NULL)
+                       ? (*env)->NewObject(env, opt_cls, opt_ctor, joval, jolbl,
+                                           opt.disabled ? JNI_TRUE : JNI_FALSE)
+                       : NULL;
+    if (jolbl != NULL) (*env)->DeleteLocalRef(env, jolbl);
+    if (joval != NULL) (*env)->DeleteLocalRef(env, joval);
+    if (clear_jni_exception(env) || jopt == NULL) {
+      if (jopt != NULL) (*env)->DeleteLocalRef(env, jopt);
+      ok = false;
+      status = PRIMER_MACHINE_NULL_ARGUMENT;
+      break;
+    }
+    (*env)->SetObjectArrayElement(env, joptions, oi, jopt);
+    (*env)->DeleteLocalRef(env, jopt);
+    if (clear_jni_exception(env)) {
+      ok = false;
+      status = PRIMER_MACHINE_NULL_ARGUMENT;
+      break;
+    }
+  }
+
+  jobject out = NULL;
+  if (ok) {
+    out = (*env)->NewObject(
+        env, state_cls, state_ctor, (jint)state.control_kind,
+        state.disabled ? JNI_TRUE : JNI_FALSE, state.checked ? JNI_TRUE : JNI_FALSE,
+        state.has_slider_step ? JNI_TRUE : JNI_FALSE, (jdouble)state.slider_value,
+        (jdouble)state.slider_min, (jdouble)state.slider_max, (jdouble)state.slider_step, jlabel,
+        jph, jsel, joptions);
+    if (clear_jni_exception(env) || out == NULL) {
+      if (out != NULL) (*env)->DeleteLocalRef(env, out);
+      out = NULL;
+      status = PRIMER_MACHINE_NULL_ARGUMENT;
+    }
+  }
+  if (joptions != NULL) (*env)->DeleteLocalRef(env, joptions);
+  if (jsel != NULL) (*env)->DeleteLocalRef(env, jsel);
+  if (jph != NULL) (*env)->DeleteLocalRef(env, jph);
+  if (jlabel != NULL) (*env)->DeleteLocalRef(env, jlabel);
+  (*env)->DeleteLocalRef(env, opt_cls);
+  (*env)->DeleteLocalRef(env, state_cls);
+  set_status_out(env, status_out, out != NULL ? PRIMER_MACHINE_OK : status);
+  return out;
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_ai_nuxie_sdk_runtime_PrimerMachineNativeBridge_nativeSceneDrawnFields(
+    JNIEnv *env, jobject self, jlong handle, jlong journey, jlong instance, jintArray status_out) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL) {
+    set_status_out(env, status_out, PRIMER_MACHINE_JNI_UNAVAILABLE);
+    return NULL;
+  }
+  if (handle == 0) {
+    set_status_out(env, status_out, PRIMER_MACHINE_NOT_A_SESSION);
+    return NULL;
+  }
+  jclass cls = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativeMachineDrawnField");
+  if (clear_jni_exception(env) || cls == NULL) {
+    set_status_out(env, status_out, PRIMER_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
+  if (api->scene_drawn_field_count == NULL || api->scene_drawn_field == NULL) {
+    jobjectArray empty = (*env)->NewObjectArray(env, 0, cls, NULL);
+    (*env)->DeleteLocalRef(env, cls);
+    set_status_out(env, status_out, empty != NULL ? PRIMER_MACHINE_OK : PRIMER_MACHINE_NULL_ARGUMENT);
+    return empty;
+  }
+  SessionBox *box = from_box_handle(handle);
+  size_t count = 0;
+  uint32_t status = api->scene_drawn_field_count(box->session, (uint64_t)journey,
+                                                 (uint64_t)instance, &count);
+  if (status != PRIMER_MACHINE_OK || count > (size_t)INT32_MAX) {
+    (*env)->DeleteLocalRef(env, cls);
+    set_status_out(env, status_out,
+                   status != PRIMER_MACHINE_OK ? status : PRIMER_MACHINE_OUT_OF_RANGE);
+    return NULL;
+  }
+  jmethodID ctor = (*env)->GetMethodID(env, cls, "<init>",
+                                       "(Lai/nuxie/sdk/runtime/NativeMachineSceneObject;IZIIJJ)V");
+  jobjectArray out = (ctor != NULL) ? (*env)->NewObjectArray(env, (jsize)count, cls, NULL) : NULL;
+  if (clear_jni_exception(env) || out == NULL) {
+    (*env)->DeleteLocalRef(env, cls);
+    set_status_out(env, status_out, PRIMER_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
+  for (size_t i = 0; i < count; i++) {
+    PrimerMachineDrawnField drawn;
+    memset(&drawn, 0, sizeof(drawn));
+    drawn.struct_size = (uint32_t)sizeof(drawn);
+    status =
+        api->scene_drawn_field(box->session, (uint64_t)journey, (uint64_t)instance, i, &drawn);
+    if (status != PRIMER_MACHINE_OK) {
+      (*env)->DeleteLocalRef(env, out);
+      (*env)->DeleteLocalRef(env, cls);
+      set_status_out(env, status_out, status);
+      return NULL;
+    }
+    jobject box_obj = build_java_scene_object(env, &drawn.box);
+    jobject item = (box_obj != NULL)
+                       ? (*env)->NewObject(env, cls, ctor, box_obj, (jint)drawn.field,
+                                           drawn.has_placeholder != 0 ? JNI_TRUE : JNI_FALSE,
+                                           (jint)drawn.placeholder, (jint)drawn.kind,
+                                           (jlong)drawn.field_created_id,
+                                           (jlong)drawn.placeholder_created_id)
+                       : NULL;
+    if (box_obj != NULL) (*env)->DeleteLocalRef(env, box_obj);
+    if (clear_jni_exception(env) || item == NULL) {
+      if (item != NULL) (*env)->DeleteLocalRef(env, item);
+      (*env)->DeleteLocalRef(env, out);
+      (*env)->DeleteLocalRef(env, cls);
+      set_status_out(env, status_out, PRIMER_MACHINE_NULL_ARGUMENT);
+      return NULL;
+    }
+    (*env)->SetObjectArrayElement(env, out, (jsize)i, item);
+    (*env)->DeleteLocalRef(env, item);
+  }
+  (*env)->DeleteLocalRef(env, cls);
+  set_status_out(env, status_out, PRIMER_MACHINE_OK);
+  return out;
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_PrimerMachineNativeBridge_nativeSceneSlide(
+    JNIEnv *env, jobject self, jlong handle, jlong journey, jlong instance, jint object_kind,
+    jlong local_id, jlong created_id, jintArray path_artboards, jlongArray path_locals,
+    jintArray row_key_artboards, jlongArray row_key_hosts, jobjectArray row_key_bytes,
+    jdouble normalized, jlong now_millis) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->scene_slide == NULL) return PRIMER_MACHINE_JNI_UNAVAILABLE;
+  if (handle == 0) return PRIMER_MACHINE_NOT_A_SESSION;
+
+  MarshaledSceneObject obj;
+  if (!marshal_scene_object(env, object_kind, local_id, created_id, path_artboards, path_locals,
+                            row_key_artboards, row_key_hosts, row_key_bytes, &obj)) {
+    return PRIMER_MACHINE_WRONG_KIND;
+  }
+  uint32_t status = api->scene_slide(from_box_handle(handle)->session, (uint64_t)journey,
+                                     (uint64_t)instance, &obj.object, (double)normalized,
+                                     (int64_t)now_millis);
+  release_marshaled_scene_object(env, &obj);
+  return (jint)status;
 }

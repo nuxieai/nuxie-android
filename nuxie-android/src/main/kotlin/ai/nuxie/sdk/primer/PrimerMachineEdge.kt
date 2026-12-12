@@ -5,6 +5,7 @@ import ai.nuxie.sdk.runtime.PrimerMachineNativeSession
 import ai.nuxie.sdk.runtime.PrimerMachineNativeSessionFactory
 import ai.nuxie.sdk.runtime.PrimerMachineStartOutcome
 import ai.nuxie.sdk.runtime.NuxieAndroidVulkanRenderer
+import ai.nuxie.sdk.runtime.NuxieFocusInput
 import ai.nuxie.sdk.runtime.NuxieIslandFrame
 import ai.nuxie.sdk.runtime.NuxieMachineEffectRow
 import ai.nuxie.sdk.runtime.NuxieMachineSceneAsset
@@ -17,6 +18,7 @@ import ai.nuxie.sdk.runtime.NuxiePlayerPress
 import ai.nuxie.sdk.runtime.NuxiePlayerPressKind
 import ai.nuxie.sdk.runtime.NuxiePlayerStepOutcome
 import ai.nuxie.sdk.runtime.NuxiePlayerSwipe
+import ai.nuxie.sdk.runtime.NuxiePlayerTextEdit
 import ai.nuxie.sdk.runtime.NuxieRuntime
 import ai.nuxie.sdk.runtime.NuxieRuntimeArtboard
 import ai.nuxie.sdk.runtime.NuxieRuntimeFile
@@ -25,7 +27,12 @@ import ai.nuxie.sdk.runtime.NuxieRuntimeWindow
 import ai.nuxie.sdk.runtime.NuxieSceneObject
 import ai.nuxie.sdk.runtime.NuxieTextFieldLook
 import ai.nuxie.sdk.runtime.NuxieTextFieldObjects
+import ai.nuxie.sdk.runtime.NuxieTextInputRect
+import ai.nuxie.sdk.runtime.NuxieTextInputState
+import ai.nuxie.sdk.runtime.PrimerMachineDrawnField
 import ai.nuxie.sdk.runtime.PrimerMachineIsland
+import ai.nuxie.sdk.runtime.PrimerMachineIslandControlKind
+import ai.nuxie.sdk.runtime.PrimerMachineIslandState
 import ai.nuxie.sdk.runtime.VideoViewport
 import android.app.Activity
 import android.content.Context
@@ -63,23 +70,41 @@ import kotlinx.coroutines.withContext
  * - Persists disk bytes before queuing tracks after every delivery (including
  *   terminal `PRIMER_MACHINE_FAULTED` deliveries).
  */
-/** One `input` island read after the page's final settling step for a frame. */
+/** One platform control island read after the page's final settling step for a frame. */
 internal data class PrimerMachineIslandRead(
     val shown: PrimerMachineShown,
     val focus: PrimerMachineFieldFocus,
     val island: PrimerMachineIsland,
     val frame: NuxieIslandFrame,
-    val look: NuxieTextFieldLook,
-    val text: String,
-    val placeholder: String?,
+    val look: NuxieTextFieldLook? = null,
+    val text: String = "",
+    val placeholder: String? = null,
     val semanticNodeId: Long? = null,
     val semanticLabel: String? = null,
     val typeface: Typeface? = null,
+    val state: PrimerMachineIslandState? = null,
+)
+
+/** One engine-drawn `input` (`appearance="custom"`) read after the page's final settling step. */
+internal data class PrimerMachineDrawnFieldRead(
+    val shown: PrimerMachineShown,
+    val focus: PrimerMachineFieldFocus,
+    val drawnField: PrimerMachineDrawnField,
+    val frame: NuxieIslandFrame,
+    val look: NuxieTextFieldLook,
+    val text: String,
+    val placeholder: String? = null,
+    val inputState: NuxieTextInputState? = null,
+    val caretRect: NuxieTextInputRect? = null,
+    val selectionRects: List<NuxieTextInputRect> = emptyList(),
+    val semanticNodeId: Long? = null,
+    val semanticLabel: String? = null,
 )
 
 /** Per-page frame snapshot delivered from [PrimerMachineEdge] to [PrimerMachineSegmentHost]. */
 internal data class PrimerMachinePageFrame(
     val islands: List<PrimerMachineIslandRead> = emptyList(),
+    val drawnFields: List<PrimerMachineDrawnFieldRead> = emptyList(),
     val covered: Set<PrimerMachineShown> = emptySet(),
     val pointers: List<PrimerMachinePointerEvent> = emptyList(),
     val takenPointers: List<Int> = emptyList(),
@@ -175,6 +200,11 @@ internal class PrimerMachineEdge(
         val keepGoing: Boolean,
     )
 
+    private sealed class DrawnFieldAction {
+        data class Edits(val edits: List<NuxiePlayerTextEdit>) : DrawnFieldAction()
+        data object SubmitEnter : DrawnFieldAction()
+    }
+
     private val sessionLock = Any()
     private val pointerLock = Any()
     private val presenterScope = CoroutineScope(SupervisorJob() + presenterDispatcher)
@@ -183,6 +213,8 @@ internal class PrimerMachineEdge(
     private val surfaces = LinkedHashMap<PrimerMachineShown, SurfaceAttachment>()
     private val detachedSurfaces = HashSet<PrimerMachineShown>()
     private val pendingPointers = LinkedHashMap<PrimerMachineShown, MutableList<NuxiePlayerPointerEvent>>()
+    private val pendingDrawnActions = LinkedHashMap<PrimerMachineShown, MutableList<DrawnFieldAction>>()
+    private val reportedNaturalSizes = LinkedHashMap<Pair<PrimerMachineShown, String>, Pair<Float?, Float?>>()
     private val knownPlaces = LinkedHashMap<PrimerMachineShown, PrimerMachineScreenPlace>()
     private val unansweredCalls = LinkedHashSet<PrimerMachineCallID>()
     private val pendingAsyncDispatches = ArrayList<() -> Unit>()
@@ -563,6 +595,117 @@ internal class PrimerMachineEdge(
         onNeedsFrame()
     }
 
+    override suspend fun queueTextEdits(
+        pageShown: PrimerMachineShown,
+        edits: List<NuxiePlayerTextEdit>,
+        submitEnter: Boolean,
+    ) = inTurn {
+        if (edits.isEmpty() && !submitEnter) return@inTurn
+        val page = pages[pageShown] ?: return@inTurn
+        page.needsStep = true
+        page.needsRender = true
+        synchronized(pointerLock) {
+            val queue = pendingDrawnActions.getOrPut(pageShown) { mutableListOf() }
+            if (edits.isNotEmpty()) {
+                queue.add(DrawnFieldAction.Edits(edits))
+            }
+            if (submitEnter) {
+                queue.add(DrawnFieldAction.SubmitEnter)
+            }
+        }
+        onNeedsFrame()
+    }
+
+    override suspend fun setIslandNaturalSize(
+        pageShown: PrimerMachineShown,
+        box: NuxieSceneObject,
+        widthDp: Float?,
+        heightDp: Float?,
+        nowMillis: Long,
+    ) = inTurn {
+        val page = pages[pageShown] ?: return@inTurn
+        if (!isShownLive(pageShown)) return@inTurn
+        val normalized = if (widthDp != null && heightDp != null &&
+            widthDp.isFinite() && heightDp.isFinite() && widthDp >= 0f && heightDp >= 0f
+        ) {
+            widthDp to heightDp
+        } else {
+            null to null
+        }
+        val key = pageShown to box.islandObjectKey()
+        val previous = reportedNaturalSizes[key]
+        if (previous != null && sameNaturalSize(previous, normalized)) {
+            return@inTurn
+        }
+        val applied = try {
+            page.player.setIslandNaturalSize(box, normalized.first, normalized.second)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "setIslandNaturalSize(${pageShown.instance})", nowMillis)
+            return@inTurn
+        }
+        reportedNaturalSizes[key] = normalized
+        if (!applied) return@inTurn
+        page.needsStep = true
+        page.needsRender = true
+        val hostRows = mutableListOf<PrimerMachineHostRow>()
+        val steppedPages = LinkedHashSet<PrimerMachineShown>()
+        val takenPointersByPage = LinkedHashMap<PrimerMachineShown, LinkedHashSet<Int>>()
+        session.setNow(nowMillis)
+        val outcome = stepPlayerWithFaultCheck(
+            page = page,
+            pointers = emptyList(),
+            elapsedSeconds = 0.0,
+            nowMillis = nowMillis,
+            hostRows = hostRows,
+            doing = "naturalSizeSettle(${pageShown.instance})",
+        ) ?: return@inTurn
+        page.hasSteppedOnce = true
+        steppedPages.add(pageShown)
+        if (outcome.keepGoing) {
+            page.needsStep = true
+        }
+        val initialRows = session.readEffects()
+        applyEffectRows(initialRows, nowMillis, hostRows)
+        if (faulted == null) {
+            settleHeldWrites(nowMillis, hostRows, steppedPages, takenPointersByPage)
+        }
+        if (faulted == null) {
+            val latestShown = session.readPresented()
+            reconcilePagesAndAssets(latestShown, hostRows)
+            if (faulted == null) {
+                deliverPageFrames(
+                    latestShown = latestShown,
+                    steppedPages = steppedPages,
+                    steppedPointersByPage = emptyMap(),
+                    takenPointersByPage = takenPointersByPage,
+                    forwardedPages = emptySet(),
+                    nowMillis = nowMillis,
+                )
+            }
+            if (faulted == null && hostRows.isNotEmpty() && persistAndReportTracks()) {
+                flushPendingAsyncDispatches()
+                onReport(PrimerMachineEdgeReport.Delivered(shown = latestShown, rows = hostRows))
+            }
+            if (faulted == null) {
+                onNeedsFrame()
+            }
+        }
+    }
+
+    override fun drawnFieldOffsetAt(
+        pageShown: PrimerMachineShown,
+        field: NuxieSceneObject,
+        worldX: Float,
+        worldY: Float,
+    ): Int? = synchronized(sessionLock) {
+        if (closed || faulted != null) return null
+        val page = pages[pageShown] ?: return null
+        if (!page.hasSteppedOnce) return null
+        runCatching { page.player.textInputOffsetAt(field, worldX, worldY) }.getOrNull()
+    }
+
     /**
      * Steps every open page with its queued pointers, forwards committed swipes
      * and tap presses, settles held writes, ticks active video playback, renders
@@ -662,48 +805,32 @@ internal class PrimerMachineEdge(
                     deferredRender.add(shown)
                     continue
                 }
-                if (!page.needsStep && !hasQueuedPointers(shown) && !session.sceneHoldsWrites(shown)) {
+                if (!page.needsStep && !hasQueuedPointers(shown) && !hasQueuedDrawnActions(shown) &&
+                    !session.sceneHoldsWrites(shown)
+                ) {
                     continue
                 }
 
                 val pagePointers = drainQueuedPointers(shown)
+                val drawnActions = drainQueuedDrawnActions(shown)
                 if (pagePointers.isNotEmpty()) {
                     steppedPointersByPage[shown] = pagePointers
                     forwardedPages.add(shown)
                 }
-                session.setNow(nowMillis)
-                val outcome = stepPlayerWithFaultCheck(
+                val pageMutated = runPageStepWithDrawnActions(
+                    shown = shown,
                     page = page,
-                    pointers = pagePointers,
+                    pagePointers = pagePointers,
+                    drawnActions = drawnActions,
                     elapsedSeconds = elapsedSeconds,
                     nowMillis = nowMillis,
                     hostRows = hostRows,
+                    steppedPages = steppedPages,
+                    takenPointersByPage = takenPointersByPage,
                     doing = "renderFrame(${shown.instance})",
-                ) ?: break
-                page.hasSteppedOnce = true
-                steppedPages.add(shown)
-                if (outcome.takenPointers.isNotEmpty()) {
-                    takenPointersByPage.getOrPut(shown) { LinkedHashSet() }.addAll(outcome.takenPointers)
-                }
-                page.needsStep = outcome.keepGoing
-                page.needsRender = true
-                if (pagePointers.isNotEmpty() || outcome.presses.isNotEmpty() || outcome.swipes.isNotEmpty()) {
-                    mutated = true
-                }
-                val initialRows = session.readEffects()
-                if (initialRows.isNotEmpty()) {
-                    mutated = true
-                    applyEffectRows(initialRows, nowMillis, hostRows)
-                }
+                )
                 if (faulted != null) break
-                if (outcome.swipes.isNotEmpty()) {
-                    forwardSwipes(outcome.swipes, shown, nowMillis, hostRows)
-                }
-                if (faulted != null) break
-                if (outcome.presses.isNotEmpty()) {
-                    forwardPresses(outcome.presses, shown, nowMillis, hostRows)
-                }
-                if (faulted != null) break
+                if (pageMutated) mutated = true
                 val settled = settleHeldWrites(nowMillis, hostRows, steppedPages, takenPointersByPage)
                 if (settled.settledAny) mutated = true
             }
@@ -859,10 +986,17 @@ internal class PrimerMachineEdge(
                 steppedPointersByPage[shown] = pointers
                 forwardedPages.add(shown)
             }
+            val drawnActions = drainQueuedDrawnActions(shown)
+            val pureTextEdits = if (drawnActions.all { it is DrawnFieldAction.Edits }) {
+                drawnActions.flatMap { (it as DrawnFieldAction.Edits).edits }
+            } else {
+                emptyList()
+            }
             session.setNow(nowMillis)
             val outcome = stepPlayerWithFaultCheck(
                 page = page,
                 pointers = pointers,
+                textEdits = pureTextEdits,
                 elapsedSeconds = elapsedSeconds,
                 nowMillis = nowMillis,
                 hostRows = hostRows,
@@ -881,9 +1015,24 @@ internal class PrimerMachineEdge(
                 forwardSwipes(outcome.swipes, shown, nowMillis, hostRows)
             }
 
-            // Forward tap presses from nux_player_step_result_press to nux_machine_scene_press (UNIV-8200).
+            // Forward tap/slide presses from nux_player_step_result_press (UNIV-8200 / UNIV-7520).
             if (faulted == null) {
                 forwardPresses(outcome.presses, shown, nowMillis, hostRows)
+            }
+
+            if (faulted == null && drawnActions.isNotEmpty() && pureTextEdits.isEmpty()) {
+                runPageStepWithDrawnActions(
+                    shown = shown,
+                    page = page,
+                    pagePointers = emptyList(),
+                    drawnActions = drawnActions,
+                    elapsedSeconds = 0.0,
+                    nowMillis = nowMillis,
+                    hostRows = hostRows,
+                    steppedPages = steppedPages,
+                    takenPointersByPage = takenPointersByPage,
+                    doing = "stepPageDrawn(${shown.instance})",
+                )
             }
 
             // Settle held writes with zero-time steps so resulting writes land in this frame.
@@ -974,7 +1123,7 @@ internal class PrimerMachineEdge(
         }
     }
 
-    /** Delivers a native island field edit/submit (`nux_machine_control`). */
+    /** Delivers a native platform island control act (`primer_machine_control`). */
     override suspend fun control(
         shown: PrimerMachineShown,
         field: NuxieSceneObject,
@@ -983,7 +1132,17 @@ internal class PrimerMachineEdge(
         nowMillis: Long,
     ): PrimerMachineControlDid = inTurnResult(PrimerMachineControlDid.STOPPED) {
         try {
-            if (!takesEdits(shown)) {
+            val allowed = when (event) {
+                PrimerMachineControlEvent.CHANGE,
+                PrimerMachineControlEvent.SUBMIT,
+                -> takesEdits(shown)
+                PrimerMachineControlEvent.PRESS,
+                PrimerMachineControlEvent.TOGGLE,
+                PrimerMachineControlEvent.SLIDE,
+                PrimerMachineControlEvent.SELECT,
+                -> isTopOfOpenPage(shown)
+            }
+            if (!allowed) {
                 return@inTurnResult PrimerMachineControlDid.DROPPED
             }
             val rows = session.sceneControl(shown, field, event, text, nowMillis)
@@ -1024,9 +1183,13 @@ internal class PrimerMachineEdge(
                 detachedSurfaces.clear()
                 closeAllPagesAndSurfaces()
                 closeOwnedRenderer()
+                reportedNaturalSizes.clear()
             }
         }
-        synchronized(pointerLock) { pendingPointers.clear() }
+        synchronized(pointerLock) {
+            pendingPointers.clear()
+            pendingDrawnActions.clear()
+        }
         workScope.cancel()
         presenterScope.cancel()
     }
@@ -1070,7 +1233,160 @@ internal class PrimerMachineEdge(
     private fun dropQueuedPointers(shown: PrimerMachineShown) {
         synchronized(pointerLock) {
             pendingPointers.remove(shown)
+            pendingDrawnActions.remove(shown)
         }
+    }
+
+    private fun hasQueuedDrawnActions(shown: PrimerMachineShown): Boolean =
+        synchronized(pointerLock) {
+            pendingDrawnActions[shown]?.isNotEmpty() == true
+        }
+
+    private fun drainQueuedDrawnActions(shown: PrimerMachineShown): List<DrawnFieldAction> =
+        synchronized(pointerLock) {
+            pendingDrawnActions.remove(shown)?.toList().orEmpty()
+        }
+
+    private fun sameNaturalSize(
+        a: Pair<Float?, Float?>,
+        b: Pair<Float?, Float?>,
+    ): Boolean {
+        val aw = a.first
+        val ah = a.second
+        val bw = b.first
+        val bh = b.second
+        if (aw == null || ah == null || bw == null || bh == null) {
+            return aw == bw && ah == bh
+        }
+        return kotlin.math.abs(aw - bw) < 0.05f && kotlin.math.abs(ah - bh) < 0.05f
+    }
+
+    private fun runPageStepWithDrawnActions(
+        shown: PrimerMachineShown,
+        page: PageRuntime,
+        pagePointers: List<NuxiePlayerPointerEvent>,
+        drawnActions: List<DrawnFieldAction>,
+        elapsedSeconds: Double,
+        nowMillis: Long,
+        hostRows: MutableList<PrimerMachineHostRow>,
+        steppedPages: MutableSet<PrimerMachineShown>,
+        takenPointersByPage: MutableMap<PrimerMachineShown, LinkedHashSet<Int>>,
+        doing: String,
+    ): Boolean {
+        var mutated = false
+        val hasSubmit = drawnActions.any { it is DrawnFieldAction.SubmitEnter }
+        if (!hasSubmit) {
+            val edits = drawnActions.flatMap { (it as DrawnFieldAction.Edits).edits }
+            session.setNow(nowMillis)
+            val outcome = stepPlayerWithFaultCheck(
+                page = page,
+                pointers = pagePointers,
+                textEdits = edits,
+                elapsedSeconds = elapsedSeconds,
+                nowMillis = nowMillis,
+                hostRows = hostRows,
+                doing = doing,
+            ) ?: return false
+            page.hasSteppedOnce = true
+            steppedPages.add(shown)
+            if (outcome.takenPointers.isNotEmpty()) {
+                takenPointersByPage.getOrPut(shown) { LinkedHashSet() }.addAll(outcome.takenPointers)
+            }
+            page.needsStep = outcome.keepGoing
+            page.needsRender = true
+            if (pagePointers.isNotEmpty() || edits.isNotEmpty() ||
+                outcome.presses.isNotEmpty() || outcome.swipes.isNotEmpty()
+            ) {
+                mutated = true
+            }
+            val initialRows = session.readEffects()
+            if (initialRows.isNotEmpty()) {
+                mutated = true
+                applyEffectRows(initialRows, nowMillis, hostRows)
+            }
+            if (faulted != null) return mutated
+            if (outcome.swipes.isNotEmpty()) {
+                forwardSwipes(outcome.swipes, shown, nowMillis, hostRows)
+            }
+            if (faulted != null) return mutated
+            if (outcome.presses.isNotEmpty()) {
+                forwardPresses(outcome.presses, shown, nowMillis, hostRows)
+            }
+            return mutated
+        }
+
+        // Preserve strict ordering when drawn field edits and Enter submit arrive together:
+        // pointers + leading edits first, then Enter focus key, then trailing edits (e.g. Blur).
+        var first = true
+        var pendingBatch = mutableListOf<NuxiePlayerTextEdit>()
+        fun flushStep(
+            pointers: List<NuxiePlayerPointerEvent>,
+            focusInputs: List<NuxieFocusInput>,
+            textEdits: List<NuxiePlayerTextEdit>,
+            dt: Double,
+        ): Boolean {
+            session.setNow(nowMillis)
+            val outcome = stepPlayerWithFaultCheck(
+                page = page,
+                pointers = pointers,
+                focusInputs = focusInputs,
+                textEdits = textEdits,
+                elapsedSeconds = dt,
+                nowMillis = nowMillis,
+                hostRows = hostRows,
+                doing = doing,
+            ) ?: return false
+            page.hasSteppedOnce = true
+            steppedPages.add(shown)
+            if (outcome.takenPointers.isNotEmpty()) {
+                takenPointersByPage.getOrPut(shown) { LinkedHashSet() }.addAll(outcome.takenPointers)
+            }
+            page.needsStep = page.needsStep || outcome.keepGoing
+            page.needsRender = true
+            if (pointers.isNotEmpty() || focusInputs.isNotEmpty() || textEdits.isNotEmpty() ||
+                outcome.presses.isNotEmpty() || outcome.swipes.isNotEmpty()
+            ) {
+                mutated = true
+            }
+            val rows = session.readEffects()
+            if (rows.isNotEmpty()) {
+                mutated = true
+                applyEffectRows(rows, nowMillis, hostRows)
+            }
+            if (faulted != null) return false
+            if (outcome.swipes.isNotEmpty()) forwardSwipes(outcome.swipes, shown, nowMillis, hostRows)
+            if (faulted != null) return false
+            if (outcome.presses.isNotEmpty()) forwardPresses(outcome.presses, shown, nowMillis, hostRows)
+            return faulted == null
+        }
+
+        page.needsStep = false
+        for (action in drawnActions) {
+            when (action) {
+                is DrawnFieldAction.Edits -> pendingBatch.addAll(action.edits)
+                DrawnFieldAction.SubmitEnter -> {
+                    if (first || pendingBatch.isNotEmpty()) {
+                        val pointers = if (first) pagePointers else emptyList()
+                        val dt = if (first) elapsedSeconds else 0.0
+                        first = false
+                        val editsNow = pendingBatch
+                        pendingBatch = mutableListOf()
+                        if (!flushStep(pointers, emptyList(), editsNow, dt)) return mutated
+                    }
+                    val enterKeys = listOf(
+                        NuxieFocusInput.Key(GLFW_KEY_ENTER, 0, pressed = true, repeated = false),
+                        NuxieFocusInput.Key(GLFW_KEY_ENTER, 0, pressed = false, repeated = false),
+                    )
+                    if (!flushStep(emptyList(), enterKeys, emptyList(), 0.0)) return mutated
+                }
+            }
+        }
+        if (first || pendingBatch.isNotEmpty()) {
+            val pointers = if (first) pagePointers else emptyList()
+            val dt = if (first) elapsedSeconds else 0.0
+            flushStep(pointers, emptyList(), pendingBatch, dt)
+        }
+        return mutated
     }
 
     private fun markAllPagesDirty() {
@@ -1081,7 +1397,9 @@ internal class PrimerMachineEdge(
     }
 
     private fun hasPendingFrameWork(shown: PrimerMachineShown, page: PageRuntime): Boolean {
-        if (page.needsStep || page.videoActive || hasQueuedPointers(shown) || session.sceneHoldsWrites(shown)) {
+        if (page.needsStep || page.videoActive || hasQueuedPointers(shown) ||
+            hasQueuedDrawnActions(shown) || session.sceneHoldsWrites(shown)
+        ) {
             return true
         }
         val attachment = surfaces[shown] ?: return false
@@ -1094,6 +1412,14 @@ internal class PrimerMachineEdge(
     private fun takesEdits(shown: PrimerMachineShown): Boolean =
         session.readPresented().any { it.shown == shown && it.page in pages }
 
+    private fun isTopOfOpenPage(shown: PrimerMachineShown): Boolean {
+        val presented = session.readPresented()
+        val entry = presented.firstOrNull { it.shown == shown } ?: return false
+        if (entry.page !in pages) return false
+        val members = drawnInPage(entry.page, presented)
+        return members.lastOrNull() == shown
+    }
+
     private fun stepPlayerWithFaultCheck(
         page: PageRuntime,
         pointers: List<NuxiePlayerPointerEvent>,
@@ -1101,11 +1427,15 @@ internal class PrimerMachineEdge(
         nowMillis: Long,
         hostRows: MutableList<PrimerMachineHostRow>,
         doing: String,
+        focusInputs: List<NuxieFocusInput> = emptyList(),
+        textEdits: List<NuxiePlayerTextEdit> = emptyList(),
     ): NuxiePlayerStepOutcome? {
         return try {
             page.player.stepTyped(
                 pointers = pointers,
                 elapsedSeconds = elapsedSeconds,
+                focusInputs = focusInputs,
+                textEdits = textEdits,
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -1297,11 +1627,21 @@ internal class PrimerMachineEdge(
         hostRows: MutableList<PrimerMachineHostRow>,
     ) {
         for (press in presses) {
-            if (press.kind != NuxiePlayerPressKind.TAP) continue
             if (faulted != null) return
             if (!isShownLive(shown)) return
-            val rows = session.scenePress(shown, press.sceneObject, nowMillis)
-            applyEffectRows(rows, nowMillis, hostRows)
+            when (press.kind) {
+                NuxiePlayerPressKind.TAP -> {
+                    val rows = session.scenePress(shown, press.sceneObject, nowMillis)
+                    applyEffectRows(rows, nowMillis, hostRows)
+                }
+                NuxiePlayerPressKind.SLIDE -> {
+                    val rows = session.sceneSlide(shown, press.sceneObject, press.value.toDouble(), nowMillis)
+                    applyEffectRows(rows, nowMillis, hostRows)
+                }
+                NuxiePlayerPressKind.CHANGE,
+                NuxiePlayerPressKind.SUBMIT,
+                -> Unit
+            }
         }
     }
 
@@ -1380,6 +1720,7 @@ internal class PrimerMachineEdge(
             knownPlaces.remove(id)
             detachedSurfaces.remove(id)
             dropQueuedPointers(id)
+            reportedNaturalSizes.keys.removeAll { it.first == id }
         }
         detachedSurfaces.retainAll(activePagesById.keys)
         for ((id, presented) in activePagesById) {
@@ -1879,6 +2220,7 @@ internal class PrimerMachineEdge(
             val fieldFocus = if (holdsWrites) PrimerMachineFieldFocus.KEPT else PrimerMachineFieldFocus.OPEN
 
             val allReads = mutableListOf<PrimerMachineIslandRead>()
+            val allDrawn = mutableListOf<PrimerMachineDrawnFieldRead>()
             for (member in members) {
                 val memberReads = readIslandsForMember(
                     member = member,
@@ -1888,12 +2230,21 @@ internal class PrimerMachineEdge(
                     nowMillis = nowMillis,
                 ) ?: return
                 allReads.addAll(memberReads)
+                val memberDrawn = readDrawnFieldsForMember(
+                    member = member,
+                    pageShown = pageShown,
+                    page = page,
+                    focus = fieldFocus,
+                    nowMillis = nowMillis,
+                ) ?: return
+                allDrawn.addAll(memberDrawn)
             }
 
             onPageFrame(
                 pageShown,
                 PrimerMachinePageFrame(
                     islands = allReads,
+                    drawnFields = allDrawn,
                     covered = covered,
                     pointers = mappedPointers,
                     takenPointers = taken,
@@ -1936,36 +2287,155 @@ internal class PrimerMachineEdge(
         if (held.isEmpty()) return emptyList()
         return try {
             val frames = page.player.islandFrames(held.map { it.box })
-            val looks = page.player.textFields(held.map { NuxieTextFieldObjects(it.field, it.placeholder) })
-            check(frames.size == held.size && looks.size == held.size) {
-                "Island read count mismatch (islands=${held.size}, frames=${frames.size}, looks=${looks.size})"
+            val inputIndices = held.indices.filter { held[it].controlKind == PrimerMachineIslandControlKind.INPUT }
+            val inputLooks = if (inputIndices.isEmpty()) {
+                emptyList()
+            } else {
+                page.player.textFields(
+                    inputIndices.map { idx ->
+                        val island = held[idx]
+                        NuxieTextFieldObjects(island.field, island.placeholder)
+                    },
+                )
+            }
+            check(frames.size == held.size && inputLooks.size == inputIndices.size) {
+                "Island read count mismatch (islands=${held.size}, frames=${frames.size}, looks=${inputLooks.size})"
+            }
+            val lookByIslandIndex = HashMap<Int, NuxieTextFieldLook>(inputIndices.size)
+            for (pos in inputIndices.indices) {
+                lookByIslandIndex[inputIndices[pos]] = inputLooks[pos]
             }
             val semantics = runCatching { page.player.captureSemantics() }.getOrNull()
             try {
                 val reads = ArrayList<PrimerMachineIslandRead>(held.size)
                 for (index in held.indices) {
                     val island = held[index]
-                    val look = looks[index]
-                    val text = page.player.sceneText(island.field)
-                    val placeholder = island.placeholder?.let { page.player.sceneText(it) }
                     val semanticNode = semantics?.let { snap ->
                         runCatching { snap.nodeForObject(page.player.requireHandle(), island.box) }.getOrNull()
                     }
-                    val face = look.fontAsset?.let { ordinal ->
-                        page.typefaceFor(ordinal, ::resolveAssetTypeface)
+                    if (island.controlKind == PrimerMachineIslandControlKind.INPUT) {
+                        val look = checkNotNull(lookByIslandIndex[index])
+                        val text = page.player.sceneText(island.field)
+                        val placeholder = island.placeholder?.let { page.player.sceneText(it) }
+                        val face = look.fontAsset?.let { ordinal ->
+                            page.typefaceFor(ordinal, ::resolveAssetTypeface)
+                        }
+                        reads.add(
+                            PrimerMachineIslandRead(
+                                shown = member,
+                                focus = focus,
+                                island = island,
+                                frame = frames[index],
+                                look = look,
+                                text = text,
+                                placeholder = placeholder,
+                                semanticNodeId = semanticNode?.id,
+                                semanticLabel = semanticNode?.label?.takeIf { it.isNotBlank() },
+                                typeface = face,
+                                state = null,
+                            ),
+                        )
+                    } else {
+                        val state = session.sceneIslandState(member, index)
+                            ?: PrimerMachineIslandState(controlKind = island.controlKind)
+                        reads.add(
+                            PrimerMachineIslandRead(
+                                shown = member,
+                                focus = focus,
+                                island = island,
+                                frame = frames[index],
+                                look = null,
+                                text = "",
+                                placeholder = state.placeholder,
+                                semanticNodeId = semanticNode?.id,
+                                semanticLabel = semanticNode?.label?.takeIf { it.isNotBlank() }
+                                    ?: state.label.takeIf { it.isNotBlank() },
+                                typeface = null,
+                                state = state,
+                            ),
+                        )
+                    }
+                }
+                reads
+            } finally {
+                runCatching { semantics?.close() }
+            }
+        } catch (error: Throwable) {
+            stopWithFault(
+                PrimerMachineEdgeFault(
+                    code = "engine.island",
+                    detail = "read islands of ${pageShown.instance}: ${error.message ?: error::class.simpleName}",
+                ),
+                persistDisk = true,
+            )
+            null
+        }
+    }
+
+    private fun readDrawnFieldsForMember(
+        member: PrimerMachineShown,
+        pageShown: PrimerMachineShown,
+        page: PageRuntime,
+        focus: PrimerMachineFieldFocus,
+        nowMillis: Long,
+    ): List<PrimerMachineDrawnFieldRead>? {
+        val held = try {
+            session.sceneDrawnFields(member)
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "sceneDrawnFields(${member.instance})", nowMillis)
+            return null
+        }
+        if (held.isEmpty()) return emptyList()
+        return try {
+            val frames = page.player.islandFrames(held.map { it.box })
+            val looks = page.player.textFields(held.map { NuxieTextFieldObjects(it.field, it.placeholder) })
+            check(frames.size == held.size && looks.size == held.size) {
+                "Drawn field read count mismatch (fields=${held.size}, frames=${frames.size}, looks=${looks.size})"
+            }
+            val semantics = runCatching { page.player.captureSemantics() }.getOrNull()
+            try {
+                val reads = ArrayList<PrimerMachineDrawnFieldRead>(held.size)
+                for (index in held.indices) {
+                    val drawn = held[index]
+                    val look = looks[index]
+                    val text = page.player.sceneText(drawn.field)
+                    val placeholder = drawn.placeholder?.let { page.player.sceneText(it) }
+                    val inputState = runCatching { page.player.textInputState(drawn.field) }.getOrNull()
+                    val caretRect = if (inputState?.focused == true) {
+                        runCatching {
+                            page.player.textInputCaretRect(drawn.field, inputState.selectionEnd)
+                        }.getOrNull()
+                    } else {
+                        null
+                    }
+                    val selectionRects = if (inputState?.focused == true &&
+                        inputState.selectionStart != inputState.selectionEnd
+                    ) {
+                        val s = minOf(inputState.selectionStart, inputState.selectionEnd)
+                        val e = maxOf(inputState.selectionStart, inputState.selectionEnd)
+                        runCatching {
+                            page.player.textInputSelectionRects(drawn.field, s, e)
+                        }.getOrDefault(emptyList())
+                    } else {
+                        emptyList()
+                    }
+                    val semanticNode = semantics?.let { snap ->
+                        runCatching { snap.nodeForObject(page.player.requireHandle(), drawn.box) }.getOrNull()
                     }
                     reads.add(
-                        PrimerMachineIslandRead(
+                        PrimerMachineDrawnFieldRead(
                             shown = member,
                             focus = focus,
-                            island = island,
+                            drawnField = drawn,
                             frame = frames[index],
                             look = look,
                             text = text,
                             placeholder = placeholder,
+                            inputState = inputState,
+                            caretRect = caretRect,
+                            selectionRects = selectionRects,
                             semanticNodeId = semanticNode?.id,
                             semanticLabel = semanticNode?.label?.takeIf { it.isNotBlank() },
-                            typeface = face,
                         ),
                     )
                 }
@@ -1977,7 +2447,7 @@ internal class PrimerMachineEdge(
             stopWithFault(
                 PrimerMachineEdgeFault(
                     code = "engine.island",
-                    detail = "read islands of ${pageShown.instance}: ${error.message ?: error::class.simpleName}",
+                    detail = "read drawn fields of ${pageShown.instance}: ${error.message ?: error::class.simpleName}",
                 ),
                 persistDisk = true,
             )
@@ -2044,7 +2514,11 @@ internal class PrimerMachineEdge(
         knownPlaces.clear()
         fetchingAssets.clear()
         detachedSurfaces.clear()
-        synchronized(pointerLock) { pendingPointers.clear() }
+        synchronized(pointerLock) {
+            pendingPointers.clear()
+            pendingDrawnActions.clear()
+        }
+        reportedNaturalSizes.clear()
         closeAllPagesAndSurfaces()
         closeOwnedRenderer()
         onReport(PrimerMachineEdgeReport.Fault(fault))
@@ -2086,6 +2560,7 @@ internal class PrimerMachineEdge(
         private const val DEFAULT_SURFACE_WIDTH = 390f
         private const val DEFAULT_SURFACE_HEIGHT = 844f
         private const val MAX_SETTLE_PASSES = 16
+        internal const val GLFW_KEY_ENTER = 257
 
         private fun offlineFailureReply(): PrimerMachineReply.Failure = PrimerMachineReply.Failure(
             PrimerMachineFailure(

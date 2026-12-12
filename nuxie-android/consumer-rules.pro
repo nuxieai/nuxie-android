@@ -75,6 +75,9 @@
 -keep class ai.nuxie.sdk.runtime.NativeIslandFrame { *; }
 -keep class ai.nuxie.sdk.runtime.NativeIslandClip { *; }
 -keep class ai.nuxie.sdk.runtime.NativeTextFieldLook { *; }
+-keep class ai.nuxie.sdk.runtime.NativePlayerTextEdit { *; }
+-keep class ai.nuxie.sdk.runtime.NativeTextInputState { *; }
+-keep class ai.nuxie.sdk.runtime.NativeTextInputRect { *; }
 -keep class ai.nuxie.sdk.runtime.NativeRuntimeEvent { *; }
 -keep class ai.nuxie.sdk.runtime.NativeRuntimeEventProperty { *; }
 -keep class ai.nuxie.sdk.runtime.NativeHostCommand { *; }
@@ -103,6 +106,9 @@
 -keep class ai.nuxie.sdk.runtime.NativeMachineSceneAsset { *; }
 -keep class ai.nuxie.sdk.runtime.NativeMachineRowStep { *; }
 -keep class ai.nuxie.sdk.runtime.NativeMachineIsland { *; }
+-keep class ai.nuxie.sdk.runtime.NativeMachineDrawnField { *; }
+-keep class ai.nuxie.sdk.runtime.NativeMachineIslandState { *; }
+-keep class ai.nuxie.sdk.runtime.NativeMachineIslandOption { *; }
 -keep interface ai.nuxie.sdk.runtime.NativeMachineClockCallback {
     public long nextTimeOfDay(long, int, int);
 }

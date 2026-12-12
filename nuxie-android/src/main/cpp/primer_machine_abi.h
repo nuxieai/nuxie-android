@@ -210,7 +210,47 @@ typedef struct PrimerMachineIsland {
   uint32_t kind;
   uint64_t field_created_id;
   uint64_t placeholder_created_id;
+  uint8_t control_kind;
 } PrimerMachineIsland;
+
+typedef struct PrimerMachineDrawnField {
+  uint32_t struct_size;
+  PrimerMachineSceneObject box;
+  uint32_t field;
+  uint32_t has_placeholder;
+  uint32_t placeholder;
+  uint32_t kind;
+  uint64_t field_created_id;
+  uint64_t placeholder_created_id;
+} PrimerMachineDrawnField;
+
+typedef struct PrimerMachineIslandState {
+  uint32_t struct_size;
+  uint8_t control_kind;
+  bool disabled;
+  bool checked;
+  bool has_slider_step;
+  double slider_value;
+  double slider_min;
+  double slider_max;
+  double slider_step;
+  const uint8_t *label;
+  size_t label_len;
+  const uint8_t *placeholder;
+  size_t placeholder_len;
+  const uint8_t *select_value;
+  size_t select_value_len;
+  size_t option_count;
+} PrimerMachineIslandState;
+
+typedef struct PrimerMachineIslandOption {
+  uint32_t struct_size;
+  const uint8_t *value;
+  size_t value_len;
+  const uint8_t *label;
+  size_t label_len;
+  bool disabled;
+} PrimerMachineIslandOption;
 
 // Statuses.
 enum {
@@ -398,10 +438,23 @@ enum {
   PRIMER_MACHINE_ROW_STEP_MOVE = 2,
 };
 
+// Platform island control kinds.
+enum {
+  PRIMER_MACHINE_ISLAND_CONTROL_INPUT = 0,
+  PRIMER_MACHINE_ISLAND_CONTROL_BUTTON = 1,
+  PRIMER_MACHINE_ISLAND_CONTROL_TOGGLE = 2,
+  PRIMER_MACHINE_ISLAND_CONTROL_SLIDER = 3,
+  PRIMER_MACHINE_ISLAND_CONTROL_SELECT = 4,
+};
+
 // Island control events.
 enum {
   PRIMER_MACHINE_CONTROL_CHANGE = 1,
   PRIMER_MACHINE_CONTROL_SUBMIT = 2,
+  PRIMER_MACHINE_CONTROL_PRESS = 3,
+  PRIMER_MACHINE_CONTROL_TOGGLE = 4,
+  PRIMER_MACHINE_CONTROL_SLIDE = 5,
+  PRIMER_MACHINE_CONTROL_SELECT = 6,
 };
 
 // Scene swipe directions.
@@ -417,6 +470,17 @@ enum {
   NUX_EXT_PLAYER_PRESS_TAP = 0,
   NUX_EXT_PLAYER_PRESS_CHANGE = 1,
   NUX_EXT_PLAYER_PRESS_SUBMIT = 2,
+  NUX_EXT_PLAYER_PRESS_SLIDE = 4,
+};
+
+enum {
+  NUX_EXT_PLAYER_TEXT_EDIT_FOCUS = 1,
+  NUX_EXT_PLAYER_TEXT_EDIT_BLUR = 2,
+  NUX_EXT_PLAYER_TEXT_EDIT_SELECT = 3,
+  NUX_EXT_PLAYER_TEXT_EDIT_REPLACE = 4,
+  NUX_EXT_PLAYER_TEXT_EDIT_MARK = 5,
+  NUX_EXT_PLAYER_TEXT_EDIT_COMMIT = 6,
+  NUX_EXT_PLAYER_TEXT_EDIT_CANCEL = 7,
 };
 
 enum {
@@ -435,7 +499,44 @@ typedef struct NuxExtPlayerPress {
   size_t path_len;
   const PrimerMachineSceneRowKey *row_keys;
   size_t row_key_count;
+  float value;
 } NuxExtPlayerPress;
+
+typedef struct NuxExtPlayerTextEdit {
+  uint32_t struct_size;
+  PrimerMachineSceneObject target;
+  uint32_t kind;
+  uint32_t range_start;
+  uint32_t range_end;
+  uint32_t sel_start;
+  uint32_t sel_end;
+  const char *text_data;
+  size_t text_len;
+} NuxExtPlayerTextEdit;
+
+typedef struct NuxExtTextInputState {
+  uint32_t struct_size;
+  uint64_t render_revision;
+  uint32_t focused;
+  uint32_t obscured;
+  uint32_t utf16_length;
+  uint32_t selection_start;
+  uint32_t selection_end;
+  uint32_t has_marked;
+  uint32_t marked_start;
+  uint32_t marked_end;
+} NuxExtTextInputState;
+
+typedef struct NuxExtTextInputRect {
+  uint32_t struct_size;
+  float min_x;
+  float min_y;
+  float max_x;
+  float max_y;
+  uint32_t writing_direction;
+  uint32_t contains_start;
+  uint32_t contains_end;
+} NuxExtTextInputRect;
 
 typedef struct NuxExtPlayerSwipe {
   uint32_t struct_size;

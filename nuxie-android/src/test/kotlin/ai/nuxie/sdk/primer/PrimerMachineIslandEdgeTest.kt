@@ -1,30 +1,42 @@
 package ai.nuxie.sdk.primer
 
+import ai.nuxie.sdk.runtime.NUX_PLAYER_PRESS_SLIDE
 import ai.nuxie.sdk.runtime.NUX_SCENE_COMMAND_OBJECT_ID
 import ai.nuxie.sdk.runtime.NativeCallResult
 import ai.nuxie.sdk.runtime.NativeFocusInput
+import ai.nuxie.sdk.runtime.NativeMachineDrawnField
 import ai.nuxie.sdk.runtime.NativeMachineIsland
+import ai.nuxie.sdk.runtime.NativeMachineIslandOption
+import ai.nuxie.sdk.runtime.NativeMachineIslandState
 import ai.nuxie.sdk.runtime.NativeMachinePresented
 import ai.nuxie.sdk.runtime.NativeMachineSceneAsset
 import ai.nuxie.sdk.runtime.NativeMachineSceneObject
 import ai.nuxie.sdk.runtime.NativePlayerInput
 import ai.nuxie.sdk.runtime.NativePlayerPointer
+import ai.nuxie.sdk.runtime.NativePlayerPress
 import ai.nuxie.sdk.runtime.NativePlayerStepOutcome
+import ai.nuxie.sdk.runtime.NativePlayerTextEdit
 import ai.nuxie.sdk.runtime.NativeSemanticNode
 import ai.nuxie.sdk.runtime.NativeSemanticRole
 import ai.nuxie.sdk.runtime.NuxieFocusState
 import ai.nuxie.sdk.runtime.NuxieIslandFrame
 import ai.nuxie.sdk.runtime.NuxiePlayerPointerEvent
 import ai.nuxie.sdk.runtime.NuxiePlayerPointerKind
+import ai.nuxie.sdk.runtime.NuxiePlayerTextEdit
 import ai.nuxie.sdk.runtime.NuxieRuntime
 import ai.nuxie.sdk.runtime.NuxieSceneObject
 import ai.nuxie.sdk.runtime.NuxieTextFieldLook
 import ai.nuxie.sdk.runtime.NuxieTextFieldObjects
+import ai.nuxie.sdk.runtime.NuxieTextInputRect
+import ai.nuxie.sdk.runtime.NuxieTextInputState
 import ai.nuxie.sdk.runtime.NuxieTypedRuntimeNative
 import ai.nuxie.sdk.runtime.PRIMER_MACHINE_ASSET_PLATFORM_FONT
+import ai.nuxie.sdk.runtime.PRIMER_MACHINE_ISLAND_CONTROL_BUTTON
+import ai.nuxie.sdk.runtime.PRIMER_MACHINE_ISLAND_CONTROL_SELECT
 import ai.nuxie.sdk.runtime.PRIMER_MACHINE_NOT_AN_ISLAND
 import ai.nuxie.sdk.runtime.PRIMER_MACHINE_UNKNOWN_INSTANCE
 import ai.nuxie.sdk.runtime.PrimerMachineIsland
+import ai.nuxie.sdk.runtime.PrimerMachineIslandControlKind
 import ai.nuxie.sdk.runtime.PrimerMachineNativeSession
 import ai.nuxie.sdk.runtime.RecordingMachineNativeApi
 import android.app.Activity
@@ -74,9 +86,18 @@ class PrimerMachineIslandEdgeTest {
         override val isAvailable: Boolean = true
         var trustPointerTimesCalls = 0
         var islandFramesResult: List<NuxieIslandFrame> = emptyList()
+        var islandFramesByBox: MutableMap<NuxieSceneObject, NuxieIslandFrame> = LinkedHashMap()
         var textFieldsResult: List<NuxieTextFieldLook> = emptyList()
+        var textFieldsByField: MutableMap<NuxieSceneObject, NuxieTextFieldLook> = LinkedHashMap()
         var sceneTextByObject: MutableMap<NuxieSceneObject, String> = LinkedHashMap()
         var nextTakenPointers: IntArray = intArrayOf()
+        var nextPresses: Array<NativePlayerPress> = emptyArray()
+        var textInputStateByObject: MutableMap<NuxieSceneObject, NuxieTextInputState> = LinkedHashMap()
+        var caretRectByObject: MutableMap<NuxieSceneObject, NuxieTextInputRect> = LinkedHashMap()
+        var selectionRectsByObject: MutableMap<NuxieSceneObject, List<NuxieTextInputRect>> = LinkedHashMap()
+        val recordedTextEdits = mutableListOf<List<NativePlayerTextEdit>>()
+        val recordedFocusInputs = mutableListOf<List<NativeFocusInput>>()
+        val recordedNaturalSizes = mutableListOf<Triple<NuxieSceneObject, Float?, Float?>>()
         var semanticNodes: List<NativeSemanticNode> = emptyList()
         var semanticNodeIdByObject: MutableMap<NuxieSceneObject, Long> = LinkedHashMap()
 
@@ -106,9 +127,26 @@ class PrimerMachineIslandEdgeTest {
             correlationId: Long,
             textRunNames: List<String>,
             focusInputs: List<NativeFocusInput>,
+        ): NativeCallResult<NativePlayerStepOutcome> = stepPlayer(
+            playerHandle, inputs, pointers, elapsedSeconds, correlationId, textRunNames, focusInputs, emptyList(),
+        )
+
+        override fun stepPlayer(
+            playerHandle: Long,
+            inputs: List<NativePlayerInput>,
+            pointers: List<NativePlayerPointer>,
+            elapsedSeconds: Float,
+            correlationId: Long,
+            textRunNames: List<String>,
+            focusInputs: List<NativeFocusInput>,
+            textEdits: List<NativePlayerTextEdit>,
         ): NativeCallResult<NativePlayerStepOutcome> {
+            if (focusInputs.isNotEmpty()) recordedFocusInputs.add(focusInputs)
+            if (textEdits.isNotEmpty()) recordedTextEdits.add(textEdits)
             val taken = nextTakenPointers
             nextTakenPointers = intArrayOf()
+            val presses = nextPresses
+            nextPresses = emptyArray()
             return NativeCallResult(
                 0,
                 NativePlayerStepOutcome(
@@ -117,6 +155,7 @@ class PrimerMachineIslandEdgeTest {
                     events = emptyArray(),
                     hostCommands = emptyArray(),
                     viewModelChanges = emptyArray(),
+                    presses = presses,
                     takenPointers = taken,
                 ),
             )
@@ -125,12 +164,60 @@ class PrimerMachineIslandEdgeTest {
         override fun playerIslandFrames(
             playerHandle: Long,
             boxes: List<NuxieSceneObject>,
-        ): NativeCallResult<List<NuxieIslandFrame>> = NativeCallResult(0, islandFramesResult)
+        ): NativeCallResult<List<NuxieIslandFrame>> {
+            if (islandFramesByBox.isNotEmpty()) {
+                return NativeCallResult(0, boxes.mapNotNull { islandFramesByBox[it] })
+            }
+            return NativeCallResult(0, islandFramesResult)
+        }
 
         override fun playerTextFields(
             playerHandle: Long,
             fields: List<NuxieTextFieldObjects>,
-        ): NativeCallResult<List<NuxieTextFieldLook>> = NativeCallResult(0, textFieldsResult)
+        ): NativeCallResult<List<NuxieTextFieldLook>> {
+            if (textFieldsByField.isNotEmpty()) {
+                return NativeCallResult(0, fields.mapNotNull { textFieldsByField[it.field] })
+            }
+            return NativeCallResult(0, textFieldsResult)
+        }
+
+        override fun playerIslandNaturalSizeSet(
+            playerHandle: Long,
+            sceneObject: NuxieSceneObject,
+            hasSize: Boolean,
+            width: Float,
+            height: Float,
+        ): Int {
+            recordedNaturalSizes.add(Triple(sceneObject, if (hasSize) width else null, if (hasSize) height else null))
+            return 0
+        }
+
+        override fun playerTextInputState(
+            playerHandle: Long,
+            sceneObject: NuxieSceneObject,
+        ): NativeCallResult<NuxieTextInputState> {
+            val state = textInputStateByObject[sceneObject] ?: return NativeCallResult(3, null)
+            return NativeCallResult(0, state)
+        }
+
+        override fun playerTextInputCaretRect(
+            playerHandle: Long,
+            sceneObject: NuxieSceneObject,
+            utf16Offset: Int,
+        ): NativeCallResult<NuxieTextInputRect> {
+            val rect = caretRectByObject[sceneObject] ?: return NativeCallResult(3, null)
+            return NativeCallResult(0, rect)
+        }
+
+        override fun playerTextInputSelectionRects(
+            playerHandle: Long,
+            sceneObject: NuxieSceneObject,
+            startUtf16: Int,
+            endUtf16: Int,
+        ): NativeCallResult<List<NuxieTextInputRect>> {
+            val rects = selectionRectsByObject[sceneObject] ?: return NativeCallResult(3, emptyList())
+            return NativeCallResult(0, rects)
+        }
 
         override fun playerSceneTextCopy(
             playerHandle: Long,
@@ -1482,6 +1569,274 @@ class PrimerMachineIslandEdgeTest {
         // Every DOWN emitted pointerId == 1 (never exhausted or leaked into liftedPointerIds).
         assertEquals(70, forwarded.size)
         assertTrue(forwarded.all { batch -> batch.size == 1 && batch[0].pointerId == 1 })
+    }
+
+    @Test
+    fun edgeForwardsSlidePressReadsControlsAndDrawnFieldsQueuesTextEditsAndSetsNaturalSize() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val api = RecordingMachineNativeApi()
+        val shown = PrimerMachineShown(1L, 1L)
+        api.presentedResult = arrayOf(
+            NativeMachinePresented(
+                journey = 1L,
+                instance = 1L,
+                route = "controls",
+                presentation = 1,
+                detents = emptyArray(),
+                swipePolicyKind = 0,
+                swipeControl = null,
+                swipeDownWould = 2,
+                swipeBackWould = 0,
+                pageJourney = 1L,
+                pageInstance = 1L,
+            ),
+        )
+        api.sceneAssetsResult = arrayOf(NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_PLATFORM_FONT, null))
+
+        val buttonBox = NativeMachineSceneObject(
+            objectKind = NUX_SCENE_COMMAND_OBJECT_ID,
+            localId = 0L,
+            createdId = 801L,
+            pathArtboards = intArrayOf(),
+            pathLocals = longArrayOf(),
+            rowKeyArtboards = intArrayOf(),
+            rowKeyHosts = longArrayOf(),
+            rowKeyBytes = emptyArray(),
+        )
+        val selectBox = NativeMachineSceneObject(
+            objectKind = NUX_SCENE_COMMAND_OBJECT_ID,
+            localId = 0L,
+            createdId = 802L,
+            pathArtboards = intArrayOf(),
+            pathLocals = longArrayOf(),
+            rowKeyArtboards = intArrayOf(),
+            rowKeyHosts = longArrayOf(),
+            rowKeyBytes = emptyArray(),
+        )
+        val drawnBox = NativeMachineSceneObject(
+            objectKind = NUX_SCENE_COMMAND_OBJECT_ID,
+            localId = 0L,
+            createdId = 803L,
+            pathArtboards = intArrayOf(),
+            pathLocals = longArrayOf(),
+            rowKeyArtboards = intArrayOf(),
+            rowKeyHosts = longArrayOf(),
+            rowKeyBytes = emptyArray(),
+        )
+        api.sceneIslandsResult = arrayOf(
+            NativeMachineIsland(
+                box = buttonBox,
+                field = 0,
+                hasPlaceholder = false,
+                placeholder = 0,
+                kind = 0,
+                fieldCreatedId = 801L,
+                placeholderCreatedId = 0L,
+                controlKind = PRIMER_MACHINE_ISLAND_CONTROL_BUTTON,
+            ),
+            NativeMachineIsland(
+                box = selectBox,
+                field = 0,
+                hasPlaceholder = false,
+                placeholder = 0,
+                kind = 0,
+                fieldCreatedId = 802L,
+                placeholderCreatedId = 0L,
+                controlKind = PRIMER_MACHINE_ISLAND_CONTROL_SELECT,
+            ),
+        )
+        api.sceneIslandStatesByIndex[0] = NativeMachineIslandState(
+            controlKind = PRIMER_MACHINE_ISLAND_CONTROL_BUTTON,
+            disabled = false,
+            checked = false,
+            hasSliderStep = false,
+            sliderValue = 0.0,
+            sliderMin = 0.0,
+            sliderMax = 1.0,
+            sliderStep = 0.0,
+            label = "Continue",
+            placeholder = null,
+            selectValue = null,
+            options = emptyArray(),
+        )
+        api.sceneIslandStatesByIndex[1] = NativeMachineIslandState(
+            controlKind = PRIMER_MACHINE_ISLAND_CONTROL_SELECT,
+            disabled = false,
+            checked = false,
+            hasSliderStep = false,
+            sliderValue = 0.0,
+            sliderMin = 0.0,
+            sliderMax = 1.0,
+            sliderStep = 0.0,
+            label = "Tier",
+            placeholder = "Pick tier",
+            selectValue = "pro",
+            options = arrayOf(NativeMachineIslandOption("pro", "Pro", false)),
+        )
+        api.sceneDrawnFieldsResult = arrayOf(
+            NativeMachineDrawnField(
+                box = drawnBox,
+                field = 0,
+                hasPlaceholder = false,
+                placeholder = 0,
+                kind = 0,
+                fieldCreatedId = 813L,
+                placeholderCreatedId = 0L,
+            ),
+        )
+
+        val btnSceneObj = NuxieSceneObject(NUX_SCENE_COMMAND_OBJECT_ID, 0L, 801L)
+        val selSceneObj = NuxieSceneObject(NUX_SCENE_COMMAND_OBJECT_ID, 0L, 802L)
+        val drawnBoxObj = NuxieSceneObject(NUX_SCENE_COMMAND_OBJECT_ID, 0L, 803L)
+        val drawnFieldObj = NuxieSceneObject(NUX_SCENE_COMMAND_OBJECT_ID, 0L, 813L)
+        val fakeNative = FakeIslandRuntimeNative().apply {
+            val frame = NuxieIslandFrame(
+                renderRevision = 1L,
+                worldTransform = floatArrayOf(1f, 0f, 0f, 1f, 0f, 0f),
+                frameMinX = 10f,
+                frameMinY = 20f,
+                frameMaxX = 210f,
+                frameMaxY = 64f,
+                contentMinX = 10f,
+                contentMinY = 20f,
+                contentMaxX = 210f,
+                contentMaxY = 64f,
+                visible = true,
+                opacity = 1f,
+                placeable = true,
+            )
+            islandFramesByBox[btnSceneObj] = frame
+            islandFramesByBox[selSceneObj] = frame
+            islandFramesByBox[drawnBoxObj] = frame
+            textFieldsByField[drawnFieldObj] = NuxieTextFieldLook(
+                renderRevision = 1L,
+                fontAsset = null,
+                fontFromHost = false,
+                fontSize = 16f,
+                weight = 400f,
+                letterSpacing = 0f,
+                color = Color.BLACK,
+                placeholderColor = Color.GRAY,
+                align = 0,
+                obscured = false,
+                maxCharacters = 32,
+                disabled = false,
+                valueLength = 2L,
+                placeholderLength = 0L,
+            )
+            sceneTextByObject[drawnFieldObj] = "hi"
+            textInputStateByObject[drawnFieldObj] = NuxieTextInputState(
+                renderRevision = 1L,
+                focused = true,
+                obscured = false,
+                utf16Length = 2,
+                selectionStart = 0,
+                selectionEnd = 2,
+                hasMarked = false,
+                markedStart = 0,
+                markedEnd = 0,
+            )
+            caretRectByObject[drawnFieldObj] = NuxieTextInputRect(24f, 22f, 26f, 42f, 0, true, true)
+            selectionRectsByObject[drawnFieldObj] = listOf(NuxieTextInputRect(10f, 22f, 26f, 42f, 0, true, true))
+            nextPresses = arrayOf(
+                NativePlayerPress(
+                    kind = NUX_PLAYER_PRESS_SLIDE,
+                    sceneObject = buttonBox,
+                    hasText = false,
+                    text = null,
+                    value = 0.65f,
+                ),
+            )
+        }
+
+        val deliveredFrames = mutableListOf<PrimerMachinePageFrame>()
+        val session = PrimerMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), api)
+        val edge = PrimerMachineEdge(
+            session = session,
+            store = object : PrimerMachineStore {
+                override fun perform(call: PrimerMachineCall): Deferred<PrimerMachineReply> =
+                    CompletableDeferred(PrimerMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : PrimerMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = {},
+            onReport = {},
+            runtime = NuxieRuntime(fakeNative),
+            platformFontBytes = { byteArrayOf(1, 2, 3) },
+            onPageFrame = { _, frame -> deliveredFrames.add(frame) },
+            dispatcher = dispatcher,
+            presenterDispatcher = dispatcher,
+            workDispatcher = dispatcher,
+        )
+
+        edge.start("go", emptyMap(), 1000L)
+        advanceUntilIdle()
+
+        // 1. renderFrame forwards NUX_PLAYER_PRESS_SLIDE -> session.sceneSlide and delivers both controls & drawn fields.
+        edge.renderFrame(nowMillis = 1016L, elapsedSeconds = 0.016, monotonicSeconds = 1.0)
+        advanceUntilIdle()
+        assertEquals(1, api.slideCalls.size)
+        assertEquals(801L, api.slideCalls[0].second)
+        assertEquals(0.65, api.slideCalls[0].third, 0.001)
+
+        val frame = deliveredFrames.last()
+        assertEquals(2, frame.islands.size)
+        assertEquals(PrimerMachineIslandControlKind.BUTTON, frame.islands[0].island.controlKind)
+        assertEquals("Continue", frame.islands[0].state?.label)
+        assertEquals(PrimerMachineIslandControlKind.SELECT, frame.islands[1].island.controlKind)
+        assertEquals("Pro", frame.islands[1].state?.options?.single()?.label)
+        assertEquals(1, frame.drawnFields.size)
+        assertEquals("hi", frame.drawnFields[0].text)
+        assertNotNull(frame.drawnFields[0].caretRect)
+        assertEquals(1, frame.drawnFields[0].selectionRects.size)
+
+        // 2. queueTextEdits + submitEnter delivers edits first, then Enter focus key.
+        edge.queueTextEdits(
+            pageShown = shown,
+            edits = listOf(NuxiePlayerTextEdit.Replace(drawnFieldObj, 0, 2, "ok")),
+            submitEnter = true,
+        )
+        edge.renderFrame(nowMillis = 1032L, elapsedSeconds = 0.016, monotonicSeconds = 1.016)
+        advanceUntilIdle()
+        assertEquals(1, fakeNative.recordedTextEdits.size)
+        assertEquals(1, fakeNative.recordedFocusInputs.size)
+        assertEquals(257, fakeNative.recordedFocusInputs[0][0].code)
+
+        // 3. setIslandNaturalSize forwards dp measurement and deduplicates unchanged size.
+        edge.setIslandNaturalSize(shown, btnSceneObj, 120f, 48f, 1048L)
+        edge.setIslandNaturalSize(shown, btnSceneObj, 120f, 48f, 1064L)
+        advanceUntilIdle()
+        assertEquals(1, fakeNative.recordedNaturalSizes.size)
+        assertEquals(120f, fakeNative.recordedNaturalSizes[0].second)
+        assertEquals(48f, fakeNative.recordedNaturalSizes[0].third)
+
+        // 4. Covered non-input platform control act is quietly dropped without faulting.
+        val coveredShown = PrimerMachineShown(1L, 2L)
+        api.presentedResult = arrayOf(
+            api.presentedResult[0],
+            NativeMachinePresented(
+                journey = 1L,
+                instance = 2L,
+                route = "top_row",
+                presentation = 3,
+                detents = emptyArray(),
+                swipePolicyKind = 0,
+                swipeControl = null,
+                swipeDownWould = 0,
+                swipeBackWould = 0,
+                pageJourney = 1L,
+                pageInstance = 1L,
+            ),
+        )
+        val did = edge.control(shown, btnSceneObj, PrimerMachineControlEvent.PRESS, null, 1100L)
+        assertEquals(PrimerMachineControlDid.DROPPED, did)
+        assertEquals(0, api.controlCalls.size)
+
+        edge.close()
+        session.close()
     }
 }
 

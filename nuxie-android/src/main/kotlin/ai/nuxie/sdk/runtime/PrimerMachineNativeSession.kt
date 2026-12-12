@@ -221,6 +221,38 @@ internal interface PrimerMachineNativeApi {
     fun sceneRowBegun(handle: Long, journey: Long, instance: Long, nowMillis: Long): Int
     fun sceneRowLeft(handle: Long, journey: Long, instance: Long): Int
     fun sceneIslands(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Array<NativeMachineIsland>?
+    fun sceneIslandState(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        index: Int,
+        statusOut: IntArray,
+    ): NativeMachineIslandState? = null.also { statusOut[0] = PRIMER_MACHINE_JNI_UNAVAILABLE }
+
+    fun sceneDrawnFields(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        statusOut: IntArray,
+    ): Array<NativeMachineDrawnField>? = emptyArray<NativeMachineDrawnField>().also {
+        statusOut[0] = PRIMER_MACHINE_OK
+    }
+
+    fun sceneSlide(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        objectKind: Int,
+        localId: Long,
+        createdId: Long,
+        pathArtboards: IntArray,
+        pathLocals: LongArray,
+        rowKeyArtboards: IntArray,
+        rowKeyHosts: LongArray,
+        rowKeyBytes: Array<ByteArray>,
+        normalized: Double,
+        nowMillis: Long,
+    ): Int = PRIMER_MACHINE_JNI_UNAVAILABLE
 }
 
 internal object JniPrimerMachineNativeApi : PrimerMachineNativeApi {
@@ -534,6 +566,42 @@ internal object JniPrimerMachineNativeApi : PrimerMachineNativeApi {
         statusOut: IntArray,
     ): Array<NativeMachineIsland>? =
         PrimerMachineNativeBridge.nativeSceneIslands(handle, journey, instance, statusOut)
+
+    override fun sceneIslandState(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        index: Int,
+        statusOut: IntArray,
+    ): NativeMachineIslandState? =
+        PrimerMachineNativeBridge.nativeSceneIslandState(handle, journey, instance, index, statusOut)
+
+    override fun sceneDrawnFields(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        statusOut: IntArray,
+    ): Array<NativeMachineDrawnField>? =
+        PrimerMachineNativeBridge.nativeSceneDrawnFields(handle, journey, instance, statusOut)
+
+    override fun sceneSlide(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        objectKind: Int,
+        localId: Long,
+        createdId: Long,
+        pathArtboards: IntArray,
+        pathLocals: LongArray,
+        rowKeyArtboards: IntArray,
+        rowKeyHosts: LongArray,
+        rowKeyBytes: Array<ByteArray>,
+        normalized: Double,
+        nowMillis: Long,
+    ): Int = PrimerMachineNativeBridge.nativeSceneSlide(
+        handle, journey, instance, objectKind, localId, createdId,
+        pathArtboards, pathLocals, rowKeyArtboards, rowKeyHosts, rowKeyBytes, normalized, nowMillis,
+    )
 }
 
 /** Boundary-safe availability probe usable from `ai.nuxie.sdk.primer` / `ai.nuxie.sdk.core`. */
@@ -1200,11 +1268,40 @@ internal class PrimerMachineNativeSession internal constructor(
         return finishDeliveryStatus(status, "sceneSwipe")
     }
 
+    /** Delivers a slider track tap/drag (`primer_machine_scene_slide`). */
+    fun sceneSlide(
+        shown: PrimerMachineShown,
+        sceneObject: NuxieSceneObject,
+        normalized: Double,
+        nowMillis: Long,
+    ): List<NuxieMachineEffectRow> {
+        val safeNormalized = if (normalized.isFinite()) normalized.coerceIn(0.0, 1.0) else 0.0
+        val status = api.sceneSlide(
+            handle = requireHandle(),
+            journey = shown.journey,
+            instance = shown.instance,
+            objectKind = sceneObject.objectKind,
+            localId = sceneObject.localId,
+            createdId = sceneObject.createdId,
+            pathArtboards = IntArray(sceneObject.path.size) { sceneObject.path[it].artboardGlobalId },
+            pathLocals = LongArray(sceneObject.path.size) { sceneObject.path[it].localId },
+            rowKeyArtboards = IntArray(sceneObject.rowKeys.size) { sceneObject.rowKeys[it].artboardGlobalId },
+            rowKeyHosts = LongArray(sceneObject.rowKeys.size) { sceneObject.rowKeys[it].hostLocalId },
+            rowKeyBytes = Array(sceneObject.rowKeys.size) { sceneObject.rowKeys[it].key },
+            normalized = safeNormalized,
+            nowMillis = nowMillis,
+        )
+        if (status == PRIMER_MACHINE_UNKNOWN_INSTANCE || status == PRIMER_MACHINE_JNI_UNAVAILABLE) {
+            return emptyList()
+        }
+        return finishDeliveryStatus(status, "sceneSlide")
+    }
+
     /**
-     * Delivers a native control edit/submit to the machine session. Returns `null`
+     * Delivers a native control act to the machine session. Returns `null`
      * when the presentation is gone (`PRIMER_MACHINE_UNKNOWN_INSTANCE`) or the target
      * is no longer an island (`PRIMER_MACHINE_NOT_AN_ISLAND`) so callers drop stale
-     * edits without faulting the session.
+     * acts without faulting the session.
      */
     fun sceneControl(
         shown: PrimerMachineShown,
@@ -1214,13 +1311,22 @@ internal class PrimerMachineNativeSession internal constructor(
         nowMillis: Long,
     ): List<NuxieMachineEffectRow>? {
         val eventCode = when (event) {
-            PrimerMachineControlEvent.CHANGE -> 1
-            PrimerMachineControlEvent.SUBMIT -> 2
+            PrimerMachineControlEvent.CHANGE -> PRIMER_MACHINE_CONTROL_CHANGE
+            PrimerMachineControlEvent.SUBMIT -> PRIMER_MACHINE_CONTROL_SUBMIT
+            PrimerMachineControlEvent.PRESS -> PRIMER_MACHINE_CONTROL_PRESS
+            PrimerMachineControlEvent.TOGGLE -> PRIMER_MACHINE_CONTROL_TOGGLE
+            PrimerMachineControlEvent.SLIDE -> PRIMER_MACHINE_CONTROL_SLIDE
+            PrimerMachineControlEvent.SELECT -> PRIMER_MACHINE_CONTROL_SELECT
         }
-        val textBytes = if (event == PrimerMachineControlEvent.CHANGE) {
-            (text ?: "").encodeToByteArray()
-        } else {
-            ByteArray(0)
+        val textBytes = when (event) {
+            PrimerMachineControlEvent.CHANGE,
+            PrimerMachineControlEvent.TOGGLE,
+            PrimerMachineControlEvent.SLIDE,
+            PrimerMachineControlEvent.SELECT,
+            -> (text ?: "").encodeToByteArray()
+            PrimerMachineControlEvent.SUBMIT,
+            PrimerMachineControlEvent.PRESS,
+            -> ByteArray(0)
         }
         val status = api.sceneControl(
             handle = requireHandle(),
@@ -1245,7 +1351,7 @@ internal class PrimerMachineNativeSession internal constructor(
     }
 
     /**
-     * Reads all active `input` islands declared for [shown] (`primer_machine_scene_island_*`),
+     * Reads all active platform islands declared for [shown] (`primer_machine_scene_island_*`),
      * handling both loaded (`objectKind` 0/1) and command-created (`objectKind` 2) objects.
      */
     fun sceneIslands(shown: PrimerMachineShown): List<PrimerMachineIsland> {
@@ -1254,6 +1360,34 @@ internal class PrimerMachineNativeSession internal constructor(
         if (status[0] == PRIMER_MACHINE_UNKNOWN_INSTANCE) return emptyList()
         checkStatus(status[0], "sceneIslands")
         return raw.orEmpty().map { it.toMachineIsland() }
+    }
+
+    /** Reads the live evaluated state and options of the platform island at [index]. */
+    fun sceneIslandState(shown: PrimerMachineShown, index: Int): PrimerMachineIslandState? {
+        if (index < 0) return null
+        val status = intArrayOf(PRIMER_MACHINE_OK)
+        val raw = api.sceneIslandState(requireHandle(), shown.journey, shown.instance, index, status)
+        if (status[0] == PRIMER_MACHINE_UNKNOWN_INSTANCE ||
+            status[0] == PRIMER_MACHINE_OUT_OF_RANGE ||
+            status[0] == PRIMER_MACHINE_JNI_UNAVAILABLE
+        ) {
+            return null
+        }
+        checkStatus(status[0], "sceneIslandState")
+        return raw?.toMachineIslandState()
+    }
+
+    /** Reads all active engine-drawn `input` fields (`appearance="custom"`) for [shown]. */
+    fun sceneDrawnFields(shown: PrimerMachineShown): List<PrimerMachineDrawnField> {
+        val status = intArrayOf(PRIMER_MACHINE_OK)
+        val raw = api.sceneDrawnFields(requireHandle(), shown.journey, shown.instance, status)
+        if (status[0] == PRIMER_MACHINE_UNKNOWN_INSTANCE ||
+            status[0] == PRIMER_MACHINE_JNI_UNAVAILABLE
+        ) {
+            return emptyList()
+        }
+        checkStatus(status[0], "sceneDrawnFields")
+        return raw.orEmpty().map { it.toMachineDrawnField() }
     }
 
     override fun close() {

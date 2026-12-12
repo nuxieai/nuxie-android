@@ -208,6 +208,10 @@ internal interface PrimerMachineIslandView {
     val view: View
     val isFocusedIsland: Boolean
     val isInteractiveIsland: Boolean
+    val requiresFirstResponderForHitTest: Boolean
+        get() = true
+    val consumesDownwardDrag: Boolean
+        get() = false
     val focusGeneration: Int
         get() = 0
     fun setContentInsets(leftPx: Int, topPx: Int, rightPx: Int, bottomPx: Int)
@@ -490,6 +494,12 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
     init {
         clipChildren = true
         clipToPadding = false
+        // Act as a non-IME focus sink so Window/ViewRootImpl does not immediately
+        // re-focus an island EditText or drawn field after blur()/clearFocus().
+        isFocusable = true
+        isFocusableInTouchMode = true
+        descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
     }
 
     /** Currently focused island view inside this overlay, if any. */
@@ -524,15 +534,20 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
         return RectF(minX, minY, maxX, maxY)
     }
 
+    /** Currently placed transform from [islandId]'s local px coordinates into overlay px coordinates. */
+    fun fieldToWorldFor(islandId: PrimerMachineIslandId): PrimerMachineAffine2D? =
+        placed[islandId]?.fieldToWorld
+
     /**
-     * Direct touches hit ONLY the currently focused island while [reach] is true.
-     * Once `ACTION_DOWN` targets the focused island, subsequent `MOVE`/`UP`/`CANCEL`
-     * events continue to dispatch to it even if the pointer drags outside its box
-     * (supporting text selection drags). Any other touch passes through (`false`).
+     * Direct touches hit:
+     * 1. Frontmost interactive direct-interaction platform controls
+     *    (`!requiresFirstResponderForHitTest`, e.g. button, toggle, slider, select),
+     *    blurring any focused text field first; OR
+     * 2. The currently focused text field / drawn field (`requiresFirstResponderForHitTest`).
      *
-     * When a clean second tap arrives within Android's double-tap timeout and slop
-     * right after Tap 1 focused an unfocused field (UNIV-7536), selects the word at
-     * the tap offset so double-tapping an unfocused field matches native `EditText`.
+     * Once `ACTION_DOWN` captures an island, subsequent `MOVE`/`UP`/`CANCEL` events
+     * continue to dispatch to it even if the pointer drags outside its box.
+     * Any other touch passes through (`false`) to the surface below.
      */
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         val action = ev.actionMasked
@@ -544,17 +559,30 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
                 recentFocusTap = null
                 return false
             }
-            val focused = focusedIsland
-            if (focused == null) {
-                recentFocusTap = null
-                return false
-            }
             val targetEntry = focusTargetEntry(ev.x, ev.y)
-            if (targetEntry == null || targetEntry.islandView !== focused) {
+            if (targetEntry == null) {
                 recentFocusTap = null
                 return false
             }
+            val targetIsland = targetEntry.islandView
             val targetRoot = targetEntry.outermostView
+            if (!targetIsland.requiresFirstResponderForHitTest) {
+                focusedIsland?.blur()
+                recentFocusTap = null
+                touchCapturedIsland = targetIsland
+                touchCapturedRoot = targetRoot
+                val handled = dispatchToChild(targetRoot, ev)
+                if (!handled) {
+                    touchCapturedIsland = null
+                    touchCapturedRoot = null
+                }
+                return handled
+            }
+            val focused = focusedIsland
+            if (focused == null || targetIsland !== focused) {
+                recentFocusTap = null
+                return false
+            }
             if (isDoubleTapFollowup(targetEntry.islandId, focused.focusGeneration, ev.x, ev.y, uptimeMillisProvider())) {
                 pendingDirectTap = PendingDirectTap(
                     islandId = targetEntry.islandId,
@@ -596,7 +624,12 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
             touchCapturedIsland = null
             touchCapturedRoot = null
         }
-        if (!reach() || !captured.isFocusedIsland || capturedView.parent == null ||
+        val stillEligible = if (captured.requiresFirstResponderForHitTest) {
+            captured.isFocusedIsland
+        } else {
+            captured.isInteractiveIsland
+        }
+        if (!reach() || !stillEligible || capturedView.parent == null ||
             capturedView.visibility != View.VISIBLE || capturedRoot.parent !== this
         ) {
             touchCapturedIsland = null
@@ -628,7 +661,7 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
             recentFocusTap = null
             val withinSlop = pending != null && !pending.movedPastSlop &&
                 hypot((ev.x - pending.downX).toDouble(), (ev.y - pending.downY).toDouble()) <= touchSlopPx
-            if (withinSlop && captured.isFocusedIsland) {
+            if (withinSlop && captured.requiresFirstResponderForHitTest && captured.isFocusedIsland) {
                 val entry = placed[pending!!.islandId]
                 val invWorld = entry?.worldToField
                 if (invWorld != null) {
@@ -638,6 +671,17 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
             }
         }
         return handled
+    }
+
+    /**
+     * Whether a downward sheet-dismiss drag starting at `(x, y)` should be yielded
+     * to an island view (either a focused text field / drawn field, or a direct-interaction
+     * drag control such as a slider or switch).
+     */
+    fun consumesDownwardDragAt(x: Float, y: Float): Boolean {
+        val target = focusTargetIsland(x, y) ?: return false
+        if (target.consumesDownwardDrag) return true
+        return target.requiresFirstResponderForHitTest && target === focusedIsland
     }
 
     private fun dispatchToChild(child: View, ev: MotionEvent): Boolean {
@@ -730,7 +774,7 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
                         event.pointerId !in takenPointers
                     ) {
                         val targetEntry = focusTargetEntry(hold.x, hold.y)
-                        if (targetEntry != null) {
+                        if (targetEntry != null && targetEntry.islandView.requiresFirstResponderForHitTest) {
                             val target = targetEntry.islandView
                             val invWorld = targetEntry.worldToField
                             val now = uptimeMillisProvider()
@@ -823,6 +867,21 @@ internal class PrimerMachineIslandsView(context: Context) : FrameLayout(context)
     }
 
     private fun placeOne(island: PrimerMachinePlacedIsland, surfaceExtent: RectF) {
+        val existing = placed[island.islandId]
+        if (existing != null && existing.islandView !== island.islandView) {
+            if (touchCapturedIsland === existing.islandView) {
+                touchCapturedIsland = null
+                touchCapturedRoot = null
+            }
+            if (existing.islandView.isFocusedIsland) existing.islandView.blur()
+            val oldView = existing.islandView.view
+            (oldView.parent as? ViewGroup)?.removeView(oldView)
+            (existing.transformWrapper.parent as? ViewGroup)?.removeView(existing.transformWrapper)
+            for (holder in existing.holders.asReversed()) {
+                (holder.parent as? ViewGroup)?.removeView(holder)
+            }
+            placed.remove(island.islandId)
+        }
         val entry = placed.getOrPut(island.islandId) {
             val wrapper = FrameLayout(context).apply {
                 clipChildren = false
