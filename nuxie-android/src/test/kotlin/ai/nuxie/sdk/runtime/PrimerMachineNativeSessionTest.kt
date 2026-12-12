@@ -348,6 +348,10 @@ class PrimerMachineNativeSessionTest {
         assertEquals(1, api.lastSwipeDirection)
         session.sceneControl(PrimerMachineShown(1L, 7L), sceneObj, PrimerMachineControlEvent.CHANGE, "hi", 3200L)
         assertEquals("hi", api.lastControlText)
+        api.nextSceneControlStatus = PRIMER_MACHINE_UNKNOWN_INSTANCE
+        assertEquals(null, session.sceneControl(PrimerMachineShown(1L, 7L), sceneObj, PrimerMachineControlEvent.CHANGE, "gone", 3201L))
+        api.nextSceneControlStatus = PRIMER_MACHINE_NOT_AN_ISLAND
+        assertEquals(null, session.sceneControl(PrimerMachineShown(1L, 7L), sceneObj, PrimerMachineControlEvent.SUBMIT, null, 3202L))
         val cid = PrimerMachineCallID(99L, 3, 12L)
         assertEquals(
             PrimerMachineCallArrivalJson(send = "server_fn", argumentsJson = """{"k":"v"}"""),
@@ -501,6 +505,7 @@ internal class RecordingMachineNativeApi : PrimerMachineNativeApi {
     var diskBytes: ByteArray = byteArrayOf(0x0A, 0x0B)
     var tracksResult: Array<NativeMachineTrack> = emptyArray()
     var nextScenePressStatus: Int = PRIMER_MACHINE_OK
+    var nextSceneControlStatus: Int? = null
     var wakeStatusResult: Int = PRIMER_MACHINE_OK
     var callArrivalStatus: Int = PRIMER_MACHINE_OK
     var callArrivalSend: String = "server_fn"
@@ -894,7 +899,9 @@ internal class RecordingMachineNativeApi : PrimerMachineNativeApi {
         val decoded = textUtf8.decodeToString()
         lastControlText = decoded
         controlCalls.add(Triple(PrimerMachineShown(journey, instance), event, decoded))
-        return PRIMER_MACHINE_OK
+        val status = nextSceneControlStatus ?: PRIMER_MACHINE_OK
+        nextSceneControlStatus = null
+        return status
     }
 
     override fun scenePageList(handle: Long, statusOut: IntArray): String {

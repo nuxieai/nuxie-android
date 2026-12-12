@@ -253,7 +253,7 @@ internal class AndroidPrimerPageSurfaceView(
         val androidId = event.getPointerId(index)
         if (!x.isFinite() || !y.isFinite()) {
             if (kind == NuxiePlayerPointerKind.UP || kind == NuxiePlayerPointerKind.EXIT) {
-                activePointerIds.remove(androidId)?.let { liftedPointerIds.add(it) }
+                activePointerIds.remove(androidId)
             }
             return null
         }

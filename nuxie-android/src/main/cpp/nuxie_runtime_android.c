@@ -5674,12 +5674,20 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerSceneTextCopy(
         size_t written = 0;
         status = copy_fn(native_player, last_step, &owned.scene, buf, needed, &written);
         if (status == NUX_STATUS_OK) {
-          struct NuxStringView view = {(const char *)buf, written};
-          out_text = new_string_view(env, view);
-          if (out_text == NULL) status = NUX_STATUS_RUNTIME_ERROR;
+          if (written > needed) {
+            status = NUX_STATUS_RUNTIME_ERROR;
+          } else {
+            struct NuxStringView view = {(const char *)buf, written};
+            out_text = new_string_view(env, view);
+            if (out_text == NULL) status = NUX_STATUS_RUNTIME_ERROR;
+          }
         }
-        // Clear buffer before freeing so password text does not linger on the heap.
-        memset(buf, 0, needed);
+        // Scrub buffer through a volatile pointer so the compiler cannot elide
+        // zeroing before free() when password text was copied.
+        volatile uint8_t *wipe = (volatile uint8_t *)buf;
+        for (size_t i = 0; i < needed; ++i) {
+          wipe[i] = 0;
+        }
         free(buf);
       }
     }

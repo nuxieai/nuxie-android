@@ -3,6 +3,7 @@ package ai.nuxie.sdk.primer
 import ai.nuxie.sdk.logging.NuxieLog
 import ai.nuxie.sdk.runtime.NuxieSceneObject
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -634,18 +635,18 @@ internal class PrimerMachineSheetPresenter(
         control: PrimerMachineControl,
         onDone: () -> Unit,
     ) {
-        if (isEnded() || isLaneStopped()) {
+        if (isEnded() || isLaneStopped() || !scope.isActive) {
             onDone()
             return
         }
-        var finished = false
+        val finished = AtomicBoolean(false)
         fun finishOnce() {
-            if (finished) return
-            finished = true
-            onDone()
+            if (finished.compareAndSet(false, true)) {
+                onDone()
+            }
         }
         val posted = postToLane(
-            onCancelled = { scope.launch { finishOnce() } },
+            onCancelled = { finishOnce() },
         ) {
             try {
                 runDelivery { currentEdge, now ->
@@ -1202,7 +1203,14 @@ internal class PrimerMachineSheetPresenter(
     /** Cancels background coroutines owned by this presenter after it is done. */
     fun closeScope() {
         cancelWakeJob()
+        synchronized(lock) { laneStopped = true }
+        laneChannel.close()
         scope.cancel()
+        val failure = CancellationException("PrimerMachineSheetPresenter lane closed")
+        while (true) {
+            val remaining = laneChannel.tryReceive().getOrNull() ?: break
+            remaining.onCancelled(failure)
+        }
     }
 
     private companion object {

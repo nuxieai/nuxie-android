@@ -1200,13 +1200,19 @@ internal class PrimerMachineNativeSession internal constructor(
         return finishDeliveryStatus(status, "sceneSwipe")
     }
 
+    /**
+     * Delivers a native control edit/submit to the machine session. Returns `null`
+     * when the presentation is gone (`PRIMER_MACHINE_UNKNOWN_INSTANCE`) or the target
+     * is no longer an island (`PRIMER_MACHINE_NOT_AN_ISLAND`) so callers drop stale
+     * edits without faulting the session.
+     */
     fun sceneControl(
         shown: PrimerMachineShown,
         field: NuxieSceneObject,
         event: PrimerMachineControlEvent,
         text: String?,
         nowMillis: Long,
-    ): List<NuxieMachineEffectRow> {
+    ): List<NuxieMachineEffectRow>? {
         val eventCode = when (event) {
             PrimerMachineControlEvent.CHANGE -> 1
             PrimerMachineControlEvent.SUBMIT -> 2
@@ -1232,6 +1238,9 @@ internal class PrimerMachineNativeSession internal constructor(
             textUtf8 = textBytes,
             nowMillis = nowMillis,
         )
+        if (status == PRIMER_MACHINE_UNKNOWN_INSTANCE || status == PRIMER_MACHINE_NOT_AN_ISLAND) {
+            return null
+        }
         return finishDeliveryStatus(status, "sceneControl")
     }
 
