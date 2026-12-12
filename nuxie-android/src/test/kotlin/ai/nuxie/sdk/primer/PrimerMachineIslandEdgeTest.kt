@@ -1923,33 +1923,10 @@ class PrimerMachineIslandEdgeTest {
             )
         }
 
-        val session = PrimerMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), api)
-        val edge = PrimerMachineEdge(
-            session = session,
-            store = object : PrimerMachineStore {
-                override fun perform(call: PrimerMachineCall): Deferred<PrimerMachineReply> =
-                    CompletableDeferred(PrimerMachineReply.Answer(emptyList()))
-            },
-            byteSource = object : PrimerMachineByteSource {
-                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
-            },
-            keepDisk = { true },
-            tracked = {},
-            serverCall = {},
-            onReport = {},
-            runtime = NuxieRuntime(fakeNative),
-            platformFontBytes = { byteArrayOf(1, 2, 3) },
-            onPageFrame = { _, _ -> },
-            dispatcher = dispatcher,
-            presenterDispatcher = dispatcher,
-            workDispatcher = dispatcher,
-        )
-        edge.start("go", emptyMap(), 1000L)
-        advanceUntilIdle()
-
         val context = RuntimeEnvironment.getApplication()
         var firstDoneCount = 0
         var wiredEditsDone: (() -> Unit)? = null
+        lateinit var edge: PrimerMachineEdge
         val wiredDrawn = PrimerMachineDrawnField(
             context = context,
             islandId = PrimerMachineIslandId(shown, drawnBoxObj.islandObjectKey()),
@@ -1965,6 +1942,39 @@ class PrimerMachineIslandEdgeTest {
             onOffsetAt = { _, _ -> null },
         )
         wiredDrawn.fieldSceneObject = drawnFieldObj
+
+        val session = PrimerMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), api)
+        edge = PrimerMachineEdge(
+            session = session,
+            store = object : PrimerMachineStore {
+                override fun perform(call: PrimerMachineCall): Deferred<PrimerMachineReply> =
+                    CompletableDeferred(PrimerMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : PrimerMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = {},
+            onReport = {},
+            runtime = NuxieRuntime(fakeNative),
+            platformFontBytes = { byteArrayOf(1, 2, 3) },
+            onPageFrame = { _, frame ->
+                val read = frame.drawnFields.firstOrNull() ?: return@PrimerMachineEdge
+                wiredDrawn.reconcile(
+                    inputState = read.inputState,
+                    sceneText = read.text,
+                    caretRect = read.caretRect,
+                    selectionRects = read.selectionRects,
+                )
+            },
+            dispatcher = dispatcher,
+            presenterDispatcher = dispatcher,
+            workDispatcher = dispatcher,
+        )
+        edge.start("go", emptyMap(), 1000L)
+        advanceUntilIdle()
+
         wiredDrawn.reconcile(
             inputState = NuxieTextInputState(1L, true, false, 3, 3, 3, false, 0, 0),
             sceneText = "old",
@@ -1990,13 +2000,29 @@ class PrimerMachineIslandEdgeTest {
         )
         assertEquals("old!", wiredDrawn.mirrorText)
 
-        // Now step the frame -> onDone fires and editsWaiting drops to 0.
-        fakeNative.sceneTextByObject[drawnFieldObj] = "old!"
+        // Now step via renderFrame with an Experience-transformed value ("OLD!"):
+        // onDone MUST fire BEFORE deliverPageFrames so wiredDrawn reconciles "OLD!" immediately!
+        fakeNative.sceneTextByObject[drawnFieldObj] = "OLD!"
         fakeNative.textInputStateByObject[drawnFieldObj] = NuxieTextInputState(3L, true, false, 4, 4, 4, false, 0, 0)
         edge.renderFrame(nowMillis = 1016L, elapsedSeconds = 0.016, monotonicSeconds = 1.016)
         advanceUntilIdle()
         assertEquals(1, firstDoneCount)
         assertEquals(0, wiredDrawn.editsWaiting)
+        assertEquals("Stepped renderFrame must reconcile transformed engine text immediately", "OLD!", wiredDrawn.mirrorText)
+
+        // Also verify stepPage finishes drawn actions BEFORE deliverPageFrames!
+        assertTrue(ic.commitText("?", 1))
+        advanceUntilIdle()
+        assertEquals(1, firstDoneCount)
+        assertEquals(1, wiredDrawn.editsWaiting)
+        assertEquals("OLD!?", wiredDrawn.mirrorText)
+        fakeNative.sceneTextByObject[drawnFieldObj] = "DONE"
+        fakeNative.textInputStateByObject[drawnFieldObj] = NuxieTextInputState(4L, true, false, 4, 4, 4, false, 0, 0)
+        edge.stepPage(shown = shown, elapsedSeconds = 0.016, nowMillis = 1032L, monotonicSeconds = 1.032)
+        advanceUntilIdle()
+        assertEquals(2, firstDoneCount)
+        assertEquals(0, wiredDrawn.editsWaiting)
+        assertEquals("Stepped stepPage must reconcile transformed engine text immediately", "DONE", wiredDrawn.mirrorText)
 
         // Queuing another edit and closing edge before renderFrame flushes onDone (no leak).
         var secondDoneCount = 0

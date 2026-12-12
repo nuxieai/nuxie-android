@@ -869,6 +869,8 @@ internal class PrimerMachineEdge(
                     }
                 }
                 if (faulted == null) {
+                    finishDrawnActions(completedDrawnActions)
+                    completedDrawnActions.clear()
                     deliverPageFrames(
                         latestShown = latestShown,
                         steppedPages = steppedPages,
@@ -1073,6 +1075,8 @@ internal class PrimerMachineEdge(
                 val updatedShown = session.readPresented()
                 reconcilePagesAndAssets(updatedShown, hostRows)
                 if (faulted == null) {
+                    finishDrawnActions(drawnActions)
+                    drawnActions.clear()
                     deliverPageFrames(
                         latestShown = updatedShown,
                         steppedPages = steppedPages,
