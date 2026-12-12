@@ -1,7 +1,9 @@
 package ai.nuxie.sdk.primer
 
 import ai.nuxie.sdk.logging.NuxieLog
+import ai.nuxie.sdk.runtime.NuxiePlayerTextEdit
 import ai.nuxie.sdk.runtime.NuxieSceneObject
+import java.math.BigDecimal
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -28,10 +30,14 @@ internal sealed class PrimerMachineSwipeDid {
     data object Stopped : PrimerMachineSwipeDid()
 }
 
-/** Which native text-field control event was sent to the edge (never carrying text). */
+/** Which native platform control event was sent to the edge (never carrying field text). */
 internal enum class PrimerMachineControlEvent {
     CHANGE,
     SUBMIT,
+    PRESS,
+    TOGGLE,
+    SLIDE,
+    SELECT,
 }
 
 /** Result of delivering a native control edit to a [PrimerMachinePresenterEdge]. */
@@ -86,6 +92,27 @@ internal interface PrimerMachinePresenterEdge : PrimerRecordEdge {
         text: String?,
         nowMillis: Long,
     ): PrimerMachineControlDid = PrimerMachineControlDid.DROPPED
+
+    suspend fun queueTextEdits(
+        pageShown: PrimerMachineShown,
+        edits: List<NuxiePlayerTextEdit>,
+        submitEnter: Boolean = false,
+    ) {}
+
+    suspend fun setIslandNaturalSize(
+        pageShown: PrimerMachineShown,
+        box: NuxieSceneObject,
+        widthDp: Float?,
+        heightDp: Float?,
+        nowMillis: Long,
+    ) {}
+
+    fun drawnFieldOffsetAt(
+        pageShown: PrimerMachineShown,
+        field: NuxieSceneObject,
+        worldX: Float,
+        worldY: Float,
+    ): Int? = null
 }
 
 /**
@@ -625,7 +652,7 @@ internal class PrimerMachineSheetPresenter(
     }
 
     /**
-     * Serializes one native island field edit/submit onto the presenter lane in strict
+     * Serializes one native platform control act onto the presenter lane in strict
      * FIFO order without merging, guaranteeing [onDone] runs even if dropped or stopped.
      * Field text is never logged.
      */
@@ -636,6 +663,10 @@ internal class PrimerMachineSheetPresenter(
         onDone: () -> Unit,
     ) {
         if (isEnded() || isLaneStopped() || !scope.isActive) {
+            onDone()
+            return
+        }
+        if (control is PrimerMachineControl.Slide && !control.value.isFinite()) {
             onDone()
             return
         }
@@ -650,12 +681,17 @@ internal class PrimerMachineSheetPresenter(
         ) {
             try {
                 runDelivery { currentEdge, now ->
-                    val event = when (control) {
-                        is PrimerMachineControl.Change -> PrimerMachineControlEvent.CHANGE
-                        PrimerMachineControl.Submit -> PrimerMachineControlEvent.SUBMIT
+                    val (event, payload) = when (control) {
+                        is PrimerMachineControl.Change -> PrimerMachineControlEvent.CHANGE to control.text
+                        PrimerMachineControl.Submit -> PrimerMachineControlEvent.SUBMIT to null
+                        PrimerMachineControl.Press -> PrimerMachineControlEvent.PRESS to null
+                        is PrimerMachineControl.Toggle ->
+                            PrimerMachineControlEvent.TOGGLE to if (control.checked) "true" else "false"
+                        is PrimerMachineControl.Slide ->
+                            PrimerMachineControlEvent.SLIDE to formatFiniteSlideNumber(control.value)
+                        is PrimerMachineControl.Select -> PrimerMachineControlEvent.SELECT to control.value
                     }
-                    val text = (control as? PrimerMachineControl.Change)?.text
-                    currentEdge.control(shown, field, event, text, now)
+                    currentEdge.control(shown, field, event, payload, now)
                 }
             } finally {
                 finishOnce()
@@ -664,6 +700,73 @@ internal class PrimerMachineSheetPresenter(
         if (!posted) {
             finishOnce()
         }
+    }
+
+    /**
+     * Serializes one batch of targeted UTF-16 text edits (and optional Enter submit) for
+     * an engine-drawn `input` onto the presenter lane in strict FIFO order.
+     */
+    fun onDrawnFieldEdits(
+        pageShown: PrimerMachineShown,
+        edits: List<NuxiePlayerTextEdit>,
+        submitEnter: Boolean = false,
+        onDone: () -> Unit = {},
+    ) {
+        if ((edits.isEmpty() && !submitEnter) || isEnded() || isLaneStopped() || !scope.isActive) {
+            onDone()
+            return
+        }
+        val finished = AtomicBoolean(false)
+        fun finishOnce() {
+            if (finished.compareAndSet(false, true)) {
+                onDone()
+            }
+        }
+        val posted = postToLane(
+            onCancelled = { finishOnce() },
+        ) {
+            try {
+                runDelivery { currentEdge, _ ->
+                    currentEdge.queueTextEdits(pageShown, edits, submitEnter)
+                }
+            } finally {
+                finishOnce()
+            }
+        }
+        if (!posted) {
+            finishOnce()
+        }
+    }
+
+    /** Reports a platform control's measured intrinsic size (in dp) to the engine layout box. */
+    fun onIslandNaturalSize(
+        pageShown: PrimerMachineShown,
+        box: NuxieSceneObject,
+        widthDp: Float?,
+        heightDp: Float?,
+    ) {
+        if (isEnded() || isLaneStopped() || !scope.isActive) return
+        postToLane {
+            runDelivery { currentEdge, now ->
+                currentEdge.setIslandNaturalSize(pageShown, box, widthDp, heightDp, now)
+            }
+        }
+    }
+
+    /** Synchronously hit-tests a world-space dp point inside a drawn `input` to a UTF-16 offset. */
+    fun drawnFieldOffsetAt(
+        pageShown: PrimerMachineShown,
+        field: NuxieSceneObject,
+        worldX: Float,
+        worldY: Float,
+    ): Int? {
+        val currentEdge = activeEdge() ?: return null
+        return currentEdge.drawnFieldOffsetAt(pageShown, field, worldX, worldY)
+    }
+
+    private fun formatFiniteSlideNumber(value: Double): String {
+        val normalized = if (value == 0.0) 0.0 else value
+        return BigDecimal.valueOf(normalized).stripTrailingZeros().toPlainString()
     }
 
     /**

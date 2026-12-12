@@ -853,6 +853,61 @@ internal class NuxieRuntimePlayer internal constructor(
         throw NuxieRuntimeCallException("trust pointer times", status)
     }
 
+    /** Reports or clears a platform control's measured intrinsic size in dp (`nux_player_island_natural_size_set`). */
+    fun setIslandNaturalSize(sceneObject: NuxieSceneObject, widthDp: Float?, heightDp: Float?): Boolean {
+        val hasSize = widthDp != null && heightDp != null &&
+            widthDp.isFinite() && heightDp.isFinite() && widthDp >= 0f && heightDp >= 0f
+        val status = native.playerIslandNaturalSizeSet(
+            requireHandle(),
+            sceneObject,
+            hasSize,
+            if (hasSize) widthDp!! else 0f,
+            if (hasSize) heightDp!! else 0f,
+        )
+        if (status == NUX_STATUS_OK) return true
+        if (status == 3) return false // NUX_STATUS_NOT_FOUND
+        throw NuxieRuntimeCallException("set island natural size", status)
+    }
+
+    /** Reads step-named UTF-16 editing/composition state for a drawn `TextInput`. */
+    fun textInputState(sceneObject: NuxieSceneObject): NuxieTextInputState? {
+        val result = native.playerTextInputState(requireHandle(), sceneObject)
+        if (result.status == NUX_STATUS_OK) return result.value
+        if (result.status == 3 || result.status == 9) return null // NOT_FOUND or HANDLE_MISMATCH
+        throw NuxieRuntimeCallException("read text input state", result.status)
+    }
+
+    /** Reads the world-space caret rectangle at [utf16Offset] for a drawn `TextInput`. */
+    fun textInputCaretRect(sceneObject: NuxieSceneObject, utf16Offset: Int): NuxieTextInputRect? {
+        if (utf16Offset < 0) return null
+        val result = native.playerTextInputCaretRect(requireHandle(), sceneObject, utf16Offset)
+        if (result.status == NUX_STATUS_OK) return result.value
+        if (result.status == 3 || result.status == 9) return null
+        throw NuxieRuntimeCallException("read text input caret rect", result.status)
+    }
+
+    /** Reads world-space selection rectangles for UTF-16 range `[startUtf16, endUtf16)`. */
+    fun textInputSelectionRects(
+        sceneObject: NuxieSceneObject,
+        startUtf16: Int,
+        endUtf16: Int,
+    ): List<NuxieTextInputRect> {
+        if (startUtf16 < 0 || endUtf16 <= startUtf16) return emptyList()
+        val result = native.playerTextInputSelectionRects(requireHandle(), sceneObject, startUtf16, endUtf16)
+        if (result.status == NUX_STATUS_OK) return result.value.orEmpty()
+        if (result.status == 3 || result.status == 9) return emptyList()
+        throw NuxieRuntimeCallException("read text input selection rects", result.status)
+    }
+
+    /** Hit-tests a world-space point `(x, y)` inside a drawn `TextInput` to a UTF-16 offset. */
+    fun textInputOffsetAt(sceneObject: NuxieSceneObject, x: Float, y: Float): Int? {
+        if (!x.isFinite() || !y.isFinite()) return null
+        val result = native.playerTextInputOffsetAt(requireHandle(), sceneObject, x, y)
+        if (result.status == NUX_STATUS_OK) return result.value
+        if (result.status == 3 || result.status == 9) return null
+        throw NuxieRuntimeCallException("hit-test text input offset", result.status)
+    }
+
     fun videoSetCaptions(component: Long, language: String, cues: List<NuxieVideoCaptionCue>) {
         require(component >= 0)
         val status = native.videoSetCaptions(requireHandle(), component, language, cues)
@@ -976,6 +1031,7 @@ internal class NuxieRuntimePlayer internal constructor(
         correlationId: ULong = 0uL,
         textRunNames: List<String> = emptyList(),
         focusInputs: List<NuxieFocusInput> = emptyList(),
+        textEdits: List<NuxiePlayerTextEdit> = emptyList(),
     ): NuxiePlayerStepOutcome {
         require(elapsedSeconds.isFinite() && elapsedSeconds >= 0.0) {
             "Player elapsed seconds must be finite and nonnegative"
@@ -986,19 +1042,26 @@ internal class NuxieRuntimePlayer internal constructor(
         val auxiliary = interactionPlayer
         val focusPlayer = if (stateMachine) this else auxiliary?.takeIf { it.stateMachine }
         val encodedFocus = if (focusPlayer != null) encodeFocusInputs(focusInputs) else emptyList()
+        val encodedTextEdits = if (textEdits.isEmpty()) emptyList() else textEdits.map(NuxiePlayerTextEdit::toNative)
         if (auxiliary == null) {
-            return stepSingle(inputs, pointers, nativeElapsed, correlationId, textRunNames, encodedFocus)
+            return stepSingle(inputs, pointers, nativeElapsed, correlationId, textRunNames, encodedFocus, encodedTextEdits)
                 .copy(focusState = focusPlayer?.readFocusState())
         }
         try {
             val stepsInteraction = interactionStepPending || inputs.isNotEmpty() ||
-                pointers.isNotEmpty() || focusInputs.isNotEmpty()
-            val primary = stepSingle(emptyList(), pointers, nativeElapsed, correlationId,
+                pointers.isNotEmpty() || focusInputs.isNotEmpty() || textEdits.isNotEmpty()
+            val primary = stepSingle(
+                emptyList(), pointers, nativeElapsed, correlationId,
                 if (stepsInteraction) emptyList() else textRunNames,
-                if (focusPlayer === this) encodedFocus else emptyList())
+                if (focusPlayer === this) encodedFocus else emptyList(),
+                if (focusPlayer === this) encodedTextEdits else emptyList(),
+            )
             if (!stepsInteraction) return primary.copy(focusState = focusPlayer?.readFocusState())
-            val interaction = auxiliary.stepSingle(inputs, pointers, 0f, correlationId, textRunNames,
-                if (focusPlayer === auxiliary) encodedFocus else emptyList())
+            val interaction = auxiliary.stepSingle(
+                inputs, pointers, 0f, correlationId, textRunNames,
+                if (focusPlayer === auxiliary) encodedFocus else emptyList(),
+                if (focusPlayer === auxiliary) encodedTextEdits else emptyList(),
+            )
             interactionStepPending = false
             return NuxiePlayerStepOutcome(
                 keepGoing = primary.keepGoing || interaction.keepGoing,
@@ -1043,16 +1106,30 @@ internal class NuxieRuntimePlayer internal constructor(
         correlationId: ULong,
         textRunNames: List<String>,
         focusInputs: List<NativeFocusInput>,
+        textEdits: List<NativePlayerTextEdit>,
     ): NuxiePlayerStepOutcome {
-        val result = native.stepPlayer(
-            playerHandle = owned.require(),
-            inputs = encodePlayerInputs(inputs),
-            pointers = encodePlayerPointers(pointers),
-            elapsedSeconds = nativeElapsed,
-            correlationId = correlationId.toLong(),
-            textRunNames = textRunNames,
-            focusInputs = focusInputs,
-        )
+        val result = if (textEdits.isEmpty()) {
+            native.stepPlayer(
+                playerHandle = owned.require(),
+                inputs = encodePlayerInputs(inputs),
+                pointers = encodePlayerPointers(pointers),
+                elapsedSeconds = nativeElapsed,
+                correlationId = correlationId.toLong(),
+                textRunNames = textRunNames,
+                focusInputs = focusInputs,
+            )
+        } else {
+            native.stepPlayer(
+                playerHandle = owned.require(),
+                inputs = encodePlayerInputs(inputs),
+                pointers = encodePlayerPointers(pointers),
+                elapsedSeconds = nativeElapsed,
+                correlationId = correlationId.toLong(),
+                textRunNames = textRunNames,
+                focusInputs = focusInputs,
+                textEdits = textEdits,
+            )
+        }
         if (result.status != NUX_STATUS_OK) {
             throw NuxieRuntimeCallException("step player", result.status)
         }

@@ -312,4 +312,35 @@ internal object PrimerMachineNativeBridge {
         instance: Long,
         statusOut: IntArray,
     ): Array<NativeMachineIsland>?
+
+    external fun nativeSceneIslandState(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        index: Int,
+        statusOut: IntArray,
+    ): NativeMachineIslandState?
+
+    external fun nativeSceneDrawnFields(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        statusOut: IntArray,
+    ): Array<NativeMachineDrawnField>?
+
+    external fun nativeSceneSlide(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        objectKind: Int,
+        localId: Long,
+        createdId: Long,
+        pathArtboards: IntArray,
+        pathLocals: LongArray,
+        rowKeyArtboards: IntArray,
+        rowKeyHosts: LongArray,
+        rowKeyBytes: Array<ByteArray>,
+        normalized: Double,
+        nowMillis: Long,
+    ): Int
 }

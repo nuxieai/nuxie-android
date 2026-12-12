@@ -537,6 +537,39 @@ internal interface NuxieTypedRuntimeNative : NuxieSemanticNative {
 
     fun playerTrustPointerTimes(playerHandle: Long): Int = 0
 
+    fun playerIslandNaturalSizeSet(
+        playerHandle: Long,
+        sceneObject: NuxieSceneObject,
+        hasSize: Boolean,
+        width: Float,
+        height: Float,
+    ): Int = 3 // NUX_STATUS_NOT_FOUND
+
+    fun playerTextInputState(
+        playerHandle: Long,
+        sceneObject: NuxieSceneObject,
+    ): NativeCallResult<NuxieTextInputState> = NativeCallResult(3, null)
+
+    fun playerTextInputCaretRect(
+        playerHandle: Long,
+        sceneObject: NuxieSceneObject,
+        utf16Offset: Int,
+    ): NativeCallResult<NuxieTextInputRect> = NativeCallResult(3, null)
+
+    fun playerTextInputSelectionRects(
+        playerHandle: Long,
+        sceneObject: NuxieSceneObject,
+        startUtf16: Int,
+        endUtf16: Int,
+    ): NativeCallResult<List<NuxieTextInputRect>> = NativeCallResult(3, emptyList())
+
+    fun playerTextInputOffsetAt(
+        playerHandle: Long,
+        sceneObject: NuxieSceneObject,
+        x: Float,
+        y: Float,
+    ): NativeCallResult<Int> = NativeCallResult(3, null)
+
     fun freePlayer(handle: Long): Unit = error("freePlayer is not implemented")
 
     fun newAndroidVulkanRenderer(pixelWidth: Int, pixelHeight: Int): Long =
@@ -636,6 +669,25 @@ internal interface NuxieTypedRuntimeNative : NuxieSemanticNative {
         textRunNames: List<String> = emptyList(),
         focusInputs: List<NativeFocusInput> = emptyList(),
     ): NativeCallResult<NativePlayerStepOutcome> = error("stepPlayer is not implemented")
+
+    fun stepPlayer(
+        playerHandle: Long,
+        inputs: List<NativePlayerInput>,
+        pointers: List<NativePlayerPointer>,
+        elapsedSeconds: Float,
+        correlationId: Long,
+        textRunNames: List<String>,
+        focusInputs: List<NativeFocusInput>,
+        textEdits: List<NativePlayerTextEdit>,
+    ): NativeCallResult<NativePlayerStepOutcome> = stepPlayer(
+        playerHandle = playerHandle,
+        inputs = inputs,
+        pointers = pointers,
+        elapsedSeconds = elapsedSeconds,
+        correlationId = correlationId,
+        textRunNames = textRunNames,
+        focusInputs = focusInputs,
+    )
 
     fun freeViewModel(handle: Long): Int = error("freeViewModel is not implemented")
 }
@@ -898,6 +950,82 @@ internal object JniNuxieTypedRuntimeNative : NuxieTypedRuntimeNative {
     }
     override fun playerTrustPointerTimes(playerHandle: Long): Int =
         NuxieRuntimeBridge.nativePlayerTrustPointerTimes(playerHandle)
+
+    override fun playerIslandNaturalSizeSet(
+        playerHandle: Long,
+        sceneObject: NuxieSceneObject,
+        hasSize: Boolean,
+        width: Float,
+        height: Float,
+    ): Int = NuxieRuntimeBridge.nativePlayerIslandNaturalSizeSet(
+        playerHandle,
+        sceneObject.toNativeSceneObject(),
+        hasSize,
+        width,
+        height,
+    )
+
+    override fun playerTextInputState(
+        playerHandle: Long,
+        sceneObject: NuxieSceneObject,
+    ): NativeCallResult<NuxieTextInputState> {
+        val status = intArrayOf(4)
+        val raw = NuxieRuntimeBridge.nativePlayerTextInputState(
+            playerHandle,
+            sceneObject.toNativeSceneObject(),
+            status,
+        )
+        return NativeCallResult(status.single(), raw?.toTextInputState())
+    }
+
+    override fun playerTextInputCaretRect(
+        playerHandle: Long,
+        sceneObject: NuxieSceneObject,
+        utf16Offset: Int,
+    ): NativeCallResult<NuxieTextInputRect> {
+        val status = intArrayOf(4)
+        val raw = NuxieRuntimeBridge.nativePlayerTextInputCaretRect(
+            playerHandle,
+            sceneObject.toNativeSceneObject(),
+            utf16Offset,
+            status,
+        )
+        return NativeCallResult(status.single(), raw?.toTextInputRect())
+    }
+
+    override fun playerTextInputSelectionRects(
+        playerHandle: Long,
+        sceneObject: NuxieSceneObject,
+        startUtf16: Int,
+        endUtf16: Int,
+    ): NativeCallResult<List<NuxieTextInputRect>> {
+        val status = intArrayOf(4)
+        val raw = NuxieRuntimeBridge.nativePlayerTextInputSelectionRects(
+            playerHandle,
+            sceneObject.toNativeSceneObject(),
+            startUtf16,
+            endUtf16,
+            status,
+        )
+        return NativeCallResult(status.single(), raw?.map(NativeTextInputRect::toTextInputRect))
+    }
+
+    override fun playerTextInputOffsetAt(
+        playerHandle: Long,
+        sceneObject: NuxieSceneObject,
+        x: Float,
+        y: Float,
+    ): NativeCallResult<Int> {
+        val status = intArrayOf(4)
+        val offset = NuxieRuntimeBridge.nativePlayerTextInputOffsetAt(
+            playerHandle,
+            sceneObject.toNativeSceneObject(),
+            x,
+            y,
+            status,
+        )
+        return NativeCallResult(status.single(), offset.takeIf { status.single() == 0 })
+    }
     override fun freeSemantics(snapshot: Long) = NuxieRuntimeBridge.nativeSemanticSnapshotFree(snapshot)
     override fun fieldStringCopy(player: Long, snapshot: Long, nodeId: Long, name: String): NativeCallResult<ByteArray> {
         val status = intArrayOf(4)
@@ -1121,6 +1249,26 @@ internal object JniNuxieTypedRuntimeNative : NuxieTypedRuntimeNative {
         correlationId: Long,
         textRunNames: List<String>,
         focusInputs: List<NativeFocusInput>,
+    ): NativeCallResult<NativePlayerStepOutcome> = stepPlayer(
+        playerHandle = playerHandle,
+        inputs = inputs,
+        pointers = pointers,
+        elapsedSeconds = elapsedSeconds,
+        correlationId = correlationId,
+        textRunNames = textRunNames,
+        focusInputs = focusInputs,
+        textEdits = emptyList(),
+    )
+
+    override fun stepPlayer(
+        playerHandle: Long,
+        inputs: List<NativePlayerInput>,
+        pointers: List<NativePlayerPointer>,
+        elapsedSeconds: Float,
+        correlationId: Long,
+        textRunNames: List<String>,
+        focusInputs: List<NativeFocusInput>,
+        textEdits: List<NativePlayerTextEdit>,
     ): NativeCallResult<NativePlayerStepOutcome> {
         val status = intArrayOf(NUX_STATUS_RUNTIME_ERROR)
         val outcome = NuxieRuntimeBridge.nativePlayerStepTyped(
@@ -1140,6 +1288,7 @@ internal object JniNuxieTypedRuntimeNative : NuxieTypedRuntimeNative {
             correlationId = correlationId,
             textRunNames = textRunNames.map { it.encodeToByteArray() }.toTypedArray(),
             focusInputs = focusInputs.toTypedArray(),
+            textEdits = if (textEdits.isEmpty()) null else textEdits.toTypedArray(),
             statusOut = status,
         )
         return NativeCallResult(status.single(), outcome)

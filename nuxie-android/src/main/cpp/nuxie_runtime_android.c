@@ -52,8 +52,13 @@ _Static_assert(offsetof(NuxPlayerStepInfoExt, swipe_count) ==
 _Static_assert(offsetof(NuxPlayerStepInfoExt, press_count) ==
                    offsetof(NuxPlayerStepInfoExt, swipe_count) + sizeof(size_t),
                "Stage 8 NuxPlayerStepInfo::press_count layout mismatch");
+#if defined(NUX_PLAYER_PRESS_SLIDE)
 _Static_assert(sizeof(NuxExtPlayerPress) == sizeof(struct NuxPlayerPress),
-               "NuxExtPlayerPress size must match Stage 8 NuxPlayerPress");
+               "NuxExtPlayerPress size must match NuxPlayerPress");
+#else
+_Static_assert(offsetof(NuxExtPlayerPress, value) == sizeof(struct NuxPlayerPress),
+               "NuxExtPlayerPress prefix must match pre-slide NuxPlayerPress");
+#endif
 _Static_assert(sizeof(NuxExtPlayerSwipe) == sizeof(struct NuxPlayerSwipe),
                "NuxExtPlayerSwipe size must match Stage 8 NuxPlayerSwipe");
 #else
@@ -78,6 +83,36 @@ _Static_assert(offsetof(NuxPlayerStepInfoExt, swipe_count) ==
 _Static_assert(offsetof(NuxPlayerStepInfoExt, press_count) ==
                    offsetof(NuxPlayerStepInfoExt, swipe_count) + sizeof(size_t),
                "NuxPlayerStepInfoExt::press_count layout mismatch");
+#endif
+
+#if defined(NUX_PLAYER_TEXT_EDIT_FOCUS)
+typedef struct NuxPlayerStep NuxPlayerStepExt;
+#define NUX_STEP_BASE_PTR(ext) (&(ext))
+#define NUX_STEP_SET_TEXT_EDITS(ext, ptr, cnt) \
+  do { \
+    (ext).text_edits = (const struct NuxPlayerTextEdit *)(ptr); \
+    (ext).text_edit_count = (cnt); \
+  } while (0)
+_Static_assert(sizeof(NuxExtPlayerTextEdit) == sizeof(struct NuxPlayerTextEdit),
+               "NuxExtPlayerTextEdit size must match NuxPlayerTextEdit");
+_Static_assert(sizeof(NuxExtTextInputState) == sizeof(struct NuxTextInputState),
+               "NuxExtTextInputState size must match NuxTextInputState");
+_Static_assert(sizeof(NuxExtTextInputRect) == sizeof(struct NuxTextInputRect),
+               "NuxExtTextInputRect size must match NuxTextInputRect");
+#else
+typedef struct NuxPlayerStepExt {
+  struct NuxPlayerStep base;
+  const NuxExtPlayerTextEdit *text_edits;
+  size_t text_edit_count;
+} NuxPlayerStepExt;
+#define NUX_STEP_BASE_PTR(ext) (&(ext).base)
+#define NUX_STEP_SET_TEXT_EDITS(ext, ptr, cnt) \
+  do { \
+    (ext).text_edits = (ptr); \
+    (ext).text_edit_count = (cnt); \
+  } while (0)
+_Static_assert(offsetof(NuxPlayerStepExt, text_edits) == sizeof(struct NuxPlayerStep),
+               "NuxPlayerStepExt must append directly to NuxPlayerStep");
 #endif
 
 // Native diagnostics use the same Kotlin policy as every other SDK log.
@@ -3233,6 +3268,203 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerFocusState(
   return result;
 }
 
+typedef struct OwnedSceneObject {
+  PrimerMachineSceneObject scene;
+  PrimerMachineScenePathSegment *path;
+  PrimerMachineSceneRowKey *row_keys;
+  uint8_t **row_key_buffers;
+  size_t row_key_count;
+} OwnedSceneObject;
+
+typedef struct SceneObjectFields {
+  jfieldID object_kind;
+  jfieldID local_id;
+  jfieldID created_id;
+  jfieldID path_artboards;
+  jfieldID path_locals;
+  jfieldID row_key_artboards;
+  jfieldID row_key_hosts;
+  jfieldID row_key_bytes;
+} SceneObjectFields;
+
+static void free_owned_scene_object(OwnedSceneObject *obj);
+static int resolve_scene_object_fields(JNIEnv *env, jclass cls, SceneObjectFields *out);
+static NuxStatus unmarshal_java_scene_object(JNIEnv *env, jobject jobj,
+                                             const SceneObjectFields *fields,
+                                             OwnedSceneObject *out);
+
+struct owned_text_edits {
+  NuxExtPlayerTextEdit *values;
+  OwnedSceneObject *targets;
+  uint8_t **text_buffers;
+  size_t *text_lengths;
+  size_t count;
+};
+
+static void wipe_and_free_bytes(uint8_t *buf, size_t len) {
+  if (buf == NULL) return;
+  volatile uint8_t *wipe = (volatile uint8_t *)buf;
+  for (size_t i = 0; i < len; ++i) {
+    wipe[i] = 0;
+  }
+  free(buf);
+}
+
+static void free_text_edits(struct owned_text_edits *edits) {
+  if (edits == NULL) return;
+  if (edits->targets != NULL) {
+    for (size_t i = 0; i < edits->count; i++) {
+      free_owned_scene_object(&edits->targets[i]);
+    }
+    free(edits->targets);
+  }
+  if (edits->text_buffers != NULL) {
+    for (size_t i = 0; i < edits->count; i++) {
+      wipe_and_free_bytes(edits->text_buffers[i],
+                          edits->text_lengths != NULL ? edits->text_lengths[i] : 0u);
+    }
+    free(edits->text_buffers);
+  }
+  free(edits->text_lengths);
+  free(edits->values);
+  memset(edits, 0, sizeof(*edits));
+}
+
+static NuxStatus copy_text_edits(JNIEnv *env, jobjectArray source,
+                                 struct owned_text_edits *out) {
+  memset(out, 0, sizeof(*out));
+  if (source == NULL) return NUX_STATUS_OK;
+  jsize count = (*env)->GetArrayLength(env, source);
+  if (clear_jni_exception(env)) return NUX_STATUS_RUNTIME_ERROR;
+  if (count < 0 || count > 4096) return NUX_STATUS_INVALID_ARGUMENT;
+  if (count == 0) return NUX_STATUS_OK;
+  if ((*env)->PushLocalFrame(env, 16) < 0) {
+    clear_jni_exception(env);
+    return NUX_STATUS_RUNTIME_ERROR;
+  }
+  NuxStatus status = NUX_STATUS_RUNTIME_ERROR;
+  jclass cls = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativePlayerTextEdit");
+  jclass obj_cls = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativeMachineSceneObject");
+  if (clear_jni_exception(env) || cls == NULL || obj_cls == NULL) goto text_edits_done;
+
+  SceneObjectFields obj_fields;
+  if (!resolve_scene_object_fields(env, obj_cls, &obj_fields)) goto text_edits_done;
+
+  jfieldID target_field = (*env)->GetFieldID(env, cls, "target",
+                                             "Lai/nuxie/sdk/runtime/NativeMachineSceneObject;");
+  jfieldID kind_field = (*env)->GetFieldID(env, cls, "kind", "I");
+  jfieldID range_start_field = (*env)->GetFieldID(env, cls, "rangeStart", "I");
+  jfieldID range_end_field = (*env)->GetFieldID(env, cls, "rangeEnd", "I");
+  jfieldID sel_start_field = (*env)->GetFieldID(env, cls, "selStart", "I");
+  jfieldID sel_end_field = (*env)->GetFieldID(env, cls, "selEnd", "I");
+  jfieldID text_field = (*env)->GetFieldID(env, cls, "textUtf8", "[B");
+  if (clear_jni_exception(env) || target_field == NULL || kind_field == NULL ||
+      range_start_field == NULL || range_end_field == NULL || sel_start_field == NULL ||
+      sel_end_field == NULL || text_field == NULL) {
+    goto text_edits_done;
+  }
+
+  out->values = calloc((size_t)count, sizeof(*out->values));
+  out->targets = calloc((size_t)count, sizeof(*out->targets));
+  out->text_buffers = calloc((size_t)count, sizeof(*out->text_buffers));
+  out->text_lengths = calloc((size_t)count, sizeof(*out->text_lengths));
+  if (out->values == NULL || out->targets == NULL || out->text_buffers == NULL ||
+      out->text_lengths == NULL) {
+    goto text_edits_done;
+  }
+  out->count = (size_t)count;
+
+  size_t total_bytes = 0;
+  for (jsize index = 0; index < count; index++) {
+    jobject item = (*env)->GetObjectArrayElement(env, source, index);
+    if (clear_jni_exception(env) || item == NULL) {
+      status = NUX_STATUS_NULL_ARGUMENT;
+      goto text_edits_done;
+    }
+    jobject target_obj = (*env)->GetObjectField(env, item, target_field);
+    if (clear_jni_exception(env) || target_obj == NULL) {
+      if (target_obj != NULL) (*env)->DeleteLocalRef(env, target_obj);
+      (*env)->DeleteLocalRef(env, item);
+      status = NUX_STATUS_NULL_ARGUMENT;
+      goto text_edits_done;
+    }
+    status = unmarshal_java_scene_object(env, target_obj, &obj_fields, &out->targets[index]);
+    (*env)->DeleteLocalRef(env, target_obj);
+    if (status != NUX_STATUS_OK) {
+      (*env)->DeleteLocalRef(env, item);
+      goto text_edits_done;
+    }
+
+    jint kind = (*env)->GetIntField(env, item, kind_field);
+    jint range_start = (*env)->GetIntField(env, item, range_start_field);
+    jint range_end = (*env)->GetIntField(env, item, range_end_field);
+    jint sel_start = (*env)->GetIntField(env, item, sel_start_field);
+    jint sel_end = (*env)->GetIntField(env, item, sel_end_field);
+    jbyteArray text = (jbyteArray)(*env)->GetObjectField(env, item, text_field);
+    (*env)->DeleteLocalRef(env, item);
+    if (clear_jni_exception(env)) {
+      if (text != NULL) (*env)->DeleteLocalRef(env, text);
+      status = NUX_STATUS_RUNTIME_ERROR;
+      goto text_edits_done;
+    }
+    if (kind < NUX_EXT_PLAYER_TEXT_EDIT_FOCUS || kind > NUX_EXT_PLAYER_TEXT_EDIT_CANCEL ||
+        range_start < 0 || range_end < 0 || sel_start < 0 || sel_end < 0) {
+      if (text != NULL) (*env)->DeleteLocalRef(env, text);
+      status = NUX_STATUS_INVALID_ARGUMENT;
+      goto text_edits_done;
+    }
+
+    NuxExtPlayerTextEdit *edit = &out->values[index];
+    edit->struct_size = (uint32_t)sizeof(*edit);
+    edit->target = out->targets[index].scene;
+    edit->kind = (uint32_t)kind;
+    edit->range_start = (uint32_t)range_start;
+    edit->range_end = (uint32_t)range_end;
+    edit->sel_start = (uint32_t)sel_start;
+    edit->sel_end = (uint32_t)sel_end;
+    if (text != NULL) {
+      jsize length = (*env)->GetArrayLength(env, text);
+      if (clear_jni_exception(env) || length < 0) {
+        (*env)->DeleteLocalRef(env, text);
+        status = NUX_STATUS_INVALID_ARGUMENT;
+        goto text_edits_done;
+      }
+      if ((size_t)length > NUX_PLAYER_STEP_MAX_TEXT_BYTES ||
+          total_bytes > NUX_PLAYER_STEP_MAX_TEXT_BYTES_TOTAL - (size_t)length) {
+        (*env)->DeleteLocalRef(env, text);
+        status = NUX_STATUS_INVALID_ARGUMENT;
+        goto text_edits_done;
+      }
+      total_bytes += (size_t)length;
+      if (length > 0) {
+        uint8_t *bytes = malloc((size_t)length);
+        if (bytes == NULL) {
+          (*env)->DeleteLocalRef(env, text);
+          status = NUX_STATUS_RUNTIME_ERROR;
+          goto text_edits_done;
+        }
+        (*env)->GetByteArrayRegion(env, text, 0, length, (jbyte *)bytes);
+        if (clear_jni_exception(env)) {
+          wipe_and_free_bytes(bytes, (size_t)length);
+          (*env)->DeleteLocalRef(env, text);
+          status = NUX_STATUS_RUNTIME_ERROR;
+          goto text_edits_done;
+        }
+        out->text_buffers[index] = bytes;
+        out->text_lengths[index] = (size_t)length;
+        edit->text_data = (const char *)bytes;
+        edit->text_len = (size_t)length;
+      }
+      (*env)->DeleteLocalRef(env, text);
+    }
+  }
+  status = NUX_STATUS_OK;
+text_edits_done:
+  (*env)->PopLocalFrame(env, NULL);
+  if (status != NUX_STATUS_OK) free_text_edits(out);
+  return status;
+}
+
 JNIEXPORT jobject JNICALL
 Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
     JNIEnv *env, jobject self, jlong player, jintArray input_kind_array,
@@ -3241,7 +3473,8 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
     jfloatArray pointer_x_array, jfloatArray pointer_y_array,
     jintArray pointer_id_array, jfloatArray pointer_timestamp_array,
     jfloat elapsed_seconds, jlong correlation_id, jobjectArray text_run_names,
-    jobjectArray focus_input_array, jintArray status_out) {
+    jobjectArray focus_input_array, jobjectArray text_edit_array,
+    jintArray status_out) {
   (void)self;
   NuxStatus reported_status = NUX_STATUS_RUNTIME_ERROR;
   if (status_out == NULL) return NULL;
@@ -3255,6 +3488,7 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
   }
 
   struct owned_focus_inputs focus_inputs = {0};
+  struct owned_text_edits text_edits = {0};
   jbooleanArray focus_results = NULL;
   jint *kinds = NULL;
   jboolean *bool_values = NULL;
@@ -3451,20 +3685,27 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
     failed = 1;
     goto typed_step_cleanup;
   }
+  reported_status = copy_text_edits(env, text_edit_array, &text_edits);
+  if (reported_status != NUX_STATUS_OK) {
+    failed = 1;
+    goto typed_step_cleanup;
+  }
 
-  struct NuxPlayerStep step;
-  memset(&step, 0, sizeof(step));
-  step.struct_size = (uint32_t)sizeof(step);
-  step.inputs = count == 0 ? NULL : inputs;
-  step.input_count = (size_t)count;
-  step.pointers = pointer_count == 0 ? NULL : pointers;
-  step.pointer_count = (size_t)pointer_count;
-  step.focus_inputs = focus_inputs.values;
-  step.focus_input_count = focus_inputs.count;
-  step.elapsed_seconds = elapsed_seconds;
-  step.correlation_id = (uint64_t)correlation_id;
+  NuxPlayerStepExt step_ext;
+  memset(&step_ext, 0, sizeof(step_ext));
+  struct NuxPlayerStep *step = NUX_STEP_BASE_PTR(step_ext);
+  step->struct_size = (uint32_t)(text_edits.count > 0 ? sizeof(step_ext) : sizeof(struct NuxPlayerStep));
+  step->inputs = count == 0 ? NULL : inputs;
+  step->input_count = (size_t)count;
+  step->pointers = pointer_count == 0 ? NULL : pointers;
+  step->pointer_count = (size_t)pointer_count;
+  step->focus_inputs = focus_inputs.values;
+  step->focus_input_count = focus_inputs.count;
+  step->elapsed_seconds = elapsed_seconds;
+  step->correlation_id = (uint64_t)correlation_id;
+  NUX_STEP_SET_TEXT_EDITS(step_ext, text_edits.values, text_edits.count);
   NuxStatus call_status = nux_player_step(
-      (struct NuxPlayer *)from_handle(player), &step, &step_result);
+      (struct NuxPlayer *)from_handle(player), step, &step_result);
   reported_status = call_status;
   if (step_result == NULL) {
     failed = 1;
@@ -3623,7 +3864,7 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
   }
   jmethodID press_constructor = (*env)->GetMethodID(
       env, press_class, "<init>",
-      "(ILai/nuxie/sdk/runtime/NativeMachineSceneObject;ZLjava/lang/String;)V");
+      "(ILai/nuxie/sdk/runtime/NativeMachineSceneObject;ZLjava/lang/String;F)V");
   jmethodID swipe_constructor = (*env)->GetMethodID(
       env, swipe_class, "<init>",
       "(ILai/nuxie/sdk/runtime/NativeMachineSceneObject;)V");
@@ -4015,6 +4256,11 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
       memset(&p, 0, sizeof(p));
       p.struct_size = (uint32_t)sizeof(p);
       accessor_status = press_fn(step_result, (size_t)pi, &p);
+      if (accessor_status == NUX_STATUS_INVALID_STRUCT_SIZE) {
+        memset(&p, 0, sizeof(p));
+        p.struct_size = (uint32_t)offsetof(NuxExtPlayerPress, value);
+        accessor_status = press_fn(step_result, (size_t)pi, &p);
+      }
       if (accessor_status != NUX_STATUS_OK || p.path_len > INT32_MAX || p.row_key_count > INT32_MAX) {
         reported_status = accessor_status != NUX_STATUS_OK ? accessor_status : NUX_STATUS_RUNTIME_ERROR;
         failed = 1;
@@ -4082,9 +4328,10 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
         ptext = new_string_view(env, sv);
         if (ptext == NULL) failed = 1;
       }
+      jfloat pvalue = (p.kind == NUX_EXT_PLAYER_PRESS_SLIDE) ? (jfloat)p.value : 0.0f;
       jobject pobj = (!failed && sobj != NULL)
           ? (*env)->NewObject(env, press_class, press_constructor, (jint)p.kind, sobj,
-                              p.has_text ? JNI_TRUE : JNI_FALSE, ptext)
+                              p.has_text ? JNI_TRUE : JNI_FALSE, ptext, pvalue)
           : NULL;
       if (!failed && pobj != NULL) {
         (*env)->SetObjectArrayElement(env, presses, pi, pobj);
@@ -4199,6 +4446,7 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
   }
 
 typed_step_cleanup:
+  free_text_edits(&text_edits);
   free_focus_inputs(&focus_inputs);
   if (taken_pointers != NULL) (*env)->DeleteLocalRef(env, taken_pointers);
   if (swipes != NULL) (*env)->DeleteLocalRef(env, swipes);
@@ -5019,14 +5267,6 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileSetValueRules(
 // timing JNI bridges (resolved dynamically via resolve_nux_capi_ext_symbol).
 // ============================================================================
 
-typedef struct OwnedSceneObject {
-  PrimerMachineSceneObject scene;
-  PrimerMachineScenePathSegment *path;
-  PrimerMachineSceneRowKey *row_keys;
-  uint8_t **row_key_buffers;
-  size_t row_key_count;
-} OwnedSceneObject;
-
 static void free_owned_scene_object(OwnedSceneObject *obj) {
   if (obj == NULL) return;
   if (obj->row_key_buffers != NULL) {
@@ -5039,17 +5279,6 @@ static void free_owned_scene_object(OwnedSceneObject *obj) {
   free(obj->path);
   memset(obj, 0, sizeof(*obj));
 }
-
-typedef struct SceneObjectFields {
-  jfieldID object_kind;
-  jfieldID local_id;
-  jfieldID created_id;
-  jfieldID path_artboards;
-  jfieldID path_locals;
-  jfieldID row_key_artboards;
-  jfieldID row_key_hosts;
-  jfieldID row_key_bytes;
-} SceneObjectFields;
 
 static int resolve_scene_object_fields(JNIEnv *env, jclass cls, SceneObjectFields *out) {
   out->object_kind = (*env)->GetFieldID(env, cls, "objectKind", "I");
@@ -5761,4 +5990,371 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerTrustPointerTimes(
   if (sym != NULL) memcpy(&fn, &sym, sizeof(sym));
   if (fn == NULL) return (jint)NUX_STATUS_NOT_FOUND;
   return (jint)fn((struct NuxPlayer *)from_handle(player));
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerIslandNaturalSizeSet(
+    JNIEnv *env, jobject self, jlong player, jobject scene_object, jboolean has_size,
+    jfloat width, jfloat height) {
+  (void)self;
+  if (player == 0 || scene_object == NULL) return (jint)NUX_STATUS_NULL_ARGUMENT;
+  typedef NuxStatus (*IslandNaturalSizeSetFn)(struct NuxPlayer *,
+                                              const PrimerMachineSceneObject *, uint32_t, float,
+                                              float);
+  IslandNaturalSizeSetFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_player_island_natural_size_set");
+  if (sym != NULL) memcpy(&fn, &sym, sizeof(sym));
+  if (fn == NULL) return (jint)NUX_STATUS_NOT_FOUND;
+
+  jclass obj_class = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativeMachineSceneObject");
+  SceneObjectFields obj_fields;
+  if (clear_jni_exception(env) || obj_class == NULL ||
+      !resolve_scene_object_fields(env, obj_class, &obj_fields)) {
+    if (obj_class != NULL) (*env)->DeleteLocalRef(env, obj_class);
+    return (jint)NUX_STATUS_RUNTIME_ERROR;
+  }
+  OwnedSceneObject owned;
+  NuxStatus status = unmarshal_java_scene_object(env, scene_object, &obj_fields, &owned);
+  (*env)->DeleteLocalRef(env, obj_class);
+  if (status != NUX_STATUS_OK) return (jint)status;
+
+  status = fn((struct NuxPlayer *)from_handle(player), &owned.scene,
+              has_size == JNI_TRUE ? 1u : 0u, (float)width, (float)height);
+  free_owned_scene_object(&owned);
+  return (jint)status;
+}
+
+JNIEXPORT jobject JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerTextInputState(
+    JNIEnv *env, jobject self, jlong player, jobject scene_object, jintArray status_out) {
+  (void)self;
+  if (status_out == NULL) return NULL;
+  if (player == 0 || scene_object == NULL) {
+    set_status_out(env, status_out, NUX_STATUS_NULL_ARGUMENT);
+    return NULL;
+  }
+  typedef NuxStatus (*TextInputStateFn)(const struct NuxPlayer *,
+                                        const struct NuxPlayerStepResult *,
+                                        const PrimerMachineSceneObject *, NuxExtTextInputState *);
+  TextInputStateFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_player_text_input_state");
+  if (sym != NULL) memcpy(&fn, &sym, sizeof(sym));
+  if (fn == NULL) {
+    set_status_out(env, status_out, NUX_STATUS_NOT_FOUND);
+    return NULL;
+  }
+  const struct NuxPlayer *native_player = (const struct NuxPlayer *)from_handle(player);
+  const struct NuxPlayerStepResult *last_step = player_last_step_get(native_player);
+  if (last_step == NULL) {
+    set_status_out(env, status_out, NUX_STATUS_HANDLE_MISMATCH);
+    return NULL;
+  }
+
+  jclass obj_class = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativeMachineSceneObject");
+  jclass state_class = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativeTextInputState");
+  SceneObjectFields obj_fields;
+  if (clear_jni_exception(env) || obj_class == NULL || state_class == NULL ||
+      !resolve_scene_object_fields(env, obj_class, &obj_fields)) {
+    if (state_class != NULL) (*env)->DeleteLocalRef(env, state_class);
+    if (obj_class != NULL) (*env)->DeleteLocalRef(env, obj_class);
+    set_status_out(env, status_out, NUX_STATUS_RUNTIME_ERROR);
+    return NULL;
+  }
+  jmethodID state_ctor = (*env)->GetMethodID(env, state_class, "<init>", "(JZZIIIZII)V");
+  if (clear_jni_exception(env) || state_ctor == NULL) {
+    (*env)->DeleteLocalRef(env, state_class);
+    (*env)->DeleteLocalRef(env, obj_class);
+    set_status_out(env, status_out, NUX_STATUS_RUNTIME_ERROR);
+    return NULL;
+  }
+
+  OwnedSceneObject owned;
+  NuxStatus status = unmarshal_java_scene_object(env, scene_object, &obj_fields, &owned);
+  (*env)->DeleteLocalRef(env, obj_class);
+  if (status != NUX_STATUS_OK) {
+    (*env)->DeleteLocalRef(env, state_class);
+    set_status_out(env, status_out, status);
+    return NULL;
+  }
+
+  NuxExtTextInputState state;
+  memset(&state, 0, sizeof(state));
+  state.struct_size = (uint32_t)sizeof(state);
+  status = fn(native_player, last_step, &owned.scene, &state);
+  free_owned_scene_object(&owned);
+
+  jobject result = NULL;
+  if (status == NUX_STATUS_OK) {
+    result = (*env)->NewObject(
+        env, state_class, state_ctor, (jlong)state.render_revision,
+        state.focused != 0 ? JNI_TRUE : JNI_FALSE, state.obscured != 0 ? JNI_TRUE : JNI_FALSE,
+        (jint)state.utf16_length, (jint)state.selection_start, (jint)state.selection_end,
+        state.has_marked != 0 ? JNI_TRUE : JNI_FALSE, (jint)state.marked_start,
+        (jint)state.marked_end);
+    if (clear_jni_exception(env) || result == NULL) {
+      if (result != NULL) (*env)->DeleteLocalRef(env, result);
+      result = NULL;
+      status = NUX_STATUS_RUNTIME_ERROR;
+    }
+  }
+  (*env)->DeleteLocalRef(env, state_class);
+  set_status_out(env, status_out, status);
+  return result;
+}
+
+JNIEXPORT jobject JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerTextInputCaretRect(
+    JNIEnv *env, jobject self, jlong player, jobject scene_object, jint utf16_offset,
+    jintArray status_out) {
+  (void)self;
+  if (status_out == NULL) return NULL;
+  if (player == 0 || scene_object == NULL) {
+    set_status_out(env, status_out, NUX_STATUS_NULL_ARGUMENT);
+    return NULL;
+  }
+  if (utf16_offset < 0) {
+    set_status_out(env, status_out, NUX_STATUS_INVALID_ARGUMENT);
+    return NULL;
+  }
+  typedef NuxStatus (*TextInputCaretRectFn)(const struct NuxPlayer *,
+                                            const struct NuxPlayerStepResult *,
+                                            const PrimerMachineSceneObject *, uint32_t,
+                                            NuxExtTextInputRect *);
+  TextInputCaretRectFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_player_text_input_caret_rect");
+  if (sym != NULL) memcpy(&fn, &sym, sizeof(sym));
+  if (fn == NULL) {
+    set_status_out(env, status_out, NUX_STATUS_NOT_FOUND);
+    return NULL;
+  }
+  const struct NuxPlayer *native_player = (const struct NuxPlayer *)from_handle(player);
+  const struct NuxPlayerStepResult *last_step = player_last_step_get(native_player);
+  if (last_step == NULL) {
+    set_status_out(env, status_out, NUX_STATUS_HANDLE_MISMATCH);
+    return NULL;
+  }
+
+  jclass obj_class = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativeMachineSceneObject");
+  jclass rect_class = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativeTextInputRect");
+  SceneObjectFields obj_fields;
+  if (clear_jni_exception(env) || obj_class == NULL || rect_class == NULL ||
+      !resolve_scene_object_fields(env, obj_class, &obj_fields)) {
+    if (rect_class != NULL) (*env)->DeleteLocalRef(env, rect_class);
+    if (obj_class != NULL) (*env)->DeleteLocalRef(env, obj_class);
+    set_status_out(env, status_out, NUX_STATUS_RUNTIME_ERROR);
+    return NULL;
+  }
+  jmethodID rect_ctor = (*env)->GetMethodID(env, rect_class, "<init>", "(FFFFIZZ)V");
+  if (clear_jni_exception(env) || rect_ctor == NULL) {
+    (*env)->DeleteLocalRef(env, rect_class);
+    (*env)->DeleteLocalRef(env, obj_class);
+    set_status_out(env, status_out, NUX_STATUS_RUNTIME_ERROR);
+    return NULL;
+  }
+
+  OwnedSceneObject owned;
+  NuxStatus status = unmarshal_java_scene_object(env, scene_object, &obj_fields, &owned);
+  (*env)->DeleteLocalRef(env, obj_class);
+  if (status != NUX_STATUS_OK) {
+    (*env)->DeleteLocalRef(env, rect_class);
+    set_status_out(env, status_out, status);
+    return NULL;
+  }
+
+  NuxExtTextInputRect rect;
+  memset(&rect, 0, sizeof(rect));
+  rect.struct_size = (uint32_t)sizeof(rect);
+  status = fn(native_player, last_step, &owned.scene, (uint32_t)utf16_offset, &rect);
+  free_owned_scene_object(&owned);
+
+  jobject result = NULL;
+  if (status == NUX_STATUS_OK) {
+    result = (*env)->NewObject(
+        env, rect_class, rect_ctor, (jfloat)rect.min_x, (jfloat)rect.min_y, (jfloat)rect.max_x,
+        (jfloat)rect.max_y, (jint)rect.writing_direction,
+        rect.contains_start != 0 ? JNI_TRUE : JNI_FALSE,
+        rect.contains_end != 0 ? JNI_TRUE : JNI_FALSE);
+    if (clear_jni_exception(env) || result == NULL) {
+      if (result != NULL) (*env)->DeleteLocalRef(env, result);
+      result = NULL;
+      status = NUX_STATUS_RUNTIME_ERROR;
+    }
+  }
+  (*env)->DeleteLocalRef(env, rect_class);
+  set_status_out(env, status_out, status);
+  return result;
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerTextInputSelectionRects(
+    JNIEnv *env, jobject self, jlong player, jobject scene_object, jint start_utf16,
+    jint end_utf16, jintArray status_out) {
+  (void)self;
+  if (status_out == NULL) return NULL;
+  if (player == 0 || scene_object == NULL) {
+    set_status_out(env, status_out, NUX_STATUS_NULL_ARGUMENT);
+    return NULL;
+  }
+  if (start_utf16 < 0 || end_utf16 < 0) {
+    set_status_out(env, status_out, NUX_STATUS_INVALID_ARGUMENT);
+    return NULL;
+  }
+  typedef NuxStatus (*TextInputSelectionRectsFn)(
+      const struct NuxPlayer *, const struct NuxPlayerStepResult *,
+      const PrimerMachineSceneObject *, uint32_t, uint32_t, NuxExtTextInputRect *, size_t,
+      size_t *);
+  TextInputSelectionRectsFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_player_text_input_selection_rects");
+  if (sym != NULL) memcpy(&fn, &sym, sizeof(sym));
+  if (fn == NULL) {
+    set_status_out(env, status_out, NUX_STATUS_NOT_FOUND);
+    return NULL;
+  }
+  const struct NuxPlayer *native_player = (const struct NuxPlayer *)from_handle(player);
+  const struct NuxPlayerStepResult *last_step = player_last_step_get(native_player);
+  if (last_step == NULL) {
+    set_status_out(env, status_out, NUX_STATUS_HANDLE_MISMATCH);
+    return NULL;
+  }
+
+  jclass obj_class = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativeMachineSceneObject");
+  jclass rect_class = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativeTextInputRect");
+  SceneObjectFields obj_fields;
+  if (clear_jni_exception(env) || obj_class == NULL || rect_class == NULL ||
+      !resolve_scene_object_fields(env, obj_class, &obj_fields)) {
+    if (rect_class != NULL) (*env)->DeleteLocalRef(env, rect_class);
+    if (obj_class != NULL) (*env)->DeleteLocalRef(env, obj_class);
+    set_status_out(env, status_out, NUX_STATUS_RUNTIME_ERROR);
+    return NULL;
+  }
+  jmethodID rect_ctor = (*env)->GetMethodID(env, rect_class, "<init>", "(FFFFIZZ)V");
+  if (clear_jni_exception(env) || rect_ctor == NULL) {
+    (*env)->DeleteLocalRef(env, rect_class);
+    (*env)->DeleteLocalRef(env, obj_class);
+    set_status_out(env, status_out, NUX_STATUS_RUNTIME_ERROR);
+    return NULL;
+  }
+
+  OwnedSceneObject owned;
+  NuxStatus status = unmarshal_java_scene_object(env, scene_object, &obj_fields, &owned);
+  (*env)->DeleteLocalRef(env, obj_class);
+  if (status != NUX_STATUS_OK) {
+    (*env)->DeleteLocalRef(env, rect_class);
+    set_status_out(env, status_out, status);
+    return NULL;
+  }
+
+  size_t total = 0;
+  status = fn(native_player, last_step, &owned.scene, (uint32_t)start_utf16, (uint32_t)end_utf16,
+              NULL, 0, &total);
+  jobjectArray out_rects = NULL;
+  NuxExtTextInputRect *raw = NULL;
+  if (status == NUX_STATUS_OK) {
+    if (total > INT32_MAX) {
+      status = NUX_STATUS_LIMIT_EXCEEDED;
+    } else if (total == 0) {
+      out_rects = (*env)->NewObjectArray(env, 0, rect_class, NULL);
+      if (clear_jni_exception(env) || out_rects == NULL) status = NUX_STATUS_RUNTIME_ERROR;
+    } else {
+      raw = calloc(total, sizeof(*raw));
+      if (raw == NULL) {
+        status = NUX_STATUS_RUNTIME_ERROR;
+      } else {
+        for (size_t i = 0; i < total; i++) raw[i].struct_size = (uint32_t)sizeof(raw[i]);
+        size_t second_total = 0;
+        status = fn(native_player, last_step, &owned.scene, (uint32_t)start_utf16,
+                    (uint32_t)end_utf16, raw, total, &second_total);
+        if (status == NUX_STATUS_OK) {
+          if (second_total > total) {
+            status = NUX_STATUS_RUNTIME_ERROR;
+          } else {
+            out_rects = (*env)->NewObjectArray(env, (jsize)second_total, rect_class, NULL);
+            if (clear_jni_exception(env) || out_rects == NULL) {
+              status = NUX_STATUS_RUNTIME_ERROR;
+            } else {
+              for (size_t i = 0; i < second_total; i++) {
+                const NuxExtTextInputRect *r = &raw[i];
+                jobject jrect = (*env)->NewObject(
+                    env, rect_class, rect_ctor, (jfloat)r->min_x, (jfloat)r->min_y,
+                    (jfloat)r->max_x, (jfloat)r->max_y, (jint)r->writing_direction,
+                    r->contains_start != 0 ? JNI_TRUE : JNI_FALSE,
+                    r->contains_end != 0 ? JNI_TRUE : JNI_FALSE);
+                if (clear_jni_exception(env) || jrect == NULL) {
+                  if (jrect != NULL) (*env)->DeleteLocalRef(env, jrect);
+                  status = NUX_STATUS_RUNTIME_ERROR;
+                  break;
+                }
+                (*env)->SetObjectArrayElement(env, out_rects, (jsize)i, jrect);
+                (*env)->DeleteLocalRef(env, jrect);
+                if (clear_jni_exception(env)) {
+                  status = NUX_STATUS_RUNTIME_ERROR;
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  free(raw);
+  free_owned_scene_object(&owned);
+  (*env)->DeleteLocalRef(env, rect_class);
+  if (status != NUX_STATUS_OK && out_rects != NULL) {
+    (*env)->DeleteLocalRef(env, out_rects);
+    out_rects = NULL;
+  }
+  set_status_out(env, status_out, status);
+  return out_rects;
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerTextInputOffsetAt(
+    JNIEnv *env, jobject self, jlong player, jobject scene_object, jfloat x, jfloat y,
+    jintArray status_out) {
+  (void)self;
+  if (status_out == NULL) return 0;
+  if (player == 0 || scene_object == NULL) {
+    set_status_out(env, status_out, NUX_STATUS_NULL_ARGUMENT);
+    return 0;
+  }
+  typedef NuxStatus (*TextInputOffsetAtFn)(const struct NuxPlayer *,
+                                           const struct NuxPlayerStepResult *,
+                                           const PrimerMachineSceneObject *, float, float,
+                                           uint32_t *);
+  TextInputOffsetAtFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_player_text_input_offset_at");
+  if (sym != NULL) memcpy(&fn, &sym, sizeof(sym));
+  if (fn == NULL) {
+    set_status_out(env, status_out, NUX_STATUS_NOT_FOUND);
+    return 0;
+  }
+  const struct NuxPlayer *native_player = (const struct NuxPlayer *)from_handle(player);
+  const struct NuxPlayerStepResult *last_step = player_last_step_get(native_player);
+  if (last_step == NULL) {
+    set_status_out(env, status_out, NUX_STATUS_HANDLE_MISMATCH);
+    return 0;
+  }
+
+  jclass obj_class = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativeMachineSceneObject");
+  SceneObjectFields obj_fields;
+  if (clear_jni_exception(env) || obj_class == NULL ||
+      !resolve_scene_object_fields(env, obj_class, &obj_fields)) {
+    if (obj_class != NULL) (*env)->DeleteLocalRef(env, obj_class);
+    set_status_out(env, status_out, NUX_STATUS_RUNTIME_ERROR);
+    return 0;
+  }
+  OwnedSceneObject owned;
+  NuxStatus status = unmarshal_java_scene_object(env, scene_object, &obj_fields, &owned);
+  (*env)->DeleteLocalRef(env, obj_class);
+  if (status != NUX_STATUS_OK) {
+    set_status_out(env, status_out, status);
+    return 0;
+  }
+
+  uint32_t offset = 0;
+  status = fn(native_player, last_step, &owned.scene, (float)x, (float)y, &offset);
+  free_owned_scene_object(&owned);
+  set_status_out(env, status_out, status);
+  return status == NUX_STATUS_OK ? (jint)offset : 0;
 }

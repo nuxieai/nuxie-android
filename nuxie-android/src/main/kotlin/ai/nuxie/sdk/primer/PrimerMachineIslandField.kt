@@ -47,10 +47,14 @@ internal enum class PrimerMachineFieldFocus {
     KEPT,
 }
 
-/** Control event emitted by a native [PrimerMachineIslandField] (text is never logged). */
+/** Control event emitted by a native platform island view (field text is never logged). */
 internal sealed class PrimerMachineControl {
     data class Change(val text: String) : PrimerMachineControl()
     data object Submit : PrimerMachineControl()
+    data object Press : PrimerMachineControl()
+    data class Toggle(val checked: Boolean) : PrimerMachineControl()
+    data class Slide(val value: Double) : PrimerMachineControl()
+    data class Select(val value: String) : PrimerMachineControl()
 }
 
 /** Stable identifier of one `input` island on a Nux machine presentation. */
@@ -572,41 +576,9 @@ internal class PrimerMachineIslandField(
     }
 
     private fun applyKeyboard(kind: PrimerMachineFieldKind, obscured: Boolean) {
-        val baseInputType = when (kind) {
-            PrimerMachineFieldKind.TEXT ->
-                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-            PrimerMachineFieldKind.EMAIL ->
-                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS or
-                    InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            PrimerMachineFieldKind.PASSWORD -> {
-                val variation = if (obscured) {
-                    InputType.TYPE_TEXT_VARIATION_PASSWORD
-                } else {
-                    InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                }
-                InputType.TYPE_CLASS_TEXT or variation or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            }
-            PrimerMachineFieldKind.SEARCH ->
-                InputType.TYPE_CLASS_TEXT
-            PrimerMachineFieldKind.TEL ->
-                InputType.TYPE_CLASS_PHONE
-            PrimerMachineFieldKind.URL ->
-                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or
-                    InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            PrimerMachineFieldKind.NUMBER ->
-                InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or
-                    InputType.TYPE_NUMBER_FLAG_SIGNED
-        }
-        inputType = if (obscured && kind != PrimerMachineFieldKind.PASSWORD) {
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or
-                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        } else {
-            baseInputType
-        }
-        imeOptions = when (kind) {
-            PrimerMachineFieldKind.SEARCH -> EditorInfo.IME_ACTION_SEARCH
-            else -> EditorInfo.IME_ACTION_DONE
-        }
+        val (resolvedInputType, resolvedImeOptions) = computeKeyboardConfig(kind, obscured)
+        inputType = resolvedInputType
+        imeOptions = resolvedImeOptions
     }
 
     private fun resolveTypeface(face: Typeface?, weight: Float?): Typeface {
@@ -659,6 +631,48 @@ internal class PrimerMachineIslandField(
     }
 
     companion object {
+        internal fun computeKeyboardConfig(
+            kind: PrimerMachineFieldKind,
+            obscured: Boolean,
+        ): Pair<Int, Int> {
+            val baseInputType = when (kind) {
+                PrimerMachineFieldKind.TEXT ->
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                PrimerMachineFieldKind.EMAIL ->
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS or
+                        InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                PrimerMachineFieldKind.PASSWORD -> {
+                    val variation = if (obscured) {
+                        InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    } else {
+                        InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    }
+                    InputType.TYPE_CLASS_TEXT or variation or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                }
+                PrimerMachineFieldKind.SEARCH ->
+                    InputType.TYPE_CLASS_TEXT
+                PrimerMachineFieldKind.TEL ->
+                    InputType.TYPE_CLASS_PHONE
+                PrimerMachineFieldKind.URL ->
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or
+                        InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                PrimerMachineFieldKind.NUMBER ->
+                    InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or
+                        InputType.TYPE_NUMBER_FLAG_SIGNED
+            }
+            val resolvedInputType = if (obscured && kind != PrimerMachineFieldKind.PASSWORD) {
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or
+                    InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            } else {
+                baseInputType
+            }
+            val resolvedImeOptions = when (kind) {
+                PrimerMachineFieldKind.SEARCH -> EditorInfo.IME_ACTION_SEARCH
+                else -> EditorInfo.IME_ACTION_DONE
+            }
+            return resolvedInputType to resolvedImeOptions
+        }
+
         internal fun isComposing(editable: Editable?): Boolean {
             if (editable == null) return false
             val start = BaseInputConnection.getComposingSpanStart(editable)

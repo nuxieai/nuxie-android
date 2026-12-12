@@ -609,3 +609,159 @@ internal fun NuxieSceneObject.toNativeSceneObject(): NativeMachineSceneObject =
         rowKeyHosts = LongArray(rowKeys.size) { rowKeys[it].hostLocalId },
         rowKeyBytes = Array(rowKeys.size) { rowKeys[it].key },
     )
+
+// ============================================================================
+// Targeted UTF-16 text-input edits and step-named text-input queries
+// ============================================================================
+
+internal const val NUX_PLAYER_TEXT_EDIT_FOCUS = 1
+internal const val NUX_PLAYER_TEXT_EDIT_BLUR = 2
+internal const val NUX_PLAYER_TEXT_EDIT_SELECT = 3
+internal const val NUX_PLAYER_TEXT_EDIT_REPLACE = 4
+internal const val NUX_PLAYER_TEXT_EDIT_MARK = 5
+internal const val NUX_PLAYER_TEXT_EDIT_COMMIT = 6
+internal const val NUX_PLAYER_TEXT_EDIT_CANCEL = 7
+
+internal class NativePlayerTextEdit(
+    val target: NativeMachineSceneObject,
+    val kind: Int,
+    val rangeStart: Int = 0,
+    val rangeEnd: Int = 0,
+    val selStart: Int = 0,
+    val selEnd: Int = 0,
+    val textUtf8: ByteArray? = null,
+)
+
+internal sealed class NuxiePlayerTextEdit {
+    abstract val target: NuxieSceneObject
+
+    data class Focus(override val target: NuxieSceneObject) : NuxiePlayerTextEdit()
+    data class Blur(override val target: NuxieSceneObject) : NuxiePlayerTextEdit()
+    data class Select(
+        override val target: NuxieSceneObject,
+        val selStart: Int,
+        val selEnd: Int,
+    ) : NuxiePlayerTextEdit()
+
+    data class Replace(
+        override val target: NuxieSceneObject,
+        val rangeStart: Int,
+        val rangeEnd: Int,
+        val text: String,
+    ) : NuxiePlayerTextEdit()
+
+    data class Mark(
+        override val target: NuxieSceneObject,
+        val selStart: Int,
+        val selEnd: Int,
+        val text: String,
+    ) : NuxiePlayerTextEdit()
+
+    data class Commit(override val target: NuxieSceneObject) : NuxiePlayerTextEdit()
+    data class Cancel(override val target: NuxieSceneObject) : NuxiePlayerTextEdit()
+
+    fun toNative(): NativePlayerTextEdit = when (this) {
+        is Focus -> NativePlayerTextEdit(
+            target = target.toNativeSceneObject(),
+            kind = NUX_PLAYER_TEXT_EDIT_FOCUS,
+        )
+        is Blur -> NativePlayerTextEdit(
+            target = target.toNativeSceneObject(),
+            kind = NUX_PLAYER_TEXT_EDIT_BLUR,
+        )
+        is Select -> NativePlayerTextEdit(
+            target = target.toNativeSceneObject(),
+            kind = NUX_PLAYER_TEXT_EDIT_SELECT,
+            selStart = selStart.coerceAtLeast(0),
+            selEnd = selEnd.coerceAtLeast(0),
+        )
+        is Replace -> NativePlayerTextEdit(
+            target = target.toNativeSceneObject(),
+            kind = NUX_PLAYER_TEXT_EDIT_REPLACE,
+            rangeStart = rangeStart.coerceAtLeast(0),
+            rangeEnd = rangeEnd.coerceAtLeast(0),
+            textUtf8 = text.encodeToByteArray(),
+        )
+        is Mark -> NativePlayerTextEdit(
+            target = target.toNativeSceneObject(),
+            kind = NUX_PLAYER_TEXT_EDIT_MARK,
+            selStart = selStart.coerceAtLeast(0),
+            selEnd = selEnd.coerceAtLeast(0),
+            textUtf8 = text.encodeToByteArray(),
+        )
+        is Commit -> NativePlayerTextEdit(
+            target = target.toNativeSceneObject(),
+            kind = NUX_PLAYER_TEXT_EDIT_COMMIT,
+        )
+        is Cancel -> NativePlayerTextEdit(
+            target = target.toNativeSceneObject(),
+            kind = NUX_PLAYER_TEXT_EDIT_CANCEL,
+        )
+    }
+}
+
+internal class NativeTextInputState(
+    val renderRevision: Long,
+    val focused: Boolean,
+    val obscured: Boolean,
+    val utf16Length: Int,
+    val selectionStart: Int,
+    val selectionEnd: Int,
+    val hasMarked: Boolean,
+    val markedStart: Int,
+    val markedEnd: Int,
+)
+
+internal class NativeTextInputRect(
+    val minX: Float,
+    val minY: Float,
+    val maxX: Float,
+    val maxY: Float,
+    val writingDirection: Int,
+    val containsStart: Boolean,
+    val containsEnd: Boolean,
+)
+
+internal data class NuxieTextInputState(
+    val renderRevision: Long,
+    val focused: Boolean,
+    val obscured: Boolean,
+    val utf16Length: Int,
+    val selectionStart: Int,
+    val selectionEnd: Int,
+    val hasMarked: Boolean,
+    val markedStart: Int,
+    val markedEnd: Int,
+)
+
+internal data class NuxieTextInputRect(
+    val minX: Float,
+    val minY: Float,
+    val maxX: Float,
+    val maxY: Float,
+    val writingDirection: Int,
+    val containsStart: Boolean,
+    val containsEnd: Boolean,
+)
+
+internal fun NativeTextInputState.toTextInputState(): NuxieTextInputState = NuxieTextInputState(
+    renderRevision = renderRevision,
+    focused = focused,
+    obscured = obscured,
+    utf16Length = utf16Length.coerceAtLeast(0),
+    selectionStart = selectionStart.coerceAtLeast(0),
+    selectionEnd = selectionEnd.coerceAtLeast(0),
+    hasMarked = hasMarked,
+    markedStart = markedStart.coerceAtLeast(0),
+    markedEnd = markedEnd.coerceAtLeast(0),
+)
+
+internal fun NativeTextInputRect.toTextInputRect(): NuxieTextInputRect = NuxieTextInputRect(
+    minX = minX,
+    minY = minY,
+    maxX = maxX,
+    maxY = maxY,
+    writingDirection = writingDirection,
+    containsStart = containsStart,
+    containsEnd = containsEnd,
+)

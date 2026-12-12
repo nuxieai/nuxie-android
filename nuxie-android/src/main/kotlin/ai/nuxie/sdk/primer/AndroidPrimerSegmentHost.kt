@@ -1,7 +1,10 @@
 package ai.nuxie.sdk.primer
 
 import ai.nuxie.sdk.runtime.NuxieIslandFrame
+import ai.nuxie.sdk.runtime.NuxiePlayerTextEdit
 import ai.nuxie.sdk.runtime.NuxieSceneObject
+import ai.nuxie.sdk.runtime.PrimerMachineIslandControlKind
+import ai.nuxie.sdk.runtime.PrimerMachineIslandState
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Application
@@ -32,6 +35,8 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.Switch
 import android.widget.TextView
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
@@ -65,6 +70,26 @@ internal interface AndroidPrimerSegmentCallbacks {
     ) {
         onDone()
     }
+    fun onDrawnFieldEdits(
+        pageShown: PrimerMachineShown,
+        edits: List<NuxiePlayerTextEdit>,
+        submitEnter: Boolean,
+        onDone: () -> Unit,
+    ) {
+        onDone()
+    }
+    fun onIslandNaturalSize(
+        pageShown: PrimerMachineShown,
+        box: NuxieSceneObject,
+        widthDp: Float?,
+        heightDp: Float?,
+    ) {}
+    fun onDrawnFieldOffsetAt(
+        pageShown: PrimerMachineShown,
+        field: NuxieSceneObject,
+        worldX: Float,
+        worldY: Float,
+    ): Int? = null
     fun onIslandUnplaced(event: PrimerMachineUnplacedIsland) {}
 }
 
@@ -84,6 +109,9 @@ internal class AndroidPrimerPageView(
     backgroundColor: Int = Color.TRANSPARENT,
     private val onIslandControl: (PrimerMachineShown, NuxieSceneObject, PrimerMachineControl, () -> Unit) -> Unit = { _, _, _, done -> done() },
     private val onIslandUnplaced: (PrimerMachineUnplacedIsland) -> Unit = {},
+    private val onDrawnFieldEdits: (PrimerMachineShown, List<NuxiePlayerTextEdit>, Boolean, () -> Unit) -> Unit = { _, _, _, done -> done() },
+    private val onIslandNaturalSize: (PrimerMachineShown, NuxieSceneObject, Float?, Float?) -> Unit = { _, _, _, _ -> },
+    private val onDrawnFieldOffsetAt: (PrimerMachineShown, NuxieSceneObject, Float, Float) -> Int? = { _, _, _, _ -> null },
 ) : FrameLayout(context) {
 
     var presented: PrimerMachinePresented = presented
@@ -100,10 +128,17 @@ internal class AndroidPrimerPageView(
             if (field == value) return
             field = value
             if (!value) {
-                val focused = islandsView.focusedField
+                val focused = islandsView.focusedIsland
                 if (focused != null) {
-                    val owner = fieldOwners[focused.islandId] ?: focused.islandId.shown
-                    owedFocus = focused.islandId to owner
+                    val focusId = when (focused) {
+                        is PrimerMachineIslandField -> focused.islandId
+                        is PrimerMachineDrawnField -> focused.islandId
+                        else -> focusedIslandId
+                    }
+                    if (focusId != null) {
+                        val owner = fieldOwners[focusId] ?: focusId.shown
+                        owedFocus = focusId to owner
+                    }
                     focused.blur()
                 }
             } else {
@@ -139,8 +174,11 @@ internal class AndroidPrimerPageView(
     internal val pageContentView: View? = contentView
 
     private val fields = LinkedHashMap<PrimerMachineIslandId, PrimerMachineIslandField>()
+    private val controls = LinkedHashMap<PrimerMachineIslandId, Pair<PrimerMachineIslandControlKind, PrimerMachinePlatformControlView>>()
+    private val drawnFields = LinkedHashMap<PrimerMachineIslandId, PrimerMachineDrawnField>()
     private val fieldOwners = LinkedHashMap<PrimerMachineIslandId, PrimerMachineShown>()
     private val islandFrames = LinkedHashMap<PrimerMachineIslandId, PrimerMachineIslandFrame>()
+    private val lastNaturalSizesDp = LinkedHashMap<PrimerMachineIslandId, Pair<Float, Float>>()
     private var focusedIslandId: PrimerMachineIslandId? = null
     private var owedFocus: Pair<PrimerMachineIslandId, PrimerMachineShown>? = null
     private var imeBottomInsetPx: Int = 0
@@ -186,14 +224,22 @@ internal class AndroidPrimerPageView(
     /** Returns the active [PrimerMachineIslandField] for [islandId], if any. */
     internal fun fieldFor(islandId: PrimerMachineIslandId): PrimerMachineIslandField? = fields[islandId]
 
+    /** Returns the active non-input [PrimerMachinePlatformControlView] for [islandId], if any. */
+    internal fun controlFor(islandId: PrimerMachineIslandId): PrimerMachinePlatformControlView? =
+        controls[islandId]?.second
+
+    /** Returns the active [PrimerMachineDrawnField] for [islandId], if any. */
+    internal fun drawnFieldFor(islandId: PrimerMachineIslandId): PrimerMachineDrawnField? =
+        drawnFields[islandId]
+
     /**
      * Applies one stepped frame snapshot from [PrimerMachineEdge]: places native
-     * island fields, arbitrates surface tap-vs-scroll focus, and releases lifted
-     * surface pointer IDs.
+     * platform controls and drawn-field editors, arbitrates surface tap-vs-scroll
+     * focus, and releases lifted surface pointer IDs.
      */
     fun applyFrame(frame: PrimerMachinePageFrame) {
         if (frame.placed) {
-            placeFields(frame.islands, frame.covered)
+            placeFields(frame.islands, frame.covered, frame.drawnFields)
         }
         islandsView.heard(
             pointers = frame.pointers,
@@ -204,83 +250,235 @@ internal class AndroidPrimerPageView(
         (pageContentView as? AndroidPrimerPageSurfaceView)?.released(frame.pointers)
     }
 
-    /** Places, updates, or removes native [PrimerMachineIslandField] views for [reads]. */
+    /** Places, updates, or removes native platform controls and drawn-field overlays for one frame. */
     internal fun placeFields(
         reads: List<PrimerMachineIslandRead>,
         covered: Set<PrimerMachineShown> = emptySet(),
+        drawnReads: List<PrimerMachineDrawnFieldRead> = emptyList(),
     ) {
         val density = resources.displayMetrics.density.takeIf { it.isFinite() && it > 0f } ?: 1f
-        val incomingIds = reads.mapTo(HashSet(reads.size)) { read ->
-            PrimerMachineIslandId(shown = read.shown, objectKey = read.island.box.islandObjectKey())
+        val incomingInputIds = HashSet<PrimerMachineIslandId>(reads.size)
+        val incomingControlIds = HashSet<PrimerMachineIslandId>(reads.size)
+        val incomingDrawnIds = HashSet<PrimerMachineIslandId>(drawnReads.size)
+        for (read in reads) {
+            val id = PrimerMachineIslandId(shown = read.shown, objectKey = read.island.box.islandObjectKey())
+            if (read.island.controlKind == PrimerMachineIslandControlKind.INPUT) {
+                incomingInputIds.add(id)
+            } else {
+                incomingControlIds.add(id)
+            }
+        }
+        for (drawn in drawnReads) {
+            incomingDrawnIds.add(
+                PrimerMachineIslandId(shown = drawn.shown, objectKey = drawn.drawnField.box.islandObjectKey()),
+            )
+        }
+        val incomingFocusableIds = HashSet<PrimerMachineIslandId>(incomingInputIds.size + incomingDrawnIds.size).apply {
+            addAll(incomingInputIds)
+            addAll(incomingDrawnIds)
         }
 
-        // Capture owed focus when a focused field disappears because its presentation
-        // is covered by an in-page row (or pending writes).
+        // Capture owed focus when a focused text field or drawn field disappears because
+        // its presentation is covered by an in-page row (or pending writes).
         val activeFocusId = focusedIslandId
-        if (activeFocusId != null && activeFocusId !in incomingIds) {
-            val focusedField = fields[activeFocusId]
+        if (activeFocusId != null && activeFocusId !in incomingFocusableIds) {
+            val focusedView: PrimerMachineIslandView? = fields[activeFocusId] ?: drawnFields[activeFocusId]
             val owner = fieldOwners[activeFocusId]
-            if (focusedField != null && focusedField.isFocused && owner != null && owner in covered) {
+            if (focusedView != null && focusedView.isFocusedIsland && owner != null && owner in covered) {
                 owedFocus = activeFocusId to owner
             }
         }
         // Discard owed focus if its presentation is uncovered yet the island is gone.
         val claim = owedFocus
-        if (claim != null && claim.first !in incomingIds && claim.second !in covered) {
+        if (claim != null && claim.first !in incomingFocusableIds && claim.second !in covered) {
             owedFocus = null
         }
 
-        val staleIds = fields.keys.filter { it !in incomingIds }
-        for (staleId in staleIds) {
+        val staleInputIds = fields.keys.filter { it !in incomingInputIds }
+        for (staleId in staleInputIds) {
             fields.remove(staleId)
             fieldOwners.remove(staleId)
             islandFrames.remove(staleId)
-            if (focusedIslandId == staleId) {
-                focusedIslandId = null
-            }
+            if (focusedIslandId == staleId) focusedIslandId = null
+        }
+        val staleControlIds = controls.keys.filter { it !in incomingControlIds }
+        for (staleId in staleControlIds) {
+            val (_, removed) = controls.remove(staleId) ?: continue
+            (removed as? PrimerMachineIslandSelect)?.dismissOptionsMenu()
+            lastNaturalSizesDp.remove(staleId)
+            islandFrames.remove(staleId)
+        }
+        val staleDrawnIds = drawnFields.keys.filter { it !in incomingDrawnIds }
+        for (staleId in staleDrawnIds) {
+            drawnFields.remove(staleId)?.finishActionMode()
+            fieldOwners.remove(staleId)
+            islandFrames.remove(staleId)
+            if (focusedIslandId == staleId) focusedIslandId = null
         }
 
-        val placed = ArrayList<PrimerMachinePlacedIsland>(reads.size)
+        val placed = ArrayList<PrimerMachinePlacedIsland>(reads.size + drawnReads.size)
         islandFrames.clear()
         for (read in reads) {
             val islandId = PrimerMachineIslandId(
                 shown = read.shown,
                 objectKey = read.island.box.islandObjectKey(),
             )
-            val field = fields.getOrPut(islandId) {
-                makeIslandField(islandId, read.shown, read.island.field)
-            }
-            fieldOwners[islandId] = read.shown
-            field.fieldSceneObject = read.island.field
-            field.applyLook(
-                look = PrimerMachineTextFieldLook(
-                    fontSizeDp = read.look.fontSize,
-                    weight = read.look.weight,
-                    letterSpacing = read.look.letterSpacing,
-                    colorArgb = read.look.color,
-                    placeholderColorArgb = read.look.placeholderColor,
-                    align = read.look.align,
-                    obscured = read.look.obscured,
-                    disabled = read.look.disabled,
-                    maxCharacters = read.look.maxCharacters,
-                ),
-                placeholder = read.placeholder,
-                kind = read.island.kind,
-                typeface = read.typeface,
-            )
-            field.applySemantics(
-                nodeId = read.semanticNodeId,
-                label = read.semanticLabel,
-            )
-            field.takeFocusPolicy(read.focus)
-            field.write(read.text)
             val pxFrame = read.frame.toPxIslandFrame(density)
             islandFrames[islandId] = pxFrame
-            placed.add(PrimerMachinePlacedIsland(islandId = islandId, field = field, frame = pxFrame))
+            if (read.island.controlKind == PrimerMachineIslandControlKind.INPUT) {
+                val look = read.look ?: continue
+                val field = fields.getOrPut(islandId) {
+                    makeIslandField(islandId, read.shown, read.island.field)
+                }
+                fieldOwners[islandId] = read.shown
+                field.fieldSceneObject = read.island.field
+                field.applyLook(
+                    look = PrimerMachineTextFieldLook(
+                        fontSizeDp = look.fontSize,
+                        weight = look.weight,
+                        letterSpacing = look.letterSpacing,
+                        colorArgb = look.color,
+                        placeholderColorArgb = look.placeholderColor,
+                        align = look.align,
+                        obscured = look.obscured,
+                        disabled = look.disabled,
+                        maxCharacters = look.maxCharacters,
+                    ),
+                    placeholder = read.placeholder,
+                    kind = read.island.kind,
+                    typeface = read.typeface,
+                )
+                field.applySemantics(
+                    nodeId = read.semanticNodeId,
+                    label = read.semanticLabel,
+                )
+                field.takeFocusPolicy(read.focus)
+                field.write(read.text)
+                placed.add(PrimerMachinePlacedIsland(islandId = islandId, field = field, frame = pxFrame))
+            } else {
+                val existing = controls[islandId]
+                val control = if (existing != null && existing.first == read.island.controlKind) {
+                    existing.second
+                } else {
+                    (existing?.second as? PrimerMachineIslandSelect)?.dismissOptionsMenu()
+                    makePlatformControl(islandId, read.shown, read.island.controlKind, read.island.field).also {
+                        controls[islandId] = read.island.controlKind to it
+                    }
+                }
+                control.controlSceneObject = read.island.field
+                val state = read.state ?: PrimerMachineIslandState(controlKind = read.island.controlKind)
+                control.applyState(
+                    state = state,
+                    semanticNodeId = read.semanticNodeId,
+                    semanticLabel = read.semanticLabel,
+                )
+                val measured = control.measureNaturalSizeDp(density)
+                val previousSize = lastNaturalSizesDp[islandId]
+                if (previousSize == null ||
+                    abs(previousSize.first - measured.first) >= 0.05f ||
+                    abs(previousSize.second - measured.second) >= 0.05f
+                ) {
+                    lastNaturalSizesDp[islandId] = measured
+                    onIslandNaturalSize(shown, read.island.box, measured.first, measured.second)
+                }
+                placed.add(PrimerMachinePlacedIsland(islandId = islandId, islandView = control, frame = pxFrame))
+            }
+        }
+        for (drawn in drawnReads) {
+            val islandId = PrimerMachineIslandId(
+                shown = drawn.shown,
+                objectKey = drawn.drawnField.box.islandObjectKey(),
+            )
+            val drawnView = drawnFields.getOrPut(islandId) {
+                makeDrawnField(islandId, drawn.drawnField.field)
+            }
+            fieldOwners[islandId] = drawn.shown
+            drawnView.fieldSceneObject = drawn.drawnField.field
+            drawnView.applyConfig(
+                kind = drawn.drawnField.kind,
+                obscured = drawn.look.obscured,
+                disabled = drawn.look.disabled,
+                maxCharacters = drawn.look.maxCharacters,
+                semanticNodeId = drawn.semanticNodeId,
+                semanticLabel = drawn.semanticLabel,
+            )
+            drawnView.takeFocusPolicy(drawn.focus)
+            drawnView.reconcile(
+                inputState = drawn.inputState,
+                sceneText = drawn.text,
+                caretRect = drawn.caretRect,
+                selectionRects = drawn.selectionRects,
+            )
+            val pxFrame = drawn.frame.toPxIslandFrame(density)
+            islandFrames[islandId] = pxFrame
+            placed.add(PrimerMachinePlacedIsland(islandId = islandId, islandView = drawnView, frame = pxFrame))
         }
         islandsView.place(placed)
         updateKeyboardRise()
         payOwedFocus()
+    }
+
+    private fun makePlatformControl(
+        islandId: PrimerMachineIslandId,
+        ownerShown: PrimerMachineShown,
+        controlKind: PrimerMachineIslandControlKind,
+        initialObject: NuxieSceneObject,
+    ): PrimerMachinePlatformControlView {
+        lateinit var control: PrimerMachinePlatformControlView
+        val handler: (PrimerMachineControl, () -> Unit) -> Unit = { act, done ->
+            val targetObj = control.controlSceneObject ?: initialObject
+            onIslandControl(ownerShown, targetObj, act, done)
+        }
+        control = when (controlKind) {
+            PrimerMachineIslandControlKind.BUTTON -> PrimerMachineIslandButton(context, islandId, handler)
+            PrimerMachineIslandControlKind.TOGGLE -> PrimerMachineIslandToggle(context, islandId, handler)
+            PrimerMachineIslandControlKind.SLIDER -> PrimerMachineIslandSlider(context, islandId, handler)
+            PrimerMachineIslandControlKind.SELECT -> PrimerMachineIslandSelect(context, islandId, handler)
+            PrimerMachineIslandControlKind.INPUT -> error("Unexpected INPUT in makePlatformControl")
+        }
+        control.controlSceneObject = initialObject
+        control.onAccessibilityFocusChanged = { nodeId, focused ->
+            onAccessibilityFocusChanged?.invoke(nodeId, focused)
+        }
+        control.onAccessibilityScroll = { nodeId, action ->
+            onAccessibilityScroll?.invoke(nodeId, action) == true
+        }
+        return control
+    }
+
+    private fun makeDrawnField(
+        islandId: PrimerMachineIslandId,
+        initialFieldObject: NuxieSceneObject,
+    ): PrimerMachineDrawnField {
+        lateinit var drawn: PrimerMachineDrawnField
+        drawn = PrimerMachineDrawnField(
+            context = context,
+            islandId = islandId,
+            onTextEdits = { edits, submitEnter, done ->
+                onDrawnFieldEdits(shown, edits, submitEnter, done)
+            },
+            onOffsetAt = { localX, localY ->
+                val targetObj = drawn.fieldSceneObject ?: initialFieldObject
+                val density = resources.displayMetrics.density.takeIf { it.isFinite() && it > 0f } ?: 1f
+                val fieldToWorld = islandsView.fieldToWorldFor(islandId)
+                val (overlayX, overlayY) = fieldToWorld?.mapPoint(localX, localY) ?: (localX to localY)
+                onDrawnFieldOffsetAt(shown, targetObj, overlayX / density, overlayY / density)
+            },
+        )
+        drawn.fieldSceneObject = initialFieldObject
+        drawn.worldDpToLocalPx = { worldX, worldY ->
+            val density = resources.displayMetrics.density.takeIf { it.isFinite() && it > 0f } ?: 1f
+            val invWorld = islandsView.fieldToWorldFor(islandId)?.inverted()
+            invWorld?.mapPoint(worldX * density, worldY * density) ?: (worldX * density to worldY * density)
+        }
+        drawn.onEditingChanged = { began -> handleFieldEditingChanged(islandId, began) }
+        drawn.onAccessibilityFocusChanged = { nodeId, focused ->
+            onAccessibilityFocusChanged?.invoke(nodeId, focused)
+        }
+        drawn.onAccessibilityScroll = { nodeId, action ->
+            onAccessibilityScroll?.invoke(nodeId, action) == true
+        }
+        return drawn
     }
 
     private fun makeIslandField(
@@ -325,7 +523,7 @@ internal class AndroidPrimerPageView(
     private fun payOwedFocus() {
         val claim = owedFocus ?: return
         if (!reachable) return
-        val field = fields[claim.first] ?: return
+        val focusable: PrimerMachineIslandView = fields[claim.first] ?: drawnFields[claim.first] ?: return
         if (fieldOwners[claim.first] != claim.second) return
         val frame = islandFrames[claim.first]
         if (frame == null || !frame.visible || !frame.placeable) return
@@ -334,7 +532,7 @@ internal class AndroidPrimerPageView(
             return
         }
         owedFocus = null
-        field.focusAt()
+        focusable.focusAt()
     }
 
     private fun installKeyboardInsetsHandling() {
@@ -488,10 +686,19 @@ internal class AndroidPrimerPageView(
         focusedIslandId = null
         imeBottomInsetPx = 0
         contentContainer.translationY = 0f
-        islandsView.focusedField?.blur()
+        islandsView.focusedIsland?.blur()
+        for ((_, control) in controls.values) {
+            (control as? PrimerMachineIslandSelect)?.dismissOptionsMenu()
+        }
+        for (drawn in drawnFields.values) {
+            drawn.finishActionMode()
+        }
         fields.clear()
+        controls.clear()
+        drawnFields.clear()
         fieldOwners.clear()
         islandFrames.clear()
+        lastNaturalSizesDp.clear()
         (pageContentView as? AndroidPrimerPageSurfaceView)?.dispose()
         loadingView.close()
         removeRecovery()
@@ -849,10 +1056,10 @@ internal class AndroidPrimerSegmentDialog(
         private fun canChildConsumeDownwardDrag(view: View, x: Float, y: Float): Boolean {
             if (view.visibility != View.VISIBLE) return false
             if (view is PrimerMachineIslandsView) {
-                val focused = view.focusedField
-                return focused != null && view.focusTarget(x, y) === focused
+                return view.consumesDownwardDragAt(x, y)
             }
             if (view is EditText && view.isFocused) return true
+            if ((view is SeekBar || view is Switch) && view.isEnabled) return true
             if (view is ViewGroup) {
                 val scrolledX = x + view.scrollX
                 val scrolledY = y + view.scrollY
@@ -1339,6 +1546,24 @@ internal class AndroidPrimerSegmentHost(
                 control: PrimerMachineControl,
                 onDone: () -> Unit,
             ) = presenter.onIslandControl(shown, field, control, onDone)
+            override fun onDrawnFieldEdits(
+                pageShown: PrimerMachineShown,
+                edits: List<NuxiePlayerTextEdit>,
+                submitEnter: Boolean,
+                onDone: () -> Unit,
+            ) = presenter.onDrawnFieldEdits(pageShown, edits, submitEnter, onDone)
+            override fun onIslandNaturalSize(
+                pageShown: PrimerMachineShown,
+                box: NuxieSceneObject,
+                widthDp: Float?,
+                heightDp: Float?,
+            ) = presenter.onIslandNaturalSize(pageShown, box, widthDp, heightDp)
+            override fun onDrawnFieldOffsetAt(
+                pageShown: PrimerMachineShown,
+                field: NuxieSceneObject,
+                worldX: Float,
+                worldY: Float,
+            ): Int? = presenter.drawnFieldOffsetAt(pageShown, field, worldX, worldY)
             override fun onIslandUnplaced(event: PrimerMachineUnplacedIsland) =
                 presenter.onIslandUnplaced(event)
         }
@@ -1552,6 +1777,15 @@ internal class AndroidPrimerSegmentHost(
             },
             onIslandUnplaced = { event ->
                 callbacks.onIslandUnplaced(event)
+            },
+            onDrawnFieldEdits = { pageShown, edits, submitEnter, done ->
+                callbacks.onDrawnFieldEdits(pageShown, edits, submitEnter, done)
+            },
+            onIslandNaturalSize = { pageShown, box, widthDp, heightDp ->
+                callbacks.onIslandNaturalSize(pageShown, box, widthDp, heightDp)
+            },
+            onDrawnFieldOffsetAt = { pageShown, field, worldX, worldY ->
+                callbacks.onDrawnFieldOffsetAt(pageShown, field, worldX, worldY)
             },
         )
         pages[presented.shown] = created

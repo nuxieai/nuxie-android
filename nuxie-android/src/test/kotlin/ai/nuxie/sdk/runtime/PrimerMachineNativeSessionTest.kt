@@ -130,6 +130,130 @@ class PrimerMachineNativeSessionTest {
     }
 
     @Test
+    fun sceneIslandsControlKindsIslandStateDrawnFieldsControlActsAndSceneSlide() {
+        val api = RecordingMachineNativeApi()
+        val session = PrimerMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), api)
+        val shown = PrimerMachineShown(4L, 12L)
+
+        val btnBox = NativeMachineSceneObject(
+            objectKind = NUX_SCENE_COMMAND_OBJECT_ID,
+            localId = 0L,
+            createdId = 700L,
+            pathArtboards = intArrayOf(),
+            pathLocals = longArrayOf(),
+            rowKeyArtboards = intArrayOf(),
+            rowKeyHosts = longArrayOf(),
+            rowKeyBytes = emptyArray(),
+        )
+        val selectBox = NativeMachineSceneObject(
+            objectKind = NUX_SCENE_COMMAND_OBJECT_ID,
+            localId = 0L,
+            createdId = 701L,
+            pathArtboards = intArrayOf(),
+            pathLocals = longArrayOf(),
+            rowKeyArtboards = intArrayOf(),
+            rowKeyHosts = longArrayOf(),
+            rowKeyBytes = emptyArray(),
+        )
+        api.sceneIslandsResult = arrayOf(
+            NativeMachineIsland(
+                box = btnBox,
+                field = 0,
+                hasPlaceholder = false,
+                placeholder = 0,
+                kind = 0,
+                fieldCreatedId = 700L,
+                placeholderCreatedId = 0L,
+                controlKind = PRIMER_MACHINE_ISLAND_CONTROL_BUTTON,
+            ),
+            NativeMachineIsland(
+                box = selectBox,
+                field = 0,
+                hasPlaceholder = false,
+                placeholder = 0,
+                kind = 0,
+                fieldCreatedId = 0L,
+                placeholderCreatedId = 0L,
+                controlKind = PRIMER_MACHINE_ISLAND_CONTROL_SELECT,
+            ),
+        )
+        val islands = session.sceneIslands(shown)
+        assertEquals(2, islands.size)
+        assertEquals(PrimerMachineIslandControlKind.BUTTON, islands[0].controlKind)
+        assertEquals(700L, islands[0].field.createdId)
+        assertEquals(PrimerMachineIslandControlKind.SELECT, islands[1].controlKind)
+        assertEquals(701L, islands[1].field.createdId)
+
+        api.sceneIslandStatesByIndex[1] = NativeMachineIslandState(
+            controlKind = PRIMER_MACHINE_ISLAND_CONTROL_SELECT,
+            disabled = false,
+            checked = false,
+            hasSliderStep = true,
+            sliderValue = 50.0,
+            sliderMin = 0.0,
+            sliderMax = 100.0,
+            sliderStep = 5.0,
+            label = "Plan",
+            placeholder = "Choose one",
+            selectValue = "pro",
+            options = arrayOf(
+                NativeMachineIslandOption("free", "Free", disabled = false),
+                NativeMachineIslandOption("pro", "Pro", disabled = false),
+                NativeMachineIslandOption("enterprise", "Enterprise", disabled = true),
+            ),
+        )
+        val state = session.sceneIslandState(shown, 1)
+        assertNotNull(state)
+        assertEquals(PrimerMachineIslandControlKind.SELECT, state!!.controlKind)
+        assertEquals("Plan", state.label)
+        assertEquals("Choose one", state.placeholder)
+        assertEquals("pro", state.selectValue)
+        assertEquals(5.0, state.sliderStep!!, 0.0001)
+        assertEquals(3, state.options.size)
+        assertEquals("Enterprise", state.options[2].label)
+        assertTrue(state.options[2].disabled)
+
+        api.sceneDrawnFieldsResult = arrayOf(
+            NativeMachineDrawnField(
+                box = btnBox,
+                field = 0,
+                hasPlaceholder = true,
+                placeholder = 0,
+                kind = 2,
+                fieldCreatedId = 710L,
+                placeholderCreatedId = 711L,
+            ),
+        )
+        val drawn = session.sceneDrawnFields(shown)
+        assertEquals(1, drawn.size)
+        assertEquals(PrimerMachineFieldKind.PASSWORD, drawn[0].kind)
+        assertEquals(710L, drawn[0].field.createdId)
+        assertEquals(711L, drawn[0].placeholder?.createdId)
+
+        val target = islands[0].field
+        session.sceneControl(shown, target, PrimerMachineControlEvent.PRESS, null, 100L)
+        session.sceneControl(shown, target, PrimerMachineControlEvent.TOGGLE, "true", 101L)
+        session.sceneControl(shown, target, PrimerMachineControlEvent.SLIDE, "0.75", 102L)
+        session.sceneControl(shown, target, PrimerMachineControlEvent.SELECT, "pro", 103L)
+        assertEquals(4, api.controlCalls.size)
+        assertEquals(PRIMER_MACHINE_CONTROL_PRESS, api.controlCalls[0].second)
+        assertEquals("", api.controlCalls[0].third)
+        assertEquals(PRIMER_MACHINE_CONTROL_TOGGLE, api.controlCalls[1].second)
+        assertEquals("true", api.controlCalls[1].third)
+        assertEquals(PRIMER_MACHINE_CONTROL_SLIDE, api.controlCalls[2].second)
+        assertEquals("0.75", api.controlCalls[2].third)
+        assertEquals(PRIMER_MACHINE_CONTROL_SELECT, api.controlCalls[3].second)
+        assertEquals("pro", api.controlCalls[3].third)
+
+        session.sceneSlide(shown, target, 0.42, 200L)
+        assertEquals(1, api.slideCalls.size)
+        assertEquals(shown, api.slideCalls[0].first)
+        assertEquals(700L, api.slideCalls[0].second)
+        assertEquals(0.42, api.slideCalls[0].third, 0.0001)
+        session.close()
+    }
+
+    @Test
     fun bridgeIsUnavailableCleanlyInPlainJvmUnitTests() {
         assertFalse(PrimerMachineNativeBridge.isAvailable)
         assertFalse(PrimerMachineNativeAvailability.isAvailable)
@@ -536,6 +660,10 @@ internal class RecordingMachineNativeApi : PrimerMachineNativeApi {
     var sceneIslandsResult: Array<NativeMachineIsland> = emptyArray()
     var sceneIslandsByInstance: MutableMap<PrimerMachineShown, Array<NativeMachineIsland>> = LinkedHashMap()
     var sceneIslandsStatus: Int = PRIMER_MACHINE_OK
+    var sceneIslandStatesByIndex: MutableMap<Int, NativeMachineIslandState> = LinkedHashMap()
+    var sceneDrawnFieldsResult: Array<NativeMachineDrawnField> = emptyArray()
+    var sceneDrawnFieldsByInstance: MutableMap<PrimerMachineShown, Array<NativeMachineDrawnField>> = LinkedHashMap()
+    val slideCalls = mutableListOf<Triple<PrimerMachineShown, Long, Double>>()
     var attachDriverCount: Int = 0
     var replyCallIds = mutableListOf<PrimerMachineCallID>()
     var replyFailureCodes = mutableListOf<Int?>()
@@ -951,6 +1079,48 @@ internal class RecordingMachineNativeApi : PrimerMachineNativeApi {
         statusOut[0] = sceneIslandsStatus
         if (sceneIslandsStatus != PRIMER_MACHINE_OK) return emptyArray()
         return sceneIslandsByInstance[PrimerMachineShown(journey, instance)] ?: sceneIslandsResult
+    }
+
+    override fun sceneIslandState(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        index: Int,
+        statusOut: IntArray,
+    ): NativeMachineIslandState? {
+        val state = sceneIslandStatesByIndex[index]
+        statusOut[0] = if (state != null) PRIMER_MACHINE_OK else PRIMER_MACHINE_OUT_OF_RANGE
+        return state
+    }
+
+    override fun sceneDrawnFields(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        statusOut: IntArray,
+    ): Array<NativeMachineDrawnField> {
+        statusOut[0] = PRIMER_MACHINE_OK
+        return sceneDrawnFieldsByInstance[PrimerMachineShown(journey, instance)] ?: sceneDrawnFieldsResult
+    }
+
+    override fun sceneSlide(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        objectKind: Int,
+        localId: Long,
+        createdId: Long,
+        pathArtboards: IntArray,
+        pathLocals: LongArray,
+        rowKeyArtboards: IntArray,
+        rowKeyHosts: LongArray,
+        rowKeyBytes: Array<ByteArray>,
+        normalized: Double,
+        nowMillis: Long,
+    ): Int {
+        val id = if (objectKind == NUX_SCENE_COMMAND_OBJECT_ID) createdId else localId
+        slideCalls.add(Triple(PrimerMachineShown(journey, instance), id, normalized))
+        return PRIMER_MACHINE_OK
     }
 }
 

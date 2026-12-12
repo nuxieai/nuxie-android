@@ -313,6 +313,43 @@ internal object NuxieRuntimeBridge {
 
     external fun nativePlayerTrustPointerTimes(player: Long): Int
 
+    external fun nativePlayerIslandNaturalSizeSet(
+        player: Long,
+        sceneObject: NativeMachineSceneObject,
+        hasSize: Boolean,
+        width: Float,
+        height: Float,
+    ): Int
+
+    external fun nativePlayerTextInputState(
+        player: Long,
+        sceneObject: NativeMachineSceneObject,
+        statusOut: IntArray,
+    ): NativeTextInputState?
+
+    external fun nativePlayerTextInputCaretRect(
+        player: Long,
+        sceneObject: NativeMachineSceneObject,
+        utf16Offset: Int,
+        statusOut: IntArray,
+    ): NativeTextInputRect?
+
+    external fun nativePlayerTextInputSelectionRects(
+        player: Long,
+        sceneObject: NativeMachineSceneObject,
+        startUtf16: Int,
+        endUtf16: Int,
+        statusOut: IntArray,
+    ): Array<NativeTextInputRect>?
+
+    external fun nativePlayerTextInputOffsetAt(
+        player: Long,
+        sceneObject: NativeMachineSceneObject,
+        x: Float,
+        y: Float,
+        statusOut: IntArray,
+    ): Int
+
     external fun nativePlayerFieldStringCopy(player: Long, snapshot: Long, nodeId: Long, name: ByteArray, statusOut: IntArray): ByteArray?
 
     external fun nativePlayerTextInputGeometry(player: Long, snapshot: Long, nodeId: Long, name: ByteArray, statusOut: IntArray): NativeTextInputGeometry?
@@ -382,6 +419,7 @@ internal object NuxieRuntimeBridge {
         correlationId: Long,
         textRunNames: Array<ByteArray>,
         focusInputs: Array<NativeFocusInput>,
+        textEdits: Array<NativePlayerTextEdit>?,
         statusOut: IntArray,
     ): NativePlayerStepOutcome?
 
