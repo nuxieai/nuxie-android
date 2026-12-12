@@ -57,6 +57,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -1836,6 +1837,180 @@ class PrimerMachineIslandEdgeTest {
         assertEquals(0, api.controlCalls.size)
 
         edge.close()
+        session.close()
+    }
+
+    @Test
+    fun queueTextEditsDefersOnDoneUntilSteppedProtectsUnsteppedTypingAndFlushesOnClose() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val shown = PrimerMachineShown(1L, 1L)
+        val drawnBox = NativeMachineSceneObject(NUX_SCENE_COMMAND_OBJECT_ID, 0L, 600L, IntArray(0), LongArray(0), IntArray(0), LongArray(0), emptyArray())
+        val drawnBoxObj = NuxieSceneObject(NUX_SCENE_COMMAND_OBJECT_ID, 0L, 600L)
+        val drawnFieldObj = NuxieSceneObject(NUX_SCENE_COMMAND_OBJECT_ID, 0L, 601L)
+
+        val api = RecordingMachineNativeApi().apply {
+            presentedResult = arrayOf(
+                NativeMachinePresented(
+                    journey = 1L,
+                    instance = 1L,
+                    route = "form",
+                    presentation = 0,
+                    detents = emptyArray(),
+                    swipePolicyKind = 0,
+                    swipeControl = null,
+                    swipeDownWould = 0,
+                    swipeBackWould = 0,
+                    pageJourney = 1L,
+                    pageInstance = 1L,
+                ),
+            )
+            sceneDrawnFieldsResult = arrayOf(
+                NativeMachineDrawnField(
+                    box = drawnBox,
+                    field = 0,
+                    hasPlaceholder = false,
+                    placeholder = 0,
+                    kind = 0,
+                    fieldCreatedId = 601L,
+                    placeholderCreatedId = 0L,
+                ),
+            )
+        }
+        val look = NuxieTextFieldLook(
+            renderRevision = 1L,
+            fontAsset = null,
+            fontFromHost = false,
+            fontSize = 16f,
+            weight = 400f,
+            letterSpacing = 0f,
+            color = Color.BLACK,
+            placeholderColor = null,
+            align = 0,
+            obscured = false,
+            maxCharacters = 0,
+            disabled = false,
+            valueLength = 3L,
+            placeholderLength = 0L,
+        )
+        val fakeNative = FakeIslandRuntimeNative().apply {
+            islandFramesByBox[drawnBoxObj] = NuxieIslandFrame(
+                renderRevision = 1L,
+                worldTransform = floatArrayOf(1f, 0f, 0f, 1f, 0f, 0f),
+                frameMinX = 10f,
+                frameMinY = 20f,
+                frameMaxX = 210f,
+                frameMaxY = 64f,
+                contentMinX = 10f,
+                contentMinY = 20f,
+                contentMaxX = 210f,
+                contentMaxY = 64f,
+                visible = true,
+                opacity = 1f,
+                placeable = true,
+            )
+            textFieldsByField[drawnFieldObj] = look
+            sceneTextByObject[drawnFieldObj] = "old"
+            textInputStateByObject[drawnFieldObj] = NuxieTextInputState(
+                renderRevision = 1L,
+                focused = true,
+                obscured = false,
+                utf16Length = 3,
+                selectionStart = 3,
+                selectionEnd = 3,
+                hasMarked = false,
+                markedStart = 0,
+                markedEnd = 0,
+            )
+        }
+
+        val session = PrimerMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), api)
+        val edge = PrimerMachineEdge(
+            session = session,
+            store = object : PrimerMachineStore {
+                override fun perform(call: PrimerMachineCall): Deferred<PrimerMachineReply> =
+                    CompletableDeferred(PrimerMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : PrimerMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = {},
+            onReport = {},
+            runtime = NuxieRuntime(fakeNative),
+            platformFontBytes = { byteArrayOf(1, 2, 3) },
+            onPageFrame = { _, _ -> },
+            dispatcher = dispatcher,
+            presenterDispatcher = dispatcher,
+            workDispatcher = dispatcher,
+        )
+        edge.start("go", emptyMap(), 1000L)
+        advanceUntilIdle()
+
+        val context = RuntimeEnvironment.getApplication()
+        var firstDoneCount = 0
+        var wiredEditsDone: (() -> Unit)? = null
+        val wiredDrawn = PrimerMachineDrawnField(
+            context = context,
+            islandId = PrimerMachineIslandId(shown, drawnBoxObj.islandObjectKey()),
+            onTextEdits = { edits, submitEnter, done ->
+                wiredEditsDone = done
+                this@runTest.launch {
+                    edge.queueTextEdits(shown, edits, submitEnter) {
+                        firstDoneCount += 1
+                        done()
+                    }
+                }
+            },
+            onOffsetAt = { _, _ -> null },
+        )
+        wiredDrawn.fieldSceneObject = drawnFieldObj
+        wiredDrawn.reconcile(
+            inputState = NuxieTextInputState(1L, true, false, 3, 3, 3, false, 0, 0),
+            sceneText = "old",
+            caretRect = null,
+            selectionRects = emptyList(),
+        )
+
+        // Type "!" -> enqueues edits on edge, but renderFrame has NOT stepped yet.
+        val ic = wiredDrawn.onCreateInputConnection(android.view.inputmethod.EditorInfo())!!
+        assertTrue(ic.commitText("!", 1))
+        advanceUntilIdle()
+        assertNotNull(wiredEditsDone)
+        assertEquals("onDone must NOT fire before edits are stepped", 0, firstDoneCount)
+        assertEquals(1, wiredDrawn.editsWaiting)
+        assertEquals("old!", wiredDrawn.mirrorText)
+
+        // Intervening stale frame before renderFrame must NOT overwrite unstepped "old!".
+        wiredDrawn.reconcile(
+            inputState = NuxieTextInputState(2L, true, false, 3, 3, 3, false, 0, 0),
+            sceneText = "old",
+            caretRect = null,
+            selectionRects = emptyList(),
+        )
+        assertEquals("old!", wiredDrawn.mirrorText)
+
+        // Now step the frame -> onDone fires and editsWaiting drops to 0.
+        fakeNative.sceneTextByObject[drawnFieldObj] = "old!"
+        fakeNative.textInputStateByObject[drawnFieldObj] = NuxieTextInputState(3L, true, false, 4, 4, 4, false, 0, 0)
+        edge.renderFrame(nowMillis = 1016L, elapsedSeconds = 0.016, monotonicSeconds = 1.016)
+        advanceUntilIdle()
+        assertEquals(1, firstDoneCount)
+        assertEquals(0, wiredDrawn.editsWaiting)
+
+        // Queuing another edit and closing edge before renderFrame flushes onDone (no leak).
+        var secondDoneCount = 0
+        edge.queueTextEdits(
+            pageShown = shown,
+            edits = listOf(NuxiePlayerTextEdit.Replace(drawnFieldObj, 0, 4, "closed")),
+            submitEnter = false,
+            onDone = { secondDoneCount += 1 },
+        )
+        advanceUntilIdle()
+        assertEquals(0, secondDoneCount)
+
+        edge.close()
+        assertEquals("close() must flush pending drawn action onDone callbacks", 1, secondDoneCount)
         session.close()
     }
 }

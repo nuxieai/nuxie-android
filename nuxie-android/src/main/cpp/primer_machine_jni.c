@@ -2767,20 +2767,23 @@ Java_ai_nuxie_sdk_runtime_PrimerMachineNativeBridge_nativeSceneIslandState(
     return NULL;
   }
 
+  bool has_ph = (state.placeholder != NULL && state.placeholder_len > 0);
+  bool has_sel = (state.select_value != NULL && state.select_value_len > 0);
   PrimerMachineStr label_str = {state.label, state.label_len};
   PrimerMachineStr ph_str = {state.placeholder, state.placeholder_len};
   PrimerMachineStr sel_str = {state.select_value, state.select_value_len};
   jstring jlabel = copy_utf8_string(env, label_str);
-  jstring jph = (state.placeholder != NULL && state.placeholder_len > 0)
-                    ? copy_utf8_string(env, ph_str)
-                    : NULL;
-  jstring jsel = (state.select_value != NULL && state.select_value_len > 0)
-                     ? copy_utf8_string(env, sel_str)
-                     : NULL;
+  jstring jph = has_ph ? copy_utf8_string(env, ph_str) : NULL;
+  jstring jsel = has_sel ? copy_utf8_string(env, sel_str) : NULL;
 
   jsize opt_count = (api->scene_island_option != NULL) ? (jsize)state.option_count : 0;
   jobjectArray joptions = (*env)->NewObjectArray(env, opt_count, opt_cls, NULL);
-  bool ok = !clear_jni_exception(env) && jlabel != NULL && joptions != NULL;
+  bool ok = !clear_jni_exception(env) && jlabel != NULL &&
+            (!has_ph || jph != NULL) && (!has_sel || jsel != NULL) &&
+            joptions != NULL;
+  if (!ok) {
+    status = PRIMER_MACHINE_NULL_ARGUMENT;
+  }
   for (jsize oi = 0; ok && oi < opt_count; oi++) {
     PrimerMachineIslandOption opt;
     memset(&opt, 0, sizeof(opt));
@@ -2836,7 +2839,9 @@ Java_ai_nuxie_sdk_runtime_PrimerMachineNativeBridge_nativeSceneIslandState(
   if (jlabel != NULL) (*env)->DeleteLocalRef(env, jlabel);
   (*env)->DeleteLocalRef(env, opt_cls);
   (*env)->DeleteLocalRef(env, state_cls);
-  set_status_out(env, status_out, out != NULL ? PRIMER_MACHINE_OK : status);
+  set_status_out(env, status_out,
+                 out != NULL ? PRIMER_MACHINE_OK
+                             : (status != PRIMER_MACHINE_OK ? status : PRIMER_MACHINE_NULL_ARGUMENT));
   return out;
 }
 
@@ -2860,8 +2865,13 @@ Java_ai_nuxie_sdk_runtime_PrimerMachineNativeBridge_nativeSceneDrawnFields(
   }
   if (api->scene_drawn_field_count == NULL || api->scene_drawn_field == NULL) {
     jobjectArray empty = (*env)->NewObjectArray(env, 0, cls, NULL);
+    bool failed = clear_jni_exception(env) || empty == NULL;
+    if (failed && empty != NULL) {
+      (*env)->DeleteLocalRef(env, empty);
+      empty = NULL;
+    }
     (*env)->DeleteLocalRef(env, cls);
-    set_status_out(env, status_out, empty != NULL ? PRIMER_MACHINE_OK : PRIMER_MACHINE_NULL_ARGUMENT);
+    set_status_out(env, status_out, failed ? PRIMER_MACHINE_NULL_ARGUMENT : PRIMER_MACHINE_OK);
     return empty;
   }
   SessionBox *box = from_box_handle(handle);

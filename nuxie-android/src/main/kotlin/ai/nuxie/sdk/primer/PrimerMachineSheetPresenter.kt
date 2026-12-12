@@ -97,7 +97,10 @@ internal interface PrimerMachinePresenterEdge : PrimerRecordEdge {
         pageShown: PrimerMachineShown,
         edits: List<NuxiePlayerTextEdit>,
         submitEnter: Boolean = false,
-    ) {}
+        onDone: () -> Unit = {},
+    ) {
+        onDone()
+    }
 
     suspend fun setIslandNaturalSize(
         pageShown: PrimerMachineShown,
@@ -725,12 +728,21 @@ internal class PrimerMachineSheetPresenter(
         val posted = postToLane(
             onCancelled = { finishOnce() },
         ) {
+            var handedOff = false
             try {
                 runDelivery { currentEdge, _ ->
-                    currentEdge.queueTextEdits(pageShown, edits, submitEnter)
+                    currentEdge.queueTextEdits(
+                        pageShown = pageShown,
+                        edits = edits,
+                        submitEnter = submitEnter,
+                        onDone = ::finishOnce,
+                    )
+                    handedOff = true
                 }
             } finally {
-                finishOnce()
+                if (!handedOff) {
+                    finishOnce()
+                }
             }
         }
         if (!posted) {

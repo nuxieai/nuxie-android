@@ -866,6 +866,9 @@ internal class PrimerMachineDrawnField(
         notifySelectionChangedIfNotBatching()
     }
 
+    private fun clampOffset(value: Long, max: Int = mirrorText.length): Int =
+        value.coerceIn(0L, max.toLong()).toInt()
+
     private fun commitTextInternal(rawText: CharSequence, newCursorPosition: Int) {
         val clean = normalizeSingleLine(rawText)
         val hadComposing = hasComposing
@@ -885,9 +888,9 @@ internal class PrimerMachineDrawnField(
         composingStart = -1
         composingEnd = -1
         val rawCaret = if (newCursorPosition > 0) {
-            replaceStart + kept.length + newCursorPosition - 1
+            clampOffset(replaceStart.toLong() + kept.length.toLong() + newCursorPosition.toLong() - 1L)
         } else {
-            replaceStart + newCursorPosition
+            clampOffset(replaceStart.toLong() + newCursorPosition.toLong())
         }
         val caret = snapToCharBoundary(mirrorText, rawCaret)
         selectionStart = caret
@@ -899,9 +902,8 @@ internal class PrimerMachineDrawnField(
             if (hadComposing && kept == previousSlice) {
                 edits.add(NuxiePlayerTextEdit.Commit(target))
             } else {
-                if (hadComposing) {
-                    edits.add(NuxiePlayerTextEdit.Cancel(target))
-                }
+                // Engine replace_utf16 already clears active composition state and applies
+                // [replaceStart, replaceEnd) directly against the current text.
                 edits.add(NuxiePlayerTextEdit.Replace(target, replaceStart, replaceEnd, kept))
             }
             if (caret != replaceStart + kept.length) {
@@ -927,9 +929,9 @@ internal class PrimerMachineDrawnField(
         }
 
         val rawCaret = if (newCursorPosition > 0) {
-            replaceStart + clean.length + newCursorPosition - 1
+            clampOffset(replaceStart.toLong() + clean.length.toLong() + newCursorPosition.toLong() - 1L)
         } else {
-            replaceStart + newCursorPosition
+            clampOffset(replaceStart.toLong() + newCursorPosition.toLong())
         }
         val caret = snapToCharBoundary(mirrorText, rawCaret)
         selectionStart = caret
@@ -950,10 +952,17 @@ internal class PrimerMachineDrawnField(
     }
 
     private fun setComposingRegionInternal(rawStart: Int, rawEnd: Int) {
+        val edits = mutableListOf<NuxiePlayerTextEdit>()
+        if (hasComposing) {
+            appendFinishComposingEdits(edits)
+        }
         val s = snapToCharBoundary(mirrorText, minOf(rawStart, rawEnd))
         val e = snapToCharBoundary(mirrorText, maxOf(rawStart, rawEnd), preferForward = true)
         if (s >= e) {
-            if (hasComposing) finishComposingInternal()
+            if (edits.isNotEmpty()) {
+                dispatchEdits(edits, submitEnter = false)
+            }
+            notifySelectionChangedIfNotBatching()
             return
         }
         val slice = mirrorText.substring(s, e)
@@ -963,13 +972,12 @@ internal class PrimerMachineDrawnField(
         if (target != null) {
             val relSelStart = (selectionStart - s).coerceIn(0, slice.length)
             val relSelEnd = (selectionEnd - s).coerceIn(0, slice.length)
-            dispatchEdits(
-                listOf(
-                    NuxiePlayerTextEdit.Select(target, s, e),
-                    NuxiePlayerTextEdit.Mark(target, relSelStart, relSelEnd, slice),
-                ),
-                submitEnter = false,
-            )
+            edits.add(NuxiePlayerTextEdit.Select(target, s, e))
+            edits.add(NuxiePlayerTextEdit.Mark(target, relSelStart, relSelEnd, slice))
+            if (selectionStart < s || selectionStart > e || selectionEnd < s || selectionEnd > e) {
+                edits.add(NuxiePlayerTextEdit.Select(target, selectionStart, selectionEnd))
+            }
+            dispatchEdits(edits, submitEnter = false)
         }
         notifySelectionChangedIfNotBatching()
     }
@@ -1048,20 +1056,30 @@ internal class PrimerMachineDrawnField(
         val minSel = minOf(selectionStart, selectionEnd)
         val maxSel = maxOf(selectionStart, selectionEnd)
 
-        val delBeforeStart = snapToCharBoundary(mirrorText, (minSel - before).coerceAtLeast(0))
-        val delAfterEnd = snapToCharBoundary(mirrorText, (maxSel + after).coerceAtMost(mirrorText.length), preferForward = true)
+        val delBeforeStart = snapToCharBoundary(
+            mirrorText,
+            clampOffset(minSel.toLong() - before.toLong()),
+        )
+        val delAfterEnd = snapToCharBoundary(
+            mirrorText,
+            clampOffset(maxSel.toLong() + after.toLong()),
+            preferForward = true,
+        )
 
         val target = fieldSceneObject
         val edits = mutableListOf<NuxiePlayerTextEdit>()
+        var changed = false
 
         // Apply after-selection deletion first so before-selection indices remain valid.
         if (delAfterEnd > maxSel) {
+            changed = true
             mirrorText = mirrorText.substring(0, maxSel) + mirrorText.substring(delAfterEnd)
             if (target != null) {
                 edits.add(NuxiePlayerTextEdit.Replace(target, maxSel, delAfterEnd, ""))
             }
         }
         if (minSel > delBeforeStart) {
+            changed = true
             val removed = minSel - delBeforeStart
             mirrorText = mirrorText.substring(0, delBeforeStart) + mirrorText.substring(minSel)
             selectionStart = (selectionStart - removed).coerceIn(0, mirrorText.length)
@@ -1070,11 +1088,14 @@ internal class PrimerMachineDrawnField(
                 edits.add(NuxiePlayerTextEdit.Replace(target, delBeforeStart, minSel, ""))
             }
         }
-        if (hasComposing) {
+        if (changed && hasComposing) {
             composingStart = -1
             composingEnd = -1
         }
         if (edits.isNotEmpty()) {
+            if (target != null && selectionStart != selectionEnd) {
+                edits.add(NuxiePlayerTextEdit.Select(target, selectionStart, selectionEnd))
+            }
             dispatchEdits(edits, submitEnter = false)
         }
         notifySelectionChangedIfNotBatching()
@@ -1210,14 +1231,21 @@ internal class PrimerMachineDrawnField(
         override fun getTextBeforeCursor(n: Int, flags: Int): CharSequence {
             if (n <= 0) return ""
             val minSel = minOf(selectionStart, selectionEnd)
-            val start = snapToCharBoundary(mirrorText, (minSel - n).coerceAtLeast(0), preferForward = true)
+            val start = snapToCharBoundary(
+                mirrorText,
+                clampOffset(minSel.toLong() - n.toLong()),
+                preferForward = true,
+            )
             return mirrorText.substring(start.coerceAtMost(minSel), minSel)
         }
 
         override fun getTextAfterCursor(n: Int, flags: Int): CharSequence {
             if (n <= 0) return ""
             val maxSel = maxOf(selectionStart, selectionEnd)
-            val end = snapToCharBoundary(mirrorText, (maxSel + n).coerceAtMost(mirrorText.length))
+            val end = snapToCharBoundary(
+                mirrorText,
+                clampOffset(maxSel.toLong() + n.toLong()),
+            )
             return mirrorText.substring(maxSel, end.coerceAtLeast(maxSel))
         }
 

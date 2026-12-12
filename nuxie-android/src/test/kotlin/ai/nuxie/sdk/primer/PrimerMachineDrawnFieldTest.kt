@@ -31,6 +31,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 
 @RunWith(RobolectricTestRunner::class)
 class PrimerMachineDrawnFieldTest {
@@ -409,5 +410,202 @@ class PrimerMachineDrawnFieldTest {
         assertNull(pageView.owedFocusIslandId)
 
         controller.destroy()
+    }
+
+    @Test
+    fun commitTextOverActiveCompositionEmitsReplaceDirectlyWithoutCancel() {
+        val context = RuntimeEnvironment.getApplication()
+        val dispatched = mutableListOf<List<NuxiePlayerTextEdit>>()
+        val drawn = PrimerMachineDrawnField(
+            context = context,
+            islandId = PrimerMachineIslandId(shown, "cjk"),
+            onTextEdits = { edits, _, done ->
+                dispatched.add(edits)
+                done()
+            },
+            onOffsetAt = { _, _ -> null },
+        )
+        drawn.fieldSceneObject = fieldObj
+        drawn.reconcile(
+            inputState = NuxieTextInputState(1L, true, false, 11, 6, 6, false, 0, 0),
+            sceneText = "hello world",
+            caretRect = null,
+            selectionRects = emptyList(),
+        )
+        val ic = drawn.onCreateInputConnection(EditorInfo())!!
+
+        // Compose in the middle of "hello world", then commit "你好".
+        dispatched.clear()
+        assertTrue(ic.setComposingText("ni", 1))
+        assertEquals("hello niworld", drawn.mirrorText)
+        dispatched.clear()
+
+        assertTrue(ic.commitText("你好", 1))
+        assertEquals("hello 你好world", drawn.mirrorText)
+        assertEquals(8, drawn.selectionStart)
+        assertEquals(8, drawn.selectionEnd)
+        assertFalse(drawn.hasComposing)
+        assertEquals(
+            listOf(NuxiePlayerTextEdit.Replace(fieldObj, 6, 8, "你好")),
+            dispatched.single(),
+        )
+
+        // Compose over a selection ("world"), then commit "X" without Cancel reverting pre-mark text.
+        drawn.reconcile(
+            inputState = NuxieTextInputState(2L, true, false, 11, 6, 11, false, 0, 0),
+            sceneText = "hello world",
+            caretRect = null,
+            selectionRects = emptyList(),
+        )
+        assertTrue(ic.setComposingText("wor", 1))
+        assertEquals("hello wor", drawn.mirrorText)
+        dispatched.clear()
+
+        assertTrue(ic.commitText("X", 1))
+        assertEquals("hello X", drawn.mirrorText)
+        assertEquals(7, drawn.selectionStart)
+        assertEquals(7, drawn.selectionEnd)
+        assertEquals(
+            listOf(NuxiePlayerTextEdit.Replace(fieldObj, 6, 9, "X")),
+            dispatched.single(),
+        )
+    }
+
+    @Test
+    fun setComposingRegionWhileAlreadyComposingCommitsPreviousAndPreservesOutsideSelection() {
+        val context = RuntimeEnvironment.getApplication()
+        val dispatched = mutableListOf<List<NuxiePlayerTextEdit>>()
+        val drawn = PrimerMachineDrawnField(
+            context = context,
+            islandId = PrimerMachineIslandId(shown, "region"),
+            onTextEdits = { edits, _, done ->
+                dispatched.add(edits)
+                done()
+            },
+            onOffsetAt = { _, _ -> null },
+        )
+        drawn.fieldSceneObject = fieldObj
+        drawn.reconcile(
+            inputState = NuxieTextInputState(1L, true, false, 11, 0, 0, false, 0, 0),
+            sceneText = "hello world",
+            caretRect = null,
+            selectionRects = emptyList(),
+        )
+        val ic = drawn.onCreateInputConnection(EditorInfo())!!
+
+        assertTrue(ic.setComposingText("ab", 1))
+        assertEquals("abhello world", drawn.mirrorText)
+        assertEquals(2, drawn.selectionStart)
+        assertEquals(2, drawn.selectionEnd)
+        dispatched.clear()
+
+        // Mark "world" [8, 13) while still composing "ab" [0, 2) and keeping caret at 2.
+        assertTrue(ic.setComposingRegion(8, 13))
+        assertEquals(8, drawn.composingStart)
+        assertEquals(13, drawn.composingEnd)
+        assertEquals(2, drawn.selectionStart)
+        assertEquals(2, drawn.selectionEnd)
+        assertEquals(
+            listOf(
+                NuxiePlayerTextEdit.Commit(fieldObj),
+                NuxiePlayerTextEdit.Select(fieldObj, 8, 13),
+                NuxiePlayerTextEdit.Mark(fieldObj, 0, 0, "world"),
+                NuxiePlayerTextEdit.Select(fieldObj, 2, 2),
+            ),
+            dispatched.single(),
+        )
+    }
+
+    @Test
+    fun extremeImeCursorAndDeleteArgumentsUseLongArithmeticWithoutOverflow() {
+        val context = RuntimeEnvironment.getApplication()
+        val drawn = PrimerMachineDrawnField(
+            context = context,
+            islandId = PrimerMachineIslandId(shown, "extreme"),
+            onTextEdits = { _, _, done -> done() },
+            onOffsetAt = { _, _ -> null },
+        )
+        drawn.fieldSceneObject = fieldObj
+        drawn.reconcile(
+            inputState = NuxieTextInputState(1L, true, false, 5, 2, 3, false, 0, 0),
+            sceneText = "hello",
+            caretRect = null,
+            selectionRects = emptyList(),
+        )
+        val ic = drawn.onCreateInputConnection(EditorInfo())!!
+
+        assertEquals("he", ic.getTextBeforeCursor(Int.MAX_VALUE, 0).toString())
+        assertEquals("lo", ic.getTextAfterCursor(Int.MAX_VALUE, 0).toString())
+
+        assertTrue(ic.commitText("X", Int.MAX_VALUE))
+        assertEquals("heXlo", drawn.mirrorText)
+        assertEquals(5, drawn.selectionStart)
+
+        assertTrue(ic.setComposingText("Y", Int.MAX_VALUE))
+        assertEquals("heXloY", drawn.mirrorText)
+        assertEquals(6, drawn.selectionStart)
+
+        assertTrue(ic.commitText("Z", Int.MIN_VALUE))
+        assertEquals("heXloZ", drawn.mirrorText)
+        assertEquals(0, drawn.selectionStart)
+
+        assertTrue(ic.setSelection(2, 4))
+        assertTrue(ic.deleteSurroundingText(Int.MAX_VALUE, Int.MAX_VALUE))
+        assertEquals("Xl", drawn.mirrorText)
+        assertEquals(0, drawn.selectionStart)
+        assertEquals(2, drawn.selectionEnd)
+    }
+
+    @Test
+    fun deleteSurroundingTextPreservesNonEmptySelectionAndNoOpPreservesComposing() {
+        val context = RuntimeEnvironment.getApplication()
+        val dispatched = mutableListOf<List<NuxiePlayerTextEdit>>()
+        val drawn = PrimerMachineDrawnField(
+            context = context,
+            islandId = PrimerMachineIslandId(shown, "del"),
+            onTextEdits = { edits, _, done ->
+                dispatched.add(edits)
+                done()
+            },
+            onOffsetAt = { _, _ -> null },
+        )
+        drawn.fieldSceneObject = fieldObj
+        drawn.reconcile(
+            inputState = NuxieTextInputState(1L, true, false, 5, 0, 0, false, 0, 0),
+            sceneText = "hello",
+            caretRect = null,
+            selectionRects = emptyList(),
+        )
+        val ic = drawn.onCreateInputConnection(EditorInfo())!!
+
+        // No-op delete before offset 0 leaves active composition untouched and sends nothing.
+        assertTrue(ic.setComposingRegion(0, 5))
+        dispatched.clear()
+        assertTrue(ic.deleteSurroundingText(2, 0))
+        assertTrue(drawn.hasComposing)
+        assertEquals(0, drawn.composingStart)
+        assertEquals(5, drawn.composingEnd)
+        assertTrue(dispatched.isEmpty())
+
+        // Non-empty selection delete restores the shifted selection on the engine.
+        drawn.reconcile(
+            inputState = NuxieTextInputState(2L, true, false, 6, 2, 4, false, 0, 0),
+            sceneText = "abcdef",
+            caretRect = null,
+            selectionRects = emptyList(),
+        )
+        dispatched.clear()
+        assertTrue(ic.deleteSurroundingText(1, 1))
+        assertEquals("acdf", drawn.mirrorText)
+        assertEquals(1, drawn.selectionStart)
+        assertEquals(3, drawn.selectionEnd)
+        assertEquals(
+            listOf(
+                NuxiePlayerTextEdit.Replace(fieldObj, 4, 5, ""),
+                NuxiePlayerTextEdit.Replace(fieldObj, 1, 2, ""),
+                NuxiePlayerTextEdit.Select(fieldObj, 1, 3),
+            ),
+            dispatched.single(),
+        )
     }
 }
