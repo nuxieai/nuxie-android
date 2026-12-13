@@ -220,24 +220,23 @@ internal class PrimerStore(
         val result = CompletableDeferred<PrimerMachineReply>()
         val lock = Any()
         var settled = false
-        var purchaseJob: Job? = null
         var timerJob: Job? = null
 
         fun settle(reply: PrimerMachineReply) {
-            val toCancel: Pair<Job?, Job?>
+            val timerToCancel: Job?
             synchronized(lock) {
                 if (settled) return
                 settled = true
-                toCancel = purchaseJob to timerJob
-                purchaseJob = null
+                timerToCancel = timerJob
                 timerJob = null
             }
-            toCancel.first?.cancel()
-            toCancel.second?.cancel()
+            // Never cancel the in-flight Play Billing purchase job on timeout so checkout
+            // acknowledgement, sync, event emission, and activeCheckoutId cleanup finish intact.
+            timerToCancel?.cancel()
             result.complete(reply)
         }
 
-        val launchedPurchase = scope.launch {
+        scope.launch {
             val reply = try {
                 PrimerMachineReply.Purchase(service.purchase(id = id, person = person, publication = publication))
             } catch (cancelled: CancellationException) {
@@ -253,17 +252,15 @@ internal class PrimerStore(
             settle(PrimerMachineReply.Failure(failure(PrimerStoreFailure.Timeout)))
         }
 
-        val cancelImmediately = synchronized(lock) {
+        val cancelTimerImmediately = synchronized(lock) {
             if (settled) {
                 true
             } else {
-                purchaseJob = launchedPurchase
                 timerJob = launchedTimer
                 false
             }
         }
-        if (cancelImmediately) {
-            launchedPurchase.cancel()
+        if (cancelTimerImmediately) {
             launchedTimer.cancel()
         }
 

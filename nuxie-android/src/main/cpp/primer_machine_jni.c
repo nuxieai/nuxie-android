@@ -966,8 +966,8 @@ Java_ai_nuxie_sdk_runtime_PrimerMachineNativeBridge_nativeStartEntryClientReads(
     set_status_out(env, status_out, PRIMER_MACHINE_OK);
     return out;
   }
-  uint32_t *raw_ids = (uint32_t *)malloc(count * sizeof(uint32_t));
-  jint *j_ids = (jint *)malloc(count * sizeof(jint));
+  uint32_t *raw_ids = (uint32_t *)calloc(count, sizeof(uint32_t));
+  jint *j_ids = (jint *)calloc(count, sizeof(jint));
   if (raw_ids == NULL || j_ids == NULL) {
     free(raw_ids);
     free(j_ids);
@@ -1140,10 +1140,13 @@ Java_ai_nuxie_sdk_runtime_PrimerMachineNativeBridge_nativeSetEnvironment(
   jsize platform_len = (platform_utf8 != NULL) ? (*env)->GetArrayLength(env, platform_utf8) : 0;
   jbyte *locale_ptr =
       (locale_len > 0) ? (*env)->GetByteArrayElements(env, locale_utf8, NULL) : NULL;
+  if (clear_jni_exception(env) || (locale_len > 0 && locale_ptr == NULL)) {
+    if (locale_ptr != NULL) (*env)->ReleaseByteArrayElements(env, locale_utf8, locale_ptr, JNI_ABORT);
+    return PRIMER_MACHINE_ENVIRONMENT_DOES_NOT_FIT;
+  }
   jbyte *platform_ptr =
       (platform_len > 0) ? (*env)->GetByteArrayElements(env, platform_utf8, NULL) : NULL;
-  if (clear_jni_exception(env) || (locale_len > 0 && locale_ptr == NULL) ||
-      (platform_len > 0 && platform_ptr == NULL)) {
+  if (clear_jni_exception(env) || (platform_len > 0 && platform_ptr == NULL)) {
     if (locale_ptr != NULL) (*env)->ReleaseByteArrayElements(env, locale_utf8, locale_ptr, JNI_ABORT);
     if (platform_ptr != NULL) {
       (*env)->ReleaseByteArrayElements(env, platform_utf8, platform_ptr, JNI_ABORT);

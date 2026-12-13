@@ -938,7 +938,13 @@ internal class PrimerMachineNativeSession internal constructor(
             PrimerMachineHostFault.FIRST_FRAME_DEADLINE -> PRIMER_MACHINE_HOST_FAULT_FIRST_FRAME_DEADLINE
             PrimerMachineHostFault.ENGINE_DEADLINE -> PRIMER_MACHINE_HOST_FAULT_ENGINE_DEADLINE
         }
-        return finishDeliveryStatus(api.hostFault(requireHandle(), code), "hostFault")
+        var status = api.hostFault(requireHandle(), code)
+        if (status == PRIMER_MACHINE_HOST_FAULT_DOES_NOT_FIT &&
+            fault == PrimerMachineHostFault.ENGINE_DEADLINE
+        ) {
+            status = api.hostFault(requireHandle(), PRIMER_MACHINE_HOST_FAULT_FIRST_FRAME_DEADLINE)
+        }
+        return finishDeliveryStatus(status, "hostFault")
     }
 
     fun reply(call: PrimerMachineCallID, reply: PrimerMachineReply, nowMillis: Long): List<NuxieMachineEffectRow> {
@@ -1215,7 +1221,12 @@ internal class PrimerMachineNativeSession internal constructor(
             PrimerMachineHostFault.FIRST_FRAME_DEADLINE -> PRIMER_MACHINE_HOST_FAULT_FIRST_FRAME_DEADLINE
             PrimerMachineHostFault.ENGINE_DEADLINE -> PRIMER_MACHINE_HOST_FAULT_ENGINE_DEADLINE
         }
-        val status = api.hostFault(requireHandle(), code)
+        var status = api.hostFault(requireHandle(), code)
+        if (status == PRIMER_MACHINE_HOST_FAULT_DOES_NOT_FIT &&
+            fault == PrimerMachineHostFault.ENGINE_DEADLINE
+        ) {
+            status = api.hostFault(requireHandle(), PRIMER_MACHINE_HOST_FAULT_FIRST_FRAME_DEADLINE)
+        }
         if (status == PRIMER_MACHINE_NO_RECORD || status == PRIMER_MACHINE_ENDED) return
         finishDeliveryStatus(status, "hostFault")
     }
@@ -1482,13 +1493,16 @@ internal class PrimerMachineNativeSession internal constructor(
 
     /**
      * Drives an active `move` transition interactively at finger [progress] in `[0.0, 1.0]`
-     * (`primer_machine_move_scrub`).
+     * (`primer_machine_move_scrub`). Non-finite inputs, stale instances, and older runtimes
+     * lacking `primer_machine_move_scrub` return cleanly as no-ops.
      */
     fun moveScrub(journey: Long, instance: Long, progress: Float) {
-        if (!progress.isFinite()) {
-            throw PrimerMachineError.Fault("Nux machine moveScrub failed with non-finite progress")
+        if (!progress.isFinite()) return
+        val status = api.moveScrub(requireHandle(), journey, instance, progress)
+        if (status == PRIMER_MACHINE_UNKNOWN_INSTANCE || status == PRIMER_MACHINE_JNI_UNAVAILABLE) {
+            return
         }
-        checkStatus(api.moveScrub(requireHandle(), journey, instance, progress), "moveScrub")
+        checkStatus(status, "moveScrub")
     }
 
     fun moveScrub(shown: PrimerMachineShown, progress: Float) {
@@ -1498,13 +1512,16 @@ internal class PrimerMachineNativeSession internal constructor(
     /**
      * Releases an interactively scrubbed `move` transition to settle toward `1.0`
      * ([commit] == `true`) or back to `0.0` ([commit] == `false`) with release [velocity]
-     * (`primer_machine_move_release`).
+     * (`primer_machine_move_release`). Non-finite inputs, stale instances, and older runtimes
+     * lacking `primer_machine_move_release` return cleanly as no-ops.
      */
     fun moveRelease(journey: Long, instance: Long, commit: Boolean, velocity: Float) {
-        if (!velocity.isFinite()) {
-            throw PrimerMachineError.Fault("Nux machine moveRelease failed with non-finite velocity")
+        if (!velocity.isFinite()) return
+        val status = api.moveRelease(requireHandle(), journey, instance, commit, velocity)
+        if (status == PRIMER_MACHINE_UNKNOWN_INSTANCE || status == PRIMER_MACHINE_JNI_UNAVAILABLE) {
+            return
         }
-        checkStatus(api.moveRelease(requireHandle(), journey, instance, commit, velocity), "moveRelease")
+        checkStatus(status, "moveRelease")
     }
 
     fun moveRelease(shown: PrimerMachineShown, commit: Boolean, velocity: Float) {

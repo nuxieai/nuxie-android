@@ -224,6 +224,8 @@ internal class PrimerMachineSheetPresenter(
     private val onIslandUnplaced: ((PrimerMachineUnplacedIsland) -> Unit)? = null,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val clockMillis: () -> Long = { System.currentTimeMillis() },
+    private val engineDeadlineMillis: Long = DEFAULT_ENGINE_DEADLINE_MILLIS,
+    private val watchdogDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : PrimerRecordPresenter, PrimerMachineAddressTaker {
 
     private class ReportInbox {
@@ -641,6 +643,7 @@ internal class PrimerMachineSheetPresenter(
 
     /** Drives an active interactive `move` transition at finger [progress] in `[0.0, 1.0]`. */
     fun onMoveScrub(shown: PrimerMachineShown, progress: Float) {
+        if (!progress.isFinite()) return
         postToLane {
             val currentEdge = activeEdge() ?: return@postToLane
             currentEdge.moveScrub(shown, progress)
@@ -652,6 +655,7 @@ internal class PrimerMachineSheetPresenter(
 
     /** Releases an interactively scrubbed `move` transition toward `1.0` ([commit]) or `0.0`. */
     fun onMoveRelease(shown: PrimerMachineShown, commit: Boolean, velocity: Float) {
+        if (!velocity.isFinite()) return
         postToLane {
             val currentEdge = activeEdge() ?: return@postToLane
             currentEdge.moveRelease(shown, commit, velocity)
@@ -825,7 +829,19 @@ internal class PrimerMachineSheetPresenter(
         if (activeEdge() == null || isLaneStopped()) return false
         return runInLane(fallback = { false }) {
             runDelivery { currentEdge, now ->
-                currentEdge.renderFrame(now, elapsedSeconds, monotonicSeconds)
+                val watchdog = if (engineDeadlineMillis > 0L) {
+                    scope.launch(watchdogDispatcher) {
+                        delay(engineDeadlineMillis)
+                        onEngineDeadlineExpired()
+                    }
+                } else {
+                    null
+                }
+                try {
+                    currentEdge.renderFrame(now, elapsedSeconds, monotonicSeconds)
+                } finally {
+                    watchdog?.cancel()
+                }
             } ?: false
         }
     }
@@ -1359,8 +1375,9 @@ internal class PrimerMachineSheetPresenter(
         }
     }
 
-    private companion object {
+    internal companion object {
         private const val LOG_TAG = "NuxMachine"
+        internal const val DEFAULT_ENGINE_DEADLINE_MILLIS: Long = 10_000L
 
         private fun sameWorldKind(a: PrimerMachineWorldWord, b: PrimerMachineWorldWord): Boolean =
             (a is PrimerMachineWorldWord.Clear && b is PrimerMachineWorldWord.Clear) ||
