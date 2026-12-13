@@ -1195,6 +1195,7 @@ internal class PrimerMachineNativeSession internal constructor(
                 PRIMER_MACHINE_ASSET_VIDEO -> NuxieMachineSceneAsset.Video(ordinal, item.path.orEmpty())
                 PRIMER_MACHINE_ASSET_SCRIPT -> NuxieMachineSceneAsset.Script(ordinal, item.path.orEmpty())
                 PRIMER_MACHINE_ASSET_SHADER -> NuxieMachineSceneAsset.Shader(ordinal, item.path.orEmpty())
+                PRIMER_MACHINE_ASSET_MODEL3D -> NuxieMachineSceneAsset.Model3d(ordinal, item.path.orEmpty())
                 else -> null
             }
         }

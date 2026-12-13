@@ -14,6 +14,7 @@ internal enum class FileAssetKind(val nativeValue: Int) {
     SCRIPT(4),
     SHADER(5),
     VIDEO(6),
+    MODEL3D(7),
     ;
 
     companion object {

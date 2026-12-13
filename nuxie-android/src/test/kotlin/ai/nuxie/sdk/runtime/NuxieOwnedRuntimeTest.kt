@@ -381,6 +381,28 @@ class NuxieOwnedRuntimeTest {
         assertEquals(listOf(40L, 41L), native.releasedWindows)
     }
 
+    @Test
+    fun `model3d file asset kind matches C ABI tag 7 and registers bytes on empty surface file`() {
+        assertEquals(7, FileAssetKind.MODEL3D.nativeValue)
+        assertEquals(FileAssetKind.MODEL3D, FileAssetKind.fromNativeValue(7))
+        assertEquals(null, FileAssetKind.fromNativeValue(8))
+
+        val native = RecordingNative()
+        val runtime = NuxieRuntime(native)
+        val file = checkNotNull(runtime.newEmptyFile(renderer = null, width = 390f, height = 844f))
+        val glbHeader = byteArrayOf(0x67, 0x6C, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00)
+
+        file.registerModel3d("assets/trophy.glb", glbHeader)
+        assertEquals(listOf("assets/trophy.glb" to glbHeader.toList()), native.registeredModel3ds)
+
+        native.registerModel3dStatus = 4 // NUX_STATUS_RUNTIME_ERROR (e.g. older pre-Model3d libnux_capi.so)
+        val error = assertThrows(NuxieRuntimeCallException::class.java) {
+            file.registerModel3d("assets/trophy.glb", glbHeader)
+        }
+        assertEquals(4, error.status)
+        file.close()
+    }
+
     private class RecordingNative : NuxieTypedRuntimeNative {
         override val isAvailable = true
         var inspectedAssets: List<ExpectedFileAsset>? = emptyList()
@@ -398,6 +420,15 @@ class NuxieOwnedRuntimeTest {
         val releasedWindows = mutableListOf<Long>()
         var defaultArtboardCreations = 0
         var defaultPlayerCreations = 0
+        val registeredModel3ds = mutableListOf<Pair<String, List<Byte>>>()
+        var registerModel3dStatus = 0
+
+        override fun newEmptyFile(rendererHandle: Long, width: Float, height: Float): Long = 11L
+
+        override fun registerFileModel3d(fileHandle: Long, name: String, bytes: ByteArray): Int {
+            registeredModel3ds += name to bytes.toList()
+            return registerModel3dStatus
+        }
 
         override fun newFile(
             rendererHandle: Long,

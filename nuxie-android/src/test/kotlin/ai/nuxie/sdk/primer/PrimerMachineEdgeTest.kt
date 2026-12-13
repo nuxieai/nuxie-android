@@ -4,6 +4,7 @@ import ai.nuxie.sdk.runtime.ExpectedFileAsset
 import ai.nuxie.sdk.runtime.ExperienceVideoDecoderPool
 import ai.nuxie.sdk.runtime.FileAssetKind
 import ai.nuxie.sdk.runtime.PRIMER_MACHINE_ASSET_FONT
+import ai.nuxie.sdk.runtime.PRIMER_MACHINE_ASSET_MODEL3D
 import ai.nuxie.sdk.runtime.PRIMER_MACHINE_ASSET_PICTURE
 import ai.nuxie.sdk.runtime.PRIMER_MACHINE_ASSET_PLATFORM_FONT
 import ai.nuxie.sdk.runtime.PRIMER_MACHINE_ASSET_SCRIPT
@@ -72,6 +73,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -87,11 +89,14 @@ class PrimerMachineEdgeTest {
         var emptyFileCalls = 0
         var importFileCalls = 0
         var lastVideoEnabled = false
+        var lastExternalAssets: Map<Int, ByteArray> = emptyMap()
         var inspectCalls = 0
         var enabledSemanticsCalls = 0
         var closedFiles = 0
         var closedPlayers = 0
         val emptySurfaceOps = mutableListOf<String>()
+        val registeredModel3dBytes = LinkedHashMap<String, ByteArray>()
+        var registerModel3dStatus = 0
         val registeredMediaDimensions = mutableListOf<String>()
         val playerCloseThreads = mutableListOf<String>()
         val stepElapsedCalls = mutableListOf<Float>()
@@ -140,6 +145,7 @@ class PrimerMachineEdgeTest {
         ): Long {
             importFileCalls++
             lastVideoEnabled = videoEnabled
+            lastExternalAssets = externalAssets
             return 100L
         }
 
@@ -197,6 +203,12 @@ class PrimerMachineEdgeTest {
         override fun registerFileShader(fileHandle: Long, name: String, bytes: ByteArray): Int {
             emptySurfaceOps.add("shader:$name:${bytes.size}")
             return 0
+        }
+
+        override fun registerFileModel3d(fileHandle: Long, name: String, bytes: ByteArray): Int {
+            emptySurfaceOps.add("model3d:$name:${bytes.size}")
+            registeredModel3dBytes[name] = bytes
+            return registerModel3dStatus
         }
 
         override fun freeFile(handle: Long) {
@@ -815,9 +827,11 @@ class PrimerMachineEdgeTest {
             NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_SCRIPT, "assets/card.lua"),
             NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_SHADER, "assets/glow.rstb"),
             NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_VIDEO, "assets/intro.mp4"),
+            NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_MODEL3D, "assets/cube.glb"),
         )
         val session = PrimerMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), machineApi)
         val runtimeNative = FakeTypedRuntimeNative()
+        val glbBytes = byteArrayOf(0x67, 0x6C, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00)
 
         val edge = PrimerMachineEdge(
             session = session,
@@ -831,6 +845,7 @@ class PrimerMachineEdgeTest {
                     "assets/hero.png" -> byteArrayOf(4, 5, 6, 7)
                     "assets/card.lua" -> byteArrayOf(8, 9)
                     "assets/glow.rstb" -> byteArrayOf(10, 11, 12, 13, 14)
+                    "assets/cube.glb" -> glbBytes
                     else -> byteArrayOf(15)
                 }
             },
@@ -855,11 +870,13 @@ class PrimerMachineEdgeTest {
                 "script:assets/card.lua:2",
                 "shader:assets/glow.rstb:5",
                 "video:assets/intro.mp4:assets/intro.mp4:video/mp4",
+                "model3d:assets/cube.glb:8",
                 "newArtboard:default",
                 "newPlayer",
             ),
             runtimeNative.emptySurfaceOps,
         )
+        assertArrayEquals(glbBytes, runtimeNative.registeredModel3dBytes["assets/cube.glb"])
         edge.close()
     }
 
@@ -2341,5 +2358,100 @@ class PrimerMachineEdgeTest {
             },
         )
         edge.close()
+    }
+
+    @Test
+    fun model3dAssetPassesGlbBytesToConfiguredImportAndFaultsCleanlyWhenUnsupportedOnEmptySurface() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val glbBytes = byteArrayOf(0x67, 0x6C, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00, 0x10)
+
+        // 1) Configured `.riv` import path forwards fetched `.glb` bytes by ordinal.
+        val configuredMachineApi = RecordingMachineNativeApi().apply {
+            sceneRecordsResult = byteArrayOf(0x52, 0x49, 0x56, 0x45)
+            presentedResult = arrayOf(presented(1L, 30L, "model_configured"))
+            sceneAssetsResult = arrayOf(
+                NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_MODEL3D, "assets/trophy.glb"),
+            )
+        }
+        val configuredRuntimeNative = FakeTypedRuntimeNative().apply {
+            expectedAssets = listOf(
+                ExpectedFileAsset(0, FileAssetKind.MODEL3D, null, "trophy", "glb", false, false, 1),
+            )
+        }
+        val configuredRuntime = NuxieRuntime(configuredRuntimeNative)
+        val renderer = checkNotNull(configuredRuntime.newAndroidVulkanRenderer(390, 844))
+        val model3dFetchPaths = mutableListOf<String>()
+        val configuredEdge = PrimerMachineEdge(
+            session = PrimerMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), configuredMachineApi),
+            store = object : PrimerMachineStore {
+                override fun perform(call: PrimerMachineCall): Deferred<PrimerMachineReply> =
+                    CompletableDeferred(PrimerMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : PrimerMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray =
+                    throw AssertionError("Model3d '$path' must fetch via model3dBytes(), not bytes()")
+
+                override suspend fun model3dBytes(path: String): ByteArray {
+                    model3dFetchPaths.add(path)
+                    return if (path == "assets/trophy.glb") glbBytes else error("unexpected $path")
+                }
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = { _ -> },
+            onReport = {},
+            runtime = configuredRuntime,
+            rendererProvider = { renderer },
+            dispatcher = dispatcher,
+        )
+
+        configuredEdge.start("open", emptyMap(), nowMillis = 1000L)
+        advanceUntilIdle()
+
+        assertEquals(listOf("assets/trophy.glb"), model3dFetchPaths)
+        assertEquals(1, configuredRuntimeNative.importFileCalls)
+        assertArrayEquals(glbBytes, configuredRuntimeNative.lastExternalAssets[0])
+        configuredEdge.close()
+        renderer.close()
+
+        // 2) Empty-surface registration error (e.g. older pre-Model3d libnux_capi.so returning
+        // NUX_STATUS_RUNTIME_ERROR = 4) closes the empty file and faults cleanly without crashing.
+        val unsupportedMachineApi = RecordingMachineNativeApi().apply {
+            sceneRecordsResult = ByteArray(0)
+            presentedResult = arrayOf(presented(1L, 31L, "model_unsupported"))
+            sceneAssetsResult = arrayOf(
+                NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_MODEL3D, "assets/trophy.glb"),
+            )
+        }
+        val unsupportedRuntimeNative = FakeTypedRuntimeNative().apply {
+            registerModel3dStatus = 4 // NUX_STATUS_RUNTIME_ERROR when dlsym("nux_file_register_model3d") == NULL
+        }
+        val reports = mutableListOf<PrimerMachineEdgeReport>()
+        val unsupportedEdge = PrimerMachineEdge(
+            session = PrimerMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), unsupportedMachineApi),
+            store = object : PrimerMachineStore {
+                override fun perform(call: PrimerMachineCall): Deferred<PrimerMachineReply> =
+                    CompletableDeferred(PrimerMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : PrimerMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = glbBytes
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = { _ -> },
+            onReport = { reports.add(it) },
+            runtime = NuxieRuntime(unsupportedRuntimeNative),
+            dispatcher = dispatcher,
+        )
+
+        unsupportedEdge.start("open", emptyMap(), nowMillis = 1000L)
+        advanceUntilIdle()
+
+        assertEquals(0, unsupportedEdge.openPageCount)
+        assertEquals(1, unsupportedRuntimeNative.closedFiles)
+        val fault = reports.filterIsInstance<PrimerMachineEdgeReport.Fault>().single()
+        assertEquals("engine.error", fault.fault.code)
+        assertTrue(fault.fault.detail.contains("register file model3d 'assets/trophy.glb'"))
+        unsupportedEdge.close()
     }
 }
