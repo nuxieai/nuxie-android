@@ -77,6 +77,7 @@ internal const val PRIMER_MACHINE_ASSET_PLATFORM_FONT_ITALIC = 5
 internal const val PRIMER_MACHINE_ASSET_VIDEO = 6
 internal const val PRIMER_MACHINE_ASSET_SCRIPT = 7
 internal const val PRIMER_MACHINE_ASSET_SHADER = 8
+internal const val PRIMER_MACHINE_ASSET_MODEL3D = 9
 
 // Failure codes.
 internal const val PRIMER_MACHINE_FAILURE_OFFLINE = 0
@@ -649,6 +650,7 @@ internal sealed class NuxieMachineSceneAsset {
     data class Video(override val ordinal: Int, val path: String) : NuxieMachineSceneAsset()
     data class Script(override val ordinal: Int, val path: String) : NuxieMachineSceneAsset()
     data class Shader(override val ordinal: Int, val path: String) : NuxieMachineSceneAsset()
+    data class Model3d(override val ordinal: Int, val path: String) : NuxieMachineSceneAsset()
 }
 
 internal sealed class NuxieMachineEffectRow {

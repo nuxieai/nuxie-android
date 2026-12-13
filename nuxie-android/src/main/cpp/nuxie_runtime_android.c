@@ -1556,6 +1556,13 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileRegisterShader(
   return call_file_register_bytes(env, file, name_utf8, bytes, "nux_file_register_shader");
 }
 
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileRegisterModel3d(
+    JNIEnv *env, jobject self, jlong file, jbyteArray name_utf8, jbyteArray bytes) {
+  (void)self;
+  return call_file_register_bytes(env, file, name_utf8, bytes, "nux_file_register_model3d");
+}
+
 JNIEXPORT void JNICALL
 Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileFree(
     JNIEnv *env, jobject self, jlong file) {

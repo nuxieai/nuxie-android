@@ -4,6 +4,7 @@ import ai.nuxie.sdk.runtime.ExpectedFileAsset
 import ai.nuxie.sdk.runtime.ExperienceVideoDecoderPool
 import ai.nuxie.sdk.runtime.FileAssetKind
 import ai.nuxie.sdk.runtime.PRIMER_MACHINE_ASSET_FONT
+import ai.nuxie.sdk.runtime.PRIMER_MACHINE_ASSET_MODEL3D
 import ai.nuxie.sdk.runtime.PRIMER_MACHINE_ASSET_PICTURE
 import ai.nuxie.sdk.runtime.PRIMER_MACHINE_ASSET_PLATFORM_FONT
 import ai.nuxie.sdk.runtime.PRIMER_MACHINE_ASSET_SCRIPT
@@ -72,6 +73,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -194,8 +196,16 @@ class PrimerMachineEdgeTest {
             return 0
         }
 
+        val registeredModel3dBytes = LinkedHashMap<String, ByteArray>()
+
         override fun registerFileShader(fileHandle: Long, name: String, bytes: ByteArray): Int {
             emptySurfaceOps.add("shader:$name:${bytes.size}")
+            return 0
+        }
+
+        override fun registerFileModel3d(fileHandle: Long, name: String, bytes: ByteArray): Int {
+            emptySurfaceOps.add("model3d:$name:${bytes.size}")
+            registeredModel3dBytes[name] = bytes.copyOf()
             return 0
         }
 
@@ -814,6 +824,7 @@ class PrimerMachineEdgeTest {
             NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_PICTURE, "assets/hero.png"),
             NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_SCRIPT, "assets/card.lua"),
             NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_SHADER, "assets/glow.rstb"),
+            NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_MODEL3D, "assets/cube.glb"),
             NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_VIDEO, "assets/intro.mp4"),
         )
         val session = PrimerMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), machineApi)
@@ -831,6 +842,7 @@ class PrimerMachineEdgeTest {
                     "assets/hero.png" -> byteArrayOf(4, 5, 6, 7)
                     "assets/card.lua" -> byteArrayOf(8, 9)
                     "assets/glow.rstb" -> byteArrayOf(10, 11, 12, 13, 14)
+                    "assets/cube.glb" -> byteArrayOf(0x67, 0x6C, 0x54, 0x46, 0x02, 0x00)
                     else -> byteArrayOf(15)
                 }
             },
@@ -854,6 +866,7 @@ class PrimerMachineEdgeTest {
                 "image:assets/hero.png:4",
                 "script:assets/card.lua:2",
                 "shader:assets/glow.rstb:5",
+                "model3d:assets/cube.glb:6",
                 "video:assets/intro.mp4:assets/intro.mp4:video/mp4",
                 "newArtboard:default",
                 "newPlayer",
@@ -2339,6 +2352,98 @@ class PrimerMachineEdgeTest {
                 r is PrimerMachineEdgeReport.Delivered &&
                     r.rows.any { it is PrimerMachineHostRow.End }
             },
+        )
+        edge.close()
+    }
+
+    @Test
+    fun model3dAssetDownloadsCachesAndRegistersGlbBeforeFirstDraw() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val glbBytes = byteArrayOf(0x67, 0x6C, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x00)
+        val machineApi = RecordingMachineNativeApi()
+        machineApi.sceneRecordsResult = ByteArray(0)
+        machineApi.presentedResult = arrayOf(presented(1L, 50L, "model_page_1"))
+        machineApi.sceneAssetsResult = arrayOf(
+            NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_MODEL3D, "assets/trophy.glb"),
+        )
+        val session = PrimerMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), machineApi)
+        val runtimeNative = FakeTypedRuntimeNative()
+        val glbDownload = CompletableDeferred<ByteArray>()
+        var fetchCount = 0
+        val reports = mutableListOf<PrimerMachineEdgeReport>()
+
+        val edge = PrimerMachineEdge(
+            session = session,
+            store = object : PrimerMachineStore {
+                override fun perform(call: PrimerMachineCall): Deferred<PrimerMachineReply> =
+                    CompletableDeferred(PrimerMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : PrimerMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray {
+                    assertEquals("assets/trophy.glb", path)
+                    fetchCount += 1
+                    return glbDownload.await()
+                }
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = { _ -> },
+            onReport = { reports.add(it) },
+            runtime = NuxieRuntime(runtimeNative),
+            dispatcher = dispatcher,
+        )
+
+        // First delivery emits Waiting and does not open the page before .glb bytes arrive.
+        edge.start("open", emptyMap(), nowMillis = 1000L)
+        assertEquals(0, edge.openPageCount)
+        val waitingReport = reports.single() as PrimerMachineEdgeReport.Delivered
+        assertTrue(
+            waitingReport.rows.contains(
+                PrimerMachineHostRow.Assets(PrimerMachineAssets.Waiting(listOf("assets/trophy.glb"))),
+            ),
+        )
+
+        // Completing the .glb download caches bytes and registers model3d before artboard/player creation.
+        glbDownload.complete(glbBytes)
+        advanceUntilIdle()
+
+        assertEquals(1, fetchCount)
+        assertEquals(1, edge.openPageCount)
+        assertArrayEquals(glbBytes, runtimeNative.registeredModel3dBytes["assets/trophy.glb"])
+        assertEquals(
+            listOf(
+                "newEmptyFile",
+                "model3d:assets/trophy.glb:${glbBytes.size}",
+                "newArtboard:default",
+                "newPlayer",
+            ),
+            runtimeNative.emptySurfaceOps,
+        )
+        val readyReport = reports.last() as PrimerMachineEdgeReport.Delivered
+        assertTrue(readyReport.rows.contains(PrimerMachineHostRow.Assets(PrimerMachineAssets.Ready)))
+
+        // Opening a second page reuses cached .glb bytes without re-downloading.
+        machineApi.presentedResult = arrayOf(
+            presented(1L, 50L, "model_page_1"),
+            presented(1L, 51L, "model_page_2"),
+        )
+        edge.wake(nowMillis = 1016L)
+        advanceUntilIdle()
+
+        assertEquals(1, fetchCount)
+        assertEquals(2, edge.openPageCount)
+        assertEquals(
+            listOf(
+                "newEmptyFile",
+                "model3d:assets/trophy.glb:${glbBytes.size}",
+                "newArtboard:default",
+                "newPlayer",
+                "newEmptyFile",
+                "model3d:assets/trophy.glb:${glbBytes.size}",
+                "newArtboard:default",
+                "newPlayer",
+            ),
+            runtimeNative.emptySurfaceOps,
         )
         edge.close()
     }

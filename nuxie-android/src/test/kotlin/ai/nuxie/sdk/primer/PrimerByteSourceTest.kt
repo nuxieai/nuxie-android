@@ -244,4 +244,57 @@ class PrimerByteSourceTest {
         assertEquals(16L, overDisk.maxBytes)
         assertEquals(listOf(true, false, true, false), askingEvents)
     }
+
+    @Test
+    fun bytesFetchesAndCachesModel3dGlbAsset() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val glbBytes = byteArrayOf(0x67, 0x6C, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x00)
+        val planBytes = "plan".encodeToByteArray()
+        val viewsBytes = "views".encodeToByteArray()
+        val pub = PrimerPublication(
+            schema = PrimerPublication.SUPPORTED_SCHEMA,
+            experienceId = "exp_model3d",
+            experienceVersionId = "ver_1",
+            versionNumber = 1,
+            environment = "live",
+            appPlatformId = "plat_android",
+            buildId = "build_1",
+            plan = PrimerPublication.File("exp/plan.bin", sha256Hex(planBytes), planBytes.size.toLong()),
+            views = PrimerPublication.File("exp/views.bin", sha256Hex(viewsBytes), viewsBytes.size.toLong()),
+            assets = listOf(
+                PrimerPublication.Asset(
+                    path = "assets/cube.glb",
+                    kind = "model3d",
+                    key = "exp/cube.glb",
+                    sha256 = sha256Hex(glbBytes),
+                    sizeBytes = glbBytes.size.toLong(),
+                    contentType = "model/gltf-binary",
+                ),
+            ),
+        )
+        var httpRequests = 0
+        val baseTransport = FakeHttpAssetTransport().apply {
+            register(pub, planBytes, viewsBytes, mapOf("assets/cube.glb" to glbBytes))
+        }
+        val countingTransport = HttpTransport { request ->
+            httpRequests += 1
+            baseTransport.execute(request)
+        }
+        val files = PrimerFiles(File(tempDir, "files_model3d"), countingTransport, ioDispatcher = dispatcher)
+        val askingEvents = CopyOnWriteArrayList<Boolean>()
+        val source = PrimerByteSource(
+            publication = pub,
+            base = TEST_ASSET_BASE,
+            files = files,
+            onAskingChanged = { askingEvents.add(it) },
+            ioDispatcher = dispatcher,
+        )
+
+        assertArrayEquals(glbBytes, source.bytes("assets/cube.glb"))
+        assertEquals(1, httpRequests)
+        // Second lookup hits PrimerFiles content-addressed disk cache without re-fetching.
+        assertArrayEquals(glbBytes, source.bytes("assets/cube.glb"))
+        assertEquals(1, httpRequests)
+        assertEquals(listOf(true, false, true, false), askingEvents)
+    }
 }

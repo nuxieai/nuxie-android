@@ -119,6 +119,26 @@ class NuxieOwnedRuntimeTest {
     }
 
     @Test
+    fun `model3d file asset kind matches ABI tag 7 and registerModel3d delegates to native`() {
+        assertEquals(7, FileAssetKind.MODEL3D.nativeValue)
+        assertEquals(FileAssetKind.MODEL3D, FileAssetKind.fromNativeValue(7))
+
+        val native = RecordingNative()
+        val runtime = NuxieRuntime(native)
+        val file = checkNotNull(runtime.newEmptyFile(renderer = null, width = 390f, height = 844f))
+        val glbBytes = byteArrayOf(0x67, 0x6C, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00)
+        file.registerModel3d("assets/trophy.glb", glbBytes)
+
+        assertEquals(listOf("assets/trophy.glb" to glbBytes.size), native.registeredModel3ds)
+
+        native.registerModel3dStatus = 7
+        assertThrows(NuxieRuntimeCallException::class.java) {
+            file.registerModel3d("assets/bad.glb", byteArrayOf(1, 2, 3))
+        }
+        file.close()
+    }
+
+    @Test
     fun `configured player step copies emitted runtime events`() {
         val native = RecordingNative()
         val runtime = NuxieRuntime(native)
@@ -396,6 +416,15 @@ class NuxieOwnedRuntimeTest {
         var typedPointers = emptyList<NativePlayerPointer>()
         val freedRenderers = mutableListOf<Long>()
         val releasedWindows = mutableListOf<Long>()
+        val registeredModel3ds = mutableListOf<Pair<String, Int>>()
+        var registerModel3dStatus = 0
+
+        override fun newEmptyFile(rendererHandle: Long, width: Float, height: Float): Long = 10L
+
+        override fun registerFileModel3d(fileHandle: Long, name: String, bytes: ByteArray): Int {
+            registeredModel3ds += name to bytes.size
+            return registerModel3dStatus
+        }
         var defaultArtboardCreations = 0
         var defaultPlayerCreations = 0
 

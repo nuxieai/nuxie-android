@@ -1807,6 +1807,7 @@ internal class PrimerMachineEdge(
                 is NuxieMachineSceneAsset.Font -> asset.path
                 is NuxieMachineSceneAsset.Script -> asset.path
                 is NuxieMachineSceneAsset.Shader -> asset.path
+                is NuxieMachineSceneAsset.Model3d -> asset.path
                 is NuxieMachineSceneAsset.PlatformFont,
                 is NuxieMachineSceneAsset.Video -> null
             }
@@ -2004,6 +2005,11 @@ internal class PrimerMachineEdge(
                         ?: throw PrimerMachineEdgeFault("edge.unsupplied-asset", "Missing shader ${asset.path}")
                     external[asset.ordinal] = bytes
                 }
+                is NuxieMachineSceneAsset.Model3d -> {
+                    val bytes = suppliedBytes[asset.path]
+                        ?: throw PrimerMachineEdgeFault("edge.unsupplied-asset", "Missing model3d ${asset.path}")
+                    external[asset.ordinal] = bytes
+                }
                 is NuxieMachineSceneAsset.Video -> {
                     val isEmptyPath = asset.path.isEmpty()
                     val directFile = if (isEmptyPath) null else suppliedFiles[asset.path]
@@ -2173,6 +2179,11 @@ internal class PrimerMachineEdge(
                     val bytes = external[asset.ordinal]
                         ?: throw PrimerMachineEdgeFault("edge.unsupplied-asset", "Missing shader ${asset.path}")
                     file.registerShader(asset.path, bytes)
+                }
+                is NuxieMachineSceneAsset.Model3d -> {
+                    val bytes = external[asset.ordinal]
+                        ?: throw PrimerMachineEdgeFault("edge.unsupplied-asset", "Missing model3d ${asset.path}")
+                    file.registerModel3d(asset.path, bytes)
                 }
                 is NuxieMachineSceneAsset.Video -> {
                     if (asset.path.isEmpty()) {
