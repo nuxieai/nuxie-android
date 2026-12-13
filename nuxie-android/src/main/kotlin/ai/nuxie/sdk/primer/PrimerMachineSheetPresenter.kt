@@ -116,6 +116,10 @@ internal interface PrimerMachinePresenterEdge : PrimerRecordEdge {
         worldX: Float,
         worldY: Float,
     ): Int? = null
+
+    suspend fun moveScrub(shown: PrimerMachineShown, progress: Float) {}
+
+    suspend fun moveRelease(shown: PrimerMachineShown, commit: Boolean, velocity: Float) {}
 }
 
 /**
@@ -628,6 +632,33 @@ internal class PrimerMachineSheetPresenter(
     /** Notifies the presenter that the person closed a loading/recovery screen. */
     fun onExitTapped() {
         dispatchEvent(PrimerMachineSheetState.Event.ExitTapped)
+    }
+
+    /** Reports that the host's engine deadline expired (`PRIMER_MACHINE_HOST_FAULT_ENGINE_DEADLINE`). */
+    fun onEngineDeadlineExpired() {
+        dispatchEvent(PrimerMachineSheetState.Event.EngineDeadlineExpired)
+    }
+
+    /** Drives an active interactive `move` transition at finger [progress] in `[0.0, 1.0]`. */
+    fun onMoveScrub(shown: PrimerMachineShown, progress: Float) {
+        postToLane {
+            val currentEdge = activeEdge() ?: return@postToLane
+            currentEdge.moveScrub(shown, progress)
+            if (!isEnded()) {
+                takeReports()
+            }
+        }
+    }
+
+    /** Releases an interactively scrubbed `move` transition toward `1.0` ([commit]) or `0.0`. */
+    fun onMoveRelease(shown: PrimerMachineShown, commit: Boolean, velocity: Float) {
+        postToLane {
+            val currentEdge = activeEdge() ?: return@postToLane
+            currentEdge.moveRelease(shown, commit, velocity)
+            if (!isEnded()) {
+                takeReports()
+            }
+        }
     }
 
     /** Notifies the presenter that host configuration / accessibility traits may have changed. */

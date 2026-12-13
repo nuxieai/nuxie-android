@@ -34,6 +34,7 @@ import ai.nuxie.sdk.primer.PrimerExperienceServices
 import ai.nuxie.sdk.primer.PrimerFiles
 import ai.nuxie.sdk.primer.PrimerHost
 import ai.nuxie.sdk.primer.PrimerInstall
+import ai.nuxie.sdk.primer.PrimerProductDiskCache
 import ai.nuxie.sdk.primer.PrimerPublication
 import ai.nuxie.sdk.primer.PrimerWithdrawal
 import ai.nuxie.sdk.primer.NuxieStoreService
@@ -217,6 +218,12 @@ internal class NuxieCore(
         PrimerInstall.directory(storageBase, apiKey, apiEndpoint)
     }
     private var nuxFiles: PrimerFiles? = null
+    internal var nuxProductCache: PrimerProductDiskCache? = null
+        private set
+
+    internal fun clearPrimerOwnershipCache() {
+        nuxProductCache?.clearOwnership()
+    }
     private var nuxObserverJob: Job? = null
     private val nuxReady = CompletableDeferred<Unit>().also { ready ->
         if (nuxExperiences == null) ready.complete(Unit)
@@ -403,6 +410,11 @@ internal class NuxieCore(
         if (runner != null && dir != null) {
             val files = PrimerFiles(directory = dir, transport = transport)
             nuxFiles = files
+            val productCache = PrimerProductDiskCache(
+                file = File(dir, "product-cache.json"),
+                clockMillis = nowMillis,
+            )
+            nuxProductCache = productCache
             val services = PrimerExperienceServices(
                 directory = dir,
                 files = files,
@@ -414,6 +426,7 @@ internal class NuxieCore(
                     identity = identity,
                     activityProvider = { lifecycleCoordinator.purchaseActivity() },
                     testStore = testStore,
+                    productCache = productCache,
                 ),
                 tracks = NuxieTrackService(
                     syncCoordinator = syncCoordinator,

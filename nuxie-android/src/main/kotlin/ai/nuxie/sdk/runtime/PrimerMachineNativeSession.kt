@@ -47,6 +47,8 @@ internal interface PrimerMachineNativeApi {
 
     fun sessionFree(handle: Long): Int
     fun startEvents(handle: Long, statusOut: IntArray): Array<NativeMachineStartEvent>?
+    fun startEntryClientReads(handle: Long, startIndex: Int, statusOut: IntArray): IntArray? =
+        IntArray(0).also { statusOut[0] = PRIMER_MACHINE_OK }
     fun recordOpen(handle: Long, statusOut: IntArray): Boolean
     fun setClock(handle: Long, callback: NativeMachineClockCallback, nowMillis: Long): Int
     fun setOnline(handle: Long, online: Boolean, nowMillis: Long): Int
@@ -60,6 +62,8 @@ internal interface PrimerMachineNativeApi {
         styleSizes: DoubleArray,
         styleWeights: DoubleArray,
         reduceMotion: Boolean,
+        localeUtf8: ByteArray,
+        platformUtf8: ByteArray,
         nowMillis: Long,
     ): Int
 
@@ -253,6 +257,21 @@ internal interface PrimerMachineNativeApi {
         normalized: Double,
         nowMillis: Long,
     ): Int = PRIMER_MACHINE_JNI_UNAVAILABLE
+
+    fun moveScrub(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        progress: Float,
+    ): Int = PRIMER_MACHINE_JNI_UNAVAILABLE
+
+    fun moveRelease(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        commit: Boolean,
+        velocity: Float,
+    ): Int = PRIMER_MACHINE_JNI_UNAVAILABLE
 }
 
 internal object JniPrimerMachineNativeApi : PrimerMachineNativeApi {
@@ -271,6 +290,9 @@ internal object JniPrimerMachineNativeApi : PrimerMachineNativeApi {
     override fun sessionFree(handle: Long): Int = PrimerMachineNativeBridge.nativeSessionFree(handle)
     override fun startEvents(handle: Long, statusOut: IntArray): Array<NativeMachineStartEvent>? =
         PrimerMachineNativeBridge.nativeStartEvents(handle, statusOut)
+
+    override fun startEntryClientReads(handle: Long, startIndex: Int, statusOut: IntArray): IntArray? =
+        PrimerMachineNativeBridge.nativeStartEntryClientReads(handle, startIndex, statusOut)
 
     override fun recordOpen(handle: Long, statusOut: IntArray): Boolean =
         PrimerMachineNativeBridge.nativeRecordOpen(handle, statusOut)
@@ -295,9 +317,20 @@ internal object JniPrimerMachineNativeApi : PrimerMachineNativeApi {
         styleSizes: DoubleArray,
         styleWeights: DoubleArray,
         reduceMotion: Boolean,
+        localeUtf8: ByteArray,
+        platformUtf8: ByteArray,
         nowMillis: Long,
     ): Int = PrimerMachineNativeBridge.nativeSetEnvironment(
-        handle, dark, platformControls, textSize, styleSizes, styleWeights, reduceMotion, nowMillis,
+        handle,
+        dark,
+        platformControls,
+        textSize,
+        styleSizes,
+        styleWeights,
+        reduceMotion,
+        localeUtf8,
+        platformUtf8,
+        nowMillis,
     )
 
     override fun setPlace(
@@ -602,6 +635,21 @@ internal object JniPrimerMachineNativeApi : PrimerMachineNativeApi {
         handle, journey, instance, objectKind, localId, createdId,
         pathArtboards, pathLocals, rowKeyArtboards, rowKeyHosts, rowKeyBytes, normalized, nowMillis,
     )
+
+    override fun moveScrub(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        progress: Float,
+    ): Int = PrimerMachineNativeBridge.nativeMoveScrub(handle, journey, instance, progress)
+
+    override fun moveRelease(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        commit: Boolean,
+        velocity: Float,
+    ): Int = PrimerMachineNativeBridge.nativeMoveRelease(handle, journey, instance, commit, velocity)
 }
 
 /** Boundary-safe availability probe usable from `ai.nuxie.sdk.primer` / `ai.nuxie.sdk.core`. */
@@ -693,6 +741,37 @@ internal class PrimerMachineNativeSession internal constructor(
             .mapTo(LinkedHashSet()) { it.event }
     }
 
+    override fun startEntryClientReads(startIndex: Int): IntArray {
+        if (startIndex < 0) {
+            throw PrimerMachineError.Fault("Nux machine startEntryClientReads failed with status=$PRIMER_MACHINE_OUT_OF_RANGE")
+        }
+        val status = intArrayOf(PRIMER_MACHINE_OK)
+        val raw = api.startEntryClientReads(requireHandle(), startIndex, status)
+        checkStatus(status[0], "startEntryClientReads")
+        return raw?.copyOf() ?: IntArray(0)
+    }
+
+    /**
+     * Collects deduplicated client `wait_reads` across all client-placed start entries
+     * matching [event], preserving plan order (`UNIV-6488`).
+     */
+    fun startClientReadIdsForEvent(event: String): IntArray {
+        val status = intArrayOf(PRIMER_MACHINE_OK)
+        val raw = api.startEvents(requireHandle(), status)
+        checkStatus(status[0], "startEvents")
+        val entries = raw ?: return IntArray(0)
+        val collected = LinkedHashSet<Int>()
+        for (index in entries.indices) {
+            val entry = entries[index]
+            if (entry.place == PRIMER_MACHINE_PLACE_CLIENT && entry.event == event) {
+                for (readId in startEntryClientReads(index)) {
+                    collected.add(readId)
+                }
+            }
+        }
+        return collected.toIntArray()
+    }
+
     override fun recordOpen(): Boolean {
         val status = intArrayOf(PRIMER_MACHINE_OK)
         val open = api.recordOpen(requireHandle(), status)
@@ -762,6 +841,8 @@ internal class PrimerMachineNativeSession internal constructor(
             styleSizes = environment.styleSizes.toDoubleArray(),
             styleWeights = environment.styleWeights.toDoubleArray(),
             reduceMotion = environment.reduceMotion,
+            localeUtf8 = environment.locale.encodeToByteArray(),
+            platformUtf8 = environment.platform.encodeToByteArray(),
             nowMillis = nowMillis,
         )
         return finishDeliveryStatus(status, "setEnvironment")
@@ -854,7 +935,8 @@ internal class PrimerMachineNativeSession internal constructor(
 
     fun hostFault(fault: PrimerMachineHostFault): List<NuxieMachineEffectRow> {
         val code = when (fault) {
-            PrimerMachineHostFault.FIRST_FRAME_DEADLINE -> 0
+            PrimerMachineHostFault.FIRST_FRAME_DEADLINE -> PRIMER_MACHINE_HOST_FAULT_FIRST_FRAME_DEADLINE
+            PrimerMachineHostFault.ENGINE_DEADLINE -> PRIMER_MACHINE_HOST_FAULT_ENGINE_DEADLINE
         }
         return finishDeliveryStatus(api.hostFault(requireHandle(), code), "hostFault")
     }
@@ -1125,7 +1207,15 @@ internal class PrimerMachineNativeSession internal constructor(
     }
 
     override fun hostFault(nowMillis: Long) {
-        val status = api.hostFault(requireHandle(), 0)
+        hostFault(PrimerMachineHostFault.FIRST_FRAME_DEADLINE, nowMillis)
+    }
+
+    override fun hostFault(fault: PrimerMachineHostFault, nowMillis: Long) {
+        val code = when (fault) {
+            PrimerMachineHostFault.FIRST_FRAME_DEADLINE -> PRIMER_MACHINE_HOST_FAULT_FIRST_FRAME_DEADLINE
+            PrimerMachineHostFault.ENGINE_DEADLINE -> PRIMER_MACHINE_HOST_FAULT_ENGINE_DEADLINE
+        }
+        val status = api.hostFault(requireHandle(), code)
         if (status == PRIMER_MACHINE_NO_RECORD || status == PRIMER_MACHINE_ENDED) return
         finishDeliveryStatus(status, "hostFault")
     }
@@ -1388,6 +1478,37 @@ internal class PrimerMachineNativeSession internal constructor(
         }
         checkStatus(status[0], "sceneDrawnFields")
         return raw.orEmpty().map { it.toMachineDrawnField() }
+    }
+
+    /**
+     * Drives an active `move` transition interactively at finger [progress] in `[0.0, 1.0]`
+     * (`primer_machine_move_scrub`).
+     */
+    fun moveScrub(journey: Long, instance: Long, progress: Float) {
+        if (!progress.isFinite()) {
+            throw PrimerMachineError.Fault("Nux machine moveScrub failed with non-finite progress")
+        }
+        checkStatus(api.moveScrub(requireHandle(), journey, instance, progress), "moveScrub")
+    }
+
+    fun moveScrub(shown: PrimerMachineShown, progress: Float) {
+        moveScrub(shown.journey, shown.instance, progress)
+    }
+
+    /**
+     * Releases an interactively scrubbed `move` transition to settle toward `1.0`
+     * ([commit] == `true`) or back to `0.0` ([commit] == `false`) with release [velocity]
+     * (`primer_machine_move_release`).
+     */
+    fun moveRelease(journey: Long, instance: Long, commit: Boolean, velocity: Float) {
+        if (!velocity.isFinite()) {
+            throw PrimerMachineError.Fault("Nux machine moveRelease failed with non-finite velocity")
+        }
+        checkStatus(api.moveRelease(requireHandle(), journey, instance, commit, velocity), "moveRelease")
+    }
+
+    fun moveRelease(shown: PrimerMachineShown, commit: Boolean, velocity: Float) {
+        moveRelease(shown.journey, shown.instance, commit, velocity)
     }
 
     override fun close() {

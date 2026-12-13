@@ -46,10 +46,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Concrete [PrimerMachinePresenterEdge] driving a native [PrimerMachineNativeSession]
@@ -140,6 +142,11 @@ internal class PrimerMachineEdge(
     private val presenterDispatcher: CoroutineDispatcher = dispatcher,
     private val workDispatcher: CoroutineDispatcher = dispatcher,
     private val scheduleOnPresenter: ((suspend () -> Unit) -> Unit)? = null,
+    private val linkOpener: PrimerLinkOpener = PrimerLinkOpener {
+        PrimerLinkOpenResult.NoHandler("No link opener configured")
+    },
+    private val preStartReadWaiter: (suspend (IntArray) -> Unit)? = null,
+    private val preStartReadTimeoutMillis: Long = DEFAULT_PRE_START_READ_TIMEOUT_MILLIS,
 ) : PrimerMachinePresenterEdge {
 
     internal class PageRuntime(
@@ -225,6 +232,7 @@ internal class PrimerMachineEdge(
     private val reportedNaturalSizes = LinkedHashMap<Pair<PrimerMachineShown, String>, Pair<Float?, Float?>>()
     private val knownPlaces = LinkedHashMap<PrimerMachineShown, PrimerMachineScreenPlace>()
     private val unansweredCalls = LinkedHashSet<PrimerMachineCallID>()
+    private val inFlightServerCallsBySlot = LinkedHashMap<String, Pair<PrimerMachineCallID, Job>>()
     private val pendingAsyncDispatches = ArrayList<() -> Unit>()
     private val suppliedBytes = LinkedHashMap<String, ByteArray>()
     private val suppliedFiles = LinkedHashMap<String, File>()
@@ -253,31 +261,54 @@ internal class PrimerMachineEdge(
         event: String,
         values: Map<String, PrimerEventValue>,
         nowMillis: Long,
-    ) = inTurn {
-        try {
-            when (val outcome = session.startWith(event, values, nowMillis)) {
-                is PrimerMachineStartOutcome.Declined -> {
-                    if (outcome.isWrong) {
-                        stopWithFault(
-                            PrimerMachineEdgeFault(
-                                code = "machine.declined",
-                                detail = outcome.reason.ifEmpty { "start declined with wrong reason" },
-                            ),
-                            persistDisk = true,
-                        )
+    ) {
+        val waitReads = synchronized(sessionLock) {
+            if (closed || faulted != null) return
+            runCatching { session.startClientReadIdsForEvent(event) }.getOrDefault(IntArray(0))
+        }
+        if (waitReads.isNotEmpty()) {
+            val waiter = preStartReadWaiter
+            withTimeoutOrNull(preStartReadTimeoutMillis) {
+                try {
+                    if (waiter != null) {
+                        waiter(waitReads)
                     } else {
-                        persistAndReportTracks()
-                        onReport(PrimerMachineEdgeReport.NotStarted(outcome.reason.ifEmpty { null }))
+                        store.warmForStart()
                     }
-                }
-                is PrimerMachineStartOutcome.Started -> {
-                    finishDelivery(outcome.rows, nowMillis)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    // Pre-start read warming is best-effort; fallback cache handles offline/errors.
                 }
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Throwable) {
-            handleDeliveryError(error, "start($event)", nowMillis)
+        }
+        val effectiveNow = maxOf(nowMillis, clockMillis())
+        inTurn {
+            try {
+                when (val outcome = session.startWith(event, values, effectiveNow)) {
+                    is PrimerMachineStartOutcome.Declined -> {
+                        if (outcome.isWrong) {
+                            stopWithFault(
+                                PrimerMachineEdgeFault(
+                                    code = "machine.declined",
+                                    detail = outcome.reason.ifEmpty { "start declined with wrong reason" },
+                                ),
+                                persistDisk = true,
+                            )
+                        } else {
+                            persistAndReportTracks()
+                            onReport(PrimerMachineEdgeReport.NotStarted(outcome.reason.ifEmpty { null }))
+                        }
+                    }
+                    is PrimerMachineStartOutcome.Started -> {
+                        finishDelivery(outcome.rows, effectiveNow)
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                handleDeliveryError(error, "start($event)", effectiveNow)
+            }
         }
     }
 
@@ -450,6 +481,34 @@ internal class PrimerMachineEdge(
             throw cancelled
         } catch (error: Throwable) {
             handleDeliveryError(error, "hostFault($fault)", nowMillis)
+        }
+    }
+
+    override suspend fun moveScrub(shown: PrimerMachineShown, progress: Float) = inTurn {
+        try {
+            session.moveScrub(shown, progress)
+            markAllPagesDirty()
+            if (pages.isNotEmpty()) {
+                onNeedsFrame()
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "moveScrub(${shown.instance})", clockMillis())
+        }
+    }
+
+    override suspend fun moveRelease(shown: PrimerMachineShown, commit: Boolean, velocity: Float) = inTurn {
+        try {
+            session.moveRelease(shown, commit, velocity)
+            markAllPagesDirty()
+            if (pages.isNotEmpty()) {
+                onNeedsFrame()
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "moveRelease(${shown.instance})", clockMillis())
         }
     }
 
@@ -1209,6 +1268,7 @@ internal class PrimerMachineEdge(
                 if (closed) return@withContext
                 closed = true
                 pendingAsyncDispatches.clear()
+                cancelAllInFlightServerCallsLocked()
                 unansweredCalls.clear()
                 knownPlaces.clear()
                 fetchingAssets.clear()
@@ -1520,6 +1580,7 @@ internal class PrimerMachineEdge(
                 is NuxieMachineEffectRow.Dismiss -> hostRows.add(PrimerMachineHostRow.Dismiss(row.reason))
                 is NuxieMachineEffectRow.WakeAt -> hostRows.add(PrimerMachineHostRow.WakeAt(row.momentMillis))
                 is NuxieMachineEffectRow.End -> {
+                    cancelAllInFlightServerCallsLocked()
                     unansweredCalls.clear()
                     if (row.faultCode != null) {
                         stopWithFault(
@@ -1572,9 +1633,43 @@ internal class PrimerMachineEdge(
                 }
                 return
             }
+            if (session.told.online == false) {
+                pendingAsyncDispatches.add {
+                    dispatchOnPresenter {
+                        deliverCallReply(call, Result.success(offlineFailureReply()), maxOf(nowMillis, clockMillis()))
+                    }
+                }
+                return
+            }
+            val slotKey = call.externName
             pendingAsyncDispatches.add {
-                workScope.launch {
-                    runCatching { serverCall(call.id) }
+                synchronized(sessionLock) {
+                    val previous = inFlightServerCallsBySlot[slotKey]
+                    if (previous != null && previous.first != call.id) {
+                        previous.second.cancel()
+                        unansweredCalls.remove(previous.first)
+                    }
+                    val job = workScope.launch {
+                        runCatching { serverCall(call.id) }
+                    }
+                    inFlightServerCallsBySlot[slotKey] = call.id to job
+                    job.invokeOnCompletion {
+                        synchronized(sessionLock) {
+                            if (inFlightServerCallsBySlot[slotKey]?.first == call.id) {
+                                inFlightServerCallsBySlot.remove(slotKey)
+                            }
+                        }
+                    }
+                }
+            }
+            return
+        }
+        if (call.externName == OPEN_LINK_EXTERN_NAME) {
+            val rawUrl = (call.arguments.firstOrNull { it.name == "url" }?.value as? PrimerMachineValue.TextValue)?.value
+            pendingAsyncDispatches.add {
+                dispatchOnPresenter {
+                    val reply = openLinkCall(rawUrl)
+                    deliverCallReply(call, Result.success(reply), maxOf(nowMillis, clockMillis()))
                 }
             }
             return
@@ -2552,6 +2647,7 @@ internal class PrimerMachineEdge(
             persistAndReportTracksBestEffort()
         }
         pendingAsyncDispatches.clear()
+        cancelAllInFlightServerCallsLocked()
         unansweredCalls.clear()
         knownPlaces.clear()
         fetchingAssets.clear()
@@ -2601,10 +2697,54 @@ internal class PrimerMachineEdge(
         else -> PrimerMachineEdgeFault(code = "engine.error", detail = "$doing: ${error.message ?: error::class.simpleName}")
     }
 
+    private fun cancelAllInFlightServerCallsLocked() {
+        for ((_, entry) in inFlightServerCallsBySlot) {
+            entry.second.cancel()
+        }
+        inFlightServerCallsBySlot.clear()
+    }
+
+    private fun openLinkCall(rawUrl: String?): PrimerMachineReply {
+        val validUrl = PrimerLinkValidator.validate(rawUrl)
+            ?: return PrimerMachineReply.Failure(
+                PrimerMachineFailure(
+                    code = PrimerMachineFailure.Code.REFUSED,
+                    reason = "invalid-url",
+                    message = "Invalid URL for open_link",
+                ),
+            )
+        return when (val outcome = linkOpener.open(validUrl)) {
+            PrimerLinkOpenResult.Opened -> PrimerMachineReply.Answer(emptyList())
+            is PrimerLinkOpenResult.InvalidUrl -> PrimerMachineReply.Failure(
+                PrimerMachineFailure(
+                    code = PrimerMachineFailure.Code.REFUSED,
+                    reason = "invalid-url",
+                    message = outcome.reason,
+                ),
+            )
+            is PrimerLinkOpenResult.NoHandler -> PrimerMachineReply.Failure(
+                PrimerMachineFailure(
+                    code = PrimerMachineFailure.Code.REFUSED,
+                    reason = "no-handler",
+                    message = outcome.reason,
+                ),
+            )
+            is PrimerLinkOpenResult.Failed -> PrimerMachineReply.Failure(
+                PrimerMachineFailure(
+                    code = PrimerMachineFailure.Code.ERROR,
+                    reason = "open-link",
+                    message = outcome.reason,
+                ),
+            )
+        }
+    }
+
     companion object {
         private const val DEFAULT_SURFACE_WIDTH = 390f
         private const val DEFAULT_SURFACE_HEIGHT = 844f
         private const val MAX_SETTLE_PASSES = 16
+        internal const val DEFAULT_PRE_START_READ_TIMEOUT_MILLIS = 2_500L
+        internal const val OPEN_LINK_EXTERN_NAME = "open_link"
         internal const val GLFW_KEY_ENTER = 257
 
         private fun offlineFailureReply(): PrimerMachineReply.Failure = PrimerMachineReply.Failure(
@@ -2832,6 +2972,7 @@ internal object PrimerDefaultRunnerFactory {
                         presenterDispatcher = mainDispatcher,
                         workDispatcher = workDispatcher,
                         scheduleOnPresenter = { work -> presenter.scheduleEdgeTurn(work) },
+                        linkOpener = AndroidPrimerLinkOpener(contextProvider = { currentActivity() ?: appContext }),
                     )
                     activeEdge = created
                     onEdgeCreated?.invoke(created)

@@ -15,6 +15,9 @@ internal interface PrimerMachineSession : AutoCloseable {
     /** Events this plan's client starts on (`nux_machine_start_event`). */
     fun startEvents(): Set<String>
 
+    /** Client ReadIds that start entry [startIndex] waits on (`primer_machine_start_entry_client_reads`). */
+    fun startEntryClientReads(startIndex: Int): IntArray = IntArray(0)
+
     /** Whether a record is currently open on this session (`nux_machine_record_open`). */
     fun recordOpen(): Boolean
 
@@ -88,8 +91,13 @@ internal interface PrimerMachineSession : AutoCloseable {
      */
     fun replyOffline(call: PrimerMachineCallID, nowMillis: Long)
 
-    /** Ends the session with a host fault (`nux_machine_host_fault`). */
+    /** Ends the session with a host fault (`primer_machine_host_fault`). */
     fun hostFault(nowMillis: Long)
+
+    /** Ends the session with a specific [PrimerMachineHostFault] (`primer_machine_host_fault`). */
+    fun hostFault(fault: PrimerMachineHostFault, nowMillis: Long) {
+        hostFault(nowMillis)
+    }
 
     /** Tracks currently persisted in the session's disk (`nux_machine_track_*`). */
     fun tracks(): List<PrimerMachineTrack>

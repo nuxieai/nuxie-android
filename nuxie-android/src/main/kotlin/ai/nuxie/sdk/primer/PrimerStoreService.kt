@@ -55,6 +55,15 @@ internal interface PrimerStoreService {
 
     /** Restore purchases for [person]. */
     suspend fun restore(person: Long): PrimerPurchaseStatus
+
+    /** Returns a disk-cached product fallback for [id], if available (`UNIV-6488`). */
+    fun cachedProduct(id: String): PrimerStoreProduct? = null
+
+    /** Warms active ownership and store reads before entry evaluation (`UNIV-6488`). */
+    suspend fun warmForStart() {}
+
+    /** Clears cached ownership / entitlement snapshots on sign-out or reset (`UNIV-6488`). */
+    fun clearOwnershipCache() {}
 }
 
 /** Stand-in store when none is wired (tests or headless runners). */

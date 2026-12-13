@@ -58,6 +58,7 @@ internal sealed class PrimerMachineStoreFault(message: String) : IllegalArgument
 /** Seam for performing `nuxie/store` extern calls asynchronously. */
 internal interface PrimerMachineStore {
     fun perform(call: PrimerMachineCall): Deferred<PrimerMachineReply>
+    suspend fun warmForStart() {}
 }
 
 /**
@@ -78,6 +79,7 @@ internal class PrimerStore(
     private val publication: PrimerPublication,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
     private val productReadTimeoutMillis: Long = PRODUCT_READ_TIMEOUT_MILLIS,
+    private val purchaseTimeoutMillis: Long = PURCHASE_TIMEOUT_MILLIS,
     private val delayMillis: suspend (Long) -> Unit = { ms -> delay(ms) },
 ) : PrimerMachineStore {
 
@@ -115,6 +117,10 @@ internal class PrimerStore(
         }
     }
 
+    override suspend fun warmForStart() {
+        service.warmForStart()
+    }
+
     override fun perform(call: PrimerMachineCall): Deferred<PrimerMachineReply> = when (call.externName) {
         "product" -> {
             val id = (call.arguments.firstOrNull { it.name == "android" }?.value as? PrimerMachineValue.TextValue)?.value
@@ -130,9 +136,7 @@ internal class PrimerStore(
             if (id.isNullOrEmpty()) {
                 CompletableDeferred(PrimerMachineReply.Failure(noProduct("the purchase names no product")))
             } else {
-                scope.async {
-                    PrimerMachineReply.Purchase(service.purchase(id = id, person = person, publication = publication))
-                }
+                scope.async { purchaseWithTimeout(id) }
             }
         }
         "restore" -> scope.async {
@@ -182,7 +186,12 @@ internal class PrimerStore(
 
         val launchedTimer = scope.launch {
             delayMillis(productReadTimeoutMillis)
-            settle(PrimerMachineReply.Failure(failure(PrimerStoreFailure.Timeout)))
+            val fallback = service.cachedProduct(id)
+            if (fallback != null) {
+                settle(reply(fallback))
+            } else {
+                settle(PrimerMachineReply.Failure(failure(PrimerStoreFailure.Timeout)))
+            }
         }
 
         val cancelImmediately = synchronized(lock) {
@@ -207,8 +216,68 @@ internal class PrimerStore(
         }
     }
 
+    private suspend fun purchaseWithTimeout(id: String): PrimerMachineReply {
+        val result = CompletableDeferred<PrimerMachineReply>()
+        val lock = Any()
+        var settled = false
+        var purchaseJob: Job? = null
+        var timerJob: Job? = null
+
+        fun settle(reply: PrimerMachineReply) {
+            val toCancel: Pair<Job?, Job?>
+            synchronized(lock) {
+                if (settled) return
+                settled = true
+                toCancel = purchaseJob to timerJob
+                purchaseJob = null
+                timerJob = null
+            }
+            toCancel.first?.cancel()
+            toCancel.second?.cancel()
+            result.complete(reply)
+        }
+
+        val launchedPurchase = scope.launch {
+            val reply = try {
+                PrimerMachineReply.Purchase(service.purchase(id = id, person = person, publication = publication))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                PrimerMachineReply.Failure(failure(error))
+            }
+            settle(reply)
+        }
+
+        val launchedTimer = scope.launch {
+            delayMillis(purchaseTimeoutMillis)
+            settle(PrimerMachineReply.Failure(failure(PrimerStoreFailure.Timeout)))
+        }
+
+        val cancelImmediately = synchronized(lock) {
+            if (settled) {
+                true
+            } else {
+                purchaseJob = launchedPurchase
+                timerJob = launchedTimer
+                false
+            }
+        }
+        if (cancelImmediately) {
+            launchedPurchase.cancel()
+            launchedTimer.cancel()
+        }
+
+        return try {
+            result.await()
+        } catch (cancelled: CancellationException) {
+            settle(PrimerMachineReply.Failure(failure(PrimerStoreFailure.Timeout)))
+            throw cancelled
+        }
+    }
+
     companion object {
         const val PRODUCT_READ_TIMEOUT_MILLIS: Long = 5_000L
+        const val PURCHASE_TIMEOUT_MILLIS: Long = 120_000L
 
         fun reply(product: PrimerStoreProduct): PrimerMachineReply =
             PrimerMachineReply.Answer(ProductField.entries.map { it.value(product) })
