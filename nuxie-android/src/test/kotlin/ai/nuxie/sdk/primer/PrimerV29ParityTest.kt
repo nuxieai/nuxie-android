@@ -1,6 +1,5 @@
 package ai.nuxie.sdk.primer
 
-import ai.nuxie.sdk.billing.PurchaseHandlingMode
 import ai.nuxie.sdk.billing.ActivePurchasesResult
 import ai.nuxie.sdk.billing.CheckoutRequest
 import ai.nuxie.sdk.billing.FilePurchaseEvidenceStore
@@ -13,6 +12,7 @@ import ai.nuxie.sdk.billing.PlaySubscriptionOffer
 import ai.nuxie.sdk.billing.ProductDetailsQuery
 import ai.nuxie.sdk.billing.ProductDetailsQueryResult
 import ai.nuxie.sdk.billing.ProductQuery
+import ai.nuxie.sdk.billing.PurchaseHandlingMode
 import ai.nuxie.sdk.billing.PurchaseService
 import ai.nuxie.sdk.billing.PurchaseSettings
 import ai.nuxie.sdk.billing.PurchaseSyncOutcome
@@ -23,14 +23,18 @@ import ai.nuxie.sdk.identity.IdentityProvider
 import ai.nuxie.sdk.runtime.NativeMachineArgument
 import ai.nuxie.sdk.runtime.NativeMachineEffect
 import ai.nuxie.sdk.runtime.NativeMachineStartEvent
-import ai.nuxie.sdk.runtime.PRIMER_MACHINE_FAILURE_OFFLINE
 import ai.nuxie.sdk.runtime.PRIMER_MACHINE_FAILURE_REFUSED
+import ai.nuxie.sdk.runtime.PRIMER_MACHINE_HOST_FAULT_DOES_NOT_FIT
 import ai.nuxie.sdk.runtime.PRIMER_MACHINE_HOST_FAULT_ENGINE_DEADLINE
 import ai.nuxie.sdk.runtime.PRIMER_MACHINE_HOST_FAULT_FIRST_FRAME_DEADLINE
+import ai.nuxie.sdk.runtime.PRIMER_MACHINE_JNI_UNAVAILABLE
 import ai.nuxie.sdk.runtime.PRIMER_MACHINE_OK
 import ai.nuxie.sdk.runtime.PRIMER_MACHINE_PLACE_CLIENT
 import ai.nuxie.sdk.runtime.PRIMER_MACHINE_PLACE_SERVER
 import ai.nuxie.sdk.runtime.PRIMER_MACHINE_ROW_CALL
+import ai.nuxie.sdk.runtime.PRIMER_MACHINE_ROW_END
+import ai.nuxie.sdk.runtime.PRIMER_MACHINE_UNKNOWN_CALL
+import ai.nuxie.sdk.runtime.PRIMER_MACHINE_UNKNOWN_INSTANCE
 import ai.nuxie.sdk.runtime.PRIMER_MACHINE_VALUE_TEXT
 import ai.nuxie.sdk.runtime.PrimerMachineNativeSession
 import ai.nuxie.sdk.runtime.RecordingMachineNativeApi
@@ -45,6 +49,7 @@ import java.io.File
 import java.nio.file.Files
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -52,6 +57,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -59,7 +65,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -125,13 +131,17 @@ class PrimerV29ParityTest {
     }
 
     // -------------------------------------------------------------------------
-    // UNIV-7558: send client open_link(url)
+    // UNIV-7558: send client open_link(url) + security validation
     // -------------------------------------------------------------------------
 
     @Test
-    fun linkValidatorAcceptsSafeSchemesAndRejectsUnsafeOrMalformedUrls() {
-        assertEquals("https://nuxie.io/docs?q=1", PrimerLinkValidator.validate("  https://nuxie.io/docs?q=1 "))
-        assertEquals("http://example.com", PrimerLinkValidator.validate("http://example.com"))
+    fun linkValidatorAcceptsSafeSchemesAndBracketedQueriesAndRejectsDangerousSchemes() {
+        assertEquals(
+            "https://nuxie.io/pricing?utm[source]=paywall&ref=1",
+            PrimerLinkValidator.validate("  https://nuxie.io/pricing?utm[source]=paywall&ref=1 "),
+        )
+        assertEquals("http://example.com:8080/path", PrimerLinkValidator.validate("http://example.com:8080/path"))
+        assertEquals("https://[2001:db8::1]/ok", PrimerLinkValidator.validate("https://[2001:db8::1]/ok"))
         assertEquals("mailto:help@nuxie.io", PrimerLinkValidator.validate("mailto:help@nuxie.io"))
         assertEquals("myapp://settings/billing", PrimerLinkValidator.validate("myapp://settings/billing"))
 
@@ -140,24 +150,33 @@ class PrimerV29ParityTest {
         assertNull(PrimerLinkValidator.validate("   "))
         assertNull(PrimerLinkValidator.validate("not a url"))
         assertNull(PrimerLinkValidator.validate("https://"))
+        assertNull(PrimerLinkValidator.validate("https://example.com/has space"))
+        assertNull(PrimerLinkValidator.validate("https://example.com/\nnewline"))
         assertNull(PrimerLinkValidator.validate("javascript:alert(1)"))
         assertNull(PrimerLinkValidator.validate("file:///etc/passwd"))
         assertNull(PrimerLinkValidator.validate("content://com.example/secret"))
         assertNull(PrimerLinkValidator.validate("data:text/html,hello"))
+        assertNull(PrimerLinkValidator.validate("intent://scan/#Intent;scheme=zxing;end"))
+        assertNull(PrimerLinkValidator.validate("android-app://com.example.app/https/example.com"))
+        assertNull(PrimerLinkValidator.validate("package:com.example.app"))
     }
 
     @Test
-    fun androidLinkOpenerAddsNewTaskFlagForNonActivityContextAndCatchesActivityNotFound() {
+    fun androidLinkOpenerSetsBrowsableCategoryAndNewTaskFlagAndCatchesActivityNotFound() {
         val appContext = RuntimeEnvironment.getApplication()
         val capturedIntents = mutableListOf<Intent>()
         val nonActivityOpener = AndroidPrimerLinkOpener(
             contextProvider = { appContext },
             intentLauncher = { _, intent -> capturedIntents.add(intent) },
         )
-        assertEquals(PrimerLinkOpenResult.Opened, nonActivityOpener.open("https://nuxie.io"))
+        assertEquals(
+            PrimerLinkOpenResult.Opened,
+            nonActivityOpener.open("https://nuxie.io?utm[source]=paywall"),
+        )
         assertEquals(1, capturedIntents.size)
         assertEquals(Intent.ACTION_VIEW, capturedIntents[0].action)
-        assertEquals("https://nuxie.io", capturedIntents[0].data.toString())
+        assertTrue(capturedIntents[0].hasCategory(Intent.CATEGORY_BROWSABLE))
+        assertEquals("https://nuxie.io?utm[source]=paywall", capturedIntents[0].data.toString())
         assertTrue((capturedIntents[0].flags and Intent.FLAG_ACTIVITY_NEW_TASK) != 0)
 
         val activity = Robolectric.buildActivity(Activity::class.java).get()
@@ -168,31 +187,29 @@ class PrimerV29ParityTest {
         )
         assertEquals(PrimerLinkOpenResult.Opened, activityOpener.open("https://nuxie.io/pricing"))
         assertEquals(1, activityIntents.size)
+        assertTrue(activityIntents[0].hasCategory(Intent.CATEGORY_BROWSABLE))
         assertEquals(0, activityIntents[0].flags and Intent.FLAG_ACTIVITY_NEW_TASK)
 
         val missingHandlerOpener = AndroidPrimerLinkOpener(
             contextProvider = { appContext },
             intentLauncher = { _, _ -> throw ActivityNotFoundException("No browser") },
         )
-        val noHandler = missingHandlerOpener.open("https://nuxie.io")
-        assertTrue(noHandler is PrimerLinkOpenResult.NoHandler)
-
-        val invalidResult = nonActivityOpener.open("javascript:alert(1)")
-        assertTrue(invalidResult is PrimerLinkOpenResult.InvalidUrl)
+        assertTrue(missingHandlerOpener.open("https://nuxie.io") is PrimerLinkOpenResult.NoHandler)
+        assertTrue(nonActivityOpener.open("intent://evil/#Intent;end") is PrimerLinkOpenResult.InvalidUrl)
+        assertTrue(nonActivityOpener.open("android-app://com.evil") is PrimerLinkOpenResult.InvalidUrl)
     }
 
     @Test
-    fun machineEdgeHandlesOpenLinkValidInvalidAndActivityNotFoundViaInjectableOpener() = runBlocking {
+    fun machineEdgeHandlesOpenLinkFireAndForgetAndAwaitedCallsCleanly() = runBlocking {
         val api = RecordingMachineNativeApi()
         val session = PrimerMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), api)
         val openedUrls = CopyOnWriteArrayList<String>()
+        val openGate = AtomicReference(CompletableDeferred<Unit>())
         val nextResult = AtomicReference<PrimerLinkOpenResult>(PrimerLinkOpenResult.Opened)
-        val repliedCount = AtomicInteger(0)
         val replyGate = AtomicReference(CompletableDeferred<Unit>())
 
         api.onReply = { _, _, _ ->
             api.effectsResult = emptyArray()
-            repliedCount.incrementAndGet()
             replyGate.get().complete(Unit)
             PRIMER_MACHINE_OK
         }
@@ -213,11 +230,12 @@ class PrimerV29ParityTest {
             dispatcher = Dispatchers.Default.limitedParallelism(1),
             linkOpener = PrimerLinkOpener { url ->
                 openedUrls.add(url)
+                openGate.get().complete(Unit)
                 nextResult.get()
             },
         )
 
-        fun openLinkEffect(counter: Long, url: String): NativeMachineEffect = NativeMachineEffect(
+        fun openLinkEffect(counter: Long, url: String, awaited: Boolean): NativeMachineEffect = NativeMachineEffect(
             kind = PRIMER_MACHINE_ROW_CALL,
             route = null,
             instance = 0L,
@@ -228,7 +246,7 @@ class PrimerV29ParityTest {
             callGeneration = 0,
             callCounter = counter,
             externName = "open_link",
-            awaited = true,
+            awaited = awaited,
             place = PRIMER_MACHINE_PLACE_CLIENT,
             hasMoment = false,
             momentMillis = 0L,
@@ -246,31 +264,57 @@ class PrimerV29ParityTest {
             ),
         )
 
-        // 1. Valid URL opens and replies with success (no failure code).
-        api.effectsResult = arrayOf(openLinkEffect(1L, "https://nuxie.io/help"))
+        // 1. Real fire-and-forget `send client open_link(url)` (awaited=false) paired with End:
+        // opens link without invoking session.reply.
+        val endEffect = NativeMachineEffect(
+            kind = PRIMER_MACHINE_ROW_END,
+            route = null,
+            instance = 0L,
+            presentation = 0,
+            hasReason = false,
+            reason = null,
+            callRecord = 0L,
+            callGeneration = 0,
+            callCounter = 0L,
+            externName = null,
+            awaited = false,
+            place = 0,
+            hasMoment = false,
+            momentMillis = 0L,
+            endOrNoteCode = 0,
+            arguments = emptyArray(),
+        )
+        api.effectsResult = arrayOf(
+            openLinkEffect(1L, "https://nuxie.io/help?utm[source]=paywall", awaited = false),
+            endEffect,
+        )
         edge.start("app_opened", emptyMap(), 100L)
-        withTimeout(2_000L) { replyGate.get().await() }
-        assertEquals(listOf("https://nuxie.io/help"), openedUrls.toList())
-        assertNull(api.replyFailureCodes[0])
+        withTimeout(2_000L) { openGate.get().await() }
+        assertEquals(listOf("https://nuxie.io/help?utm[source]=paywall"), openedUrls.toList())
+        assertTrue("Fire-and-forget open_link must not call session.reply", api.replyCallIds.isEmpty())
 
-        // 2. Invalid URL is refused before invoking linkOpener.
+        // 2. Awaited open_link with invalid scheme is refused before invoking linkOpener.
         replyGate.set(CompletableDeferred())
-        api.effectsResult = arrayOf(openLinkEffect(2L, "javascript:evil()"))
+        api.effectsResult = arrayOf(openLinkEffect(2L, "intent://evil/#Intent;end", awaited = true))
         edge.wake(200L)
         withTimeout(2_000L) { replyGate.get().await() }
-        assertEquals(listOf("https://nuxie.io/help"), openedUrls.toList())
-        assertEquals(PRIMER_MACHINE_FAILURE_REFUSED, api.replyFailureCodes[1])
-        assertEquals("invalid-url", api.replyFailureReasons[1])
+        assertEquals(listOf("https://nuxie.io/help?utm[source]=paywall"), openedUrls.toList())
+        assertEquals(PRIMER_MACHINE_FAILURE_REFUSED, api.replyFailureCodes[0])
+        assertEquals("invalid-url", api.replyFailureReasons[0])
 
-        // 3. ActivityNotFoundException (NoHandler) settles with REFUSED / no-handler cleanly.
+        // 3. Awaited open_link encountering ActivityNotFoundException settles cleanly with no-handler.
         replyGate.set(CompletableDeferred())
+        openGate.set(CompletableDeferred())
         nextResult.set(PrimerLinkOpenResult.NoHandler("No browser"))
-        api.effectsResult = arrayOf(openLinkEffect(3L, "https://nuxie.io/no-app"))
+        api.effectsResult = arrayOf(openLinkEffect(3L, "https://nuxie.io/no-app", awaited = true))
         edge.wake(300L)
         withTimeout(2_000L) { replyGate.get().await() }
-        assertEquals(listOf("https://nuxie.io/help", "https://nuxie.io/no-app"), openedUrls.toList())
-        assertEquals(PRIMER_MACHINE_FAILURE_REFUSED, api.replyFailureCodes[2])
-        assertEquals("no-handler", api.replyFailureReasons[2])
+        assertEquals(
+            listOf("https://nuxie.io/help?utm[source]=paywall", "https://nuxie.io/no-app"),
+            openedUrls.toList(),
+        )
+        assertEquals(PRIMER_MACHINE_FAILURE_REFUSED, api.replyFailureCodes[1])
+        assertEquals("no-handler", api.replyFailureReasons[1])
 
         edge.close()
         session.close()
@@ -281,12 +325,13 @@ class PrimerV29ParityTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun startEntryClientReadsAndPreStartHoldWaitUntilSettledOrTimeout() = runBlocking {
+    fun startEntryClientReadsPreStartHoldRunsOnWorkDispatcherAndPreservesCallerTimestampWhenEmpty() = runBlocking {
         val api = RecordingMachineNativeApi().apply {
             startEventsResult = arrayOf(
                 NativeMachineStartEvent("app_opened", PRIMER_MACHINE_PLACE_CLIENT),
                 NativeMachineStartEvent("server_only", PRIMER_MACHINE_PLACE_SERVER),
                 NativeMachineStartEvent("app_opened", PRIMER_MACHINE_PLACE_CLIENT),
+                NativeMachineStartEvent("no_wait_event", PRIMER_MACHINE_PLACE_CLIENT),
             )
             startEntryClientReadsByIndex[0] = intArrayOf(3, 7)
             startEntryClientReadsByIndex[1] = intArrayOf(99) // server entry ignored
@@ -296,88 +341,136 @@ class PrimerV29ParityTest {
 
         assertArrayEquals(intArrayOf(3, 7), session.startEntryClientReads(0))
         assertArrayEquals(intArrayOf(3, 7, 11), session.startClientReadIdsForEvent("app_opened"))
-        assertArrayEquals(IntArray(0), session.startClientReadIdsForEvent("unmatched"))
+        assertArrayEquals(IntArray(0), session.startClientReadIdsForEvent("no_wait_event"))
 
-        val events = CopyOnWriteArrayList<String>()
-        val waiterStarted = CompletableDeferred<IntArray>()
-        val releaseWaiter = CompletableDeferred<Unit>()
-        api.onStartWith = {
-            events.add("startWith")
-            PRIMER_MACHINE_OK
+        val presenterExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "primer-presenter-test") }
+        val workExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "primer-work-test") }
+        val presenterDisp = presenterExecutor.asCoroutineDispatcher()
+        val workDisp = workExecutor.asCoroutineDispatcher()
+        try {
+            val events = CopyOnWriteArrayList<String>()
+            val waiterStarted = CompletableDeferred<IntArray>()
+            val releaseWaiter = CompletableDeferred<Unit>()
+            val waiterThreadName = AtomicReference<String?>(null)
+            var fakeNow = 50_000L
+
+            api.onStartWith = {
+                events.add("startWith")
+                PRIMER_MACHINE_OK
+            }
+
+            val edge = PrimerMachineEdge(
+                session = session,
+                store = object : PrimerMachineStore {
+                    override fun perform(call: PrimerMachineCall) = CompletableDeferred<PrimerMachineReply>()
+                },
+                byteSource = emptyByteSource(),
+                keepDisk = { true },
+                tracked = {},
+                serverCall = {},
+                onReport = {},
+                clockMillis = { fakeNow },
+                presenterDispatcher = presenterDisp,
+                workDispatcher = workDisp,
+                preStartReadWaiter = { readIds ->
+                    waiterThreadName.set(Thread.currentThread().name)
+                    events.add("waitStart")
+                    waiterStarted.complete(readIds)
+                    releaseWaiter.await()
+                    fakeNow += 250L
+                    events.add("waitDone")
+                },
+                preStartReadTimeoutMillis = 2_000L,
+            )
+
+            // Event with empty wait_reads preserves caller-supplied nowMillis verbatim (not clockMillis()).
+            edge.start("no_wait_event", emptyMap(), nowMillis = 1_234L)
+            assertEquals(1_234L, api.lastStartNowMillis)
+            assertEquals(listOf("startWith"), events.toList())
+            events.clear()
+
+            // Event with wait_reads runs preStartReadWaiter on workDispatcher and advances by waited delta.
+            val startDone = CompletableDeferred<Unit>()
+            val job = launch {
+                edge.start("app_opened", emptyMap(), nowMillis = 1_000L)
+                startDone.complete(Unit)
+            }
+
+            val awaitedReads = withTimeout(2_000L) { waiterStarted.await() }
+            assertArrayEquals(intArrayOf(3, 7, 11), awaitedReads)
+            val threadName = waiterThreadName.get()
+            assertTrue(
+                "Expected preStartReadWaiter on primer-work-test thread, got: $threadName",
+                threadName != null && (threadName == "primer-work-test" || threadName.startsWith("primer-work-test ")),
+            )
+            assertFalse("startWith must wait until pre-start client reads settle", "startWith" in events)
+
+            releaseWaiter.complete(Unit)
+            withTimeout(2_000L) { startDone.await() }
+            job.join()
+
+            assertEquals(listOf("waitStart", "waitDone", "startWith"), events.toList())
+            assertEquals(1_250L, api.lastStartNowMillis)
+            edge.close()
+
+            // Verify bounded timeout: hung pre-start client read never hangs entry start.
+            val timeoutStarted = AtomicBoolean(false)
+            api.onStartWith = {
+                timeoutStarted.set(true)
+                PRIMER_MACHINE_OK
+            }
+            val boundedEdge = PrimerMachineEdge(
+                session = session,
+                store = object : PrimerMachineStore {
+                    override fun perform(call: PrimerMachineCall) = CompletableDeferred<PrimerMachineReply>()
+                },
+                byteSource = emptyByteSource(),
+                keepDisk = { true },
+                tracked = {},
+                serverCall = {},
+                onReport = {},
+                presenterDispatcher = presenterDisp,
+                workDispatcher = workDisp,
+                preStartReadWaiter = { awaitCancellation() },
+                preStartReadTimeoutMillis = 40L,
+            )
+            withTimeout(2_000L) {
+                boundedEdge.start("app_opened", emptyMap(), 2_000L)
+            }
+            assertTrue("startWith must still run after pre-start read timeout", timeoutStarted.get())
+            boundedEdge.close()
+        } finally {
+            session.close()
+            presenterDisp.close()
+            workDisp.close()
+            presenterExecutor.shutdownNow()
+            workExecutor.shutdownNow()
         }
-
-        val edge = PrimerMachineEdge(
-            session = session,
-            store = object : PrimerMachineStore {
-                override fun perform(call: PrimerMachineCall) = CompletableDeferred<PrimerMachineReply>()
-            },
-            byteSource = emptyByteSource(),
-            keepDisk = { true },
-            tracked = {},
-            serverCall = {},
-            onReport = {},
-            dispatcher = Dispatchers.Default.limitedParallelism(1),
-            preStartReadWaiter = { readIds ->
-                events.add("waitStart")
-                waiterStarted.complete(readIds)
-                releaseWaiter.await()
-                events.add("waitDone")
-            },
-            preStartReadTimeoutMillis = 2_000L,
-        )
-
-        val startDone = CompletableDeferred<Unit>()
-        val job = launch {
-            edge.start("app_opened", emptyMap(), 1_000L)
-            startDone.complete(Unit)
-        }
-
-        val awaitedReads = withTimeout(2_000L) { waiterStarted.await() }
-        assertArrayEquals(intArrayOf(3, 7, 11), awaitedReads)
-        assertFalse("startWith must wait until pre-start client reads settle", "startWith" in events)
-
-        releaseWaiter.complete(Unit)
-        withTimeout(2_000L) { startDone.await() }
-        job.join()
-
-        assertEquals(listOf("waitStart", "waitDone", "startWith"), events.toList())
-        edge.close()
-
-        // Verify bounded timeout: hung pre-start client read never hangs entry start.
-        val timeoutStarted = AtomicBoolean(false)
-        api.onStartWith = {
-            timeoutStarted.set(true)
-            PRIMER_MACHINE_OK
-        }
-        val boundedEdge = PrimerMachineEdge(
-            session = session,
-            store = object : PrimerMachineStore {
-                override fun perform(call: PrimerMachineCall) = CompletableDeferred<PrimerMachineReply>()
-            },
-            byteSource = emptyByteSource(),
-            keepDisk = { true },
-            tracked = {},
-            serverCall = {},
-            onReport = {},
-            dispatcher = Dispatchers.Default.limitedParallelism(1),
-            preStartReadWaiter = { awaitCancellation() },
-            preStartReadTimeoutMillis = 40L,
-        )
-        withTimeout(2_000L) {
-            boundedEdge.start("app_opened", emptyMap(), 2_000L)
-        }
-        assertTrue("startWith must still run after pre-start read timeout", timeoutStarted.get())
-        boundedEdge.close()
-        session.close()
     }
 
     @Test
-    fun productDiskCachePersistsFallsBackOfflineAndClearsOwnershipOnSignOut() = runBlocking {
+    fun productDiskCacheEpochAndPerSkuOwnershipPreventCrossUserPollutionAndSupportOfflineFallback() = runBlocking {
         val tempDir = Files.createTempDirectory("primer-product-cache-test").toFile()
         try {
             val cacheFile = File(tempDir, "product-cache.json")
             val cache = PrimerProductDiskCache(cacheFile)
 
+            // Single-SKU recordOwned must NOT falsely mark unrelated SKUs as known=false.
+            val epoch0 = cache.currentOwnershipEpoch()
+            assertTrue(cache.recordOwned("sku_a", true, expectedEpoch = epoch0))
+            assertEquals(true, cache.hasEntitlement("sku_a"))
+            assertNull("Unqueried SKU must remain unknown until full sweep", cache.hasEntitlement("sku_b"))
+
+            // Clearing ownership advances epoch; late writes from stale epoch are rejected.
+            cache.clearOwnership()
+            val epoch1 = cache.currentOwnershipEpoch()
+            assertNotEquals(epoch0, epoch1)
+            assertNull(cache.hasEntitlement("sku_a"))
+            assertFalse("Stale epoch recordOwned must be ignored", cache.recordOwned("sku_a", true, expectedEpoch = epoch0))
+            assertFalse("Stale epoch setOwnedIds must be ignored", cache.setOwnedIds(setOf("sku_a"), expectedEpoch = epoch0))
+            assertNull(cache.hasEntitlement("sku_a"))
+
+            // Full NuxieStoreService live fetch -> disk reload offline fallback -> sign-out clear.
             val subDetails = PlayProductDetails(
                 productId = "pro_sub",
                 productType = BillingClient.ProductType.SUBS,
@@ -468,13 +561,12 @@ class PrimerV29ParityTest {
                 productCache = cache,
             )
 
-            // 1. Live online fetch populates disk cache (product + active ownership).
             val live = requireNotNull(storeService.product("pro_sub:yearly"))
             assertTrue(live.owned)
             assertEquals("year", live.period)
             assertEquals(true, cache.hasEntitlement("pro_sub"))
 
-            // 2. Reload from disk into a fresh cache instance and go offline -> disk fallback works!
+            // Reload from disk while offline -> product & ownership survive.
             online = false
             val reloadedCache = PrimerProductDiskCache(cacheFile)
             val offlineStoreService = NuxieStoreService(
@@ -491,13 +583,11 @@ class PrimerV29ParityTest {
             assertTrue(fallback.owned)
             assertEquals(true, reloadedCache.hasEntitlement("pro_sub"))
 
-            // 3. Sign-out / reset clears active ownership snapshot on disk and in memory!
+            // Sign-out / reset clears ownership on disk and in memory while keeping price catalog with owned=false.
             offlineStoreService.clearOwnershipCache()
             assertNull(reloadedCache.hasEntitlement("pro_sub"))
-            val afterReset = requireNotNull(offlineStoreService.product("pro_sub:yearly"))
-            assertFalse("Owned entitlement must be cleared after sign-out/reset", afterReset.owned)
+            assertFalse(requireNotNull(offlineStoreService.product("pro_sub:yearly")).owned)
 
-            // Verify cleared ownership persists across disk reloads too.
             val reloadedAfterReset = PrimerProductDiskCache(cacheFile)
             assertNull(reloadedAfterReset.hasEntitlement("pro_sub"))
             assertFalse(requireNotNull(reloadedAfterReset.getProduct("pro_sub:yearly")).owned)
@@ -507,20 +597,29 @@ class PrimerV29ParityTest {
     }
 
     // -------------------------------------------------------------------------
-    // UNIV-7193: Rapid source server cancellation & offline fail-fast
+    // UNIV-7193: Authoritative CallId cancellation & safe offline fail-fast
     // -------------------------------------------------------------------------
 
     @Test
-    fun machineEdgeCancelsSupersededServerReadAndFailsFastWhenOffline() = runBlocking {
+    fun machineEdgeKeepsConcurrentSameExternCallsAndCancelsOnlyRetiredCallIds() = runBlocking {
         val api = RecordingMachineNativeApi()
         val session = PrimerMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), api)
-        api.callArrivalSend = "check_username"
-        api.callArrivalArgumentsJson = """{"username":"a"}"""
+        val liveCallIds = LinkedHashSet<PrimerMachineCallID>()
+        api.onCallArrivalJson = { id ->
+            if (id in liveCallIds) PRIMER_MACHINE_OK else PRIMER_MACHINE_UNKNOWN_CALL
+        }
+        api.callArrivalSend = "lookup"
+        api.callArrivalArgumentsJson = """{"key":"x"}"""
 
-        val firstStarted = CompletableDeferred<Unit>()
-        val firstCancelled = CompletableDeferred<Unit>()
-        val secondStarted = CompletableDeferred<Unit>()
-        val serverCallIds = CopyOnWriteArrayList<PrimerMachineCallID>()
+        val call1 = PrimerMachineCallID(record = 1L, generation = 0, counter = 1L)
+        val call2 = PrimerMachineCallID(record = 1L, generation = 0, counter = 2L)
+        val call3 = PrimerMachineCallID(record = 1L, generation = 0, counter = 3L)
+
+        val started1 = CompletableDeferred<Unit>()
+        val started2 = CompletableDeferred<Unit>()
+        val started3 = CompletableDeferred<Unit>()
+        val cancelled1 = CompletableDeferred<Unit>()
+        val cancelled2 = AtomicBoolean(false)
 
         val edge = PrimerMachineEdge(
             session = session,
@@ -531,24 +630,33 @@ class PrimerV29ParityTest {
             keepDisk = { true },
             tracked = {},
             serverCall = { callId ->
-                serverCallIds.add(callId)
-                if (callId.counter == 1L) {
-                    firstStarted.complete(Unit)
-                    try {
-                        awaitCancellation()
-                    } catch (cancelled: CancellationException) {
-                        firstCancelled.complete(Unit)
-                        throw cancelled
+                when (callId) {
+                    call1 -> {
+                        started1.complete(Unit)
+                        try {
+                            awaitCancellation()
+                        } catch (cancelled: CancellationException) {
+                            cancelled1.complete(Unit)
+                            throw cancelled
+                        }
                     }
-                } else {
-                    secondStarted.complete(Unit)
+                    call2 -> {
+                        started2.complete(Unit)
+                        try {
+                            awaitCancellation()
+                        } catch (cancelled: CancellationException) {
+                            cancelled2.set(true)
+                            throw cancelled
+                        }
+                    }
+                    call3 -> started3.complete(Unit)
                 }
             },
             onReport = {},
             dispatcher = Dispatchers.Default.limitedParallelism(1),
         )
 
-        fun serverReadEffect(counter: Long): NativeMachineEffect = NativeMachineEffect(
+        fun serverCallEffect(counter: Long): NativeMachineEffect = NativeMachineEffect(
             kind = PRIMER_MACHINE_ROW_CALL,
             route = null,
             instance = 0L,
@@ -558,7 +666,7 @@ class PrimerV29ParityTest {
             callRecord = 1L,
             callGeneration = 0,
             callCounter = counter,
-            externName = "check_username",
+            externName = "lookup",
             awaited = true,
             place = PRIMER_MACHINE_PLACE_SERVER,
             hasMoment = false,
@@ -567,40 +675,36 @@ class PrimerV29ParityTest {
             arguments = emptyArray(),
         )
 
-        // Rapid consecutive server reads for the same slot cancel the superseded coroutine Job.
-        api.effectsResult = arrayOf(serverReadEffect(1L))
+        // Two concurrent calls sharing externName="lookup" BOTH stay alive while both are live in session!
+        liveCallIds.add(call1)
+        api.effectsResult = arrayOf(serverCallEffect(1L))
         edge.start("app_opened", emptyMap(), 100L)
-        withTimeout(2_000L) { firstStarted.await() }
+        withTimeout(2_000L) { started1.await() }
 
-        api.effectsResult = arrayOf(serverReadEffect(2L))
+        liveCallIds.add(call2)
+        api.effectsResult = arrayOf(serverCallEffect(2L))
         edge.wake(150L)
-        withTimeout(2_000L) {
-            firstCancelled.await()
-            secondStarted.await()
-        }
-        assertEquals(2, serverCallIds.size)
+        withTimeout(2_000L) { started2.await() }
+        assertFalse("Concurrent live call1 must NOT be cancelled when call2 shares externName", cancelled1.isCompleted)
 
-        // When offline, outgoing server reads fail fast immediately without invoking serverCall.
-        val offlineReplyGate = CompletableDeferred<Unit>()
-        api.onReply = { _, hasFailure, code ->
-            if (hasFailure && code == PRIMER_MACHINE_FAILURE_OFFLINE) {
-                offlineReplyGate.complete(Unit)
-            }
-            PRIMER_MACHINE_OK
+        // When session authoritatively retires call1 (UnknownCall) while call2 remains live,
+        // ONLY call1 is cancelled and call2 remains alive!
+        liveCallIds.remove(call1)
+        liveCallIds.add(call3)
+        api.effectsResult = arrayOf(serverCallEffect(3L))
+        edge.wake(200L)
+        withTimeout(2_000L) {
+            cancelled1.await()
+            started3.await()
         }
-        edge.world(PrimerMachineWorldWord.Online(false), 200L)
-        api.effectsResult = arrayOf(serverReadEffect(3L))
-        edge.wake(250L)
-        withTimeout(2_000L) { offlineReplyGate.await() }
-        assertEquals("Offline server read must fail fast without calling serverCall", 2, serverCallIds.size)
-        assertEquals(PRIMER_MACHINE_FAILURE_OFFLINE, api.replyFailureCodes.last())
+        assertFalse("Live call2 must NOT be cancelled when only call1 retired", cancelled2.get())
 
         edge.close()
         session.close()
     }
 
     @Test
-    fun primerDeviceCancelsSupersededServerReadAndFailsFastWhenOffline() = runBlocking {
+    fun primerDeviceKeepsConcurrentCallsCancelsOnlyDroppedFromCallAsksAndPreservesInFlightTransportErrors() = runBlocking {
         val tempDir = Files.createTempDirectory("primer-device-v29-test").toFile()
         try {
             val session = FakePrimerMachineSession(starts = setOf("app_opened")).apply {
@@ -610,11 +714,17 @@ class PrimerV29ParityTest {
             val call1 = PrimerMachineCallID(record = 1L, generation = 0, counter = 1L)
             val call2 = PrimerMachineCallID(record = 1L, generation = 0, counter = 2L)
             val call3 = PrimerMachineCallID(record = 1L, generation = 0, counter = 3L)
+            val call4 = PrimerMachineCallID(record = 1L, generation = 0, counter = 4L)
+            val call5 = PrimerMachineCallID(record = 1L, generation = 0, counter = 5L)
 
             val sync = FakePrimerSyncChannel()
             val call1InFlight = CompletableDeferred<Unit>()
+            val call2InFlight = CompletableDeferred<Unit>()
             val call1Cancelled = CompletableDeferred<Unit>()
-            val call2Completed = CompletableDeferred<Unit>()
+            val call2Cancelled = AtomicBoolean(false)
+            val releaseCall2 = CompletableDeferred<Unit>()
+            val call3Completed = CompletableDeferred<Unit>()
+            val call5Started = CompletableDeferred<Unit>()
             val networkCalls = CopyOnWriteArrayList<Long>()
             var online = true
 
@@ -631,10 +741,26 @@ class PrimerV29ParityTest {
                         }
                     }
                     2L -> {
-                        call2Completed.complete(Unit)
-                        SyncCallResponse(nowMillis = 1_000L, asked = "01", statusCode = 200)
+                        call2InFlight.complete(Unit)
+                        try {
+                            releaseCall2.await()
+                        } catch (cancelled: CancellationException) {
+                            call2Cancelled.set(true)
+                            throw cancelled
+                        }
+                        SyncCallResponse(nowMillis = 1_000L, asked = "02", statusCode = 200)
                     }
-                    else -> throw NuxieSyncApiError.TransportError("offline")
+                    3L -> {
+                        call3Completed.complete(Unit)
+                        SyncCallResponse(nowMillis = 1_000L, asked = "03", statusCode = 200)
+                    }
+                    5L -> {
+                        // Drop connectivity AFTER sendDeviceCall has started: must NOT falsely settle offline!
+                        online = false
+                        call5Started.complete(Unit)
+                        throw NuxieSyncApiError.TransportError("connection reset mid-flight")
+                    }
+                    else -> SyncCallResponse(nowMillis = 1_000L, asked = "00", statusCode = 200)
                 }
             }
 
@@ -655,32 +781,50 @@ class PrimerV29ParityTest {
             device.launch()
             device.waitForAllWalks()
 
-            session.pendingCalls[call1] = byteArrayOf(1) to PrimerMachineCallArrivalJson("check_username", """{"u":"a"}""")
-            session.pendingCalls[call2] = byteArrayOf(2) to PrimerMachineCallArrivalJson("check_username", """{"u":"ab"}""")
-            session.pendingCalls[call3] = byteArrayOf(3) to PrimerMachineCallArrivalJson("check_username", """{"u":"abc"}""")
-
+            // (a) Two concurrent calls sharing `send = "lookup"` BOTH survive while both remain in callAsks().
+            session.pendingCalls[call1] = byteArrayOf(1) to PrimerMachineCallArrivalJson("lookup", """{"k":"foo"}""")
+            session.pendingCalls[call2] = byteArrayOf(2) to PrimerMachineCallArrivalJson("lookup", """{"k":"bar"}""")
             val postCall = device.postServerCall()
             val job1 = launch { postCall(call1) }
             withTimeout(2_000L) { call1InFlight.await() }
 
-            // Rapid second read for same slot cancels the first in-flight request!
             val job2 = launch { postCall(call2) }
+            withTimeout(2_000L) { call2InFlight.await() }
+            assertFalse("Both live calls sharing send name must survive", call1Cancelled.isCompleted)
+
+            // (b) When session drops call1 from callAsks() while call2 remains, ONLY call1 is cancelled!
+            session.pendingCalls.remove(call1)
+            session.pendingCalls[call3] = byteArrayOf(3) to PrimerMachineCallArrivalJson("lookup", """{"k":"baz"}""")
+            val job3 = launch { postCall(call3) }
             withTimeout(2_000L) {
                 call1Cancelled.await()
-                call2Completed.await()
+                call3Completed.await()
             }
+            assertFalse("Live call2 must survive retirement of call1", call2Cancelled.get())
+            releaseCall2.complete(Unit)
             job1.join()
             job2.join()
-            assertEquals(listOf(1L, 2L), networkCalls.toList())
+            job3.join()
 
-            // Offline fail-fast: immediately replies offline without hitting network or retry backoff.
+            // (c) Pre-send offline fails fast immediately without hitting network or retry backoff.
+            session.pendingCalls[call4] = byteArrayOf(4) to PrimerMachineCallArrivalJson("lookup", """{"k":"offline"}""")
             online = false
             val startedAt = System.nanoTime()
-            postCall(call3)
+            postCall(call4)
             val elapsedMillis = (System.nanoTime() - startedAt) / 1_000_000L
-            assertTrue("Expected immediate offline fail-fast, took ${elapsedMillis}ms", elapsedMillis < 500L)
-            assertTrue("Expected offline reply for call3", call3 in session.offlineReplies)
-            assertEquals(listOf(1L, 2L), networkCalls.toList())
+            assertTrue("Expected immediate pre-send offline fail-fast, took ${elapsedMillis}ms", elapsedMillis < 500L)
+            assertTrue("Expected offline reply for pre-send offline call4", call4 in session.offlineReplies)
+
+            // (d) In-flight TransportError AFTER sendDeviceCall starts must NOT falsely settle offline
+            // (keeps already-sent durable mutation in KEEP_OUT for reconnect polling).
+            online = true
+            session.pendingCalls[call5] = byteArrayOf(5) to PrimerMachineCallArrivalJson("durable_mutation", """{}""")
+            postCall(call5)
+            withTimeout(2_000L) { call5Started.await() }
+            assertFalse(
+                "In-flight TransportError must NOT settle already-sent call5 as offline",
+                call5 in session.offlineReplies,
+            )
 
             device.end()
         } finally {
@@ -693,8 +837,7 @@ class PrimerV29ParityTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun engineDeadlineHostFaultWiresThroughStateSessionAndEdge() = runBlocking {
-        // 1. State machine maps EngineDeadlineExpired -> Effect.HostFault(ENGINE_DEADLINE).
+    fun engineDeadlineHostFaultWiresThroughStateSessionEdgeAndFallsBackWhenRuntimeDoesNotFit() = runBlocking {
         val state = PrimerMachineSheetState()
         state.handle(PrimerMachineSheetState.Event.Started)
         val effects = state.handle(PrimerMachineSheetState.Event.EngineDeadlineExpired)
@@ -703,7 +846,6 @@ class PrimerV29ParityTest {
             effects,
         )
 
-        // 2. Native session forwards PRIMER_MACHINE_HOST_FAULT_ENGINE_DEADLINE = 1.
         val api = RecordingMachineNativeApi()
         val session = PrimerMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), api)
         session.hostFault(PrimerMachineHostFault.FIRST_FRAME_DEADLINE)
@@ -716,7 +858,25 @@ class PrimerV29ParityTest {
             api.hostFaultCodes,
         )
 
-        // 3. Edge forwards hostFault(ENGINE_DEADLINE) to session.
+        // Older runtime returning PRIMER_MACHINE_HOST_FAULT_DOES_NOT_FIT falls back gracefully to code 0.
+        api.hostFaultCodes.clear()
+        api.onHostFault = { code ->
+            if (code == PRIMER_MACHINE_HOST_FAULT_ENGINE_DEADLINE) {
+                PRIMER_MACHINE_HOST_FAULT_DOES_NOT_FIT
+            } else {
+                PRIMER_MACHINE_OK
+            }
+        }
+        session.hostFault(PrimerMachineHostFault.ENGINE_DEADLINE)
+        assertEquals(
+            listOf(
+                PRIMER_MACHINE_HOST_FAULT_ENGINE_DEADLINE,
+                PRIMER_MACHINE_HOST_FAULT_FIRST_FRAME_DEADLINE,
+            ),
+            api.hostFaultCodes,
+        )
+        api.onHostFault = null
+
         val edge = PrimerMachineEdge(
             session = session,
             store = object : PrimerMachineStore {
@@ -737,11 +897,13 @@ class PrimerV29ParityTest {
     }
 
     @Test
-    fun purchaseTimesOutWhenBillingFlowRemainsWedged() = runBlocking {
-        val gate = CompletableDeferred<Unit>()
+    fun purchaseTimesOutWithoutCancellingInFlightBillingCheckout() = runBlocking {
+        val billingGate = CompletableDeferred<Unit>()
         val timerReady = CompletableDeferred<Unit>()
-        val purchaseCancelled = CompletableDeferred<Unit>()
-        val wedgedService = object : PrimerStoreService {
+        val purchaseWasCancelled = AtomicBoolean(false)
+        val purchaseCompletedInBackground = CompletableDeferred<Unit>()
+
+        val slowBillingService = object : PrimerStoreService {
             override suspend fun product(id: String): PrimerStoreProduct? = null
             override suspend fun purchase(
                 id: String,
@@ -749,19 +911,20 @@ class PrimerV29ParityTest {
                 publication: PrimerPublication,
             ): PrimerPurchaseStatus {
                 try {
-                    gate.await()
+                    billingGate.await()
                 } catch (cancelled: CancellationException) {
-                    purchaseCancelled.complete(Unit)
+                    purchaseWasCancelled.set(true)
                     throw cancelled
                 }
-                return PrimerPurchaseStatus.PENDING
+                purchaseCompletedInBackground.complete(Unit)
+                return PrimerPurchaseStatus.COMPLETED
             }
 
             override suspend fun restore(person: Long) = PrimerPurchaseStatus.FAILED
         }
 
         val store = PrimerStore(
-            service = wedgedService,
+            service = slowBillingService,
             person = 7L,
             publication = publication,
             scope = this,
@@ -785,11 +948,16 @@ class PrimerV29ParityTest {
         assertFalse(deferred.isCompleted)
         timerReady.complete(Unit)
 
+        // Machine unblocks with TIMEOUT while Google Play checkout continues uncancelled in background!
         val reply = withTimeout(2_000L) { deferred.await() }
-        withTimeout(2_000L) { purchaseCancelled.await() }
         assertTrue(reply is PrimerMachineReply.Failure)
         assertEquals(PrimerMachineFailure.Code.TIMEOUT, (reply as PrimerMachineReply.Failure).failure.code)
         assertEquals("timeout", reply.failure.reason)
+        assertFalse("In-flight Play Billing purchase must NOT be cancelled on timeout", purchaseWasCancelled.get())
+
+        billingGate.complete(Unit)
+        withTimeout(2_000L) { purchaseCompletedInBackground.await() }
+        assertFalse("Background purchase must finish intact without cancellation", purchaseWasCancelled.get())
     }
 
     // -------------------------------------------------------------------------
@@ -797,24 +965,41 @@ class PrimerV29ParityTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun moveScrubAndMoveReleaseForwardThroughSessionAndEdgeAndRejectNonFiniteValues() = runBlocking {
+    fun moveScrubAndMoveReleaseDropNonFiniteIgnoreStaleOrUnavailableAndSetNowBeforeRelease() = runBlocking {
         val api = RecordingMachineNativeApi()
         val session = PrimerMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), api)
         val shown = PrimerMachineShown(journey = 2L, instance = 9L)
 
+        // 1. Valid scrub & release forward cleanly.
         session.moveScrub(journey = 2L, instance = 9L, progress = 0.45f)
         session.moveRelease(journey = 2L, instance = 9L, commit = true, velocity = 1.75f)
-
         assertEquals(listOf(Triple(2L, 9L, 0.45f)), api.moveScrubCalls)
         assertEquals(listOf(shown to (true to 1.75f)), api.moveReleaseCalls)
 
-        val nonFiniteScrub = runCatching { session.moveScrub(2L, 9L, Float.NaN) }.exceptionOrNull()
-        assertNotNull(nonFiniteScrub)
-        val nonFiniteRelease = runCatching {
-            session.moveRelease(2L, 9L, false, Float.POSITIVE_INFINITY)
-        }.exceptionOrNull()
-        assertNotNull(nonFiniteRelease)
+        // 2. Non-finite values are dropped cleanly without throwing or reaching native API.
+        val scrubCountBefore = api.moveScrubCalls.size
+        val releaseCountBefore = api.moveReleaseCalls.size
+        session.moveScrub(2L, 9L, Float.NaN)
+        session.moveRelease(2L, 9L, false, Float.POSITIVE_INFINITY)
+        assertEquals(scrubCountBefore, api.moveScrubCalls.size)
+        assertEquals(releaseCountBefore, api.moveReleaseCalls.size)
 
+        // 3. UNKNOWN_INSTANCE and JNI_UNAVAILABLE are non-fatal no-ops (never throw or fault).
+        api.moveScrubStatus = PRIMER_MACHINE_UNKNOWN_INSTANCE
+        api.moveReleaseStatus = PRIMER_MACHINE_UNKNOWN_INSTANCE
+        session.moveScrub(2L, 999L, 0.5f)
+        session.moveRelease(2L, 999L, true, 1.0f)
+
+        api.moveScrubStatus = PRIMER_MACHINE_JNI_UNAVAILABLE
+        api.moveReleaseStatus = PRIMER_MACHINE_JNI_UNAVAILABLE
+        session.moveScrub(2L, 9L, 0.5f)
+        session.moveRelease(2L, 9L, false, 0.0f)
+
+        // 4. Edge drops non-finite, never faults on UNKNOWN_INSTANCE, and calls setNow BEFORE moveRelease!
+        api.moveScrubStatus = PRIMER_MACHINE_OK
+        api.moveReleaseStatus = PRIMER_MACHINE_OK
+        api.callLog.clear()
+        val reports = CopyOnWriteArrayList<PrimerMachineEdgeReport>()
         val edge = PrimerMachineEdge(
             session = session,
             store = object : PrimerMachineStore {
@@ -824,13 +1009,27 @@ class PrimerV29ParityTest {
             keepDisk = { true },
             tracked = {},
             serverCall = {},
-            onReport = {},
+            onReport = { reports.add(it) },
+            clockMillis = { 42_000L },
             dispatcher = Dispatchers.Default.limitedParallelism(1),
         )
+        edge.moveScrub(shown, Float.NaN)
+        edge.moveRelease(shown, commit = true, velocity = Float.NEGATIVE_INFINITY)
+        assertTrue(api.callLog.isEmpty())
+
         edge.moveScrub(shown, 0.8f)
         edge.moveRelease(shown, commit = false, velocity = -0.5f)
-        assertEquals(Triple(2L, 9L, 0.8f), api.moveScrubCalls.last())
-        assertEquals(shown to (false to -0.5f), api.moveReleaseCalls.last())
+        assertEquals(
+            listOf("moveScrub:0.8", "setNow:42000", "moveRelease:false:-0.5"),
+            api.callLog,
+        )
+        assertTrue("Edge must not emit any fault report", reports.none { it is PrimerMachineEdgeReport.Fault })
+
+        api.moveScrubStatus = PRIMER_MACHINE_UNKNOWN_INSTANCE
+        api.moveReleaseStatus = PRIMER_MACHINE_UNKNOWN_INSTANCE
+        edge.moveScrub(shown, 0.3f)
+        edge.moveRelease(shown, commit = true, velocity = 0.2f)
+        assertTrue("Stale instance scrub/release must not fault edge", reports.none { it is PrimerMachineEdgeReport.Fault })
 
         edge.close()
         session.close()

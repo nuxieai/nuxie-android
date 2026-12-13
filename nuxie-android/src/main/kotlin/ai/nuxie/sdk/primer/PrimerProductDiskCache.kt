@@ -12,7 +12,6 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -24,8 +23,9 @@ import kotlinx.serialization.json.put
  *
  * When a pre-start client read or `product(...)` lookup times out or runs offline,
  * [NuxieStoreService] and [PrimerStore] fall back to snapshots stored here.
- * Active ownership snapshots are cleared on `Nuxie.reset()` and person sign-out so
- * a subsequent person never inherits stale entitlement state.
+ * Active ownership snapshots carry a monotonic [ownershipEpoch] that increments on
+ * [clearOwnership] (`Nuxie.reset()` / person sign-out) so late responses from a
+ * departing person can never overwrite the new person's entitlement state.
  */
 internal class PrimerProductDiskCache(
     private val file: File,
@@ -53,34 +53,34 @@ internal class PrimerProductDiskCache(
     private val lock = Any()
     private val products = LinkedHashMap<String, ProductSnapshot>()
     private val ownedIds = LinkedHashSet<String>()
+    private val ownedById = LinkedHashMap<String, Boolean>()
     private var ownershipKnown: Boolean = false
     private var ownershipUpdatedAtMillis: Long = 0L
+    private var ownershipEpoch: Long = 0L
 
     init {
         loadFromDiskLocked()
     }
 
+    /** Returns the current monotonic ownership epoch for race-safe async write-back. */
+    fun currentOwnershipEpoch(): Long = synchronized(lock) { ownershipEpoch }
+
     /** Returns the cached product for [id] with ownership projected from the current snapshot. */
     fun getProduct(id: String): PrimerStoreProduct? = synchronized(lock) {
         val snap = products[id] ?: return null
-        val owned = if (ownershipKnown) isOwnedLocked(id) else false
+        val owned = hasEntitlementLocked(id) ?: false
         snap.toModel(owned = owned)
     }
 
-    /** Persists a live [product] snapshot and records its ownership state. */
-    fun putProduct(product: PrimerStoreProduct) = synchronized(lock) {
+    /**
+     * Persists a live [product] catalog snapshot. Updates per-product ownership only when
+     * [expectedEpoch] is null or still matches [ownershipEpoch].
+     */
+    fun putProduct(product: PrimerStoreProduct, expectedEpoch: Long? = null) = synchronized(lock) {
         val now = clockMillis()
         products[product.id] = product.toSnapshot(updatedAtMillis = now)
-        val sku = baseSku(product.id)
-        if (product.owned) {
-            ownedIds.add(product.id)
-            if (sku != null) ownedIds.add(sku)
-            ownershipKnown = true
-            ownershipUpdatedAtMillis = now
-        } else if (ownershipKnown) {
-            ownedIds.remove(product.id)
-            if (sku != null) ownedIds.remove(sku)
-            ownershipUpdatedAtMillis = now
+        if (expectedEpoch == null || expectedEpoch == ownershipEpoch) {
+            recordOwnedLocked(product.id, product.owned, now)
         }
         persistLocked()
     }
@@ -90,37 +90,44 @@ internal class PrimerProductDiskCache(
      * cached ownership snapshot, or `null` when ownership has not been loaded or was cleared.
      */
     fun hasEntitlement(id: String): Boolean? = synchronized(lock) {
-        if (!ownershipKnown) return null
-        isOwnedLocked(id)
+        hasEntitlementLocked(id)
     }
 
-    /** Replaces the active ownership / entitlement snapshot and persists to disk. */
-    fun setOwnedIds(activeOwnedIds: Set<String>) = synchronized(lock) {
+    /**
+     * Replaces the full active ownership / entitlement snapshot (from a complete Play Billing
+     * active-purchases sweep) and persists to disk. Ignored if [expectedEpoch] is stale.
+     */
+    fun setOwnedIds(activeOwnedIds: Set<String>, expectedEpoch: Long? = null): Boolean = synchronized(lock) {
+        if (expectedEpoch != null && expectedEpoch != ownershipEpoch) return false
         ownedIds.clear()
         ownedIds.addAll(activeOwnedIds)
+        ownedById.clear()
         ownershipKnown = true
         ownershipUpdatedAtMillis = clockMillis()
         persistLocked()
+        true
     }
 
-    /** Updates one product / entitlement ownership flag in the cached snapshot. */
-    fun recordOwned(id: String, owned: Boolean) = synchronized(lock) {
-        if (owned) {
-            ownedIds.add(id)
-        } else {
-            ownedIds.remove(id)
-        }
-        ownershipKnown = true
-        ownershipUpdatedAtMillis = clockMillis()
+    /**
+     * Updates one product / entitlement ownership flag without falsely marking unrelated
+     * SKUs as known. Ignored if [expectedEpoch] is stale.
+     */
+    fun recordOwned(id: String, owned: Boolean, expectedEpoch: Long? = null): Boolean = synchronized(lock) {
+        if (expectedEpoch != null && expectedEpoch != ownershipEpoch) return false
+        recordOwnedLocked(id, owned, clockMillis())
         persistLocked()
+        true
     }
 
     /**
      * Clears active ownership / entitlement snapshots (called on `reset()` / sign-out)
-     * while retaining non-user-specific catalog price metadata with `owned = false`.
+     * and advances [ownershipEpoch] while retaining non-user-specific catalog price metadata
+     * with `owned = false`.
      */
     fun clearOwnership() = synchronized(lock) {
+        ownershipEpoch += 1L
         ownedIds.clear()
+        ownedById.clear()
         ownershipKnown = false
         ownershipUpdatedAtMillis = 0L
         persistLocked()
@@ -128,8 +135,10 @@ internal class PrimerProductDiskCache(
 
     /** Removes all cached products and ownership snapshots from memory and disk. */
     fun clearAll() = synchronized(lock) {
+        ownershipEpoch += 1L
         products.clear()
         ownedIds.clear()
+        ownedById.clear()
         ownershipKnown = false
         ownershipUpdatedAtMillis = 0L
         runCatching {
@@ -139,9 +148,32 @@ internal class PrimerProductDiskCache(
         }
     }
 
-    private fun isOwnedLocked(id: String): Boolean {
-        if (id in ownedIds) return true
+    private fun recordOwnedLocked(id: String, owned: Boolean, now: Long) {
+        ownedById[id] = owned
         val sku = baseSku(id)
+        if (sku != null) {
+            ownedById[sku] = owned
+        }
+        if (ownershipKnown) {
+            if (owned) {
+                ownedIds.add(id)
+                if (sku != null) ownedIds.add(sku)
+            } else {
+                ownedIds.remove(id)
+                if (sku != null) ownedIds.remove(sku)
+            }
+        }
+        ownershipUpdatedAtMillis = now
+    }
+
+    private fun hasEntitlementLocked(id: String): Boolean? {
+        ownedById[id]?.let { return it }
+        val sku = baseSku(id)
+        if (sku != null) {
+            ownedById[sku]?.let { return it }
+        }
+        if (!ownershipKnown) return null
+        if (id in ownedIds) return true
         return sku != null && sku in ownedIds
     }
 
@@ -204,10 +236,21 @@ internal class PrimerProductDiskCache(
             }
         }
 
+        val decodedOwnedById = LinkedHashMap<String, Boolean>()
+        val ownedMap = root["ownedById"] as? JsonObject
+        if (ownedMap != null) {
+            for ((key, value) in ownedMap) {
+                val flag = (value as? JsonPrimitive)?.booleanOrNull ?: continue
+                decodedOwnedById[key] = flag
+            }
+        }
+
         products.clear()
         products.putAll(decodedProducts)
         ownedIds.clear()
         ownedIds.addAll(decodedOwned)
+        ownedById.clear()
+        ownedById.putAll(decodedOwnedById)
         ownershipKnown = root["ownershipKnown"]?.jsonPrimitive?.booleanOrNull ?: false
         ownershipUpdatedAtMillis = root["ownershipUpdatedAtMillis"]?.jsonPrimitive?.longOrNull ?: 0L
     }
@@ -251,6 +294,14 @@ internal class PrimerProductDiskCache(
                 buildJsonArray {
                     for (id in ownedIds) {
                         add(JsonPrimitive(id))
+                    }
+                },
+            )
+            put(
+                "ownedById",
+                buildJsonObject {
+                    for ((id, flag) in ownedById) {
+                        put(id, flag)
                     }
                 },
             )

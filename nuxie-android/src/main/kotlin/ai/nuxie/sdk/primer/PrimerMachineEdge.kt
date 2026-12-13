@@ -232,7 +232,7 @@ internal class PrimerMachineEdge(
     private val reportedNaturalSizes = LinkedHashMap<Pair<PrimerMachineShown, String>, Pair<Float?, Float?>>()
     private val knownPlaces = LinkedHashMap<PrimerMachineShown, PrimerMachineScreenPlace>()
     private val unansweredCalls = LinkedHashSet<PrimerMachineCallID>()
-    private val inFlightServerCallsBySlot = LinkedHashMap<String, Pair<PrimerMachineCallID, Job>>()
+    private val inFlightServerCalls = LinkedHashMap<PrimerMachineCallID, Job>()
     private val pendingAsyncDispatches = ArrayList<() -> Unit>()
     private val suppliedBytes = LinkedHashMap<String, ByteArray>()
     private val suppliedFiles = LinkedHashMap<String, File>()
@@ -266,23 +266,29 @@ internal class PrimerMachineEdge(
             if (closed || faulted != null) return
             runCatching { session.startClientReadIdsForEvent(event) }.getOrDefault(IntArray(0))
         }
-        if (waitReads.isNotEmpty()) {
+        val effectiveNow = if (waitReads.isNotEmpty()) {
+            val waitStartedAt = clockMillis()
             val waiter = preStartReadWaiter
             withTimeoutOrNull(preStartReadTimeoutMillis) {
-                try {
-                    if (waiter != null) {
-                        waiter(waitReads)
-                    } else {
-                        store.warmForStart()
+                withContext(workDispatcher) {
+                    try {
+                        if (waiter != null) {
+                            waiter(waitReads)
+                        } else {
+                            store.warmForStart()
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Throwable) {
+                        // Pre-start read warming is best-effort; fallback cache handles offline/errors.
                     }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Throwable) {
-                    // Pre-start read warming is best-effort; fallback cache handles offline/errors.
                 }
             }
+            val waitedMillis = (clockMillis() - waitStartedAt).coerceAtLeast(0L)
+            nowMillis + waitedMillis
+        } else {
+            nowMillis
         }
-        val effectiveNow = maxOf(nowMillis, clockMillis())
         inTurn {
             try {
                 when (val outcome = session.startWith(event, values, effectiveNow)) {
@@ -484,31 +490,39 @@ internal class PrimerMachineEdge(
         }
     }
 
-    override suspend fun moveScrub(shown: PrimerMachineShown, progress: Float) = inTurn {
-        try {
-            session.moveScrub(shown, progress)
-            markAllPagesDirty()
-            if (pages.isNotEmpty()) {
-                onNeedsFrame()
+    override suspend fun moveScrub(shown: PrimerMachineShown, progress: Float) {
+        if (!progress.isFinite()) return
+        inTurn {
+            try {
+                session.moveScrub(shown, progress)
+                markAllPagesDirty()
+                if (pages.isNotEmpty()) {
+                    onNeedsFrame()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                handleDeliveryError(error, "moveScrub(${shown.instance})", clockMillis())
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Throwable) {
-            handleDeliveryError(error, "moveScrub(${shown.instance})", clockMillis())
         }
     }
 
-    override suspend fun moveRelease(shown: PrimerMachineShown, commit: Boolean, velocity: Float) = inTurn {
-        try {
-            session.moveRelease(shown, commit, velocity)
-            markAllPagesDirty()
-            if (pages.isNotEmpty()) {
-                onNeedsFrame()
+    override suspend fun moveRelease(shown: PrimerMachineShown, commit: Boolean, velocity: Float) {
+        if (!velocity.isFinite()) return
+        inTurn {
+            val nowMillis = clockMillis()
+            try {
+                session.setNow(nowMillis)
+                session.moveRelease(shown, commit, velocity)
+                markAllPagesDirty()
+                if (pages.isNotEmpty()) {
+                    onNeedsFrame()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                handleDeliveryError(error, "moveRelease(${shown.instance})", nowMillis)
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Throwable) {
-            handleDeliveryError(error, "moveRelease(${shown.instance})", clockMillis())
         }
     }
 
@@ -1561,6 +1575,7 @@ internal class PrimerMachineEdge(
         reconcilePagesAndAssets(shown, hostRows)
         if (faulted != null) return
         if (!persistAndReportTracks()) return
+        pruneRetiredServerCallsLocked()
         markAllPagesDirty()
         flushPendingAsyncDispatches()
         onReport(PrimerMachineEdgeReport.Delivered(shown = shown, rows = hostRows))
@@ -1633,30 +1648,17 @@ internal class PrimerMachineEdge(
                 }
                 return
             }
-            if (session.told.online == false) {
-                pendingAsyncDispatches.add {
-                    dispatchOnPresenter {
-                        deliverCallReply(call, Result.success(offlineFailureReply()), maxOf(nowMillis, clockMillis()))
-                    }
-                }
-                return
-            }
-            val slotKey = call.externName
             pendingAsyncDispatches.add {
                 synchronized(sessionLock) {
-                    val previous = inFlightServerCallsBySlot[slotKey]
-                    if (previous != null && previous.first != call.id) {
-                        previous.second.cancel()
-                        unansweredCalls.remove(previous.first)
-                    }
+                    if (closed || faulted != null) return@synchronized
                     val job = workScope.launch {
                         runCatching { serverCall(call.id) }
                     }
-                    inFlightServerCallsBySlot[slotKey] = call.id to job
+                    inFlightServerCalls[call.id] = job
                     job.invokeOnCompletion {
                         synchronized(sessionLock) {
-                            if (inFlightServerCallsBySlot[slotKey]?.first == call.id) {
-                                inFlightServerCallsBySlot.remove(slotKey)
+                            if (inFlightServerCalls[call.id] === job) {
+                                inFlightServerCalls.remove(call.id)
                             }
                         }
                     }
@@ -1666,10 +1668,19 @@ internal class PrimerMachineEdge(
         }
         if (call.externName == OPEN_LINK_EXTERN_NAME) {
             val rawUrl = (call.arguments.firstOrNull { it.name == "url" }?.value as? PrimerMachineValue.TextValue)?.value
-            pendingAsyncDispatches.add {
-                dispatchOnPresenter {
-                    val reply = openLinkCall(rawUrl)
-                    deliverCallReply(call, Result.success(reply), maxOf(nowMillis, clockMillis()))
+            if (!call.awaited) {
+                unansweredCalls.remove(call.id)
+                pendingAsyncDispatches.add {
+                    dispatchOnPresenter {
+                        openLinkCall(rawUrl)
+                    }
+                }
+            } else {
+                pendingAsyncDispatches.add {
+                    dispatchOnPresenter {
+                        val reply = openLinkCall(rawUrl)
+                        deliverCallReply(call, Result.success(reply), maxOf(nowMillis, clockMillis()))
+                    }
                 }
             }
             return
@@ -2724,11 +2735,35 @@ internal class PrimerMachineEdge(
         else -> PrimerMachineEdgeFault(code = "engine.error", detail = "$doing: ${error.message ?: error::class.simpleName}")
     }
 
-    private fun cancelAllInFlightServerCallsLocked() {
-        for ((_, entry) in inFlightServerCallsBySlot) {
-            entry.second.cancel()
+    private fun pruneRetiredServerCallsLocked() {
+        if (inFlightServerCalls.isEmpty()) return
+        val retired = mutableListOf<PrimerMachineCallID>()
+        for (trackedId in inFlightServerCalls.keys) {
+            val stillPending = try {
+                session.callArrivalJson(trackedId)
+                true
+            } catch (_: PrimerMachineError.UnknownCall) {
+                false
+            } catch (_: PrimerMachineError.NoRecord) {
+                false
+            } catch (_: Throwable) {
+                true
+            }
+            if (!stillPending) {
+                retired.add(trackedId)
+            }
         }
-        inFlightServerCallsBySlot.clear()
+        for (trackedId in retired) {
+            inFlightServerCalls.remove(trackedId)?.cancel()
+            unansweredCalls.remove(trackedId)
+        }
+    }
+
+    private fun cancelAllInFlightServerCallsLocked() {
+        for (job in inFlightServerCalls.values) {
+            job.cancel()
+        }
+        inFlightServerCalls.clear()
     }
 
     private fun openLinkCall(rawUrl: String?): PrimerMachineReply {

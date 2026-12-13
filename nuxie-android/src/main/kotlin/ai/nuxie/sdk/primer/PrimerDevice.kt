@@ -631,7 +631,7 @@ internal class PrimerDevice(
     private val activeLaneJobs = ConcurrentHashMap<Long, Job>()
     private val refusedOfflinePending = mutableListOf<PrimerMachineCallID>()
     private val pendingCallRetries = LinkedHashMap<PrimerMachineCallID, Job>()
-    private val inFlightServerCallsBySlot = LinkedHashMap<String, Pair<PrimerMachineCallID, Job>>()
+    private val inFlightServerCalls = LinkedHashMap<PrimerMachineCallID, Job>()
     private val pendingCallNotBeforeMillis = LinkedHashMap<PrimerMachineCallID, Long>()
     private val pendingCallPollActive = LinkedHashSet<PrimerMachineCallID>()
     private val pendingCallRetryCount = LinkedHashMap<PrimerMachineCallID, Int>()
@@ -1949,6 +1949,7 @@ internal class PrimerDevice(
         val epoch = deliveryGate.recordEpoch
         try {
             val asks = call(again = true) { s -> s.callAsks() }
+            reconcileRetiredServerCalls(liveAsks = asks.mapTo(HashSet()) { it.call }, epoch = epoch)
             if (asks.isEmpty()) return
             val flushed = post(reaching = false)
             val installId = flushed.installId
@@ -2025,27 +2026,35 @@ internal class PrimerDevice(
         if (!deliveryGate.reserveAttempt(call, epoch)) return false
         var reserved = true
         try {
-            val arrival = try {
+            val (arrival, liveAsks) = try {
                 call(again = false) { s ->
-                    try {
+                    val asks = if (inFlightServerCalls.isNotEmpty() || pendingCallRetries.isNotEmpty()) {
+                        runCatching { s.callAsks().mapTo(HashSet()) { it.call } }.getOrNull()
+                    } else {
+                        null
+                    }
+                    val arr = try {
                         s.callArrivalJson(call)
                     } catch (_: PrimerMachineError.UnknownCall) {
                         null
                     } catch (_: PrimerMachineError.NoRecord) {
                         null
                     }
+                    arr to asks
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Throwable) {
                 return false
             }
+            if (liveAsks != null) {
+                reconcileRetiredServerCalls(liveAsks = liveAsks, epoch = epoch)
+            }
             if (arrival == null || ended || deliveryGate.recordEpoch != epoch ||
                 deliveryGate.isSettled(call, epoch)
             ) {
                 return false
             }
-            cancelSupersededServerCall(slot = arrival.send, replacing = call, epoch = epoch)
             if (refused || !worldNow().online) {
                 reserved = false
                 deliveryGate.cancelReservation(call, epoch)
@@ -2106,7 +2115,7 @@ internal class PrimerDevice(
                     isAcceptedPoll = outcome.isAcceptedPoll,
                 )
             }
-            inFlightServerCallsBySlot[arrival.send] = call to request
+            inFlightServerCalls[call] = request
             val result = try {
                 request.await()
             } catch (cancelled: CancellationException) {
@@ -2114,8 +2123,8 @@ internal class PrimerDevice(
                 deliveryGate.abandonAttempt(call, epoch)
                 throw cancelled
             } finally {
-                if (inFlightServerCallsBySlot[arrival.send]?.first == call) {
-                    inFlightServerCallsBySlot.remove(arrival.send)
+                if (inFlightServerCalls[call] === request) {
+                    inFlightServerCalls.remove(call)
                 }
             }
             if (result !is PostedArrival.Replied) {
@@ -2378,11 +2387,7 @@ internal class PrimerDevice(
         NuxieSyncApiError.InvalidUrl -> PrimerServerCallReply.Later("invalid_url")
         NuxieSyncApiError.InvalidResponse -> PrimerServerCallReply.Later("invalid_response")
         is NuxieSyncApiError.DecodingError -> PrimerServerCallReply.Later("decoding_error: ${error.description}")
-        is NuxieSyncApiError.TransportError -> if (!worldNow().online) {
-            PrimerServerCallReply.Offline
-        } else {
-            PrimerServerCallReply.Later("transport_error: ${error.description}")
-        }
+        is NuxieSyncApiError.TransportError -> PrimerServerCallReply.Later("transport_error: ${error.description}")
         is NuxieSyncApiError.HttpError -> {
             if (error.statusCode in 400..499 &&
                 error.statusCode != 429 &&
@@ -2575,22 +2580,23 @@ internal class PrimerDevice(
         }
     }
 
-    private fun cancelSupersededServerCall(
-        slot: String,
-        replacing: PrimerMachineCallID,
+    private fun reconcileRetiredServerCalls(
+        liveAsks: Set<PrimerMachineCallID>,
         epoch: Long,
     ) {
-        if (slot.isEmpty()) return
-        val existing = inFlightServerCallsBySlot[slot] ?: return
-        val previousCall = existing.first
-        if (previousCall == replacing) return
-        inFlightServerCallsBySlot.remove(slot)
-        existing.second.cancel()
-        pendingCallRetries.remove(previousCall)?.cancel()
-        pendingCallNotBeforeMillis.remove(previousCall)
-        pendingCallPollActive.remove(previousCall)
-        pendingCallRetryCount.remove(previousCall)
-        deliveryGate.settled(previousCall, epoch)
+        if (deliveryGate.recordEpoch != epoch) return
+        val trackedIds = LinkedHashSet<PrimerMachineCallID>()
+        trackedIds.addAll(inFlightServerCalls.keys)
+        trackedIds.addAll(pendingCallRetries.keys)
+        for (trackedId in trackedIds) {
+            if (trackedId in liveAsks) continue
+            inFlightServerCalls.remove(trackedId)?.cancel()
+            pendingCallRetries.remove(trackedId)?.cancel()
+            pendingCallNotBeforeMillis.remove(trackedId)
+            pendingCallPollActive.remove(trackedId)
+            pendingCallRetryCount.remove(trackedId)
+            deliveryGate.settled(trackedId, epoch)
+        }
     }
 
     private fun failPendingRetriesOfflineIfNeeded() {
@@ -2612,10 +2618,10 @@ internal class PrimerDevice(
             job.cancel()
         }
         pendingCallRetries.clear()
-        for ((_, entry) in inFlightServerCallsBySlot) {
-            entry.second.cancel()
+        for (job in inFlightServerCalls.values) {
+            job.cancel()
         }
-        inFlightServerCallsBySlot.clear()
+        inFlightServerCalls.clear()
         pendingCallNotBeforeMillis.clear()
         pendingCallPollActive.clear()
         pendingCallRetryCount.clear()

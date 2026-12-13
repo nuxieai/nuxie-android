@@ -78,6 +78,7 @@ internal class NuxieStoreService(
                 offer = null,
             )
         }
+        val ownershipEpoch = productCache?.currentOwnershipEpoch()
         val matched = try {
             queryProduct(parsed)
         } catch (cancelled: CancellationException) {
@@ -86,10 +87,10 @@ internal class NuxieStoreService(
             productCache?.getProduct(id)?.let { return it }
             throw error
         } ?: return null
-        val owned = isOwned(matched.productId, matched.productType)
+        val owned = isOwned(matched.productId, matched.productType, expectedEpoch = ownershipEpoch)
         val projected = projectProduct(id, parsed, matched, owned, localeProvider())
         if (projected != null) {
-            productCache?.putProduct(projected)
+            productCache?.putProduct(projected, expectedEpoch = ownershipEpoch)
         }
         return projected
     }
@@ -97,10 +98,14 @@ internal class NuxieStoreService(
     override fun cachedProduct(id: String): PrimerStoreProduct? = productCache?.getProduct(id)
 
     override suspend fun warmForStart() {
+        refreshOwnershipSnapshot(expectedEpoch = productCache?.currentOwnershipEpoch())
+    }
+
+    private suspend fun refreshOwnershipSnapshot(expectedEpoch: Long?) {
         val activeTestStore = testStore
         if (activeTestStore != null) return
         val collected = LinkedHashSet<String>()
-        var anySucceeded = false
+        var succeededCount = 0
         for (type in listOf(BillingClient.ProductType.SUBS, BillingClient.ProductType.INAPP)) {
             val result = try {
                 billingGateway.queryActive(type)
@@ -110,7 +115,7 @@ internal class NuxieStoreService(
                 continue
             }
             if (result is ActivePurchasesResult.Success) {
-                anySucceeded = true
+                succeededCount += 1
                 for (purchase in result.purchases) {
                     if (purchase.state == StoredPurchaseState.PURCHASED) {
                         collected.addAll(purchase.products)
@@ -118,8 +123,12 @@ internal class NuxieStoreService(
                 }
             }
         }
-        if (anySucceeded) {
-            productCache?.setOwnedIds(collected)
+        if (succeededCount == 2) {
+            productCache?.setOwnedIds(collected, expectedEpoch = expectedEpoch)
+        } else if (succeededCount > 0) {
+            for (sku in collected) {
+                productCache?.recordOwned(sku, true, expectedEpoch = expectedEpoch)
+            }
         }
     }
 
@@ -184,6 +193,7 @@ internal class NuxieStoreService(
             return PrimerPurchaseStatus.FAILED
         }
 
+        val ownershipEpoch = productCache?.currentOwnershipEpoch()
         val result = try {
             purchases.purchase(
                 activity = activity,
@@ -198,7 +208,11 @@ internal class NuxieStoreService(
             return PrimerPurchaseStatus.FAILED
         }
         return when (result) {
-            is PurchaseResult.Purchased -> PrimerPurchaseStatus.COMPLETED
+            is PurchaseResult.Purchased -> {
+                productCache?.recordOwned(id, true, expectedEpoch = ownershipEpoch)
+                productCache?.recordOwned(parsed.storeProductId, true, expectedEpoch = ownershipEpoch)
+                PrimerPurchaseStatus.COMPLETED
+            }
             is PurchaseResult.Cancelled -> PrimerPurchaseStatus.CANCELLED
             is PurchaseResult.Pending -> PrimerPurchaseStatus.PENDING
             is PurchaseResult.Failed -> {
@@ -214,6 +228,7 @@ internal class NuxieStoreService(
             NuxieLog.i(LOG_TAG, "Nux restore refused because its person is no longer on this device")
             return PrimerPurchaseStatus.FAILED
         }
+        val ownershipEpoch = productCache?.currentOwnershipEpoch()
         val result = try {
             purchases.restorePurchases(expectedOwnerDistinctId = ownerDistinctId)
         } catch (cancelled: CancellationException) {
@@ -223,7 +238,10 @@ internal class NuxieStoreService(
             return PrimerPurchaseStatus.FAILED
         }
         return when (result) {
-            is RestoreResult.Restored -> PrimerPurchaseStatus.COMPLETED
+            is RestoreResult.Restored -> {
+                refreshOwnershipSnapshot(expectedEpoch = ownershipEpoch)
+                PrimerPurchaseStatus.COMPLETED
+            }
             is RestoreResult.NoPurchases -> {
                 NuxieLog.i(LOG_TAG, "Nux restore found no purchases")
                 PrimerPurchaseStatus.FAILED
@@ -266,7 +284,11 @@ internal class NuxieStoreService(
         return null
     }
 
-    private suspend fun isOwned(storeProductId: String, productType: String): Boolean {
+    private suspend fun isOwned(
+        storeProductId: String,
+        productType: String,
+        expectedEpoch: Long? = null,
+    ): Boolean {
         val active = try {
             billingGateway.queryActive(productType)
         } catch (cancelled: CancellationException) {
@@ -279,7 +301,7 @@ internal class NuxieStoreService(
                 val owned = active.purchases.any { purchase ->
                     purchase.state == StoredPurchaseState.PURCHASED && storeProductId in purchase.products
                 }
-                productCache?.recordOwned(storeProductId, owned)
+                productCache?.recordOwned(storeProductId, owned, expectedEpoch = expectedEpoch)
                 owned
             }
             is ActivePurchasesResult.Failed -> productCache?.hasEntitlement(storeProductId) ?: false

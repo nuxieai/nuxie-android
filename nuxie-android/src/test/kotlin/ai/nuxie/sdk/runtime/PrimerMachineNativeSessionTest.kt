@@ -639,6 +639,11 @@ internal class RecordingMachineNativeApi : PrimerMachineNativeApi {
     var callArrivalStatus: Int = PRIMER_MACHINE_OK
     var callArrivalSend: String = "server_fn"
     var callArrivalArgumentsJson: String = """{"k":"v"}"""
+    var onCallArrivalJson: ((PrimerMachineCallID) -> Int?)? = null
+    var onHostFault: ((Int) -> Int)? = null
+    var lastStartNowMillis: Long = -1L
+    var setNowCalls = mutableListOf<Long>()
+    var callLog = mutableListOf<String>()
     var reportSaidsResult: List<Triple<Long, Int, ByteArray>> = emptyList()
     var heldCopyResult: PrimerMachineHeldCopy? = null
     var takenNumbers = mutableListOf<Long>()
@@ -755,7 +760,11 @@ internal class RecordingMachineNativeApi : PrimerMachineNativeApi {
         nowMillis: Long,
     ): Int = PRIMER_MACHINE_OK
 
-    override fun setNow(handle: Long, nowMillis: Long): Int = PRIMER_MACHINE_OK
+    override fun setNow(handle: Long, nowMillis: Long): Int {
+        setNowCalls.add(nowMillis)
+        callLog.add("setNow:$nowMillis")
+        return PRIMER_MACHINE_OK
+    }
 
     override fun startWith(
         handle: Long,
@@ -768,7 +777,10 @@ internal class RecordingMachineNativeApi : PrimerMachineNativeApi {
         nowMillis: Long,
         declinedOut: Array<String?>,
         droppedOut: Array<String?>,
-    ): Int = onStartWith?.invoke() ?: PRIMER_MACHINE_OK
+    ): Int {
+        lastStartNowMillis = nowMillis
+        return onStartWith?.invoke() ?: PRIMER_MACHINE_OK
+    }
 
     override fun declinedReason(handle: Long, statusOut: IntArray): Int {
         statusOut[0] = PRIMER_MACHINE_OK
@@ -781,11 +793,12 @@ internal class RecordingMachineNativeApi : PrimerMachineNativeApi {
     }
     override fun hostFault(handle: Long, code: Int): Int {
         hostFaultCodes.add(code)
-        return PRIMER_MACHINE_OK
+        return onHostFault?.invoke(code) ?: PRIMER_MACHINE_OK
     }
 
     override fun moveScrub(handle: Long, journey: Long, instance: Long, progress: Float): Int {
         moveScrubCalls.add(Triple(journey, instance, progress))
+        callLog.add("moveScrub:$progress")
         return moveScrubStatus
     }
 
@@ -797,6 +810,7 @@ internal class RecordingMachineNativeApi : PrimerMachineNativeApi {
         velocity: Float,
     ): Int {
         moveReleaseCalls.add(PrimerMachineShown(journey, instance) to (commit to velocity))
+        callLog.add("moveRelease:$commit:$velocity")
         return moveReleaseStatus
     }
 
@@ -932,11 +946,13 @@ internal class RecordingMachineNativeApi : PrimerMachineNativeApi {
         counter: Long,
         outPair: Array<String?>,
     ): Int {
-        if (callArrivalStatus == PRIMER_MACHINE_OK) {
+        val status = onCallArrivalJson?.invoke(PrimerMachineCallID(record, generation, counter))
+            ?: callArrivalStatus
+        if (status == PRIMER_MACHINE_OK) {
             outPair[0] = callArrivalSend
             outPair[1] = callArrivalArgumentsJson
         }
-        return callArrivalStatus
+        return status
     }
 
     override fun asked(
