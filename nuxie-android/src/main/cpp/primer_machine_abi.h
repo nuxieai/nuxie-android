@@ -172,6 +172,8 @@ typedef struct PrimerMachineEnvironment {
   double style_sizes[PRIMER_MACHINE_TEXT_STYLE_COUNT];
   double style_weights[PRIMER_MACHINE_TEXT_STYLE_COUNT];
   bool reduce_motion;
+  PrimerMachineStr locale;
+  PrimerMachineStr platform;
 } PrimerMachineEnvironment;
 
 typedef struct PrimerMachinePlace {
@@ -387,6 +389,7 @@ enum {
 // Host faults.
 enum {
   PRIMER_MACHINE_HOST_FAULT_FIRST_FRAME_DEADLINE = 0,
+  PRIMER_MACHINE_HOST_FAULT_ENGINE_DEADLINE = 1,
 };
 
 // Gestures.

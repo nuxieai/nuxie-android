@@ -291,6 +291,9 @@ object Nuxie {
                     core.identity.applyIdentify(trimmed)
                 }
                 if (result.changed) {
+                    if (result.personChanged) {
+                        core.clearPrimerOwnershipCache()
+                    }
                     core.featureInfo.reset(
                         identityGeneration = result.snapshot.personGeneration,
                         notifyListener = result.personChanged,
@@ -350,6 +353,7 @@ object Nuxie {
                     val snap = synchronized(identityAdmissionLock) {
                         core.identity.applyReset(freshAnon)
                     }
+                    core.clearPrimerOwnershipCache()
                     core.featureInfo.reset(
                         identityGeneration = snap.personGeneration,
                         notifyListener = true,

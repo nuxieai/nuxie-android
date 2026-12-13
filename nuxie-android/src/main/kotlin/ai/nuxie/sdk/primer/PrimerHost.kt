@@ -279,6 +279,7 @@ internal class PrimerHost(
             hereAllowedDistinctIds = emptySet()
         }
         here = person
+        services?.store?.clearOwnershipCache()
         when (val current = wanted) {
             Wanted.Unheard, Wanted.Withdrawn -> Unit
             is Wanted.ListedPublications -> if (current.person != person) wanted = Wanted.Withdrawn
@@ -1204,6 +1205,7 @@ internal class PrimerHost(
             }
         }
         if (snapshot.isTombstoned) {
+            activeServices.store.clearOwnershipCache()
             pendingInitialDeviceSnapshot = null
             wanted = Wanted.Withdrawn
             endingAll = true

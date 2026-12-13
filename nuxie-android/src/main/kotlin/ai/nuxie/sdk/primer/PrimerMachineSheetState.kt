@@ -48,6 +48,7 @@ internal enum class PrimerMachineEnding {
 /** Host-originated fault sent into the machine session. */
 internal enum class PrimerMachineHostFault {
     FIRST_FRAME_DEADLINE,
+    ENGINE_DEADLINE,
 }
 
 /** Why one required asset file failed to load. */
@@ -217,6 +218,7 @@ internal class PrimerMachineSheetState {
         data class HostFault(val fault: PrimerMachineEdgeFault) : Event()
         data object RefreshTapped : Event()
         data object ExitTapped : Event()
+        data object EngineDeadlineExpired : Event()
         data class Blocked(val blocked: Boolean) : Event()
     }
 
@@ -440,6 +442,13 @@ internal class PrimerMachineSheetState {
         Event.ExitTapped -> {
             if (record is Record.Open && assets != PrimerMachineAssets.Ready) {
                 listOf(Effect.HostFault(PrimerMachineHostFault.FIRST_FRAME_DEADLINE))
+            } else {
+                emptyList()
+            }
+        }
+        Event.EngineDeadlineExpired -> {
+            if (record is Record.Open) {
+                listOf(Effect.HostFault(PrimerMachineHostFault.ENGINE_DEADLINE))
             } else {
                 emptyList()
             }

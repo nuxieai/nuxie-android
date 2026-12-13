@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.res.Configuration
 import android.os.Build
 import android.provider.Settings
+import java.util.Locale
 
 /**
  * The eleven platform semantic text styles reported to a Nux machine session
@@ -46,14 +47,22 @@ internal data class PrimerMachineEnvironment(
     val styleWeights: List<Double>,
     val platformControls: Boolean = true,
     val reduceMotion: Boolean = false,
+    val locale: String = defaultLocaleTag(),
+    val platform: String = PLATFORM_ANDROID,
 ) {
     companion object {
+        const val PLATFORM_ANDROID: String = "android"
+
+        fun defaultLocaleTag(): String = Locale.getDefault().toLanguageTag()
+
         fun default(
             dark: Boolean = false,
             fontScale: Double = 1.0,
             fontWeightAdjustment: Int = 0,
             reduceMotion: Boolean = false,
             platformControls: Boolean = true,
+            locale: String = defaultLocaleTag(),
+            platform: String = PLATFORM_ANDROID,
         ): PrimerMachineEnvironment {
             val scale = if (fontScale.isFinite() && fontScale > 0.0) fontScale else 1.0
             val styles = PrimerMachineTextStyle.entries
@@ -66,6 +75,8 @@ internal data class PrimerMachineEnvironment(
                 },
                 platformControls = platformControls,
                 reduceMotion = reduceMotion,
+                locale = locale,
+                platform = platform,
             )
         }
 
@@ -74,6 +85,7 @@ internal data class PrimerMachineEnvironment(
             colorSchemeMode: PrimerMachineColorSchemeMode = PrimerMachineColorSchemeMode.SYSTEM,
             reducesMotion: Boolean? = null,
             platformControls: Boolean = true,
+            locale: String? = null,
         ): PrimerMachineEnvironment {
             val config = context.resources.configuration
             val dark = when (colorSchemeMode) {
@@ -89,13 +101,27 @@ internal data class PrimerMachineEnvironment(
             }
             val weightAdjustment = readFontWeightAdjustment(config)
             val reducedMotion = reducesMotion ?: readSystemReduceMotion(context)
+            val resolvedLocale = locale ?: readLocaleTag(config)
             return default(
                 dark = dark,
                 fontScale = fontScale,
                 fontWeightAdjustment = weightAdjustment,
                 reduceMotion = reducedMotion,
                 platformControls = platformControls,
+                locale = resolvedLocale,
+                platform = PLATFORM_ANDROID,
             )
+        }
+
+        private fun readLocaleTag(config: Configuration): String {
+            val locale = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val locales = config.locales
+                if (!locales.isEmpty) locales[0] else Locale.getDefault()
+            } else {
+                @Suppress("DEPRECATION")
+                config.locale ?: Locale.getDefault()
+            }
+            return (locale ?: Locale.getDefault()).toLanguageTag()
         }
 
         private fun readFontWeightAdjustment(config: Configuration): Int {

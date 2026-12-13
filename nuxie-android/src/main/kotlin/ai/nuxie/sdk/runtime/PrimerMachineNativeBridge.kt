@@ -101,6 +101,7 @@ internal object PrimerMachineNativeBridge {
     external fun nativeSessionFree(handle: Long): Int
 
     external fun nativeStartEvents(handle: Long, statusOut: IntArray): Array<NativeMachineStartEvent>?
+    external fun nativeStartEntryClientReads(handle: Long, startIndex: Int, statusOut: IntArray): IntArray?
     external fun nativeRecordOpen(handle: Long, statusOut: IntArray): Boolean
 
     external fun nativeSetClock(
@@ -121,6 +122,8 @@ internal object PrimerMachineNativeBridge {
         styleSizes: DoubleArray,
         styleWeights: DoubleArray,
         reduceMotion: Boolean,
+        localeUtf8: ByteArray,
+        platformUtf8: ByteArray,
         nowMillis: Long,
     ): Int
 
@@ -342,5 +345,20 @@ internal object PrimerMachineNativeBridge {
         rowKeyBytes: Array<ByteArray>,
         normalized: Double,
         nowMillis: Long,
+    ): Int
+
+    external fun nativeMoveScrub(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        progress: Float,
+    ): Int
+
+    external fun nativeMoveRelease(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        commit: Boolean,
+        velocity: Float,
     ): Int
 }

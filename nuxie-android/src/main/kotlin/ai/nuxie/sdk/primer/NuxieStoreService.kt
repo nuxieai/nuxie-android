@@ -50,6 +50,7 @@ internal class NuxieStoreService(
     private val activityProvider: () -> Activity?,
     private val localeProvider: () -> Locale = Locale::getDefault,
     private val testStore: NuxieTestStore? = null,
+    private val productCache: PrimerProductDiskCache? = null,
 ) : PrimerStoreService {
 
     internal data class ParsedProductId(
@@ -77,9 +78,53 @@ internal class NuxieStoreService(
                 offer = null,
             )
         }
-        val matched = queryProduct(parsed) ?: return null
+        val matched = try {
+            queryProduct(parsed)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: PrimerStoreFailure) {
+            productCache?.getProduct(id)?.let { return it }
+            throw error
+        } ?: return null
         val owned = isOwned(matched.productId, matched.productType)
-        return projectProduct(id, parsed, matched, owned, localeProvider())
+        val projected = projectProduct(id, parsed, matched, owned, localeProvider())
+        if (projected != null) {
+            productCache?.putProduct(projected)
+        }
+        return projected
+    }
+
+    override fun cachedProduct(id: String): PrimerStoreProduct? = productCache?.getProduct(id)
+
+    override suspend fun warmForStart() {
+        val activeTestStore = testStore
+        if (activeTestStore != null) return
+        val collected = LinkedHashSet<String>()
+        var anySucceeded = false
+        for (type in listOf(BillingClient.ProductType.SUBS, BillingClient.ProductType.INAPP)) {
+            val result = try {
+                billingGateway.queryActive(type)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                continue
+            }
+            if (result is ActivePurchasesResult.Success) {
+                anySucceeded = true
+                for (purchase in result.purchases) {
+                    if (purchase.state == StoredPurchaseState.PURCHASED) {
+                        collected.addAll(purchase.products)
+                    }
+                }
+            }
+        }
+        if (anySucceeded) {
+            productCache?.setOwnedIds(collected)
+        }
+    }
+
+    override fun clearOwnershipCache() {
+        productCache?.clearOwnership()
     }
 
     override suspend fun purchase(
@@ -227,13 +272,17 @@ internal class NuxieStoreService(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Throwable) {
-            return false
+            return productCache?.hasEntitlement(storeProductId) ?: false
         }
         return when (active) {
-            is ActivePurchasesResult.Success -> active.purchases.any { purchase ->
-                purchase.state == StoredPurchaseState.PURCHASED && storeProductId in purchase.products
+            is ActivePurchasesResult.Success -> {
+                val owned = active.purchases.any { purchase ->
+                    purchase.state == StoredPurchaseState.PURCHASED && storeProductId in purchase.products
+                }
+                productCache?.recordOwned(storeProductId, owned)
+                owned
             }
-            is ActivePurchasesResult.Failed -> false
+            is ActivePurchasesResult.Failed -> productCache?.hasEntitlement(storeProductId) ?: false
         }
     }
 

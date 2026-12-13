@@ -622,6 +622,8 @@ internal class RecordingMachineNativeApi : PrimerMachineNativeApi {
     var nextOpenStatus: Int = PRIMER_MACHINE_OK
     var nextOpenRefusal: String? = null
     var startEventsResult: Array<NativeMachineStartEvent> = emptyArray()
+    var startEntryClientReadsByIndex: MutableMap<Int, IntArray> = LinkedHashMap()
+    var startEntryClientReadsStatus: Int = PRIMER_MACHINE_OK
     var effectsResult: Array<NativeMachineEffect> = emptyArray()
     var presentedResult: Array<NativeMachinePresented> = emptyArray()
     var sceneAssetsResult: Array<NativeMachineSceneAsset> = emptyArray()
@@ -670,6 +672,14 @@ internal class RecordingMachineNativeApi : PrimerMachineNativeApi {
     var attachDriverCount: Int = 0
     var replyCallIds = mutableListOf<PrimerMachineCallID>()
     var replyFailureCodes = mutableListOf<Int?>()
+    var replyFailureReasons = mutableListOf<String?>()
+    var hostFaultCodes = mutableListOf<Int>()
+    var lastEnvironmentLocale: String? = null
+    var lastEnvironmentPlatform: String? = null
+    var moveScrubCalls = mutableListOf<Triple<Long, Long, Float>>()
+    var moveReleaseCalls = mutableListOf<Pair<PrimerMachineShown, Pair<Boolean, Float>>>()
+    var moveScrubStatus: Int = PRIMER_MACHINE_OK
+    var moveReleaseStatus: Int = PRIMER_MACHINE_OK
     var freeCount: Int = 0
 
     override fun sessionOpen(
@@ -698,6 +708,11 @@ internal class RecordingMachineNativeApi : PrimerMachineNativeApi {
         return startEventsResult
     }
 
+    override fun startEntryClientReads(handle: Long, startIndex: Int, statusOut: IntArray): IntArray {
+        statusOut[0] = startEntryClientReadsStatus
+        return startEntryClientReadsByIndex[startIndex] ?: IntArray(0)
+    }
+
     override fun recordOpen(handle: Long, statusOut: IntArray): Boolean {
         statusOut[0] = PRIMER_MACHINE_OK
         return true
@@ -719,8 +734,14 @@ internal class RecordingMachineNativeApi : PrimerMachineNativeApi {
         styleSizes: DoubleArray,
         styleWeights: DoubleArray,
         reduceMotion: Boolean,
+        localeUtf8: ByteArray,
+        platformUtf8: ByteArray,
         nowMillis: Long,
-    ): Int = PRIMER_MACHINE_OK
+    ): Int {
+        lastEnvironmentLocale = localeUtf8.decodeToString()
+        lastEnvironmentPlatform = platformUtf8.decodeToString()
+        return PRIMER_MACHINE_OK
+    }
 
     override fun setPlace(
         handle: Long,
@@ -758,7 +779,26 @@ internal class RecordingMachineNativeApi : PrimerMachineNativeApi {
         closedInstances.add(instance)
         return PRIMER_MACHINE_OK
     }
-    override fun hostFault(handle: Long, code: Int): Int = PRIMER_MACHINE_OK
+    override fun hostFault(handle: Long, code: Int): Int {
+        hostFaultCodes.add(code)
+        return PRIMER_MACHINE_OK
+    }
+
+    override fun moveScrub(handle: Long, journey: Long, instance: Long, progress: Float): Int {
+        moveScrubCalls.add(Triple(journey, instance, progress))
+        return moveScrubStatus
+    }
+
+    override fun moveRelease(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        commit: Boolean,
+        velocity: Float,
+    ): Int {
+        moveReleaseCalls.add(PrimerMachineShown(journey, instance) to (commit to velocity))
+        return moveReleaseStatus
+    }
 
     override fun reply(
         handle: Long,
@@ -778,6 +818,7 @@ internal class RecordingMachineNativeApi : PrimerMachineNativeApi {
         val cid = PrimerMachineCallID(record, generation, counter)
         replyCallIds.add(cid)
         replyFailureCodes.add(if (hasFailure) failureCode else null)
+        replyFailureReasons.add(if (hasFailure) failureReasonUtf8?.decodeToString() else null)
         return onReply?.invoke(cid, hasFailure, failureCode) ?: replyStatusResult
     }
 

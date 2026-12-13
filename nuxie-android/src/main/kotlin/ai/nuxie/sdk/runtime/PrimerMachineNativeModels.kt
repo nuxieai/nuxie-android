@@ -86,6 +86,10 @@ internal const val PRIMER_MACHINE_FAILURE_REFUSED = 2
 internal const val PRIMER_MACHINE_FAILURE_SHAPE = 3
 internal const val PRIMER_MACHINE_FAILURE_ERROR = 4
 
+// Host fault codes.
+internal const val PRIMER_MACHINE_HOST_FAULT_FIRST_FRAME_DEADLINE = 0
+internal const val PRIMER_MACHINE_HOST_FAULT_ENGINE_DEADLINE = 1
+
 // Place constants.
 internal const val PRIMER_MACHINE_PLACE_CLIENT = 0
 internal const val PRIMER_MACHINE_PLACE_SERVER = 1

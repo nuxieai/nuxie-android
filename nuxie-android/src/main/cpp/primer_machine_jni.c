@@ -22,6 +22,8 @@ typedef struct {
   uint32_t (*start_count)(const PrimerMachineSession *session, size_t *out_count);
   uint32_t (*start_event)(const PrimerMachineSession *session, size_t index, PrimerMachineStr *out_event,
                           uint32_t *out_place);
+  uint32_t (*start_entry_client_reads)(const PrimerMachineSession *session, size_t start_index,
+                                       uint32_t *out_read_ids, size_t capacity, size_t *out_count);
   uint32_t (*start_with)(PrimerMachineSession *session, PrimerMachineStr event,
                          const PrimerMachineNamedValue *values, size_t value_count, int64_t now,
                          PrimerMachineStr *out_declined, PrimerMachineStr *out_dropped);
@@ -159,6 +161,10 @@ typedef struct {
                           const PrimerMachineSceneObject *object, int64_t now);
   uint32_t (*scene_slide)(PrimerMachineSession *session, uint64_t journey, uint64_t instance,
                           const PrimerMachineSceneObject *object, double normalized, int64_t now);
+  uint32_t (*move_scrub)(PrimerMachineSession *session, uint64_t journey, uint64_t instance,
+                         float progress);
+  uint32_t (*move_release)(PrimerMachineSession *session, uint64_t journey, uint64_t instance,
+                           bool commit, float velocity);
   bool ready;
 } MachineApi;
 
@@ -205,6 +211,7 @@ static bool populate_machine_api_locked(void *handle) {
   RESOLVE_REQ(handle, api.session_free, "primer_machine_session_free");
   RESOLVE_REQ(handle, api.start_count, "primer_machine_start_count");
   RESOLVE_REQ(handle, api.start_event, "primer_machine_start_event");
+  RESOLVE_OPT(handle, api.start_entry_client_reads, "primer_machine_start_entry_client_reads");
   RESOLVE_REQ(handle, api.start_with, "primer_machine_start_with");
   RESOLVE_REQ(handle, api.declined_reason, "primer_machine_declined_reason");
   RESOLVE_REQ(handle, api.closed, "primer_machine_closed");
@@ -283,6 +290,8 @@ static bool populate_machine_api_locked(void *handle) {
   RESOLVE_OPT(handle, api.scene_swipe, "primer_machine_scene_swipe");
   RESOLVE_OPT(handle, api.scene_press, "primer_machine_scene_press");
   RESOLVE_OPT(handle, api.scene_slide, "primer_machine_scene_slide");
+  RESOLVE_OPT(handle, api.move_scrub, "primer_machine_move_scrub");
+  RESOLVE_OPT(handle, api.move_release, "primer_machine_move_release");
   api.ready = true;
   g_machine_api = api;
   return true;
@@ -913,6 +922,85 @@ Java_ai_nuxie_sdk_runtime_PrimerMachineNativeBridge_nativeStartEvents(
   return out;
 }
 
+JNIEXPORT jintArray JNICALL
+Java_ai_nuxie_sdk_runtime_PrimerMachineNativeBridge_nativeStartEntryClientReads(
+    JNIEnv *env, jobject self, jlong handle, jint start_index, jintArray status_out) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL) {
+    set_status_out(env, status_out, PRIMER_MACHINE_JNI_UNAVAILABLE);
+    return NULL;
+  }
+  if (handle == 0) {
+    set_status_out(env, status_out, PRIMER_MACHINE_NOT_A_SESSION);
+    return NULL;
+  }
+  if (start_index < 0) {
+    set_status_out(env, status_out, PRIMER_MACHINE_OUT_OF_RANGE);
+    return NULL;
+  }
+  if (api->start_entry_client_reads == NULL) {
+    jintArray empty = (*env)->NewIntArray(env, 0);
+    if (clear_jni_exception(env) || empty == NULL) {
+      set_status_out(env, status_out, PRIMER_MACHINE_NULL_ARGUMENT);
+      return NULL;
+    }
+    set_status_out(env, status_out, PRIMER_MACHINE_OK);
+    return empty;
+  }
+  SessionBox *box = from_box_handle(handle);
+  size_t count = 0;
+  uint32_t status =
+      api->start_entry_client_reads(box->session, (size_t)start_index, NULL, 0, &count);
+  if (status != PRIMER_MACHINE_OK || count > (size_t)INT32_MAX) {
+    set_status_out(env, status_out,
+                   status != PRIMER_MACHINE_OK ? status : PRIMER_MACHINE_OUT_OF_RANGE);
+    return NULL;
+  }
+  jintArray out = (*env)->NewIntArray(env, (jsize)count);
+  if (clear_jni_exception(env) || out == NULL) {
+    set_status_out(env, status_out, PRIMER_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
+  if (count == 0) {
+    set_status_out(env, status_out, PRIMER_MACHINE_OK);
+    return out;
+  }
+  uint32_t *raw_ids = (uint32_t *)malloc(count * sizeof(uint32_t));
+  jint *j_ids = (jint *)malloc(count * sizeof(jint));
+  if (raw_ids == NULL || j_ids == NULL) {
+    free(raw_ids);
+    free(j_ids);
+    (*env)->DeleteLocalRef(env, out);
+    set_status_out(env, status_out, PRIMER_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
+  size_t filled_count = 0;
+  status = api->start_entry_client_reads(box->session, (size_t)start_index, raw_ids, count,
+                                         &filled_count);
+  if (status != PRIMER_MACHINE_OK) {
+    free(raw_ids);
+    free(j_ids);
+    (*env)->DeleteLocalRef(env, out);
+    set_status_out(env, status_out, status);
+    return NULL;
+  }
+  size_t copy_len = filled_count < count ? filled_count : count;
+  for (size_t i = 0; i < copy_len; i++) {
+    j_ids[i] = (jint)raw_ids[i];
+  }
+  (*env)->SetIntArrayRegion(env, out, 0, (jsize)copy_len, j_ids);
+  free(raw_ids);
+  free(j_ids);
+  if (clear_jni_exception(env)) {
+    (*env)->DeleteLocalRef(env, out);
+    set_status_out(env, status_out, PRIMER_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
+  set_status_out(env, status_out, PRIMER_MACHINE_OK);
+  return out;
+}
+
 JNIEXPORT jboolean JNICALL
 Java_ai_nuxie_sdk_runtime_PrimerMachineNativeBridge_nativeRecordOpen(
     JNIEnv *env, jobject self, jlong handle, jintArray status_out) {
@@ -1019,7 +1107,7 @@ JNIEXPORT jint JNICALL
 Java_ai_nuxie_sdk_runtime_PrimerMachineNativeBridge_nativeSetEnvironment(
     JNIEnv *env, jobject self, jlong handle, jboolean dark, jboolean platform_controls,
     jdouble text_size, jdoubleArray style_sizes, jdoubleArray style_weights,
-    jboolean reduce_motion, jlong now_millis) {
+    jboolean reduce_motion, jbyteArray locale_utf8, jbyteArray platform_utf8, jlong now_millis) {
   (void)self;
   const MachineApi *api = ensure_machine_api();
   if (api == NULL) return PRIMER_MACHINE_JNI_UNAVAILABLE;
@@ -1047,7 +1135,34 @@ Java_ai_nuxie_sdk_runtime_PrimerMachineNativeBridge_nativeSetEnvironment(
     env_val.style_sizes[i] = (double)sizes[i];
     env_val.style_weights[i] = (double)weights[i];
   }
-  return (jint)api->environment(from_box_handle(handle)->session, &env_val, (int64_t)now_millis);
+
+  jsize locale_len = (locale_utf8 != NULL) ? (*env)->GetArrayLength(env, locale_utf8) : 0;
+  jsize platform_len = (platform_utf8 != NULL) ? (*env)->GetArrayLength(env, platform_utf8) : 0;
+  jbyte *locale_ptr =
+      (locale_len > 0) ? (*env)->GetByteArrayElements(env, locale_utf8, NULL) : NULL;
+  jbyte *platform_ptr =
+      (platform_len > 0) ? (*env)->GetByteArrayElements(env, platform_utf8, NULL) : NULL;
+  if (clear_jni_exception(env) || (locale_len > 0 && locale_ptr == NULL) ||
+      (platform_len > 0 && platform_ptr == NULL)) {
+    if (locale_ptr != NULL) (*env)->ReleaseByteArrayElements(env, locale_utf8, locale_ptr, JNI_ABORT);
+    if (platform_ptr != NULL) {
+      (*env)->ReleaseByteArrayElements(env, platform_utf8, platform_ptr, JNI_ABORT);
+    }
+    return PRIMER_MACHINE_ENVIRONMENT_DOES_NOT_FIT;
+  }
+
+  env_val.locale.ptr = (const uint8_t *)locale_ptr;
+  env_val.locale.len = (size_t)locale_len;
+  env_val.platform.ptr = (const uint8_t *)platform_ptr;
+  env_val.platform.len = (size_t)platform_len;
+
+  uint32_t status =
+      api->environment(from_box_handle(handle)->session, &env_val, (int64_t)now_millis);
+  if (locale_ptr != NULL) (*env)->ReleaseByteArrayElements(env, locale_utf8, locale_ptr, JNI_ABORT);
+  if (platform_ptr != NULL) {
+    (*env)->ReleaseByteArrayElements(env, platform_utf8, platform_ptr, JNI_ABORT);
+  }
+  return (jint)status;
 }
 
 JNIEXPORT jint JNICALL
@@ -2949,4 +3064,29 @@ Java_ai_nuxie_sdk_runtime_PrimerMachineNativeBridge_nativeSceneSlide(
                                      (int64_t)now_millis);
   release_marshaled_scene_object(env, &obj);
   return (jint)status;
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_PrimerMachineNativeBridge_nativeMoveScrub(
+    JNIEnv *env, jobject self, jlong handle, jlong journey, jlong instance, jfloat progress) {
+  (void)env;
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->move_scrub == NULL) return PRIMER_MACHINE_JNI_UNAVAILABLE;
+  if (handle == 0) return PRIMER_MACHINE_NOT_A_SESSION;
+  return (jint)api->move_scrub(from_box_handle(handle)->session, (uint64_t)journey,
+                               (uint64_t)instance, (float)progress);
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_PrimerMachineNativeBridge_nativeMoveRelease(
+    JNIEnv *env, jobject self, jlong handle, jlong journey, jlong instance, jboolean commit,
+    jfloat velocity) {
+  (void)env;
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->move_release == NULL) return PRIMER_MACHINE_JNI_UNAVAILABLE;
+  if (handle == 0) return PRIMER_MACHINE_NOT_A_SESSION;
+  return (jint)api->move_release(from_box_handle(handle)->session, (uint64_t)journey,
+                                 (uint64_t)instance, commit == JNI_TRUE, (float)velocity);
 }
