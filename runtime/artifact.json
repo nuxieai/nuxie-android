@@ -1,10 +1,10 @@
 {
-  "release": "android-runtime-v1.2.0",
-  "url": "https://github.com/nuxieai/nuxie-runtime/releases/download/android-runtime-v1.2.0/NuxieRuntimeAndroid.zip",
-  "checksum": "75389537f1e30046615661f784b7efab92f651a7b9e4db90091aa2bcfd828985",
+  "release": "android-runtime-v1.3.0",
+  "url": "https://github.com/nuxieai/nuxie-runtime/releases/download/android-runtime-v1.3.0/NuxieRuntimeAndroid.zip",
+  "checksum": "47e74949c2a5d0244eb24b55dfedced21a82a1c3206b495cad736b5c0cd06189",
   "sourceRepo": "nuxieai/nuxie-runtime",
   "sourceBranch": "main",
-  "sourceCommit": "826d2cc24d4ee7ec0900ab32b00af8ef8e27f17b",
+  "sourceCommit": "4879fee60d6b91fe2d1b50859ee8d87bb96eb90a",
   "features": [
     "android-authored-wgsl",
     "android-vulkan",
