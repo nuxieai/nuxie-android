@@ -373,6 +373,7 @@ class PrimerMachineNativeSessionTest {
             NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_VIDEO, "assets/intro.mp4"),
             NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_SCRIPT, "scripts/a.lua"),
             NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_SHADER, "shaders/b.wgsl"),
+            NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_MODEL3D, "models/cube.glb"),
         )
 
         val session = PrimerMachineNativeSession.open(byteArrayOf(1, 2), byteArrayOf(3, 4), api)
@@ -433,7 +434,8 @@ class PrimerMachineNativeSessionTest {
         assertEquals(PrimerMachineSwipeWould.CLOSES, presented.swipeDown)
         assertEquals(PrimerMachineSwipeWould.STAYS, presented.swipeBack)
 
-        // Scene assets map VIDEO = 6 alongside fonts, pictures, scripts, shaders.
+        // Scene assets map VIDEO = 6 and MODEL3D = 9 alongside fonts, pictures, scripts, shaders.
+        assertEquals(9, PRIMER_MACHINE_ASSET_MODEL3D)
         val assets = session.sceneAssets()
         assertEquals(
             listOf(
@@ -444,6 +446,7 @@ class PrimerMachineNativeSessionTest {
                 NuxieMachineSceneAsset.Video(4, "assets/intro.mp4"),
                 NuxieMachineSceneAsset.Script(5, "scripts/a.lua"),
                 NuxieMachineSceneAsset.Shader(6, "shaders/b.wgsl"),
+                NuxieMachineSceneAsset.Model3d(7, "models/cube.glb"),
             ),
             assets,
         )

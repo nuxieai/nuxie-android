@@ -128,6 +128,9 @@ internal object NuxieRuntimeBridge {
     /** Register a shader asset on an empty CSS-mode surface file in machine ordinal order (Stage 8). */
     external fun nativeFileRegisterShader(file: Long, nameUtf8: ByteArray, bytes: ByteArray): Int
 
+    /** Register a glTF 2.0 `.glb` 3D model asset on an empty CSS-mode surface file in machine ordinal order. */
+    external fun nativeFileRegisterModel3d(file: Long, nameUtf8: ByteArray, bytes: ByteArray): Int
+
     /** Script-inert import followed by an exact copy of the authored catalog. */
     private external fun nativeFileInspectAssets(bytes: ByteArray): Array<NativeExpectedFileAsset>?
 

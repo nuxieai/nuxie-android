@@ -1807,10 +1807,14 @@ internal class PrimerMachineEdge(
                 is NuxieMachineSceneAsset.Font -> asset.path
                 is NuxieMachineSceneAsset.Script -> asset.path
                 is NuxieMachineSceneAsset.Shader -> asset.path
+                is NuxieMachineSceneAsset.Model3d -> asset.path
                 is NuxieMachineSceneAsset.PlatformFont,
                 is NuxieMachineSceneAsset.Video -> null
             }
         }.distinct()
+        val model3dPaths = assets.filterIsInstance<NuxieMachineSceneAsset.Model3d>()
+            .map { it.path }
+            .toSet()
         val videoPaths = assets.filterIsInstance<NuxieMachineSceneAsset.Video>()
             .map { it.path }
             .filter { it.isNotEmpty() }
@@ -1818,12 +1822,13 @@ internal class PrimerMachineEdge(
 
         for (path in requiredNonVideoPaths) {
             if (path !in suppliedBytes && path !in failedAssets && fetchingAssets.add(path)) {
-                pendingAsyncDispatches.add { launchAssetFetch(path, isVideo = false) }
+                val fetchKind = if (path in model3dPaths) AssetFetchKind.MODEL3D else AssetFetchKind.REQUIRED
+                pendingAsyncDispatches.add { launchAssetFetch(path, fetchKind) }
             }
         }
         for (path in videoPaths) {
             if (path !in suppliedFiles && path !in suppliedBytes && path !in failedAssets && fetchingAssets.add(path)) {
-                pendingAsyncDispatches.add { launchAssetFetch(path, isVideo = true) }
+                pendingAsyncDispatches.add { launchAssetFetch(path, AssetFetchKind.VIDEO) }
             }
         }
 
@@ -1847,21 +1852,33 @@ internal class PrimerMachineEdge(
         return true
     }
 
-    private fun launchAssetFetch(path: String, isVideo: Boolean) {
+    private enum class AssetFetchKind {
+        REQUIRED,
+        MODEL3D,
+        VIDEO,
+    }
+
+    private fun launchAssetFetch(path: String, kind: AssetFetchKind) {
         workScope.launch {
             var fetchedBytes: ByteArray? = null
             var fetchedFile: File? = null
             var failureReason: PrimerMachineAssetFailureReason? = null
             try {
-                if (isVideo) {
-                    val diskFile = byteSource.file(path)
-                    if (diskFile != null) {
-                        fetchedFile = diskFile
-                    } else {
+                when (kind) {
+                    AssetFetchKind.VIDEO -> {
+                        val diskFile = byteSource.file(path)
+                        if (diskFile != null) {
+                            fetchedFile = diskFile
+                        } else {
+                            fetchedBytes = byteSource.bytes(path)
+                        }
+                    }
+                    AssetFetchKind.MODEL3D -> {
+                        fetchedBytes = byteSource.model3dBytes(path)
+                    }
+                    AssetFetchKind.REQUIRED -> {
                         fetchedBytes = byteSource.bytes(path)
                     }
-                } else {
-                    fetchedBytes = byteSource.bytes(path)
                 }
             } catch (cancelled: CancellationException) {
                 return@launch
@@ -2002,6 +2019,11 @@ internal class PrimerMachineEdge(
                 is NuxieMachineSceneAsset.Shader -> {
                     val bytes = suppliedBytes[asset.path]
                         ?: throw PrimerMachineEdgeFault("edge.unsupplied-asset", "Missing shader ${asset.path}")
+                    external[asset.ordinal] = bytes
+                }
+                is NuxieMachineSceneAsset.Model3d -> {
+                    val bytes = suppliedBytes[asset.path]
+                        ?: throw PrimerMachineEdgeFault("edge.unsupplied-asset", "Missing model3d ${asset.path}")
                     external[asset.ordinal] = bytes
                 }
                 is NuxieMachineSceneAsset.Video -> {
@@ -2173,6 +2195,11 @@ internal class PrimerMachineEdge(
                     val bytes = external[asset.ordinal]
                         ?: throw PrimerMachineEdgeFault("edge.unsupplied-asset", "Missing shader ${asset.path}")
                     file.registerShader(asset.path, bytes)
+                }
+                is NuxieMachineSceneAsset.Model3d -> {
+                    val bytes = external[asset.ordinal]
+                        ?: throw PrimerMachineEdgeFault("edge.unsupplied-asset", "Missing model3d ${asset.path}")
+                    file.registerModel3d(asset.path, bytes)
                 }
                 is NuxieMachineSceneAsset.Video -> {
                     if (asset.path.isEmpty()) {

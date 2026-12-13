@@ -244,4 +244,123 @@ class PrimerByteSourceTest {
         assertEquals(16L, overDisk.maxBytes)
         assertEquals(listOf(true, false, true, false), askingEvents)
     }
+
+    @Test
+    fun model3dBytesHonors32MiBPublishedAssetLimitAboveDefault16MiBCeiling() = runTest {
+        assertEquals(16L * 1024L * 1024L, PrimerByteSource.DEFAULT_MAX_IN_MEMORY_BYTES)
+        assertEquals(32L * 1024L * 1024L, PrimerByteSource.DEFAULT_MAX_MODEL3D_IN_MEMORY_BYTES)
+
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val mediumGlb = ByteArray(24) { (it + 1).toByte() }
+        val overModelLimit = ByteArray(33) { 9 }
+        val over32MiBSize = PrimerByteSource.DEFAULT_MAX_MODEL3D_IN_MEMORY_BYTES + 1L
+        val between16And32MiBSize = PrimerByteSource.DEFAULT_MAX_IN_MEMORY_BYTES + 1L
+        val pub = PrimerPublication(
+            schema = PrimerPublication.SUPPORTED_SCHEMA,
+            experienceId = "exp_model3d_limits",
+            experienceVersionId = "ver_1",
+            versionNumber = 1,
+            environment = "live",
+            appPlatformId = "plat_android",
+            buildId = "build_1",
+            plan = PrimerPublication.File("exp/plan.bin", sha256Hex("plan".encodeToByteArray()), 4L),
+            views = PrimerPublication.File("exp/views.bin", sha256Hex("views".encodeToByteArray()), 5L),
+            assets = listOf(
+                PrimerPublication.Asset(
+                    path = "assets/medium.glb",
+                    kind = "model3d",
+                    key = "exp/medium.glb",
+                    sha256 = sha256Hex(mediumGlb),
+                    sizeBytes = mediumGlb.size.toLong(),
+                    contentType = "model/gltf-binary",
+                ),
+                PrimerPublication.Asset(
+                    path = "assets/too-big-custom.glb",
+                    kind = "model3d",
+                    key = "exp/too-big-custom.glb",
+                    sha256 = sha256Hex(overModelLimit),
+                    sizeBytes = overModelLimit.size.toLong(),
+                    contentType = "model/gltf-binary",
+                ),
+                PrimerPublication.Asset(
+                    path = "assets/20mb.glb",
+                    kind = "model3d",
+                    key = "exp/20mb.glb",
+                    sha256 = sha256Hex(mediumGlb),
+                    sizeBytes = between16And32MiBSize,
+                    contentType = "model/gltf-binary",
+                ),
+                PrimerPublication.Asset(
+                    path = "assets/over-32mb.glb",
+                    kind = "model3d",
+                    key = "exp/over-32mb.glb",
+                    sha256 = sha256Hex(mediumGlb),
+                    sizeBytes = over32MiBSize,
+                    contentType = "model/gltf-binary",
+                ),
+            ),
+        )
+        var downloadAttempts = 0
+        val baseTransport = FakeHttpAssetTransport().apply {
+            register(
+                pub,
+                "plan".encodeToByteArray(),
+                "views".encodeToByteArray(),
+                mapOf(
+                    "assets/medium.glb" to mediumGlb,
+                    "assets/too-big-custom.glb" to overModelLimit,
+                ),
+            )
+        }
+        val countingTransport = HttpTransport { request ->
+            downloadAttempts += 1
+            baseTransport.execute(request)
+        }
+        val files = PrimerFiles(File(tempDir, "files_model3d_limit"), countingTransport, ioDispatcher = dispatcher)
+
+        // With custom limits (16B general vs 32B model3d), a 24B model3d exceeds bytes()
+        // but succeeds via model3dBytes(), while a 33B model3d fails model3dBytes() cleanly.
+        val customSource = PrimerByteSource(
+            publication = pub,
+            base = TEST_ASSET_BASE,
+            files = files,
+            onAskingChanged = {},
+            ioDispatcher = dispatcher,
+            maxBytes = 16L,
+            maxModel3dBytes = 32L,
+        )
+        val rejectedByGeneral = runCatching { customSource.bytes("assets/medium.glb") }.exceptionOrNull()
+        assertTrue(rejectedByGeneral is PrimerMachineByteSourceFault.TooLarge)
+        rejectedByGeneral as PrimerMachineByteSourceFault.TooLarge
+        assertEquals(16L, rejectedByGeneral.maxBytes)
+        assertEquals(0, downloadAttempts)
+
+        assertArrayEquals(mediumGlb, customSource.model3dBytes("assets/medium.glb"))
+        assertEquals(1, downloadAttempts)
+
+        val rejectedByModelLimit = runCatching { customSource.model3dBytes("assets/too-big-custom.glb") }.exceptionOrNull()
+        assertTrue(rejectedByModelLimit is PrimerMachineByteSourceFault.TooLarge)
+        rejectedByModelLimit as PrimerMachineByteSourceFault.TooLarge
+        assertEquals(32L, rejectedByModelLimit.maxBytes)
+        assertEquals(1, downloadAttempts)
+
+        // Default limits reject >16 MiB on bytes() and >32 MiB on model3dBytes() before downloading.
+        val defaultSource = PrimerByteSource(
+            publication = pub,
+            base = TEST_ASSET_BASE,
+            files = files,
+            onAskingChanged = {},
+            ioDispatcher = dispatcher,
+        )
+        val overDefaultBytes = runCatching { defaultSource.bytes("assets/20mb.glb") }.exceptionOrNull()
+        assertTrue(overDefaultBytes is PrimerMachineByteSourceFault.TooLarge)
+        overDefaultBytes as PrimerMachineByteSourceFault.TooLarge
+        assertEquals(PrimerByteSource.DEFAULT_MAX_IN_MEMORY_BYTES, overDefaultBytes.maxBytes)
+
+        val overDefaultModel3d = runCatching { defaultSource.model3dBytes("assets/over-32mb.glb") }.exceptionOrNull()
+        assertTrue(overDefaultModel3d is PrimerMachineByteSourceFault.TooLarge)
+        overDefaultModel3d as PrimerMachineByteSourceFault.TooLarge
+        assertEquals(PrimerByteSource.DEFAULT_MAX_MODEL3D_IN_MEMORY_BYTES, overDefaultModel3d.maxBytes)
+        assertEquals(1, downloadAttempts)
+    }
 }

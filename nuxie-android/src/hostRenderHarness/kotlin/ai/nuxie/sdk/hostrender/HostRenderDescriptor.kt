@@ -31,6 +31,7 @@ internal object HostRenderDescriptor {
                 "image" -> FileAssetKind.IMAGE
                 "font" -> FileAssetKind.FONT
                 "video" -> FileAssetKind.VIDEO
+                "model3d" -> FileAssetKind.MODEL3D
                 "script", "shader" -> return@mapIndexedNotNull null
                 else -> error("Release asset $index has an unsupported kind")
             }

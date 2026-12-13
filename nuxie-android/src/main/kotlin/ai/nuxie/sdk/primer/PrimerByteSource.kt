@@ -20,6 +20,12 @@ internal interface PrimerMachineByteSource {
     suspend fun bytes(path: String): ByteArray
 
     /**
+     * Read verified bytes for a `model3d` (`.glb`) asset, which may be up to the
+     * 32 MiB published Experience asset ceiling.
+     */
+    suspend fun model3dBytes(path: String): ByteArray = bytes(path)
+
+    /**
      * Optional on-disk verified file lookup (used for `video` assets so large
      * videos stream directly from disk without copying into a `ByteArray`).
      */
@@ -58,9 +64,11 @@ internal class PrimerByteSource(
     private val onAskingChanged: (Boolean) -> Unit,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val maxBytes: Long = DEFAULT_MAX_IN_MEMORY_BYTES,
+    private val maxModel3dBytes: Long = maxOf(maxBytes, DEFAULT_MAX_MODEL3D_IN_MEMORY_BYTES),
 ) : PrimerMachineByteSource {
     init {
         require(maxBytes >= 0L) { "maxBytes must be non-negative" }
+        require(maxModel3dBytes >= 0L) { "maxModel3dBytes must be non-negative" }
     }
 
     override suspend fun file(path: String): File {
@@ -93,7 +101,13 @@ internal class PrimerByteSource(
         }
     }
 
-    override suspend fun bytes(path: String): ByteArray {
+    override suspend fun bytes(path: String): ByteArray =
+        readBytes(path = path, maxAllowedBytes = maxBytes)
+
+    override suspend fun model3dBytes(path: String): ByteArray =
+        readBytes(path = path, maxAllowedBytes = maxModel3dBytes)
+
+    private suspend fun readBytes(path: String, maxAllowedBytes: Long): ByteArray {
         if (!isSafeRelativePath(path)) {
             throw PrimerMachineByteSourceFault.OutsideFolder(path)
         }
@@ -108,12 +122,12 @@ internal class PrimerByteSource(
                 )
             }
         }
-        val limit = minOf(maxBytes, MAX_BYTE_ARRAY_BYTES)
+        val limit = minOf(maxAllowedBytes, MAX_BYTE_ARRAY_BYTES)
         if (asset.sizeBytes > limit) {
             throw PrimerMachineByteSourceFault.TooLarge(
                 path = path,
                 sizeBytes = asset.sizeBytes,
-                maxBytes = maxBytes,
+                maxBytes = maxAllowedBytes,
             )
         }
         onAskingChanged(true)
@@ -124,7 +138,7 @@ internal class PrimerByteSource(
                 sizeBytes = asset.sizeBytes,
                 base = base,
             )
-            readBounded(file = file, path = path, limit = limit)
+            readBounded(file = file, path = path, limit = limit, reportedMaxBytes = maxAllowedBytes)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } finally {
@@ -132,14 +146,19 @@ internal class PrimerByteSource(
         }
     }
 
-    private suspend fun readBounded(file: File, path: String, limit: Long): ByteArray =
+    private suspend fun readBounded(
+        file: File,
+        path: String,
+        limit: Long,
+        reportedMaxBytes: Long,
+    ): ByteArray =
         withContext(ioDispatcher) {
             val length = file.length()
             if (length > limit) {
                 throw PrimerMachineByteSourceFault.TooLarge(
                     path = path,
                     sizeBytes = length,
-                    maxBytes = maxBytes,
+                    maxBytes = reportedMaxBytes,
                 )
             }
             val initialCapacity = length.coerceIn(0L, minOf(limit, 64L * 1024L)).toInt()
@@ -155,7 +174,7 @@ internal class PrimerByteSource(
                         throw PrimerMachineByteSourceFault.TooLarge(
                             path = path,
                             sizeBytes = total + read,
-                            maxBytes = maxBytes,
+                            maxBytes = reportedMaxBytes,
                         )
                     }
                     output.write(buffer, 0, read)
@@ -167,6 +186,7 @@ internal class PrimerByteSource(
 
     companion object {
         const val DEFAULT_MAX_IN_MEMORY_BYTES: Long = 16L * 1024L * 1024L
+        const val DEFAULT_MAX_MODEL3D_IN_MEMORY_BYTES: Long = 32L * 1024L * 1024L
         private const val MAX_BYTE_ARRAY_BYTES: Long = (Int.MAX_VALUE - 8).toLong()
 
         val SUPPORTED_VIDEO_CONTENT_TYPES: Set<String> = setOf(

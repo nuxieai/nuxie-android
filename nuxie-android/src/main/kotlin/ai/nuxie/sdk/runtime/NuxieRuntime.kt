@@ -317,6 +317,11 @@ internal class NuxieRuntimeFile(
         "register file shader '$name'",
     )
 
+    fun registerModel3d(name: String, bytes: ByteArray) = requireNativeSuccess(
+        native.registerFileModel3d(owned.require(), name, bytes),
+        "register file model3d '$name'",
+    )
+
     fun newArtboard(name: String? = null): NuxieRuntimeArtboard? {
         val file = owned.require()
         val handle = if (name == null) {

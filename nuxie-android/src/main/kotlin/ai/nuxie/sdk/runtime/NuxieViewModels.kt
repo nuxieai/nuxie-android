@@ -454,6 +454,9 @@ internal interface NuxieTypedRuntimeNative : NuxieSemanticNative {
     fun registerFileShader(fileHandle: Long, name: String, bytes: ByteArray): Int =
         error("registerFileShader is not implemented")
 
+    fun registerFileModel3d(fileHandle: Long, name: String, bytes: ByteArray): Int =
+        error("registerFileModel3d is not implemented")
+
     fun videoSetCaptions(player: Long, component: Long, language: String, cues: List<NuxieVideoCaptionCue>): Int = error("videoSetCaptions is not implemented")
     fun videoCaption(player: Long, component: Long): NuxieVideoCaption = error("videoCaption is not implemented")
     fun videoClock(player: Long, component: Long, monotonicSeconds: Double, clock: NuxieVideoClock): Int = error("videoClock is not implemented")
@@ -759,6 +762,9 @@ internal object JniNuxieTypedRuntimeNative : NuxieTypedRuntimeNative {
 
     override fun registerFileShader(fileHandle: Long, name: String, bytes: ByteArray): Int =
         NuxieRuntimeBridge.nativeFileRegisterShader(fileHandle, name.encodeToByteArray(), bytes)
+
+    override fun registerFileModel3d(fileHandle: Long, name: String, bytes: ByteArray): Int =
+        NuxieRuntimeBridge.nativeFileRegisterModel3d(fileHandle, name.encodeToByteArray(), bytes)
 
     override fun videoSetCaptions(player: Long, component: Long, language: String, cues: List<NuxieVideoCaptionCue>): Int {
         require(cues.size <= 100_000)
