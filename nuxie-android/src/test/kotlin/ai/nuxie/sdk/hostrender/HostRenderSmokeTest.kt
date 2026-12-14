@@ -121,7 +121,7 @@ class HostRenderSmokeTest : ai.nuxie.sdk.runtime.RuntimeExecutorContract() {
                 size = HostRenderSize(100, 100),
             ),
         )
-        // This is fixtures/p2d/scripted_interpolator.riv from nuxie-runtime
+        // This is fixtures/p2d/scripted_interpolator.riv from nux
         // 1067ffa0. Its ScriptInputNumber has parent 0, as the exporter writes
         // a non-Component owner's inputs; upstream 439ffe0c drops inputs with
         // any other parent, so the script's init would fail. Its transform is

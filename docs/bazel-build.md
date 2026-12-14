@@ -61,7 +61,7 @@ It replaces only the requested Maven version and preserves unchanged artifacts'
 modification times. Downstream SDKs use this stable interface:
 
 ```sh
-NUXIE_RUNTIME_USE_LOCAL=0 scripts/bazel/sdk.sh prepare --output /absolute/maven/repository \
+NUX_RUNTIME_USE_LOCAL=0 scripts/bazel/sdk.sh prepare --output /absolute/maven/repository \
   --maven-version 0.2.0-ANDROID_SOURCE_REVISION
 ```
 
@@ -70,7 +70,7 @@ source-addressed or signed preparation requires a clean committed SDK checkout.
 Ignored generated/build outputs are exempt. Consumers of exact source pins must
 reject `sourceDirty: true`; ordinary local development preparation records it.
 `--sign` uses the existing release signing environment and requires
-`NUXIE_RUNTIME_USE_LOCAL=0` for the public pinned runtime, as does source-addressed
+`NUX_RUNTIME_USE_LOCAL=0` for the public pinned runtime, as does source-addressed
 preparation. The version defaults to the canonical root Gradle build version.
 Publication scopes retain billing and coroutines as API dependencies.
 
@@ -81,9 +81,9 @@ must pass the two-ABI ELF alignment and portable JNI dependency-name checks.
 
 For local runtime development, first build its Android distribution and run
 `scripts/stage-runtime.sh /absolute/runtime/checkout`. Then use
-`scripts/bazel/sdk.sh build`. Unset or `NUXIE_RUNTIME_USE_LOCAL=1` verifies both
+`scripts/bazel/sdk.sh build`. Unset or `NUX_RUNTIME_USE_LOCAL=1` verifies both
 ABI libraries and the header against `runtime/local-artifact.json`; missing or
-invalid staging stops the build without downloading. `NUXIE_RUNTIME_USE_LOCAL=0`
+invalid staging stops the build without downloading. `NUX_RUNTIME_USE_LOCAL=0`
 imports the pin in `runtime/artifact.json`. Release publishing requires `=0`.
 
 Gradle remains the independent public API, Android lint and AGP release-packaging

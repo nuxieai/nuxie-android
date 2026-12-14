@@ -60,7 +60,7 @@ class NuxieMachineVideoPlaybackTest {
         ): List<NuxieVideoAction> {
             steps.add(Triple(component, observation, generation))
             if (enforceRuntimeReadyGate && observation == 1) {
-                // Mirror real nuxie-runtime playback.rs:580-587 opened_inner():
+                // Mirror real nux runtime playback.rs:580-587 opened_inner():
                 // returns [] when runtime occurrence is already ready until reclaimed.
                 if (!runtimeReadyComponents.add(component)) {
                     return emptyList()

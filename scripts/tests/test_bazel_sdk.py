@@ -384,7 +384,7 @@ class BazelSdkPackagingTests(unittest.TestCase):
         output = self.directory / "prepared"
         args = SimpleNamespace(output=output, maven_version="0.2.0-" + "a" * 40, sign=False)
         with patch.object(sdk, "source_identity", return_value=("a" * 40, False)), \
-                patch.dict(os.environ, {"NUXIE_RUNTIME_USE_LOCAL": "0"}), \
+                patch.dict(os.environ, {"NUX_RUNTIME_USE_LOCAL": "0"}), \
                 patch.object(sdk, "toolchain", return_value=(self.directory, self.directory)), \
                 patch.object(sdk, "bazel"), patch.object(sdk, "artifact", side_effect=inputs.__getitem__), \
                 patch.object(sdk, "verify_api"), patch.object(sdk, "verify_native"):
@@ -408,8 +408,8 @@ class BazelSdkPackagingTests(unittest.TestCase):
                 with self.subTest(signed=signed, mode=mode), patch.dict(os.environ, {}, clear=True), \
                      patch.object(sdk, 'bazel') as build, patch.object(sdk, 'source_identity') as source:
                     if mode is not None:
-                        os.environ['NUXIE_RUNTIME_USE_LOCAL'] = mode
-                    with self.assertRaisesRegex(ValueError, 'NUXIE_RUNTIME_USE_LOCAL=0'):
+                        os.environ['NUX_RUNTIME_USE_LOCAL'] = mode
+                    with self.assertRaisesRegex(ValueError, 'NUX_RUNTIME_USE_LOCAL=0'):
                         sdk.prepare(SimpleNamespace(maven_version=version, sign=signed, output=self.directory))
                     build.assert_not_called()
                     source.assert_not_called()
@@ -417,7 +417,7 @@ class BazelSdkPackagingTests(unittest.TestCase):
     def test_release_preparation_still_refuses_local_provenance_with_zero_selected(self):
         provenance = self.directory / 'provenance.json'
         provenance.write_text(json.dumps({'mode': 'local'}))
-        with patch.dict(os.environ, {'NUXIE_RUNTIME_USE_LOCAL': '0'}), \
+        with patch.dict(os.environ, {'NUX_RUNTIME_USE_LOCAL': '0'}), \
              patch.object(sdk, 'source_identity', return_value=('a' * 40, False)), \
              patch.object(sdk, 'toolchain', return_value=(self.directory, self.directory)), \
              patch.object(sdk, 'bazel'), patch.object(sdk, 'artifact', return_value=provenance):

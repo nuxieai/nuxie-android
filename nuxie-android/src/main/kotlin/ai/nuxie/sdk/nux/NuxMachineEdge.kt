@@ -2330,7 +2330,7 @@ internal class NuxMachineEdge(
                 }
                 is NuxieMachineSceneAsset.Picture -> {
                     if (asset.path.isEmpty()) {
-                        // Real nuxie-runtime rejects empty names and empty bytes with 0x0
+                        // Real nux runtime rejects empty names and empty bytes with 0x0
                         // dimensions; register a 1x1 placeholder with empty bytes so
                         // render_image() stays None and has_poster() stays false (UNIV-8370).
                         file.registerImage("__nux_empty_picture_${asset.ordinal}", ByteArray(0), 1f, 1f)

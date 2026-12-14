@@ -171,7 +171,7 @@ class NuxMachineEdgeTest {
             width: Float,
             height: Float,
         ): Int {
-            // Mirror real nuxie-runtime file.rs:3675-3683 validation rules (UNIV-8370).
+            // Mirror real nux runtime file.rs:3675-3683 validation rules (UNIV-8370).
             if (name.isEmpty()) return 1
             if (!width.isFinite() || !height.isFinite() || width < 0f || height < 0f) return 2
             if (bytes.isEmpty() && (width == 0f || height == 0f)) return 2
@@ -189,7 +189,7 @@ class NuxMachineEdgeTest {
             width: Float,
             height: Float,
         ): Int {
-            // Mirror real nuxie-runtime file.rs:3800-3809 validation rules (UNIV-8370).
+            // Mirror real nux runtime file.rs:3800-3809 validation rules (UNIV-8370).
             if (name.isEmpty()) return 1
             if (!width.isFinite() || !height.isFinite() || width < 0f || height < 0f) return 2
             val hasBytes = bytes != null && bytes.isNotEmpty()

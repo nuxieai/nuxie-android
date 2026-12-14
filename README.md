@@ -73,8 +73,8 @@ scripts/bazel/sdk.sh example
 ```
 
 The staging script verifies the build's source revision and pinned NDK.
-Unset or `NUXIE_RUNTIME_USE_LOCAL=1` uses this staged runtime; missing or invalid
-staging stops the build without downloading. `NUXIE_RUNTIME_USE_LOCAL=0` restores
+Unset or `NUX_RUNTIME_USE_LOCAL=1` uses this staged runtime; missing or invalid
+staging stops the build without downloading. `NUX_RUNTIME_USE_LOCAL=0` restores
 the pinned release in `runtime/artifact.json` and is required for release publishing.
 Restage after using the pinned release to resume local runtime development.
 

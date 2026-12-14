@@ -7,7 +7,7 @@ if [[ "${_NUXIE_POOL_NESTED:-0}" != 1 && "${NUXIE_HOMELAB:-1}" != 0 && "${NUXIE_
   exec python3 "${SCRIPT_DIR}/pool.py" prove-runtime-install-recovery "$@"
 fi
 CASE="${1:-all}"
-TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/nuxie-runtime-recovery.XXXXXX")"
+TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/nux-runtime-recovery.XXXXXX")"
 WORKSPACE="${TEST_ROOT}/repo"
 LOG_FILE="${TEST_ROOT}/gradle.log"
 PIN_CHECKSUM="b3e08fc270162fcc27322766e45df8ffbe36cb56db01c9749db321993a7a4997"
@@ -138,7 +138,7 @@ prove_local_live_tree_survives_interrupted_stage() {
   write_artifact_set "${backup}" 'old-local-backup'
   rm -- "${live}/.artifact-checksum" "${backup}/.artifact-checksum"
 
-  if ! run_fetch NUXIE_RUNTIME_USE_LOCAL=1; then
+  if ! run_fetch NUX_RUNTIME_USE_LOCAL=1; then
     printf 'Expected local recovery to succeed; Gradle output:\n' >&2
     sed -n '1,240p' "${LOG_FILE}" >&2
     return 1

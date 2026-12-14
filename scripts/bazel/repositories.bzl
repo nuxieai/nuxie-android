@@ -20,7 +20,7 @@ def _runtime_impl(ctx):
     provenance_path = directory.get_child("local-artifact.json")
     selection = ctx.execute(
         [python, verifier, "select", "--tree", tree, "--provenance", provenance_path, "--budget", budget],
-        environment = {"NUXIE_RUNTIME_USE_LOCAL": ctx.getenv("NUXIE_RUNTIME_USE_LOCAL", "1")},
+        environment = {"NUX_RUNTIME_USE_LOCAL": ctx.getenv("NUX_RUNTIME_USE_LOCAL", "1")},
     )
     if selection.return_code:
         fail(selection.stderr.strip())
@@ -70,7 +70,7 @@ _runtime = repository_rule(
         "budget": attr.label(default = Label("//runtime:size-budget.json")),
         "verifier": attr.label(default = Label("//scripts/bazel:runtime_artifacts.py")),
     },
-    environ = ["NUXIE_RUNTIME_USE_LOCAL"],
+    environ = ["NUX_RUNTIME_USE_LOCAL"],
 )
 
 def _host_runtime_impl(ctx):

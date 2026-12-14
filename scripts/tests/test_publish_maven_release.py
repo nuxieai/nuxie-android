@@ -45,7 +45,7 @@ class CentralDeploymentTests(unittest.TestCase):
             commands.append(command)
             if 'bundle-maven-release.py' in command[1]:
                 (directory / 'bundle.zip').write_bytes(b'qualified Bazel bundle')
-        with patch.dict(os.environ, {'NUXIE_SIGNING_KEY': 'test key', 'NUXIE_RUNTIME_USE_LOCAL': '0'}), \
+        with patch.dict(os.environ, {'NUXIE_SIGNING_KEY': 'test key', 'NUX_RUNTIME_USE_LOCAL': '0'}), \
              patch.object(publisher.subprocess, 'run', side_effect=run):
             publisher.prepare('0.1.0', self.directory / 'public.asc', 'A' * 40, directory)
         self.assertEqual(commands[0][1:], ['test'])
@@ -66,8 +66,8 @@ class CentralDeploymentTests(unittest.TestCase):
                  patch.object(publisher.subprocess, 'run') as run, \
                  patch.object(publisher, 'tagged_source') as source:
                 if mode is not None:
-                    os.environ['NUXIE_RUNTIME_USE_LOCAL'] = mode
-                with self.assertRaisesRegex(ValueError, 'NUXIE_RUNTIME_USE_LOCAL=0'):
+                    os.environ['NUX_RUNTIME_USE_LOCAL'] = mode
+                with self.assertRaisesRegex(ValueError, 'NUX_RUNTIME_USE_LOCAL=0'):
                     publisher.prepare('0.1.0', self.directory / 'public.asc', 'A' * 40, self.directory / 'rejected')
                 source.assert_not_called()
                 run.assert_not_called()
