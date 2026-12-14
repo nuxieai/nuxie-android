@@ -95,6 +95,10 @@ class PrimerMachineEdgeTest {
         var closedFiles = 0
         var closedPlayers = 0
         val emptySurfaceOps = mutableListOf<String>()
+        val registeredShaderBytes = LinkedHashMap<String, ByteArray>()
+        val registeredTrustedShaderBytes = LinkedHashMap<String, ByteArray>()
+        var registerShaderStatus = 0
+        var registerTrustedShaderStatus = 0
         val registeredModel3dBytes = LinkedHashMap<String, ByteArray>()
         var registerModel3dStatus = 0
         val registeredMediaDimensions = mutableListOf<String>()
@@ -202,7 +206,14 @@ class PrimerMachineEdgeTest {
 
         override fun registerFileShader(fileHandle: Long, name: String, bytes: ByteArray): Int {
             emptySurfaceOps.add("shader:$name:${bytes.size}")
-            return 0
+            registeredShaderBytes[name] = bytes
+            return registerShaderStatus
+        }
+
+        override fun registerFileShaderWithTrustedWgsl(fileHandle: Long, name: String, bytes: ByteArray): Int {
+            emptySurfaceOps.add("shader-trusted:$name:${bytes.size}")
+            registeredTrustedShaderBytes[name] = bytes
+            return registerTrustedShaderStatus
         }
 
         override fun registerFileModel3d(fileHandle: Long, name: String, bytes: ByteArray): Int {
@@ -2453,5 +2464,216 @@ class PrimerMachineEdgeTest {
         assertEquals("engine.error", fault.fault.code)
         assertTrue(fault.fault.detail.contains("register file model3d 'assets/trophy.glb'"))
         unsupportedEdge.close()
+    }
+
+    @Test
+    fun shaderAssetDefaultsToUntrustedAndUsesShaderBytesAndTrustedRegistrationOnlyWhenOptedIn() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val shaderBytes = "compiled-shader-blob".encodeToByteArray()
+
+        // 1) Default trustsNativeShaders = false: fetches via shaderBytes() and calls untrusted registerFileShader.
+        val defaultMachineApi = RecordingMachineNativeApi().apply {
+            sceneRecordsResult = ByteArray(0)
+            presentedResult = arrayOf(presented(1L, 40L, "shader_default"))
+            sceneAssetsResult = arrayOf(
+                NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_SHADER, "assets/glow.shader"),
+            )
+        }
+        val defaultRuntimeNative = FakeTypedRuntimeNative()
+        val defaultShaderFetches = mutableListOf<String>()
+        val defaultEdge = PrimerMachineEdge(
+            session = PrimerMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), defaultMachineApi),
+            store = object : PrimerMachineStore {
+                override fun perform(call: PrimerMachineCall): Deferred<PrimerMachineReply> =
+                    CompletableDeferred(PrimerMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : PrimerMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray =
+                    throw AssertionError("Shader '$path' must fetch via shaderBytes(), not bytes()")
+
+                override suspend fun shaderBytes(path: String): ByteArray {
+                    defaultShaderFetches.add(path)
+                    return shaderBytes
+                }
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = { _ -> },
+            onReport = {},
+            runtime = NuxieRuntime(defaultRuntimeNative),
+            dispatcher = dispatcher,
+        )
+
+        defaultEdge.start("open", emptyMap(), nowMillis = 1000L)
+        advanceUntilIdle()
+
+        assertEquals(listOf("assets/glow.shader"), defaultShaderFetches)
+        assertArrayEquals(shaderBytes, defaultRuntimeNative.registeredShaderBytes["assets/glow.shader"])
+        assertTrue(defaultRuntimeNative.registeredTrustedShaderBytes.isEmpty())
+        assertTrue(defaultRuntimeNative.emptySurfaceOps.contains("shader:assets/glow.shader:${shaderBytes.size}"))
+        defaultEdge.close()
+
+        // 2) trustsNativeShaders = true: fetches via shaderBytes() and calls registerFileShaderWithTrustedWgsl.
+        val trustedMachineApi = RecordingMachineNativeApi().apply {
+            sceneRecordsResult = ByteArray(0)
+            presentedResult = arrayOf(presented(1L, 41L, "shader_trusted"))
+            sceneAssetsResult = arrayOf(
+                NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_SHADER, "assets/glow.shader"),
+            )
+        }
+        val trustedRuntimeNative = FakeTypedRuntimeNative()
+        val trustedShaderFetches = mutableListOf<String>()
+        val trustedEdge = PrimerMachineEdge(
+            session = PrimerMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), trustedMachineApi),
+            store = object : PrimerMachineStore {
+                override fun perform(call: PrimerMachineCall): Deferred<PrimerMachineReply> =
+                    CompletableDeferred(PrimerMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : PrimerMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray =
+                    throw AssertionError("Shader '$path' must fetch via shaderBytes(), not bytes()")
+
+                override suspend fun shaderBytes(path: String): ByteArray {
+                    trustedShaderFetches.add(path)
+                    return shaderBytes
+                }
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = { _ -> },
+            onReport = {},
+            runtime = NuxieRuntime(trustedRuntimeNative),
+            dispatcher = dispatcher,
+            trustsNativeShaders = true,
+        )
+
+        trustedEdge.start("open", emptyMap(), nowMillis = 1000L)
+        advanceUntilIdle()
+
+        assertEquals(listOf("assets/glow.shader"), trustedShaderFetches)
+        assertTrue(trustedRuntimeNative.registeredShaderBytes.isEmpty())
+        assertArrayEquals(shaderBytes, trustedRuntimeNative.registeredTrustedShaderBytes["assets/glow.shader"])
+        assertTrue(trustedRuntimeNative.emptySurfaceOps.contains("shader-trusted:assets/glow.shader:${shaderBytes.size}"))
+        trustedEdge.close()
+    }
+
+    @Test
+    fun shaderSharingPathWithNonShaderAssetStillValidatesThroughShaderBytes() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val pictureBytes = "png-bytes".encodeToByteArray()
+
+        val machineApi = RecordingMachineNativeApi().apply {
+            sceneRecordsResult = ByteArray(0)
+            presentedResult = arrayOf(presented(1L, 42L, "shared_path_shader"))
+            sceneAssetsResult = arrayOf(
+                NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_PICTURE, "assets/shared.bin"),
+                NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_SHADER, "assets/shared.bin"),
+            )
+        }
+        val runtimeNative = FakeTypedRuntimeNative()
+        val genericFetches = mutableListOf<String>()
+        val shaderFetches = mutableListOf<String>()
+        val reports = mutableListOf<PrimerMachineEdgeReport>()
+        val edge = PrimerMachineEdge(
+            session = PrimerMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), machineApi),
+            store = object : PrimerMachineStore {
+                override fun perform(call: PrimerMachineCall): Deferred<PrimerMachineReply> =
+                    CompletableDeferred(PrimerMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : PrimerMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray {
+                    genericFetches.add(path)
+                    return pictureBytes
+                }
+
+                override suspend fun shaderBytes(path: String): ByteArray {
+                    shaderFetches.add(path)
+                    throw PrimerMachineByteSourceFault.UnexpectedAssetKind(
+                        path = path,
+                        expectedKind = "shader",
+                        actualKind = "image",
+                    )
+                }
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = { _ -> },
+            onReport = { reports.add(it) },
+            runtime = NuxieRuntime(runtimeNative),
+            dispatcher = dispatcher,
+            trustsNativeShaders = true,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1000L)
+        advanceUntilIdle()
+
+        assertEquals(listOf("assets/shared.bin"), genericFetches)
+        assertEquals(listOf("assets/shared.bin"), shaderFetches)
+        assertEquals(0, edge.openPageCount)
+        assertTrue(runtimeNative.registeredShaderBytes.isEmpty())
+        assertTrue(runtimeNative.registeredTrustedShaderBytes.isEmpty())
+        val failedAssets = reports
+            .filterIsInstance<PrimerMachineEdgeReport.Delivered>()
+            .flatMap { it.rows }
+            .filterIsInstance<PrimerMachineHostRow.Assets>()
+            .map { it.assets }
+            .filterIsInstance<PrimerMachineAssets.Failed>()
+            .lastOrNull()
+        assertNotNull("Expected shader provenance rejection to publish Assets.Failed", failedAssets)
+        assertEquals(listOf("assets/shared.bin"), failedAssets!!.failures.map { it.path })
+        edge.close()
+    }
+
+    @Test
+    fun refreshAssetsClearsFailedShaderStateAndRecoversOnRetry() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val shaderBytes = "recovered-shader-bytes".encodeToByteArray()
+        val machineApi = RecordingMachineNativeApi().apply {
+            sceneRecordsResult = ByteArray(0)
+            presentedResult = arrayOf(presented(1L, 43L, "shader_retry"))
+            sceneAssetsResult = arrayOf(
+                NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_SHADER, "assets/recover.shader"),
+            )
+        }
+        val runtimeNative = FakeTypedRuntimeNative()
+        var attempts = 0
+        val edge = PrimerMachineEdge(
+            session = PrimerMachineNativeSession.open(byteArrayOf(1), byteArrayOf(2), machineApi),
+            store = object : PrimerMachineStore {
+                override fun perform(call: PrimerMachineCall): Deferred<PrimerMachineReply> =
+                    CompletableDeferred(PrimerMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : PrimerMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray =
+                    throw AssertionError("Shader '$path' must fetch via shaderBytes(), not bytes()")
+
+                override suspend fun shaderBytes(path: String): ByteArray {
+                    attempts += 1
+                    if (attempts == 1) {
+                        throw PrimerMachineByteSourceFault.IntegrityMismatch(path)
+                    }
+                    return shaderBytes
+                }
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = { _ -> },
+            onReport = {},
+            runtime = NuxieRuntime(runtimeNative),
+            dispatcher = dispatcher,
+            trustsNativeShaders = true,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1000L)
+        advanceUntilIdle()
+        assertEquals(0, edge.openPageCount)
+        assertTrue(runtimeNative.registeredTrustedShaderBytes.isEmpty())
+
+        edge.refreshAssets()
+        advanceUntilIdle()
+        assertEquals(2, attempts)
+        assertEquals(1, edge.openPageCount)
+        assertArrayEquals(shaderBytes, runtimeNative.registeredTrustedShaderBytes["assets/recover.shader"])
+        edge.close()
     }
 }

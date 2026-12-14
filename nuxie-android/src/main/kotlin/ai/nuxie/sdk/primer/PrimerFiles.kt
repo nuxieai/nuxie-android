@@ -298,6 +298,23 @@ internal class PrimerFiles(
 
     fun place(sha256: String): File = File(File(directory, "sha256"), sha256)
 
+    /**
+     * Removes a cached file at `sha256/<hex>` (for example, when defense-in-depth
+     * re-verification detects on-disk corruption) so a subsequent [ensure] or user
+     * Retry can re-fetch fresh verified bytes.
+     */
+    internal fun evict(sha256: String) {
+        if (!SHA256_REGEX.matches(sha256)) return
+        synchronized(lock) {
+            if (sha256 in fetching) return
+            val destination = place(sha256)
+            if (destination.isFile) {
+                destination.delete()
+            }
+            lastPromotedEpoch.remove(sha256)
+        }
+    }
+
     fun stored(sha256: String): ByteArray? = runCatching {
         val file = place(sha256)
         if (file.isFile) file.readBytes() else null

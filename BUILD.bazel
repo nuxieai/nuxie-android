@@ -215,7 +215,10 @@ kt_android_local_test(
     manifest_values = {"minSdkVersion": "23", "targetSdkVersion": "36"},
     test_class = "ai.nuxie.bazel.SdkTestSuite",
     resources = glob(["nuxie-android/src/test/resources/**"]),
-    data = [":fixtures"],
+    data = [
+        ":fixtures",
+        "nuxie-android/src/main/cpp/nuxie_runtime_android.c",
+    ],
     deps = SDK_DEPS + [":sdk_test_resources",
         "@test_maven//:junit_junit",
         "@test_maven//:org_jetbrains_kotlinx_kotlinx_coroutines_test_jvm",

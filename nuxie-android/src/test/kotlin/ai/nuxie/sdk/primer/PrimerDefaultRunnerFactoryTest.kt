@@ -4,6 +4,7 @@ import ai.nuxie.sdk.network.HttpTransport
 import ai.nuxie.sdk.runtime.NativeCallResult
 import ai.nuxie.sdk.runtime.NativeFocusInput
 import ai.nuxie.sdk.runtime.NativeMachinePresented
+import ai.nuxie.sdk.runtime.NativeMachineSceneAsset
 import ai.nuxie.sdk.runtime.NativePlayerInput
 import ai.nuxie.sdk.runtime.NativePlayerPointer
 import ai.nuxie.sdk.runtime.NativePlayerStepOutcome
@@ -12,6 +13,7 @@ import ai.nuxie.sdk.runtime.NuxieFocusState
 import ai.nuxie.sdk.runtime.NuxiePlayerPointerKind
 import ai.nuxie.sdk.runtime.NuxieRuntime
 import ai.nuxie.sdk.runtime.NuxieTypedRuntimeNative
+import ai.nuxie.sdk.runtime.PRIMER_MACHINE_ASSET_SHADER
 import ai.nuxie.sdk.runtime.RecordingMachineNativeApi
 import android.app.Activity
 import android.graphics.SurfaceTexture
@@ -45,6 +47,8 @@ class PrimerDefaultRunnerFactoryTest {
         var releasedWindowCount = 0
         var renderAndPresentCalls = 0
         val receivedPointers = mutableListOf<List<NativePlayerPointer>>()
+        val registeredUntrustedShaders = LinkedHashMap<String, ByteArray>()
+        val registeredTrustedShaders = LinkedHashMap<String, ByteArray>()
 
         override fun newAndroidVulkanRenderer(pixelWidth: Int, pixelHeight: Int): Long {
             rendererCreatedCount++
@@ -79,6 +83,14 @@ class PrimerDefaultRunnerFactoryTest {
         }
 
         override fun newEmptyFile(rendererHandle: Long, width: Float, height: Float): Long = 200L
+        override fun registerFileShader(fileHandle: Long, name: String, bytes: ByteArray): Int {
+            registeredUntrustedShaders[name] = bytes
+            return 0
+        }
+        override fun registerFileShaderWithTrustedWgsl(fileHandle: Long, name: String, bytes: ByteArray): Int {
+            registeredTrustedShaders[name] = bytes
+            return 0
+        }
         override fun freeFile(handle: Long) = Unit
         override fun newDefaultArtboard(fileHandle: Long): Long = 300L
         override fun newArtboardAt(fileHandle: Long, index: Int): Long = 300L + index
@@ -244,6 +256,116 @@ class PrimerDefaultRunnerFactoryTest {
             assertEquals(1, runtimeNative.rendererClosedCount)
 
             st.release()
+            session.close()
+        } finally {
+            tempDir.deleteRecursively()
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun defaultRunnerFactoryOptsVerifiedPublishedShadersIntoTrustedRegistration() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val tempDir = Files.createTempDirectory("nux-default-factory-shader-").toFile()
+        try {
+            val shaderBytes = "verified-published-shader".encodeToByteArray()
+            val planBytes = byteArrayOf(1)
+            val viewsBytes = byteArrayOf(2)
+            val publication = PrimerPublication(
+                schema = PrimerPublication.SUPPORTED_SCHEMA,
+                experienceId = "exp-shader",
+                experienceVersionId = "ver-1",
+                versionNumber = 1,
+                environment = "live",
+                appPlatformId = "android",
+                buildId = "build-1",
+                plan = PrimerPublication.File("exp/plan.bin", sha256Hex(planBytes), planBytes.size.toLong()),
+                views = PrimerPublication.File("exp/views.bin", sha256Hex(viewsBytes), viewsBytes.size.toLong()),
+                assets = listOf(
+                    PrimerPublication.Asset(
+                        path = "assets/effect.shader",
+                        kind = "shader",
+                        key = "exp/effect.shader",
+                        sha256 = sha256Hex(shaderBytes),
+                        sizeBytes = shaderBytes.size.toLong(),
+                        contentType = "application/octet-stream",
+                    ),
+                ),
+            )
+            val machineApi = RecordingMachineNativeApi().apply {
+                sceneRecordsResult = ByteArray(0)
+                presentedResult = arrayOf(
+                    NativeMachinePresented(
+                        journey = 1L,
+                        instance = 88L,
+                        route = "shader_page",
+                        presentation = 2,
+                        detents = emptyArray(),
+                        swipePolicyKind = 0,
+                        swipeControl = null,
+                        swipeDownWould = 0,
+                        swipeBackWould = 0,
+                        pageJourney = 1L,
+                        pageInstance = 88L,
+                    ),
+                )
+                sceneAssetsResult = arrayOf(
+                    NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_SHADER, "assets/effect.shader"),
+                )
+            }
+            val runtimeNative = RecordingRuntimeNative()
+            val runtime = NuxieRuntime(runtimeNative)
+            val presenterFactory = PrimerDefaultRunnerFactory.createPresenterFactory(
+                appContext = activity.applicationContext,
+                currentActivity = { activity },
+                runtime = runtime,
+                frameScheduler = {},
+                mainDispatcher = dispatcher,
+                workDispatcher = dispatcher,
+                ioDispatcher = dispatcher,
+            )
+            val transport = FakeHttpAssetTransport().apply {
+                register(
+                    publication,
+                    planBytes,
+                    viewsBytes,
+                    mapOf("assets/effect.shader" to shaderBytes),
+                )
+            }
+            val inertStoreService = object : PrimerStoreService {
+                override suspend fun product(id: String): PrimerStoreProduct? = null
+                override suspend fun purchase(id: String, person: Long, publication: PrimerPublication): PrimerPurchaseStatus =
+                    PrimerPurchaseStatus.CANCELLED
+                override suspend fun restore(person: Long): PrimerPurchaseStatus = PrimerPurchaseStatus.CANCELLED
+            }
+            val request = PrimerRecordPresenterRequest(
+                publication = publication,
+                assetBase = TEST_ASSET_BASE,
+                person = 1L,
+                plan = planBytes,
+                views = viewsBytes,
+                store = PrimerStore(inertStoreService, person = 1L, publication = publication),
+                files = PrimerFiles(File(tempDir, "files"), transport, dispatcher),
+                keepDisk = { true },
+                tracked = {},
+                serverCall = { _ -> },
+                onDownloadChanged = {},
+            )
+            val presenter = presenterFactory.create(request) as PrimerMachineSheetPresenter
+            val session = PrimerMachineNativeSession.open(planBytes, viewsBytes, machineApi)
+            presenter.start(
+                beginning = PrimerRecordStart.Event("app_open", emptyMap()),
+                lend = { build -> build(session) },
+            )
+            advanceUntilIdle()
+
+            assertTrue(runtimeNative.registeredUntrustedShaders.isEmpty())
+            assertTrue(runtimeNative.registeredTrustedShaders["assets/effect.shader"]?.contentEquals(shaderBytes) == true)
+
+            presenter.end()
+            advanceUntilIdle()
             session.close()
         } finally {
             tempDir.deleteRecursively()
