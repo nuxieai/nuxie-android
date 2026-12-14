@@ -1,6 +1,7 @@
 package ai.nuxie.sdk.sync
 
 import ai.nuxie.sdk.logging.NuxieLog
+import ai.nuxie.sdk.primer.PrimerSignatureEnvelope
 import java.net.URI
 import java.net.URL
 import java.security.SecureRandom
@@ -974,13 +975,21 @@ internal data class SyncPublishedExperience(
     val experience: String,
     val version: String,
     val manifest: SyncPublishedManifest,
+    val manifestBytesBase64: String? = null,
+    val signature: PrimerSignatureEnvelope? = null,
 ) {
     fun toJsonObject(): JsonObject = JsonObject(
-        mapOf(
-            "experience" to JsonPrimitive(experience),
-            "version" to JsonPrimitive(version),
-            "manifest" to manifest.toJsonObject(),
-        ),
+        buildMap {
+            put("experience", JsonPrimitive(experience))
+            put("version", JsonPrimitive(version))
+            put("manifest", manifest.toJsonObject())
+            if (manifestBytesBase64 != null) {
+                put("manifestBytesBase64", JsonPrimitive(manifestBytesBase64))
+            }
+            if (signature != null) {
+                put("signature", signature.toJsonObject())
+            }
+        },
     )
 
     companion object {
@@ -997,10 +1006,19 @@ internal data class SyncPublishedExperience(
             val manifest = SyncPublishedManifest.fromJson(
                 obj["manifest"] ?: throw SyncJsonDecodeException("Missing required field 'manifest'"),
             )
+            val manifestBytesBase64 = SyncJsonCodec.optionalString(obj, "manifestBytesBase64")
+            val rawSignature = obj["signature"]
+            val signature = if (rawSignature != null && rawSignature !is JsonNull) {
+                PrimerSignatureEnvelope.fromJson(rawSignature)
+            } else {
+                null
+            }
             return SyncPublishedExperience(
                 experience = experience,
                 version = version,
                 manifest = manifest,
+                manifestBytesBase64 = manifestBytesBase64,
+                signature = signature,
             )
         }
     }

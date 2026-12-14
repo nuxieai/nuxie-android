@@ -293,6 +293,7 @@ class PrimerDefaultRunnerFactoryTest {
                         contentType = "application/octet-stream",
                     ),
                 ),
+                hasVerifiedEd25519Signature = true,
             )
             val machineApi = RecordingMachineNativeApi().apply {
                 sceneRecordsResult = ByteArray(0)
@@ -363,6 +364,117 @@ class PrimerDefaultRunnerFactoryTest {
 
             assertTrue(runtimeNative.registeredUntrustedShaders.isEmpty())
             assertTrue(runtimeNative.registeredTrustedShaders["assets/effect.shader"]?.contentEquals(shaderBytes) == true)
+
+            presenter.end()
+            advanceUntilIdle()
+            session.close()
+        } finally {
+            tempDir.deleteRecursively()
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun defaultRunnerFactoryKeepsUnsignedPublicationsOnUntrustedShaderRegistration() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val tempDir = Files.createTempDirectory("nux-default-factory-unsigned-shader-").toFile()
+        try {
+            val shaderBytes = "unsigned-published-shader".encodeToByteArray()
+            val planBytes = byteArrayOf(1)
+            val viewsBytes = byteArrayOf(2)
+            val publication = PrimerPublication(
+                schema = PrimerPublication.SUPPORTED_SCHEMA,
+                experienceId = "exp-shader-unsigned",
+                experienceVersionId = "ver-1",
+                versionNumber = 1,
+                environment = "live",
+                appPlatformId = "android",
+                buildId = "build-1",
+                plan = PrimerPublication.File("exp/plan.bin", sha256Hex(planBytes), planBytes.size.toLong()),
+                views = PrimerPublication.File("exp/views.bin", sha256Hex(viewsBytes), viewsBytes.size.toLong()),
+                assets = listOf(
+                    PrimerPublication.Asset(
+                        path = "assets/effect.shader",
+                        kind = "shader",
+                        key = "exp/effect.shader",
+                        sha256 = sha256Hex(shaderBytes),
+                        sizeBytes = shaderBytes.size.toLong(),
+                        contentType = "application/octet-stream",
+                    ),
+                ),
+                hasVerifiedEd25519Signature = false,
+            )
+            val machineApi = RecordingMachineNativeApi().apply {
+                sceneRecordsResult = ByteArray(0)
+                presentedResult = arrayOf(
+                    NativeMachinePresented(
+                        journey = 1L,
+                        instance = 89L,
+                        route = "shader_page",
+                        presentation = 2,
+                        detents = emptyArray(),
+                        swipePolicyKind = 0,
+                        swipeControl = null,
+                        swipeDownWould = 0,
+                        swipeBackWould = 0,
+                        pageJourney = 1L,
+                        pageInstance = 89L,
+                    ),
+                )
+                sceneAssetsResult = arrayOf(
+                    NativeMachineSceneAsset(PRIMER_MACHINE_ASSET_SHADER, "assets/effect.shader"),
+                )
+            }
+            val runtimeNative = RecordingRuntimeNative()
+            val runtime = NuxieRuntime(runtimeNative)
+            val presenterFactory = PrimerDefaultRunnerFactory.createPresenterFactory(
+                appContext = activity.applicationContext,
+                currentActivity = { activity },
+                runtime = runtime,
+                frameScheduler = {},
+                mainDispatcher = dispatcher,
+                workDispatcher = dispatcher,
+                ioDispatcher = dispatcher,
+            )
+            val transport = FakeHttpAssetTransport().apply {
+                register(
+                    publication,
+                    planBytes,
+                    viewsBytes,
+                    mapOf("assets/effect.shader" to shaderBytes),
+                )
+            }
+            val inertStoreService = object : PrimerStoreService {
+                override suspend fun product(id: String): PrimerStoreProduct? = null
+                override suspend fun purchase(id: String, person: Long, publication: PrimerPublication): PrimerPurchaseStatus =
+                    PrimerPurchaseStatus.CANCELLED
+                override suspend fun restore(person: Long): PrimerPurchaseStatus = PrimerPurchaseStatus.CANCELLED
+            }
+            val request = PrimerRecordPresenterRequest(
+                publication = publication,
+                assetBase = TEST_ASSET_BASE,
+                person = 1L,
+                plan = planBytes,
+                views = viewsBytes,
+                store = PrimerStore(inertStoreService, person = 1L, publication = publication),
+                files = PrimerFiles(File(tempDir, "files"), transport, dispatcher),
+                keepDisk = { true },
+                tracked = {},
+                serverCall = { _ -> },
+                onDownloadChanged = {},
+            )
+            val presenter = presenterFactory.create(request) as PrimerMachineSheetPresenter
+            val session = PrimerMachineNativeSession.open(planBytes, viewsBytes, machineApi)
+            presenter.start(
+                beginning = PrimerRecordStart.Event("app_open", emptyMap()),
+                lend = { build -> build(session) },
+            )
+            advanceUntilIdle()
+
+            assertTrue(runtimeNative.registeredTrustedShaders.isEmpty())
+            assertTrue(runtimeNative.registeredUntrustedShaders["assets/effect.shader"]?.contentEquals(shaderBytes) == true)
 
             presenter.end()
             advanceUntilIdle()

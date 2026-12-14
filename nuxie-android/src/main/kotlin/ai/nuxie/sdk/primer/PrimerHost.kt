@@ -1248,10 +1248,15 @@ internal class PrimerHost(
             runCatching { URI(url.toExternalForm()) }.getOrNull()
         }
         val defaultEnv = activeServices.syncChannel?.defaultPublicationEnvironment ?: "live"
+        val trustRoots = activeServices.syncChannel?.publicationTrustRoots ?: emptyList()
         val published = snapshot.published
         if (mayListPublications && published != null && effectiveAssetBase != null) {
             val publications = published.experiences.mapNotNull { entry ->
-                PrimerPublication.fromSyncEntry(entry, defaultEnvironment = defaultEnv)
+                PrimerPublication.fromSyncEntry(
+                    entry,
+                    defaultEnvironment = defaultEnv,
+                    trustedKeys = trustRoots,
+                )
             }
             val nextWanted = Wanted.ListedPublications(
                 publications = publications,
