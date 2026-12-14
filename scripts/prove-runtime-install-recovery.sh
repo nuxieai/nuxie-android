@@ -29,9 +29,28 @@ rsync -a \
 
 write_pin() {
   local checksum="${1}"
-  local url="${2:-file:///does-not-exist}"
-  printf '{\n  "release": "proof-release",\n  "url": "%s",\n  "checksum": "%s"\n}\n' \
-    "${url}" "${checksum}" > "${WORKSPACE}/runtime/artifact.json"
+  local url="${2:-https://example.invalid/NuxieRuntimeAndroid.zip}"
+  cat > "${WORKSPACE}/runtime/artifact.json" <<EOF
+{
+  "release": "proof-release",
+  "url": "${url}",
+  "checksum": "${checksum}",
+  "sourceRepo": "nuxieai/nuxie-runtime",
+  "sourceBranch": "main",
+  "sourceCommit": "4879fee60d6b91fe2d1b50859ee8d87bb96eb90a",
+  "luauBytecodeVersionMin": 3,
+  "luauBytecodeVersionMax": 11,
+  "features": [
+    "android-authored-wgsl",
+    "android-vulkan",
+    "scripting"
+  ],
+  "abis": [
+    "arm64-v8a",
+    "x86_64"
+  ]
+}
+EOF
 }
 
 write_artifact_set() {

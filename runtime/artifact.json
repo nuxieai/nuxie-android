@@ -5,6 +5,8 @@
   "sourceRepo": "nuxieai/nuxie-runtime",
   "sourceBranch": "main",
   "sourceCommit": "4879fee60d6b91fe2d1b50859ee8d87bb96eb90a",
+  "luauBytecodeVersionMin": 3,
+  "luauBytecodeVersionMax": 11,
   "features": [
     "android-authored-wgsl",
     "android-vulkan",

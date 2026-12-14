@@ -250,7 +250,7 @@
   "moduleExtensions": {
     "//scripts/bazel:repositories.bzl%runtime_artifacts": {
       "general": {
-        "bzlTransitiveDigest": "kVQ0QufqTqT0RcvGp6PgaEiDzYfhxH08nxtWlRzves4=",
+        "bzlTransitiveDigest": "ivD+N0JQI+/V3j+p4+xcGSDB66CQZxm9Af4psPWvwzI=",
         "usagesDigest": "QFfwvYMgLAAcY3h3Z8cqaYjaEPimvjuRt2HldBYqprU=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
