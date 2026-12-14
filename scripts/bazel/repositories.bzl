@@ -13,6 +13,7 @@ def _runtime_impl(ctx):
     if python == None:
         fail("python3 is required to verify runtime artifact inputs")
     verifier = ctx.path(ctx.attr.verifier)
+    ctx.watch(verifier)
     budget = ctx.path(ctx.attr.budget)
     directory = ctx.path(ctx.attr.pin).dirname
     tree = directory.get_child("prebuilt")
@@ -30,7 +31,12 @@ def _runtime_impl(ctx):
         for path in _FILES:
             ctx.symlink(tree.get_child(path), path)
     else:
-        pin = json.decode(ctx.read(ctx.attr.pin))
+        pin_path = ctx.path(ctx.attr.pin)
+        ctx.watch(pin_path)
+        verify = ctx.execute([python, verifier, "verify-pin", "--pin", pin_path, "--print-json"])
+        if verify.return_code:
+            fail("Runtime artifact pin verification failed:\n" + verify.stderr.strip())
+        pin = json.decode(verify.stdout)
         if pin["abis"] != ["arm64-v8a", "x86_64"]:
             fail("The SDK requires exactly arm64-v8a and x86_64 runtime artifacts")
         ctx.download(url = pin["url"], sha256 = pin["checksum"], output = "runtime.zip")

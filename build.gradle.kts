@@ -302,7 +302,23 @@ val runtimeFetch by tasks.registering {
       return@doLast
     }
 
-    val pin = readJsonObject(runtimeArtifactPin)
+    // Validate and read the published pin through the exact same verifier used
+    // by Bazel so recovery and download consume one validated snapshot.
+    val pinVerification = providers.exec {
+      commandLine(
+        "python3", "scripts/bazel/runtime_artifacts.py", "verify-pin",
+        "--pin", runtimeArtifactPin, "--print-json",
+      )
+      isIgnoreExitValue = true
+    }
+    if (pinVerification.result.get().exitValue != 0) {
+      val detail = pinVerification.standardError.asText.get().trim()
+        .ifEmpty { "runtime/artifact.json pin validation failed." }
+      throw GradleException(detail)
+    }
+    val pin = runCatching { JsonSlurper().parseText(pinVerification.standardOutput.asText.get()) as? Map<*, *> }
+      .getOrNull()
+      ?: throw GradleException("runtime/artifact.json must contain a JSON object.")
     val release = requiredString(pin, "release", runtimeArtifactPin)
     val url = requiredString(pin, "url", runtimeArtifactPin)
     val expectedChecksum = requiredString(pin, "checksum", runtimeArtifactPin)
