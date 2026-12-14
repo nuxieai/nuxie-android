@@ -26,8 +26,13 @@ internal data class NuxSignatureEntry(
     )
 
     companion object {
+        private val ALLOWED_KEYS = setOf("algorithm", "keyId", "signedAt", "signature")
+
         fun fromJson(element: JsonElement): NuxSignatureEntry {
             val obj = SyncJsonCodec.requireObject(element, "signature entry")
+            if (obj.keys != ALLOWED_KEYS) {
+                throw SyncJsonDecodeException("Unexpected signature entry keys: ${obj.keys.sorted()}")
+            }
             val algorithm = SyncJsonCodec.requireString(obj, "algorithm")
             val keyId = SyncJsonCodec.requireString(obj, "keyId")
             val signedAt = SyncJsonCodec.requireString(obj, "signedAt")
@@ -58,9 +63,13 @@ internal data class NuxSignatureEnvelope(
 
     companion object {
         const val SUPPORTED_SCHEMA = "nux.signature.v1"
+        private val ALLOWED_KEYS = setOf("schema", "manifestSha256", "signatures")
 
         fun fromJson(element: JsonElement): NuxSignatureEnvelope {
             val obj = SyncJsonCodec.requireObject(element, "signature")
+            if (obj.keys != ALLOWED_KEYS) {
+                throw SyncJsonDecodeException("Unexpected signature envelope keys: ${obj.keys.sorted()}")
+            }
             val schema = SyncJsonCodec.requireString(obj, "schema")
             if (schema != SUPPORTED_SCHEMA) {
                 throw SyncJsonDecodeException("Unsupported signature envelope schema: $schema")
@@ -156,14 +165,16 @@ internal object NuxTrustRoots {
 }
 
 /**
- * Strict Ed25519 bundle manifest signature verifier matching
- * `tools/nuxie-editor/crates/nux-bundle-verify` and `@nuxie/models/nux-bundle-signing`.
+ * Strict Ed25519 bundle manifest signature verifier matching the
+ * `nux-bundle-sig-v1` detached bundle signing specification.
  */
 internal object NuxBundleSignatureVerifier {
     val DOMAIN_PREFIX: ByteArray = "nux-bundle-sig-v1\u0000".encodeToByteArray()
     const val PUBLIC_KEY_PREFIX = "nuxpub1:"
     const val MAX_MANIFEST_BYTES = 1024 * 1024
     const val MAX_SIGNATURES = 8
+    const val MAX_SIGNED_AT_BYTES = 64
+    const val MAX_PUBLIC_KEY_TEXT_BYTES = 256
 
     private val SPKI_PREFIX = byteArrayOf(
         0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65,
@@ -210,23 +221,33 @@ internal object NuxBundleSignatureVerifier {
         return out.toString()
     }
 
-    /** Pure-Kotlin strict RFC 4648 Base64 decoder rejecting whitespace/garbage and non-canonical padding. */
-    fun decodeBase64Strict(value: String): ByteArray? {
-        val trimmed = value.trim()
-        if (trimmed.isEmpty() || trimmed.length % 4 != 0) return null
-        val quadCount = trimmed.length / 4
+    /**
+     * Pure-Kotlin strict RFC 4648 §4 canonical padded Base64 decoder rejecting any
+     * whitespace, non-ASCII characters, non-canonical padding bits, or inputs
+     * exceeding [maxDecodedBytes] before allocation/decoding.
+     */
+    fun decodeBase64Strict(value: String, maxDecodedBytes: Int? = null): ByteArray? {
+        if (value.isEmpty() || value.length % 4 != 0) return null
+        val quadCount = value.length / 4
+        if (maxDecodedBytes != null) {
+            if (maxDecodedBytes < 0) return null
+            val maxQuartets = (maxDecodedBytes / 3) + if (maxDecodedBytes % 3 == 0) 0 else 1
+            if (quadCount > maxQuartets) return null
+        }
         var pad = 0
-        if (trimmed[trimmed.length - 1] == '=') pad += 1
-        if (trimmed[trimmed.length - 2] == '=') pad += 1
-        val out = ByteArray(quadCount * 3 - pad)
+        if (value[value.length - 1] == '=') pad += 1
+        if (value[value.length - 2] == '=') pad += 1
+        val decodedLen = quadCount * 3 - pad
+        if (maxDecodedBytes != null && decodedLen > maxDecodedBytes) return null
+        val out = ByteArray(decodedLen)
         var outIndex = 0
 
         for (q in 0 until quadCount) {
             val base = q * 4
-            val c0 = trimmed[base]
-            val c1 = trimmed[base + 1]
-            val c2 = trimmed[base + 2]
-            val c3 = trimmed[base + 3]
+            val c0 = value[base]
+            val c1 = value[base + 1]
+            val c2 = value[base + 2]
+            val c3 = value[base + 3]
 
             val v0 = decodeBase64Char(c0)
             val v1 = decodeBase64Char(c1)
@@ -273,9 +294,13 @@ internal object NuxBundleSignatureVerifier {
 
     fun parsePublicKey(input: String): ByteArray? {
         val trimmed = input.trim()
+        if (trimmed.isEmpty() || trimmed.encodeToByteArray().size > MAX_PUBLIC_KEY_TEXT_BYTES) {
+            return null
+        }
         val raw: ByteArray = when {
             trimmed.startsWith(PUBLIC_KEY_PREFIX) -> {
-                decodeBase64Strict(trimmed.removePrefix(PUBLIC_KEY_PREFIX)) ?: return null
+                decodeBase64Strict(trimmed.removePrefix(PUBLIC_KEY_PREFIX), maxDecodedBytes = 32)
+                    ?: return null
             }
             trimmed.startsWith("-----BEGIN PUBLIC KEY-----") -> {
                 val lines = trimmed.lines().map { it.trim() }.filter { it.isNotEmpty() }
@@ -285,13 +310,15 @@ internal object NuxBundleSignatureVerifier {
                 ) {
                     return null
                 }
-                val der = decodeBase64Strict(lines.subList(1, lines.size - 1).joinToString(""))
-                    ?: return null
+                val der = decodeBase64Strict(
+                    lines.subList(1, lines.size - 1).joinToString(""),
+                    maxDecodedBytes = 44,
+                ) ?: return null
                 if (der.size != 44 || !hasPrefix(der, SPKI_PREFIX)) return null
                 der.copyOfRange(12, 44)
             }
             else -> {
-                val decoded = decodeBase64Strict(trimmed) ?: return null
+                val decoded = decodeBase64Strict(trimmed, maxDecodedBytes = 44) ?: return null
                 if (decoded.size == 44 && hasPrefix(decoded, SPKI_PREFIX)) {
                     decoded.copyOfRange(12, 44)
                 } else {
@@ -344,17 +371,26 @@ internal object NuxBundleSignatureVerifier {
         val actualSha256 = sha256Hex(manifestBytes)
         if (envelope.manifestSha256 != actualSha256) return null
 
-        val payload = buildSigningPayload(manifestBytes)
+        // Pass 1: validate every signature entry structurally before attempting
+        // cryptographic verification so a malformed rotation entry rejects the
+        // entire envelope regardless of entry order.
+        val parsedEntries = ArrayList<Pair<NuxSignatureEntry, ByteArray>>(envelope.signatures.size)
         for (entry in envelope.signatures) {
             if (entry.algorithm != "ed25519" ||
                 !isValidKeyId(entry.keyId) ||
+                entry.signedAt.encodeToByteArray().size > MAX_SIGNED_AT_BYTES ||
                 entry.signedAt.trim().isEmpty()
             ) {
-                continue
+                return null
             }
-            val sigBytes = decodeBase64Strict(entry.signature) ?: continue
-            if (sigBytes.size != 64) continue
+            val sigBytes = decodeBase64Strict(entry.signature, maxDecodedBytes = 64) ?: return null
+            if (!NuxEd25519Verifier.isCanonicalSignatureEncoding(sigBytes)) return null
+            parsedEntries.add(entry to sigBytes)
+        }
 
+        val payload = buildSigningPayload(manifestBytes)
+        // Pass 2: cryptographic verification across well-formed entries.
+        for ((entry, sigBytes) in parsedEntries) {
             for ((index, pin) in pinnedKeys.withIndex()) {
                 if (pin.keyId != null && pin.keyId != entry.keyId) continue
                 if (NuxEd25519Verifier.verifyStrict(pin.publicKeyBytes, payload, sigBytes)) {

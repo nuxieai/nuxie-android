@@ -4,6 +4,7 @@ import ai.nuxie.sdk.logging.NuxieLog
 import ai.nuxie.sdk.sync.HeldCopies
 import ai.nuxie.sdk.sync.HeldCopy
 import ai.nuxie.sdk.sync.SyncEndpoints
+import ai.nuxie.sdk.sync.SyncPublished
 import ai.nuxie.sdk.sync.SyncStateSnapshot
 import java.io.File
 import java.net.URI
@@ -160,6 +161,15 @@ internal class NuxHost(
     private var hereAllowedDistinctIds: Set<String> = emptySet()
     private var deviceSyncProviderOwner: UUID? = null
     private var activeDeviceInstallId: UUID? = null
+    private data class VerifiedCatalogCacheKey(
+        val published: SyncPublished,
+        val defaultEnvironment: String,
+        val trustRoots: List<NuxPinnedPublicKey>,
+    )
+    private var verifiedCatalogCache: Pair<VerifiedCatalogCacheKey, List<NuxPublication>>? = null
+    private var catalogIncomplete: Boolean = false
+    private var catalogProvisional: Boolean = false
+    private val retainedOmittedFiles = HashMap<String, Set<String>>()
     private var lastAppliedStateSequence: ULong = 0uL
     private var wipeDisksWithoutPreservingTracks: Boolean = false
     private var deviceStateJob: Job? = null
@@ -321,6 +331,9 @@ internal class NuxHost(
         if (services?.syncChannel != null) return@withContext
         if (here == null) here = person
         if (person != here || !heard(admission)) return@withContext
+        catalogIncomplete = false
+        catalogProvisional = false
+        retainedOmittedFiles.clear()
         wanted = Wanted.ListedPublications(
             publications = publications,
             base = assetBase,
@@ -339,6 +352,9 @@ internal class NuxHost(
         when (reason) {
             NuxWithdrawal.PERSON_CHANGED -> return@withContext
             NuxWithdrawal.CLEARED -> {
+                catalogIncomplete = false
+                catalogProvisional = false
+                retainedOmittedFiles.clear()
                 wanted = Wanted.Withdrawn
                 endingAll = true
             }
@@ -431,6 +447,10 @@ internal class NuxHost(
         hereAllowedDistinctIds = emptySet()
         activeDeviceInstallId = null
         lastAppliedStateSequence = 0uL
+        verifiedCatalogCache = null
+        catalogIncomplete = false
+        catalogProvisional = false
+        retainedOmittedFiles.clear()
         wipeDisksWithoutPreservingTracks = false
         admission = 0L
         offers.clear()
@@ -1008,11 +1028,24 @@ internal class NuxHost(
                 }
             }
         }
+        val verifiedIds = next.mapTo(HashSet()) { it.id }
         for (gone in currentOpen) {
             if (next.none { it === gone }) {
+                if ((catalogIncomplete || catalogProvisional) && gone.id !in verifiedIds) {
+                    val hashes = HashSet<String>().apply {
+                        add(gone.publication.plan.sha256)
+                        for (asset in gone.publication.assets) {
+                            add(asset.sha256)
+                        }
+                    }
+                    retainedOmittedFiles[gone.id] = hashes
+                }
                 gone.closing = true
                 gone.fetching.forEach { it.cancel() }
             }
+        }
+        for (experience in next) {
+            retainedOmittedFiles.remove(experience.id)
         }
         val closingTail = listed.filter { it.closing }
         listed.clear()
@@ -1023,15 +1056,15 @@ internal class NuxHost(
 
     private fun keepStored(activeServices: NuxExperienceServices) {
         val currentDisk = disk(activeServices)
-        when (wanted) {
+        val currentWanted = wanted
+        when (currentWanted) {
             Wanted.Unheard, Wanted.Held -> {
                 here?.let { currentDisk.keepPerson(it) }
                 return
             }
-            Wanted.Withdrawn, is Wanted.ListedPublications -> Unit
+            is Wanted.ListedPublications, Wanted.Withdrawn -> Unit
         }
         val disks = devices.keys.toMutableList()
-        val currentWanted = wanted
         if (currentWanted is Wanted.ListedPublications) {
             for (listing in openListings()) {
                 disks.add(
@@ -1044,6 +1077,54 @@ internal class NuxHost(
             }
         }
         val stored = HashSet<String>()
+        if (currentWanted is Wanted.ListedPublications && (catalogIncomplete || catalogProvisional)) {
+            // Partial or provisional catalog: protect session disks that may belong
+            // to omitted or newer unconfirmed versions, protect pre-existing cached
+            // files via `namePartial` baseline, and preserve last verified asset
+            // hashes for experiences omitted by partial updates.
+            if (!catalogProvisional) {
+                val verifiedExperienceIds = openListings().mapTo(HashSet()) { it.id }
+                for (left in currentDisk.leaving(disks, person = currentWanted.person)) {
+                    if (left.about.experience !in verifiedExperienceIds ||
+                        (!wipeDisksWithoutPreservingTracks &&
+                            holdsUncapturedTracks(left, currentWanted.person, activeServices))
+                    ) {
+                        disks.add(left.kept)
+                        stored.add(left.about.plan)
+                    }
+                }
+            } else {
+                for (left in currentDisk.leaving(disks, person = currentWanted.person)) {
+                    stored.add(left.about.plan)
+                }
+            }
+            for (hashes in retainedOmittedFiles.values) {
+                stored.addAll(hashes)
+            }
+            val named = listed + records.map { it.experience }
+            for (experience in named) {
+                stored.add(experience.publication.plan.sha256)
+                for (asset in experience.publication.assets) {
+                    stored.add(asset.sha256)
+                }
+            }
+            keptFiles.namePartial(stored)
+            val files = activeServices.files
+            val before = pruning
+            pruning = actorScope.launch {
+                before?.join()
+                withContext(ioDispatcher) {
+                    files.keep(keptFiles)
+                }
+            }
+            if (catalogProvisional) {
+                currentDisk.keepPerson(currentWanted.person)
+            } else {
+                currentDisk.keep(disks)
+            }
+            return
+        }
+        retainedOmittedFiles.clear()
         val activePerson = here
         if (activePerson != null && !wipeDisksWithoutPreservingTracks) {
             for (left in currentDisk.leaving(disks, person = activePerson)) {
@@ -1173,6 +1254,9 @@ internal class NuxHost(
                 activeDeviceInstallId = incomingInstallId
                 pendingInitialDeviceSnapshot = null
                 wanted = Wanted.Withdrawn
+                catalogIncomplete = false
+                catalogProvisional = false
+                retainedOmittedFiles.clear()
                 endingAll = true
                 refusals.clear()
                 wipeDisksWithoutPreservingTracks = true
@@ -1188,6 +1272,9 @@ internal class NuxHost(
             activeServices.store.clearOwnershipCache()
             pendingInitialDeviceSnapshot = null
             wanted = Wanted.Withdrawn
+            catalogIncomplete = false
+            catalogProvisional = false
+            retainedOmittedFiles.clear()
             endingAll = true
             refusals.clear()
             wipeDisksWithoutPreservingTracks = true
@@ -1231,13 +1318,34 @@ internal class NuxHost(
         val trustRoots = activeServices.syncChannel?.publicationTrustRoots ?: emptyList()
         val published = snapshot.published
         if (mayListPublications && published != null && effectiveAssetBase != null) {
-            val publications = published.experiences.mapNotNull { entry ->
-                NuxPublication.fromSyncEntry(
-                    entry,
+            val preverified = published.verifiedCatalog
+            val publications = if (preverified != null &&
+                preverified.matches(defaultEnvironment = defaultEnv, trustRoots = trustRoots)
+            ) {
+                preverified.publications
+            } else {
+                val cacheKey = VerifiedCatalogCacheKey(
+                    published = published,
                     defaultEnvironment = defaultEnv,
-                    trustedKeys = trustRoots,
+                    trustRoots = trustRoots,
                 )
+                val cached = verifiedCatalogCache
+                if (cached != null && cached.first == cacheKey) {
+                    cached.second
+                } else {
+                    val verified = published.experiences.mapNotNull { entry ->
+                        NuxPublication.fromSyncEntry(
+                            entry,
+                            defaultEnvironment = defaultEnv,
+                            trustedKeys = trustRoots,
+                        )
+                    }
+                    verifiedCatalogCache = cacheKey to verified
+                    verified
+                }
             }
+            val nextIncomplete = published.hasDroppedEntries
+            val nextProvisional = published.isProvisional
             val nextWanted = Wanted.ListedPublications(
                 publications = publications,
                 base = effectiveAssetBase,
@@ -1247,11 +1355,15 @@ internal class NuxHost(
             val changed = if (currentWanted is Wanted.ListedPublications) {
                 currentWanted.publications != publications ||
                     currentWanted.base != effectiveAssetBase ||
-                    currentWanted.person != person
+                    currentWanted.person != person ||
+                    catalogIncomplete != nextIncomplete ||
+                    catalogProvisional != nextProvisional
             } else {
                 true
             }
             if (changed || openListings().any { it.unfetched }) {
+                catalogIncomplete = nextIncomplete
+                catalogProvisional = nextProvisional
                 wanted = nextWanted
                 list()
                 settle()

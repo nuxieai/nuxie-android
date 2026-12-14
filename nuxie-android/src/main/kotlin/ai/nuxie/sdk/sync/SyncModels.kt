@@ -1,6 +1,8 @@
 package ai.nuxie.sdk.sync
 
 import ai.nuxie.sdk.logging.NuxieLog
+import ai.nuxie.sdk.nux.NuxPinnedPublicKey
+import ai.nuxie.sdk.nux.NuxPublication
 import ai.nuxie.sdk.nux.NuxSignatureEnvelope
 import java.net.URI
 import java.net.URL
@@ -968,22 +970,16 @@ internal data class SyncPublishedManifest(
 internal data class SyncPublishedExperience(
     val experience: String,
     val version: String,
-    val manifest: SyncPublishedManifest,
-    val manifestBytesBase64: String? = null,
-    val signature: NuxSignatureEnvelope? = null,
+    val manifestBytesBase64: String,
+    val signature: NuxSignatureEnvelope,
 ) {
     fun toJsonObject(): JsonObject = JsonObject(
-        buildMap {
-            put("experience", JsonPrimitive(experience))
-            put("version", JsonPrimitive(version))
-            put("manifest", manifest.toJsonObject())
-            if (manifestBytesBase64 != null) {
-                put("manifestBytesBase64", JsonPrimitive(manifestBytesBase64))
-            }
-            if (signature != null) {
-                put("signature", signature.toJsonObject())
-            }
-        },
+        mapOf(
+            "experience" to JsonPrimitive(experience),
+            "version" to JsonPrimitive(version),
+            "manifestBytesBase64" to JsonPrimitive(manifestBytesBase64),
+            "signature" to signature.toJsonObject(),
+        ),
     )
 
     companion object {
@@ -997,20 +993,13 @@ internal data class SyncPublishedExperience(
             if (version.isEmpty()) {
                 throw SyncJsonDecodeException("Empty version id")
             }
-            val manifest = SyncPublishedManifest.fromJson(
-                obj["manifest"] ?: throw SyncJsonDecodeException("Missing required field 'manifest'"),
-            )
-            val manifestBytesBase64 = SyncJsonCodec.optionalString(obj, "manifestBytesBase64")
+            val manifestBytesBase64 = SyncJsonCodec.requireString(obj, "manifestBytesBase64")
             val rawSignature = obj["signature"]
-            val signature = if (rawSignature != null && rawSignature !is JsonNull) {
-                NuxSignatureEnvelope.fromJson(rawSignature)
-            } else {
-                null
-            }
+                ?: throw SyncJsonDecodeException("Missing required field 'signature'")
+            val signature = NuxSignatureEnvelope.fromJson(rawSignature)
             return SyncPublishedExperience(
                 experience = experience,
                 version = version,
-                manifest = manifest,
                 manifestBytesBase64 = manifestBytesBase64,
                 signature = signature,
             )
@@ -1018,12 +1007,51 @@ internal data class SyncPublishedExperience(
     }
 }
 
+internal class VerifiedPublishedCatalog(
+    val publications: List<NuxPublication>,
+    val defaultEnvironment: String,
+    val trustRoots: List<NuxPinnedPublicKey>,
+) {
+    fun matches(
+        defaultEnvironment: String,
+        trustRoots: List<NuxPinnedPublicKey>,
+    ): Boolean = this.defaultEnvironment == defaultEnvironment && this.trustRoots == trustRoots
+}
+
 internal data class SyncPublished(
     val tag: String,
     val experiences: List<SyncPublishedExperience> = emptyList(),
     val countedEvents: List<String> = emptyList(),
     val assetBaseUrl: String? = null,
+    val hasDroppedEntries: Boolean = false,
+    val isProvisional: Boolean = false,
+    val isFromOrigin: Boolean = false,
 ) {
+    /**
+     * In-memory flag set when [fromJson] dropped one or more malformed or
+     * unsigned entries from raw JSON, so hydration knows to rewrite `state_json`.
+     */
+    var droppedDuringDecode: Boolean = false
+        private set
+
+    internal fun markDroppedDuringDecode() {
+        droppedDuringDecode = true
+    }
+
+    /**
+     * In-memory verified publications attached by [SyncStore.filterVerifiedPublished]
+     * so [NuxHost] can reuse them without re-verifying Ed25519 signatures.
+     */
+    internal var verifiedCatalog: VerifiedPublishedCatalog? = null
+
+    /**
+     * `true` when this catalog can satisfy startup without falling back to Edge:
+     * either at least one entry verified cleanly, or the catalog is genuinely
+     * empty (no rows were dropped during decoding or signature verification).
+     */
+    val hasUsableCatalog: Boolean
+        get() = experiences.isNotEmpty() || !hasDroppedEntries
+
     fun toJsonObject(): JsonObject = JsonObject(
         buildMap {
             put("tag", JsonPrimitive(tag))
@@ -1032,23 +1060,35 @@ internal data class SyncPublished(
             if (assetBaseUrl != null) {
                 put("asset_base_url", JsonPrimitive(assetBaseUrl))
             }
+            if (hasDroppedEntries) {
+                put("has_dropped_entries", JsonPrimitive(true))
+            }
+            if (isProvisional) {
+                put("is_provisional", JsonPrimitive(true))
+            }
+            if (isFromOrigin) {
+                put("is_from_origin", JsonPrimitive(true))
+            }
         },
     )
 
     companion object {
         /**
-         * Lossy per-entry decoding for `experiences`: one malformed manifest is skipped and logged
-         * rather than dropping valid sibling Experiences.
+         * Lossy per-entry decoding for `experiences`: one malformed or unsigned entry
+         * is skipped and logged rather than dropping valid sibling Experiences, while
+         * recording [hasDroppedEntries] so incomplete tags are never cached.
          */
         fun fromJson(element: JsonElement): SyncPublished {
             val obj = SyncJsonCodec.requireObject(element, "published")
             val tag = SyncJsonCodec.requireString(obj, "tag")
             val rawExperiences = SyncJsonCodec.requireArray(obj, "experiences")
             val experiences = ArrayList<SyncPublishedExperience>(rawExperiences.size)
+            var dropped = false
             for ((index, rawEntry) in rawExperiences.withIndex()) {
                 try {
                     experiences.add(SyncPublishedExperience.fromJson(rawEntry))
                 } catch (error: SyncJsonDecodeException) {
+                    dropped = true
                     NuxieLog.w(
                         "NuxieSync",
                         "SyncPublished dropped unreadable experience",
@@ -1060,12 +1100,20 @@ internal data class SyncPublished(
             val countedEvents = SyncJsonCodec.optionalStringList(obj, "counted_events")
             val rawAssetBase = SyncJsonCodec.optionalString(obj, "asset_base_url")?.trim()
             val assetBaseUrl = rawAssetBase?.takeIf { it.isNotEmpty() }
+            val persistedDropped = SyncJsonCodec.optionalBoolean(obj, "has_dropped_entries") ?: false
+            val persistedProvisional = SyncJsonCodec.optionalBoolean(obj, "is_provisional") ?: false
+            val persistedFromOrigin = SyncJsonCodec.optionalBoolean(obj, "is_from_origin") ?: false
             return SyncPublished(
                 tag = tag,
                 experiences = experiences,
                 countedEvents = countedEvents,
                 assetBaseUrl = assetBaseUrl,
-            )
+                hasDroppedEntries = dropped || persistedDropped || persistedProvisional,
+                isProvisional = persistedProvisional,
+                isFromOrigin = persistedFromOrigin,
+            ).apply {
+                droppedDuringDecode = dropped
+            }
         }
     }
 }
@@ -1603,7 +1651,15 @@ internal data class SyncStateSnapshot(
     val isTombstoned: Boolean = false,
     val pendingRegionFactsReset: Boolean = false,
     val publishedETag: String? = null,
+    val preserveCachedDisksUntilSync: Boolean = false,
 ) {
+    /**
+     * In-memory monotonic commit version stamped by [SyncStore] on every state write
+     * (excluded from `equals`/`hashCode`/`toJsonObject`) so concurrent off-lane
+     * publishers cannot roll back a newer `/v1/sync` snapshot in [SyncCoordinator.publish].
+     */
+    internal var storeCommitVersion: ULong = 0uL
+
     val isGone: Boolean
         get() = isTombstoned
 
@@ -1611,7 +1667,7 @@ internal data class SyncStateSnapshot(
         get() = if (pendingRegionFactsReset) null else facts?.revision
 
     val publishedTag: String?
-        get() = published?.tag
+        get() = published?.takeIf { !it.hasDroppedEntries }?.tag
 
     val countedEvents: Set<String>
         get() = published?.countedEvents?.toSet() ?: emptySet()
@@ -1661,6 +1717,7 @@ internal data class SyncStateSnapshot(
             put("isTombstoned", JsonPrimitive(isTombstoned))
             put("pendingRegionFactsReset", JsonPrimitive(pendingRegionFactsReset))
             if (publishedETag != null) put("publishedETag", JsonPrimitive(publishedETag))
+            if (preserveCachedDisksUntilSync) put("preserveCachedDisksUntilSync", JsonPrimitive(true))
         },
     )
 
@@ -1693,6 +1750,7 @@ internal data class SyncStateSnapshot(
                 isTombstoned = SyncJsonCodec.optionalBoolean(obj, "isTombstoned") ?: false,
                 pendingRegionFactsReset = SyncJsonCodec.optionalBoolean(obj, "pendingRegionFactsReset") ?: false,
                 publishedETag = SyncJsonCodec.optionalString(obj, "publishedETag"),
+                preserveCachedDisksUntilSync = SyncJsonCodec.optionalBoolean(obj, "preserveCachedDisksUntilSync") ?: false,
             )
         }
     }

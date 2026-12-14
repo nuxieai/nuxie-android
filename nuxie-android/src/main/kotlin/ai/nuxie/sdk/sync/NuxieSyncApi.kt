@@ -5,11 +5,14 @@ import ai.nuxie.sdk.logging.NuxieLog
 import ai.nuxie.sdk.network.HttpCancellation
 import ai.nuxie.sdk.network.HttpTransport
 import ai.nuxie.sdk.network.HttpUrlConnectionTransport
+import ai.nuxie.sdk.network.StrictJsonValidator
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.text.ParsePosition
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -133,7 +136,7 @@ internal class NuxieSyncApi(
             timeoutMillis = requestTimeoutMillis,
         )
         validateStatus(response, RouteKind.SYNC)
-        return decodeJson(response.body, SyncResponse::fromJson)
+        return decodeStrictCatalogJson(response.body, insidePublishedObject = true, SyncResponse::fromJson)
     }
 
     override suspend fun playStorePurchase(
@@ -277,7 +280,7 @@ internal class NuxieSyncApi(
             return SyncPublishedFetchResult.NotModified(etag = etag)
         }
         validateStatus(response, RouteKind.PUBLISHED)
-        val published = decodeJson(response.body, SyncPublished::fromJson)
+        val published = decodeStrictCatalogJson(response.body, insidePublishedObject = false, SyncPublished::fromJson)
         return SyncPublishedFetchResult.Modified(published = published, etag = etag)
     }
 
@@ -511,6 +514,26 @@ internal class NuxieSyncApi(
                 home = SyncJsonCodec.optionalString(obj, "home"),
             )
         }.getOrNull()
+    }
+
+    private fun <T> decodeStrictCatalogJson(
+        bytes: ByteArray,
+        insidePublishedObject: Boolean,
+        parser: (JsonElement) -> T,
+    ): T = try {
+        val text = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .decode(ByteBuffer.wrap(bytes))
+            .toString()
+        val sanitized = StrictJsonValidator.sanitizeCatalogJson(
+            text = text,
+            insidePublishedObject = insidePublishedObject,
+        )
+        val obj = SyncJsonCodec.parseObject(sanitized)
+        parser(obj)
+    } catch (error: Exception) {
+        throw NuxieSyncApiError.DecodingError(error.message ?: error.javaClass.simpleName)
     }
 
     private fun <T> decodeJson(bytes: ByteArray, parser: (JsonElement) -> T): T = try {

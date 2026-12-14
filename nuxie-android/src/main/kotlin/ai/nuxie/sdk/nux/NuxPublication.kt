@@ -1,11 +1,14 @@
 package ai.nuxie.sdk.nux
 
 import ai.nuxie.sdk.logging.NuxieLog
+import ai.nuxie.sdk.network.StrictJsonValidator
 import ai.nuxie.sdk.sync.SyncJsonCodec
 import ai.nuxie.sdk.sync.SyncPublishedAsset
 import ai.nuxie.sdk.sync.SyncPublishedExperience
 import ai.nuxie.sdk.sync.SyncPublishedFile
 import ai.nuxie.sdk.sync.SyncPublishedManifest
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -134,87 +137,60 @@ internal data class NuxPublication(
          * Builds a validated [NuxPublication] from a `published.experiences[]` entry
          * returned by `apps/nuxie-device` or `apps/nuxie-device-edge`.
          *
-         * When `manifestBytesBase64` and `signature` are present, strict Ed25519
-         * verification runs over `"nux-bundle-sig-v1\0" || manifestBytes` BEFORE
-         * parsing the manifest directly from those verified bytes. Partial or
-         * invalid signatures fail closed (returning `null`). Unsigned legacy rows
-         * fail when [requireSignedManifests] is `true`, and otherwise carry
-         * `hasVerifiedEd25519Signature = false` (gating native shaders off).
+         * Strict Ed25519 verification runs over `"nux-bundle-sig-v1\0" || manifestBytes`
+         * BEFORE parsing the manifest directly from those verified bytes. Unsigned,
+         * malformed, or untrusted entries always fail closed (returning `null`).
          */
         fun fromSyncEntry(
             entry: SyncPublishedExperience,
             defaultEnvironment: String,
-            trustedKeys: List<NuxPinnedPublicKey> = emptyList(),
-            requireSignedManifests: Boolean = false,
+            trustedKeys: List<NuxPinnedPublicKey>,
         ): NuxPublication? {
-            val encodedBytes = entry.manifestBytesBase64
-            val envelope = entry.signature
-            val manifest: SyncPublishedManifest
-            val verifiedEd25519: Boolean
-
-            if (encodedBytes != null && envelope != null) {
-                val rawManifestBytes = NuxBundleSignatureVerifier.decodeBase64Strict(encodedBytes)
-                if (rawManifestBytes == null ||
-                    NuxBundleSignatureVerifier.verifyManifestSignature(
-                        manifestBytes = rawManifestBytes,
-                        envelope = envelope,
-                        pinnedKeys = trustedKeys,
-                    ) == null
-                ) {
-                    NuxieLog.w(
-                        "NuxieSync",
-                        "SyncPublished dropped experience due to failed Ed25519 manifest verification",
-                        null,
-                        NuxieLog.sensitive("experienceId", entry.experience),
-                    )
-                    return null
-                }
-                val parsedManifest = runCatching {
-                    SyncPublishedManifest.fromJson(SyncJsonCodec.parseObject(rawManifestBytes))
-                }.getOrNull()
-                if (parsedManifest == null) {
-                    NuxieLog.w(
-                        "NuxieSync",
-                        "SyncPublished dropped experience with unreadable signed manifest JSON",
-                        null,
-                        NuxieLog.sensitive("experienceId", entry.experience),
-                    )
-                    return null
-                }
-                manifest = parsedManifest
-                verifiedEd25519 = true
-            } else if (encodedBytes != null || envelope != null) {
+            val rawManifestBytes = NuxBundleSignatureVerifier.decodeBase64Strict(
+                entry.manifestBytesBase64,
+                maxDecodedBytes = NuxBundleSignatureVerifier.MAX_MANIFEST_BYTES,
+            )
+            if (rawManifestBytes == null ||
+                NuxBundleSignatureVerifier.verifyManifestSignature(
+                    manifestBytes = rawManifestBytes,
+                    envelope = entry.signature,
+                    pinnedKeys = trustedKeys,
+                ) == null
+            ) {
                 NuxieLog.w(
                     "NuxieSync",
-                    "SyncPublished dropped experience due to partial signature envelope",
+                    "SyncPublished dropped experience due to failed Ed25519 manifest verification",
                     null,
                     NuxieLog.sensitive("experienceId", entry.experience),
                 )
                 return null
-            } else {
-                if (requireSignedManifests) {
-                    NuxieLog.w(
-                        "NuxieSync",
-                        "SyncPublished dropped unsigned experience",
-                        null,
-                        NuxieLog.sensitive("experienceId", entry.experience),
-                    )
-                    return null
-                }
-                manifest = entry.manifest
-                verifiedEd25519 = false
+            }
+            val manifest = runCatching {
+                val manifestText = StrictJsonValidator.validateUtf8Json(
+                    Charsets.UTF_8.newDecoder()
+                        .onMalformedInput(CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(CodingErrorAction.REPORT)
+                        .decode(ByteBuffer.wrap(rawManifestBytes))
+                        .toString(),
+                )
+                SyncPublishedManifest.fromJson(SyncJsonCodec.parseObject(manifestText))
+            }.getOrNull()
+            if (manifest == null) {
+                NuxieLog.w(
+                    "NuxieSync",
+                    "SyncPublished dropped experience with unreadable signed manifest JSON",
+                    null,
+                    NuxieLog.sensitive("experienceId", entry.experience),
+                )
+                return null
             }
 
             if (manifest.schema != SUPPORTED_SCHEMA ||
                 entry.experience.isEmpty() ||
-                entry.version.isEmpty()
+                entry.version.isEmpty() ||
+                manifest.experienceId != entry.experience ||
+                manifest.experienceVersionId != entry.version
             ) {
-                return null
-            }
-            if (manifest.experienceId != null && manifest.experienceId != entry.experience) {
-                return null
-            }
-            if (manifest.experienceVersionId != null && manifest.experienceVersionId != entry.version) {
                 return null
             }
             val resolvedVersionNumber = manifest.versionNumber ?: 1
@@ -247,7 +223,7 @@ internal data class NuxPublication(
                 buildId = resolvedBuildId,
                 plan = plan,
                 assets = parsedAssets,
-                hasVerifiedEd25519Signature = verifiedEd25519,
+                hasVerifiedEd25519Signature = true,
             )
         }
 

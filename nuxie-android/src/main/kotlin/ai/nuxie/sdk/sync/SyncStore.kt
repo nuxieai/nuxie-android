@@ -1,5 +1,8 @@
 package ai.nuxie.sdk.sync
 
+import ai.nuxie.sdk.network.StrictJsonValidator
+import ai.nuxie.sdk.nux.NuxPinnedPublicKey
+import ai.nuxie.sdk.nux.NuxPublication
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteException
 import androidx.sqlite.SQLiteStatement
@@ -7,6 +10,8 @@ import androidx.sqlite.driver.AndroidSQLiteDriver
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ExecutionException
@@ -132,6 +137,8 @@ internal class SyncStore(
     installId: UUID? = null,
     maxItemBytes: Int = DEFAULT_MAX_ITEM_BYTES,
     private val nowMillis: () -> Long = System::currentTimeMillis,
+    private val publicationTrustRoots: List<NuxPinnedPublicKey> = emptyList(),
+    private val defaultPublicationEnvironment: String = "live",
 ) {
     val maxItemBytes: Int = maxOf(1, maxItemBytes)
 
@@ -149,6 +156,7 @@ internal class SyncStore(
     @Volatile
     private var cachedState: SyncStateSnapshot
 
+    private var storeCommitVersion: ULong = 0uL
     private var nextAnswersSyncSequence: ULong = 0uL
 
     /**
@@ -159,7 +167,7 @@ internal class SyncStore(
 
     init {
         val hydrated = try {
-            writerExecutor.submit<Pair<SyncInstallState, SyncStateSnapshot>> {
+            writerExecutor.submit<Triple<SyncInstallState, SyncStateSnapshot, SyncStateSnapshot?>> {
                 openAndHydrateLocked(initialDistinctId = initialDistinctId, installId = installId)
             }.get()
         } catch (error: ExecutionException) {
@@ -171,6 +179,11 @@ internal class SyncStore(
         }
         cachedInstall = hydrated.first
         cachedState = hydrated.second
+        hydrated.third?.let { pendingRawState ->
+            writerExecutor.submit {
+                runCatching { reverifyHydratedPublishedLocked(pendingRawState) }
+            }
+        }
     }
 
     // MARK: - Synchronous Frame-0 Reads
@@ -895,6 +908,10 @@ internal class SyncStore(
         sentPublishedTag: String?,
         wasOpen: Boolean,
     ): SyncApplyResult = onWriter { db ->
+        assertActiveLocked(expectedInstallId = installId, expectedDistinctIds = null)
+        val verifiedPublished = response.published?.let {
+            filterVerifiedPublished(it, defaultPublicationEnvironment, publicationTrustRoots)
+        }
         val committed = db.immediateTransaction {
             assertActiveLocked(expectedInstallId = installId, expectedDistinctIds = null)
 
@@ -969,7 +986,11 @@ internal class SyncStore(
                         }
                     }
                     nextAnswersHave = haveMap
-                    nextAnswersPublishedTag = response.published?.tag ?: sentPublishedTag
+                    nextAnswersPublishedTag = if (verifiedPublished != null) {
+                        if (verifiedPublished.hasDroppedEntries) null else verifiedPublished.tag
+                    } else {
+                        sentPublishedTag
+                    }
                     nextAnswersWereOpen = wasOpen
                     updatedAnswersSeq += 1uL
                     nextAnswersSyncSeq = updatedAnswersSeq
@@ -988,8 +1009,107 @@ internal class SyncStore(
                 nextAnswersWereOpen = false
             }
 
-            val nextPublished = response.published ?: cachedState.published
-            val nextPublishedETag = if (response.published != null && cachedState.published?.tag != response.published.tag) {
+            if (verifiedPublished != null &&
+                verifiedPublished.hasDroppedEntries &&
+                nextAnswersPublishedTag == verifiedPublished.tag
+            ) {
+                nextAnswersPublishedTag = null
+            }
+
+            val existingPublished = cachedState.published
+            val mergedSyncPublished = if (verifiedPublished != null &&
+                verifiedPublished.hasDroppedEntries &&
+                existingPublished != null &&
+                existingPublished.tag == verifiedPublished.tag &&
+                existingPublished.experiences.isNotEmpty()
+            ) {
+                val incomingEntriesById = HashMap<String, SyncPublishedExperience>()
+                for (entry in verifiedPublished.experiences) {
+                    incomingEntriesById.getOrPut(entry.experience) { entry }
+                }
+                val incomingPubsById = HashMap<String, NuxPublication>()
+                for (pub in verifiedPublished.verifiedCatalog?.publications.orEmpty()) {
+                    incomingPubsById.getOrPut(pub.experienceId) { pub }
+                }
+                val existingPubsById = HashMap<String, NuxPublication>()
+                for (pub in existingPublished.verifiedCatalog?.publications.orEmpty()) {
+                    existingPubsById.getOrPut(pub.experienceId) { pub }
+                }
+                val emittedIds = HashSet<String>()
+                val mergedEntries = ArrayList<SyncPublishedExperience>()
+                val baseCatalog = verifiedPublished.verifiedCatalog
+                val mergedPubs = if (baseCatalog != null) ArrayList<NuxPublication>() else null
+                var carriedOverFromExisting = false
+
+                for (existingEntry in existingPublished.experiences) {
+                    if (!emittedIds.add(existingEntry.experience)) continue
+                    val incomingEntry = incomingEntriesById[existingEntry.experience]
+                    if (incomingEntry != null) {
+                        mergedEntries.add(incomingEntry)
+                        val pub = incomingPubsById[incomingEntry.experience]
+                        if (mergedPubs != null && pub != null) mergedPubs.add(pub)
+                    } else {
+                        mergedEntries.add(existingEntry)
+                        carriedOverFromExisting = true
+                        val pub = existingPubsById[existingEntry.experience]
+                        if (mergedPubs != null && pub != null) mergedPubs.add(pub)
+                    }
+                }
+                for (incomingEntry in verifiedPublished.experiences) {
+                    if (emittedIds.add(incomingEntry.experience)) {
+                        mergedEntries.add(incomingEntry)
+                        val pub = incomingPubsById[incomingEntry.experience]
+                        if (mergedPubs != null && pub != null) mergedPubs.add(pub)
+                    }
+                }
+                verifiedPublished.copy(
+                    experiences = mergedEntries,
+                    hasDroppedEntries = true,
+                    isProvisional = existingPublished.isProvisional && carriedOverFromExisting,
+                    isFromOrigin = true,
+                ).apply {
+                    verifiedCatalog = if (baseCatalog != null &&
+                        mergedPubs != null &&
+                        mergedPubs.size == mergedEntries.size
+                    ) {
+                        VerifiedPublishedCatalog(
+                            publications = mergedPubs,
+                            defaultEnvironment = baseCatalog.defaultEnvironment,
+                            trustRoots = baseCatalog.trustRoots,
+                        )
+                    } else {
+                        null
+                    }
+                }
+            } else {
+                verifiedPublished?.copy(isProvisional = false, isFromOrigin = true)?.apply {
+                    verifiedCatalog = verifiedPublished.verifiedCatalog
+                }
+            }
+
+            val nextPublished = mergedSyncPublished ?: run {
+                if (existingPublished != null &&
+                    !existingPublished.isFromOrigin &&
+                    sentPublishedTag != null &&
+                    existingPublished.tag == sentPublishedTag
+                ) {
+                    existingPublished.copy(isProvisional = false, isFromOrigin = true).apply {
+                        verifiedCatalog = existingPublished.verifiedCatalog
+                    }
+                } else {
+                    existingPublished
+                }
+            }
+            val nextPreserveCachedDisks = if (mergedSyncPublished != null ||
+                (existingPublished != null && sentPublishedTag != null && existingPublished.tag == sentPublishedTag)
+            ) {
+                false
+            } else {
+                cachedState.preserveCachedDisksUntilSync
+            }
+            val nextPublishedETag = if (mergedSyncPublished != null &&
+                (mergedSyncPublished.hasDroppedEntries || existingPublished?.tag != mergedSyncPublished.tag)
+            ) {
                 null
             } else {
                 cachedState.publishedETag
@@ -1030,6 +1150,7 @@ internal class SyncStore(
                 answersSyncSequence = nextAnswersSyncSeq,
                 published = nextPublished,
                 publishedETag = nextPublishedETag,
+                preserveCachedDisksUntilSync = nextPreserveCachedDisks,
                 facts = nextFacts,
                 pendingRegionFactsReset = nextPendingRegionFactsReset,
                 home = nextHome,
@@ -1066,9 +1187,9 @@ internal class SyncStore(
             )
         }
         cachedInstall = committed.install
-        cachedState = committed.state
+        val committedState = commitCachedStateLocked(committed.state)
         nextAnswersSyncSequence = committed.answersSeq
-        SyncApplyResult(snapshot = committed.state, acknowledgedEventCount = committed.ackedEvents)
+        SyncApplyResult(snapshot = committedState, acknowledgedEventCount = committed.ackedEvents)
     }
 
     /**
@@ -1162,10 +1283,8 @@ internal class SyncStore(
             CommittedGap(isContiguous = isContiguous, install = installAfter, state = updatedState)
         }
         cachedInstall = committed.install
-        if (committed.state != null) {
-            cachedState = committed.state
-        }
-        GapAckResult(isContiguous = committed.isContiguous, updatedSnapshot = committed.state)
+        val committedState = committed.state?.let(::commitCachedStateLocked)
+        GapAckResult(isContiguous = committed.isContiguous, updatedSnapshot = committedState)
     }
 
     suspend fun acknowledgeEdgeEvents(sequences: List<Long>, installId: UUID) {
@@ -1195,55 +1314,59 @@ internal class SyncStore(
         val published = cachedState.published ?: return@onWriter 0
         val counted = published.countedEvents.toSet()
         db.immediateTransaction {
-            val identityTimeline = loadPendingIdentityTimelineLocked(db)
-            val promoteSeqs = ArrayList<Long>()
-            val markClassifiedSeqs = ArrayList<Long>()
+            reconcileEdgeEventsLocked(db, counted)
+        }
+    }
 
-            db.prepare(
-                """
-                SELECT seq, event_name, distinct_id, classified
-                FROM outbox_log
-                WHERE needs_edge = 1 AND needs_sync = 0 AND wire_n IS NULL
-                ORDER BY seq ASC;
-                """.trimIndent(),
-            ).use { stmt ->
-                while (stmt.step()) {
-                    val seq = stmt.getLong(0)
-                    val eventName = if (stmt.isNull(1)) "" else stmt.getText(1)
-                    val captureDistinctId = if (stmt.isNull(2)) "" else stmt.getText(2)
-                    val classified = stmt.getLong(3) != 0L
-                    val expectedAtSeq = distinctIdAtSyncPosition(seq = seq, timeline = identityTimeline)
-                    if (eventName in counted && captureDistinctId == expectedAtSeq) {
-                        promoteSeqs.add(seq)
-                    } else if (!classified) {
-                        markClassifiedSeqs.add(seq)
-                    }
+    private fun reconcileEdgeEventsLocked(db: SQLiteConnection, counted: Set<String>): Int {
+        val identityTimeline = loadPendingIdentityTimelineLocked(db)
+        val promoteSeqs = ArrayList<Long>()
+        val markClassifiedSeqs = ArrayList<Long>()
+
+        db.prepare(
+            """
+            SELECT seq, event_name, distinct_id, classified
+            FROM outbox_log
+            WHERE needs_edge = 1 AND needs_sync = 0 AND wire_n IS NULL
+            ORDER BY seq ASC;
+            """.trimIndent(),
+        ).use { stmt ->
+            while (stmt.step()) {
+                val seq = stmt.getLong(0)
+                val eventName = if (stmt.isNull(1)) "" else stmt.getText(1)
+                val captureDistinctId = if (stmt.isNull(2)) "" else stmt.getText(2)
+                val classified = stmt.getLong(3) != 0L
+                val expectedAtSeq = distinctIdAtSyncPosition(seq = seq, timeline = identityTimeline)
+                if (eventName in counted && captureDistinctId == expectedAtSeq) {
+                    promoteSeqs.add(seq)
+                } else if (!classified) {
+                    markClassifiedSeqs.add(seq)
                 }
             }
+        }
 
-            if (promoteSeqs.isNotEmpty()) {
-                db.prepare("UPDATE outbox_log SET needs_sync = 1, edge_sent = 1, classified = 1 WHERE seq = ?;")
-                    .use { stmt ->
-                        for (seq in promoteSeqs) {
-                            stmt.reset()
-                            stmt.clearBindings()
-                            stmt.bindLong(1, seq)
-                            stmt.step()
-                        }
-                    }
-            }
-            if (markClassifiedSeqs.isNotEmpty()) {
-                db.prepare("UPDATE outbox_log SET classified = 1 WHERE seq = ?;").use { stmt ->
-                    for (seq in markClassifiedSeqs) {
+        if (promoteSeqs.isNotEmpty()) {
+            db.prepare("UPDATE outbox_log SET needs_sync = 1, edge_sent = 1, classified = 1 WHERE seq = ?;")
+                .use { stmt ->
+                    for (seq in promoteSeqs) {
                         stmt.reset()
                         stmt.clearBindings()
                         stmt.bindLong(1, seq)
                         stmt.step()
                     }
                 }
-            }
-            promoteSeqs.size
         }
+        if (markClassifiedSeqs.isNotEmpty()) {
+            db.prepare("UPDATE outbox_log SET classified = 1 WHERE seq = ?;").use { stmt ->
+                for (seq in markClassifiedSeqs) {
+                    stmt.reset()
+                    stmt.clearBindings()
+                    stmt.bindLong(1, seq)
+                    stmt.step()
+                }
+            }
+        }
+        return promoteSeqs.size
     }
 
     /**
@@ -1350,29 +1473,187 @@ internal class SyncStore(
             persistStateLocked(db, next)
             FactsApplyResult(snapshot = next, didUpdate = factsUpdated || clockUpdated)
         }
-        cachedState = result.snapshot
-        result
+        val committedState = commitCachedStateLocked(result.snapshot)
+        FactsApplyResult(snapshot = committedState, didUpdate = result.didUpdate)
+    }
+
+    private fun mergeEdgeCountedEventsLocked(
+        existing: SyncPublished,
+        incomingCounted: List<String>,
+        installId: UUID,
+        db: SQLiteConnection,
+    ): Pair<SyncStateSnapshot, Boolean> {
+        if (incomingCounted.isEmpty()) {
+            return cachedState to false
+        }
+        val mergedCounted = LinkedHashSet<String>(existing.countedEvents)
+        if (!mergedCounted.addAll(incomingCounted)) {
+            return cachedState to false
+        }
+        val updatedPublished = existing.copy(
+            countedEvents = mergedCounted.toList(),
+            hasDroppedEntries = true,
+            isProvisional = true,
+        ).apply {
+            verifiedCatalog = existing.verifiedCatalog
+        }
+        val next = db.immediateTransaction {
+            assertActiveLocked(expectedInstallId = installId, expectedDistinctIds = null)
+            val updated = cachedState.copy(published = updatedPublished, publishedETag = null)
+            persistStateLocked(db, updated)
+            reconcileEdgeEventsLocked(db, mergedCounted)
+            updated
+        }
+        return commitCachedStateLocked(next) to true
+    }
+
+    /**
+     * Atomically installs [published] only if the store does not yet hold a usable
+     * catalog (`published?.hasUsableCatalog != true`), verifying signatures before
+     * acquiring the SQLite write lock. Allows startup Edge warming to commit without
+     * waiting behind a slow origin `/v1/sync`.
+     */
+    suspend fun applyPublishedIfEmpty(
+        published: SyncPublished,
+        etag: String?,
+        installId: UUID,
+    ): Pair<SyncStateSnapshot, Boolean> = onWriter { db ->
+        assertActiveLocked(expectedInstallId = installId, expectedDistinctIds = null)
+        val existingUnconfirmedEmptyEdge = (cachedState.published?.isFromOrigin == false) &&
+            cachedState.published?.experiences?.isEmpty() == true &&
+            cachedState.published?.countedEvents?.isEmpty() == true
+        if (cachedState.published?.hasUsableCatalog == true && !existingUnconfirmedEmptyEdge) {
+            // Startup overwrite protection: keep the installed catalog, but when both
+            // responses came from Edge (`!existing.isFromOrigin`), atomically union any
+            // newly counted event names AND promote pending Edge events in the same
+            // SQLite transaction so an in-flight `/v1/events` ack never deletes them.
+            val existing = cachedState.published
+            if (existing != null && !existing.isFromOrigin) {
+                return@onWriter mergeEdgeCountedEventsLocked(
+                    existing = existing,
+                    incomingCounted = published.countedEvents,
+                    installId = installId,
+                    db = db,
+                )
+            }
+            return@onWriter cachedState to false
+        }
+        val preserveIncompleteIfEmpty = (cachedState.published?.hasDroppedEntries == true) ||
+            cachedState.preserveCachedDisksUntilSync
+        val verifiedPublished = filterVerifiedPublished(
+            published,
+            defaultPublicationEnvironment,
+            publicationTrustRoots,
+        )
+        if (existingUnconfirmedEmptyEdge &&
+            verifiedPublished.experiences.isEmpty() &&
+            verifiedPublished.countedEvents.isEmpty()
+        ) {
+            return@onWriter cachedState to false
+        }
+        val finalPublished = if (preserveIncompleteIfEmpty) {
+            val existing = cachedState.published
+            if (verifiedPublished.experiences.isEmpty() && existing != null) {
+                if (!existing.isFromOrigin || existing.hasDroppedEntries) {
+                    return@onWriter mergeEdgeCountedEventsLocked(
+                        existing = existing,
+                        incomingCounted = verifiedPublished.countedEvents,
+                        installId = installId,
+                        db = db,
+                    )
+                }
+                return@onWriter cachedState to false
+            }
+            val mergedCounted = LinkedHashSet<String>(cachedState.published?.countedEvents.orEmpty())
+            mergedCounted.addAll(verifiedPublished.countedEvents)
+            verifiedPublished.copy(
+                countedEvents = mergedCounted.toList(),
+                hasDroppedEntries = true,
+                isProvisional = true,
+            ).apply {
+                verifiedCatalog = verifiedPublished.verifiedCatalog
+            }
+        } else {
+            verifiedPublished
+        }
+        val next = db.immediateTransaction {
+            assertActiveLocked(expectedInstallId = installId, expectedDistinctIds = null)
+            val assetBase = finalPublished.assetBaseUrl?.let(SyncEndpoints::validatedOrigin) ?: cachedState.assetBaseUrl
+            val nextAnswersPublishedTag = if (finalPublished.hasDroppedEntries &&
+                cachedState.answersPublishedTag == finalPublished.tag
+            ) {
+                null
+            } else {
+                cachedState.answersPublishedTag
+            }
+            val updated = cachedState.copy(
+                installId = installId,
+                published = finalPublished,
+                publishedETag = if (finalPublished.hasDroppedEntries) null else (etag ?: finalPublished.tag),
+                answersPublishedTag = nextAnswersPublishedTag,
+                assetBaseUrl = assetBase,
+            )
+            persistStateLocked(db, updated)
+            reconcileEdgeEventsLocked(db, finalPublished.countedEvents.toSet())
+            updated
+        }
+        commitCachedStateLocked(next) to true
     }
 
     suspend fun applyPublished(
         published: SyncPublished,
         etag: String?,
         installId: UUID,
+        preserveIncompleteIfEmpty: Boolean = false,
     ): SyncStateSnapshot = onWriter { db ->
+        assertActiveLocked(expectedInstallId = installId, expectedDistinctIds = null)
+        val verifiedPublished = filterVerifiedPublished(
+            published,
+            defaultPublicationEnvironment,
+            publicationTrustRoots,
+        )
+        val finalPublished = if (preserveIncompleteIfEmpty) {
+            if (verifiedPublished.experiences.isEmpty()) {
+                return@onWriter cachedState
+            }
+            // Keep an unconfirmed Edge fallback provisional (`hasDroppedEntries = true`,
+            // `isProvisional = true`, no cached ETag) and preserve any existing sync
+            // `countedEvents` so Edge recovery never misroutes sync-counted events or
+            // authorizes pruning newer on-disk sessions until `/v1/sync` confirms.
+            val mergedCounted = LinkedHashSet<String>(cachedState.published?.countedEvents.orEmpty())
+            mergedCounted.addAll(verifiedPublished.countedEvents)
+            verifiedPublished.copy(
+                countedEvents = mergedCounted.toList(),
+                hasDroppedEntries = true,
+                isProvisional = true,
+            ).apply {
+                verifiedCatalog = verifiedPublished.verifiedCatalog
+            }
+        } else {
+            verifiedPublished
+        }
         val next = db.immediateTransaction {
             assertActiveLocked(expectedInstallId = installId, expectedDistinctIds = null)
-            val assetBase = published.assetBaseUrl?.let(SyncEndpoints::validatedOrigin) ?: cachedState.assetBaseUrl
+            val assetBase = finalPublished.assetBaseUrl?.let(SyncEndpoints::validatedOrigin) ?: cachedState.assetBaseUrl
+            val nextAnswersPublishedTag = if (finalPublished.hasDroppedEntries &&
+                cachedState.answersPublishedTag == finalPublished.tag
+            ) {
+                null
+            } else {
+                cachedState.answersPublishedTag
+            }
             val updated = cachedState.copy(
                 installId = installId,
-                published = published,
-                publishedETag = etag ?: published.tag,
+                published = finalPublished,
+                publishedETag = if (finalPublished.hasDroppedEntries) null else (etag ?: finalPublished.tag),
+                answersPublishedTag = nextAnswersPublishedTag,
                 assetBaseUrl = assetBase,
             )
             persistStateLocked(db, updated)
+            reconcileEdgeEventsLocked(db, finalPublished.countedEvents.toSet())
             updated
         }
-        cachedState = next
-        next
+        commitCachedStateLocked(next)
     }
 
     suspend fun setHome(home: URL, installId: UUID): HomeUpdateResult = onWriter { db ->
@@ -1401,9 +1682,10 @@ internal class SyncStore(
             HomeUpdateResult(snapshot = next, didChange = changed)
         }
         if (result.didChange) {
-            cachedState = result.snapshot
+            HomeUpdateResult(snapshot = commitCachedStateLocked(result.snapshot), didChange = true)
+        } else {
+            result
         }
-        result
     }
 
     // MARK: - Atomic 410 Gone & Install Reset
@@ -1427,8 +1709,7 @@ internal class SyncStore(
         }
         if (committed != null) {
             cachedInstall = committed.first
-            cachedState = committed.second
-            committed.second
+            commitCachedStateLocked(committed.second)
         } else {
             null
         }
@@ -1482,8 +1763,8 @@ internal class SyncStore(
             InstallResetResult(install = freshInstall, state = freshState)
         }
         cachedInstall = result.install
-        cachedState = result.state
-        result
+        val committedState = commitCachedStateLocked(result.state)
+        InstallResetResult(install = result.install, state = committedState)
     }
     }
 
@@ -1536,7 +1817,7 @@ internal class SyncStore(
     private fun openAndHydrateLocked(
         initialDistinctId: String?,
         installId: UUID?,
-    ): Pair<SyncInstallState, SyncStateSnapshot> {
+    ): Triple<SyncInstallState, SyncStateSnapshot, SyncStateSnapshot?> {
         val path = if (databaseFile == null || databaseFile.path == ":memory:") {
             ":memory:"
         } else {
@@ -1594,7 +1875,28 @@ internal class SyncStore(
                     }
                 }
 
-                hydrateRowLocked(db)
+                val (install, rawState) = hydrateRowLocked(db)
+                val cachedPublished = rawState.published
+                if (cachedPublished == null ||
+                    (cachedPublished.experiences.isEmpty() && !cachedPublished.droppedDuringDecode)
+                ) {
+                    val readyState = if (cachedPublished != null && cachedPublished.hasDroppedEntries) {
+                        rawState.copy(publishedETag = null)
+                    } else {
+                        rawState
+                    }
+                    Triple(install, readyState, null)
+                } else {
+                    // Always defer Ed25519 verification of cached publications off the
+                    // synchronous SDK setup path while withholding them from frame-0
+                    // state until verified by the FIFO writer queue (catches both
+                    // trust-root rotation and on-disk tampering before reusing tag/ETag).
+                    val withheld = rawState.copy(
+                        published = null,
+                        publishedETag = null,
+                    )
+                    Triple(install, withheld, rawState)
+                }
             }
             connection = db
             return hydrated
@@ -1602,6 +1904,43 @@ internal class SyncStore(
             runCatching { db.close() }
             throw unwrapError(error)
         }
+    }
+
+    private fun reverifyHydratedPublishedLocked(rawState: SyncStateSnapshot) {
+        val db = connection ?: return
+        if (closed) return
+        val cachedPublished = rawState.published ?: return
+        val verified = filterVerifiedPublished(
+            cachedPublished,
+            defaultPublicationEnvironment,
+            publicationTrustRoots,
+        )
+        val nextETag = if (verified.hasDroppedEntries) null else rawState.publishedETag
+        val nextAnswersTag = if (verified.hasDroppedEntries && rawState.answersPublishedTag == cachedPublished.tag) {
+            null
+        } else {
+            rawState.answersPublishedTag
+        }
+        val sanitized = rawState.copy(
+            published = verified,
+            publishedETag = nextETag,
+            answersPublishedTag = nextAnswersTag,
+        )
+        if (cachedPublished.droppedDuringDecode || sanitized != rawState) {
+            runCatching {
+                db.immediateTransaction {
+                    persistStateLocked(db, sanitized)
+                }
+            }
+        }
+        commitCachedStateLocked(sanitized)
+    }
+
+    private fun commitCachedStateLocked(state: SyncStateSnapshot): SyncStateSnapshot {
+        storeCommitVersion += 1uL
+        state.storeCommitVersion = storeCommitVersion
+        cachedState = state
+        return state
     }
 
     private fun assertActiveLocked(
@@ -1950,6 +2289,41 @@ internal class SyncStore(
             return File(directory, "sync-$hash.db")
         }
 
+        private fun filterVerifiedPublished(
+            published: SyncPublished,
+            defaultEnvironment: String,
+            trustRoots: List<NuxPinnedPublicKey>,
+        ): SyncPublished {
+            val verifiedEntries = ArrayList<SyncPublishedExperience>(published.experiences.size)
+            val verifiedPublications = ArrayList<NuxPublication>(published.experiences.size)
+            var dropped = published.hasDroppedEntries
+            for (entry in published.experiences) {
+                val publication = NuxPublication.fromSyncEntry(
+                    entry = entry,
+                    defaultEnvironment = defaultEnvironment,
+                    trustedKeys = trustRoots,
+                )
+                if (publication != null) {
+                    verifiedEntries.add(entry)
+                    verifiedPublications.add(publication)
+                } else {
+                    dropped = true
+                }
+            }
+            return published.copy(
+                experiences = verifiedEntries,
+                hasDroppedEntries = dropped || published.isProvisional,
+                isProvisional = published.isProvisional,
+                isFromOrigin = published.isFromOrigin,
+            ).apply {
+                verifiedCatalog = VerifiedPublishedCatalog(
+                    publications = verifiedPublications,
+                    defaultEnvironment = defaultEnvironment,
+                    trustRoots = trustRoots,
+                )
+            }
+        }
+
         private fun hydrateRowLocked(db: SQLiteConnection): Pair<SyncInstallState, SyncStateSnapshot> {
             val install = db.prepare(
                 """
@@ -1984,7 +2358,26 @@ internal class SyncStore(
                 keyValue = 1L,
             )
             val decodedState = if (stateBlob != null && stateBlob.isNotEmpty()) {
-                runCatching { SyncStateSnapshot.fromJson(SyncJsonCodec.parseObject(stateBlob)) }.getOrNull()
+                val sanitized = runCatching {
+                    val rawText = Charsets.UTF_8.newDecoder()
+                        .onMalformedInput(CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(CodingErrorAction.REPORT)
+                        .decode(ByteBuffer.wrap(stateBlob))
+                        .toString()
+                    StrictJsonValidator.sanitizeCatalogJson(rawText, insidePublishedObject = true)
+                }.getOrNull()
+                if (sanitized != null) {
+                    runCatching { SyncStateSnapshot.fromJson(SyncJsonCodec.parseObject(sanitized)) }.getOrNull()
+                        ?: SyncStateSnapshot(
+                            installId = install.installId,
+                            isTombstoned = install.isTombstoned,
+                            preserveCachedDisksUntilSync = true,
+                        )
+                } else {
+                    (runCatching { SyncStateSnapshot.fromJson(SyncJsonCodec.parseObject(stateBlob)) }.getOrNull()
+                        ?: SyncStateSnapshot(installId = install.installId, isTombstoned = install.isTombstoned))
+                        .copy(published = null, publishedETag = null, preserveCachedDisksUntilSync = true)
+                }
             } else {
                 null
             } ?: SyncStateSnapshot(installId = install.installId, isTombstoned = install.isTombstoned)

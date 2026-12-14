@@ -1,6 +1,9 @@
 package ai.nuxie.sdk.sync
 
+import ai.nuxie.sdk.NuxieEnvironment
 import ai.nuxie.sdk.nux.NuxPublication
+import ai.nuxie.sdk.nux.NuxTrustRoots
+import ai.nuxie.sdk.nux.signDevPublishedExperience
 import java.net.URL
 import java.util.UUID
 import kotlinx.serialization.json.JsonArray
@@ -201,8 +204,43 @@ class SyncModelsTest {
     }
 
     @Test
-    fun syncPublishedLossyDecodingSkipsMalformedEntryAndPreservesValidOnes() {
+    fun syncPublishedLossyDecodingSkipsMalformedOrUnsignedEntryAndPreservesValidOnes() {
         val validHash = "a".repeat(64)
+        val entry1 = signDevPublishedExperience(
+            experience = "exp_good_1",
+            version = "ver_1",
+            manifest = SyncPublishedManifest(
+                schema = "nuxie.nux-publication.v1",
+                plan = SyncPublishedFile(key = "plan/1", sha256 = validHash, sizeBytes = 128L),
+                assets = emptyList(),
+                experienceId = "exp_good_1",
+                experienceVersionId = "ver_1",
+            ),
+        )
+        val entry2 = signDevPublishedExperience(
+            experience = "exp_good_2",
+            version = "ver_2",
+            manifest = SyncPublishedManifest(
+                schema = "nuxie.nux-publication.v1",
+                experienceId = "exp_good_2",
+                experienceVersionId = "ver_2",
+                environment = "test",
+                appPlatformId = "plat_android",
+                buildId = "build_9",
+                versionNumber = 3,
+                plan = SyncPublishedFile(key = "plan/3", sha256 = validHash, sizeBytes = 64L),
+                assets = listOf(
+                    SyncPublishedAsset(
+                        path = "hero.png",
+                        kind = "image",
+                        key = "assets/hero",
+                        sha256 = validHash,
+                        sizeBytes = 1024L,
+                        contentType = "image/png",
+                    ),
+                ),
+            ),
+        )
         val raw = SyncJsonCodec.parseObject(
             """
             {
@@ -210,20 +248,12 @@ class SyncModelsTest {
               "counted_events": ["app_opened", "paywall_viewed"],
               "asset_base_url": "https://cdn.nuxie.ai",
               "experiences": [
+                ${entry1.toJsonObject()},
                 {
-                  "experience": "exp_good_1",
-                  "version": "ver_1",
+                  "experience": "exp_unsigned",
+                  "version": "ver_unsigned",
                   "manifest": {
                     "schema": "nuxie.nux-publication.v1",
-                    "plan": { "key": "plan/1", "sha256": "$validHash", "sizeBytes": 128 },
-                    "assets": []
-                  }
-                },
-                {
-                  "experience": "exp_bad_schema",
-                  "version": "ver_bad",
-                  "manifest": {
-                    "schema": "nuxie.nux-publication.v999",
                     "plan": { "key": "plan/2", "sha256": "$validHash", "sizeBytes": 128 }
                   }
                 },
@@ -232,28 +262,7 @@ class SyncModelsTest {
                   "version": "ver_empty",
                   "manifest": {}
                 },
-                {
-                  "experience": "exp_good_2",
-                  "version": "ver_2",
-                  "manifest": {
-                    "schema": "nuxie.nux-publication.v1",
-                    "environment": "test",
-                    "appPlatformId": "plat_android",
-                    "buildId": "build_9",
-                    "versionNumber": 3,
-                    "plan": { "key": "plan/3", "sha256": "$validHash", "sizeBytes": 64 },
-                    "assets": [
-                      {
-                        "path": "hero.png",
-                        "kind": "image",
-                        "key": "assets/hero",
-                        "sha256": "$validHash",
-                        "sizeBytes": 1024,
-                        "contentType": "image/png"
-                      }
-                    ]
-                  }
-                }
+                ${entry2.toJsonObject()}
               ]
             }
             """.trimIndent(),
@@ -263,37 +272,63 @@ class SyncModelsTest {
         assertEquals("tag_v1", published.tag)
         assertEquals(listOf("app_opened", "paywall_viewed"), published.countedEvents)
         assertEquals("https://cdn.nuxie.ai", published.assetBaseUrl)
+        assertTrue(published.hasDroppedEntries)
         assertEquals(2, published.experiences.size)
         assertEquals("exp_good_1", published.experiences[0].experience)
         assertEquals("exp_good_2", published.experiences[1].experience)
 
-        val pub1 = NuxPublication.fromSyncEntry(published.experiences[0], defaultEnvironment = "live")
+        val devKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT)
+        val pub1 = NuxPublication.fromSyncEntry(published.experiences[0], defaultEnvironment = "live", trustedKeys = devKeys)
         assertNotNull(pub1)
-        assertEquals("live", pub1!!.environment)
+        assertTrue(pub1!!.hasVerifiedEd25519Signature)
+        assertEquals("live", pub1.environment)
         assertEquals("android", pub1.appPlatformId)
         assertEquals("ver_1", pub1.buildId)
         assertEquals(1, pub1.versionNumber)
 
-        val pub2 = NuxPublication.fromSyncEntry(published.experiences[1], defaultEnvironment = "live")
+        val pub2 = NuxPublication.fromSyncEntry(published.experiences[1], defaultEnvironment = "live", trustedKeys = devKeys)
         assertNotNull(pub2)
-        assertEquals("test", pub2!!.environment)
+        assertTrue(pub2!!.hasVerifiedEd25519Signature)
+        assertEquals("test", pub2.environment)
         assertEquals("plat_android", pub2.appPlatformId)
         assertEquals("build_9", pub2.buildId)
         assertEquals(3, pub2.versionNumber)
         assertEquals(1, pub2.assets.size)
 
-        // Rejects mismatched experienceId or invalid SHA-256
-        val mismatched = published.experiences[0].copy(
-            manifest = published.experiences[0].manifest.copy(experienceId = "other_exp"),
-        )
-        assertNull(NuxPublication.fromSyncEntry(mismatched, defaultEnvironment = "live"))
-
-        val badSha = published.experiences[0].copy(
-            manifest = published.experiences[0].manifest.copy(
-                plan = SyncPublishedFile(key = "k", sha256 = "not-a-sha", sizeBytes = 10),
+        // Rejects missing identity, mismatched experienceId, or invalid SHA-256 even when signed
+        val missingIdentity = signDevPublishedExperience(
+            experience = "exp_good_1",
+            version = "ver_1",
+            manifest = SyncPublishedManifest(
+                schema = "nuxie.nux-publication.v1",
+                plan = SyncPublishedFile(key = "plan/1", sha256 = validHash, sizeBytes = 128L),
             ),
         )
-        assertNull(NuxPublication.fromSyncEntry(badSha, defaultEnvironment = "live"))
+        assertNull(NuxPublication.fromSyncEntry(missingIdentity, defaultEnvironment = "live", trustedKeys = devKeys))
+
+        val mismatched = signDevPublishedExperience(
+            experience = "exp_good_1",
+            version = "ver_1",
+            manifest = SyncPublishedManifest(
+                schema = "nuxie.nux-publication.v1",
+                plan = SyncPublishedFile(key = "plan/1", sha256 = validHash, sizeBytes = 128L),
+                experienceId = "other_exp",
+                experienceVersionId = "ver_1",
+            ),
+        )
+        assertNull(NuxPublication.fromSyncEntry(mismatched, defaultEnvironment = "live", trustedKeys = devKeys))
+
+        val badSha = signDevPublishedExperience(
+            experience = "exp_good_1",
+            version = "ver_1",
+            manifest = SyncPublishedManifest(
+                schema = "nuxie.nux-publication.v1",
+                plan = SyncPublishedFile(key = "k", sha256 = "not-a-sha", sizeBytes = 10L),
+                experienceId = "exp_good_1",
+                experienceVersionId = "ver_1",
+            ),
+        )
+        assertNull(NuxPublication.fromSyncEntry(badSha, defaultEnvironment = "live", trustedKeys = devKeys))
     }
 
     @Test

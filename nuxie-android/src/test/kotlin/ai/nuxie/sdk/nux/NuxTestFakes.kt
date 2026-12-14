@@ -1,5 +1,6 @@
 package ai.nuxie.sdk.nux
 
+import ai.nuxie.sdk.NuxieEnvironment
 import ai.nuxie.sdk.network.HttpTransport
 import ai.nuxie.sdk.sync.EnqueuedNuxReport
 import ai.nuxie.sdk.sync.HeldCopy
@@ -9,6 +10,7 @@ import ai.nuxie.sdk.sync.SyncCallResponse
 import ai.nuxie.sdk.sync.SyncFacts
 import ai.nuxie.sdk.sync.SyncHex
 import ai.nuxie.sdk.sync.SyncInstallState
+import ai.nuxie.sdk.sync.SyncJsonCodec
 import ai.nuxie.sdk.sync.SyncNuxSaidKind
 import ai.nuxie.sdk.sync.SyncPlanAnswer
 import ai.nuxie.sdk.sync.SyncPublished
@@ -21,7 +23,10 @@ import ai.nuxie.sdk.sync.SyncStateSnapshot
 import java.io.ByteArrayInputStream
 import java.net.URI
 import java.net.URL
+import java.security.KeyFactory
 import java.security.MessageDigest
+import java.security.Signature
+import java.security.spec.PKCS8EncodedKeySpec
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CompletableDeferred
@@ -251,6 +256,38 @@ internal class FakeNuxMachineSession(
     }
 }
 
+private const val TEST_DEV_PKCS8_BASE64 =
+    "MC4CAQAwBQYDK2VwBCIEIEJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJC"
+
+internal fun signDevPublishedExperience(
+    experience: String,
+    version: String,
+    manifest: SyncPublishedManifest,
+): SyncPublishedExperience {
+    val manifestBytes = SyncJsonCodec.encodeToBytes(manifest.toJsonObject())
+    val pkcs8 = NuxBundleSignatureVerifier.decodeBase64Strict(TEST_DEV_PKCS8_BASE64)!!
+    val key = KeyFactory.getInstance("Ed25519").generatePrivate(PKCS8EncodedKeySpec(pkcs8))
+    val sig = Signature.getInstance("Ed25519")
+    sig.initSign(key)
+    sig.update(NuxBundleSignatureVerifier.buildSigningPayload(manifestBytes))
+    val sigBytes = sig.sign()
+    return SyncPublishedExperience(
+        experience = experience,
+        version = version,
+        manifestBytesBase64 = NuxBundleSignatureVerifier.encodeBase64(manifestBytes),
+        signature = NuxSignatureEnvelope(
+            manifestSha256 = NuxBundleSignatureVerifier.sha256Hex(manifestBytes),
+            signatures = listOf(
+                NuxSignatureEntry(
+                    keyId = NuxTrustRoots.TEST_ONLY_DEV_KEY_ID,
+                    signedAt = "2026-12-14T00:00:00Z",
+                    signature = NuxBundleSignatureVerifier.encodeBase64(sigBytes),
+                ),
+            ),
+        ),
+    )
+}
+
 internal fun syncPublishedOf(
     publications: List<NuxPublication>,
     tag: String = "tag-1",
@@ -259,7 +296,7 @@ internal fun syncPublishedOf(
     tag = tag,
     assetBaseUrl = assetBaseUrl,
     experiences = publications.map { pub ->
-        SyncPublishedExperience(
+        signDevPublishedExperience(
             experience = pub.experienceId,
             version = pub.experienceVersionId,
             manifest = SyncPublishedManifest(
@@ -291,6 +328,7 @@ internal class FakeNuxSyncChannel(
     initialDistinctId: String = "anon_test",
     override val defaultPublicationEnvironment: String = "live",
     override val fallbackAssetBaseUrl: URL? = URL("https://cdn.nuxie.test/nux/"),
+    override val publicationTrustRoots: List<NuxPinnedPublicKey> = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT),
 ) : NuxSyncChannel {
     private var sequenceCounter: ULong = 0uL
     private var outboxSequence: Long = 0L

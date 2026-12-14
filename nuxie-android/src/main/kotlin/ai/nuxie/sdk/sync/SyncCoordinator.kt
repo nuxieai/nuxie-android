@@ -142,6 +142,7 @@ internal class SyncCoordinator(
     // State publishing & subscribers (guarded by stateLock)
     private val subscribers = LinkedHashMap<UUID, Channel<SyncStateSnapshot>>()
     private var lastPublishedStateSequence: ULong = 0uL
+    private var lastPublishedStoreVersion: ULong = 0uL
     private var lastPublishedSnapshot: SyncStateSnapshot? = null
     private val _state = MutableStateFlow(store.snapshotSync())
 
@@ -197,7 +198,9 @@ internal class SyncCoordinator(
             }
             synchronized(stateLock) {
                 if (lastPublishedStateSequence == seqBefore) {
-                    return snap.copy(stateSequence = seqBefore)
+                    return snap.copy(stateSequence = seqBefore).apply {
+                        storeCommitVersion = snap.storeCommitVersion
+                    }
                 }
                 val published = lastPublishedSnapshot
                 if (published != null && published.isTombstoned == locallyTombstoned) {
@@ -248,6 +251,7 @@ internal class SyncCoordinator(
         if (replayCurrent && isLocallyTombstoned()) {
             reconcilePendingTombstoneIfNeeded()
         }
+        val hydratedForReplay = if (replayCurrent) runCatching { store.snapshot() }.getOrNull() else null
         val alreadyClosed = synchronized(stateLock) {
             if (closed) {
                 true
@@ -265,7 +269,10 @@ internal class SyncCoordinator(
                             stateSequence = lastPublishedStateSequence,
                         )
                     } else {
-                        store.snapshotSync().copy(stateSequence = lastPublishedStateSequence)
+                        val source = hydratedForReplay ?: store.snapshotSync()
+                        source.copy(stateSequence = lastPublishedStateSequence).apply {
+                            storeCommitVersion = source.storeCommitVersion
+                        }
                     }
                     channel.trySend(initial)
                 }
@@ -293,17 +300,23 @@ internal class SyncCoordinator(
     }
 
     private fun publish(snapshot: SyncStateSnapshot) {
-        val stamped: SyncStateSnapshot
-        val targets: List<Channel<SyncStateSnapshot>>
+        val storeVersion = snapshot.storeCommitVersion
         synchronized(stateLock) {
+            if (storeVersion > 0uL && storeVersion < lastPublishedStoreVersion) {
+                return
+            }
+            if (storeVersion > lastPublishedStoreVersion) {
+                lastPublishedStoreVersion = storeVersion
+            }
             lastPublishedStateSequence += 1uL
-            stamped = snapshot.copy(stateSequence = lastPublishedStateSequence)
+            val stamped = snapshot.copy(stateSequence = lastPublishedStateSequence).apply {
+                storeCommitVersion = storeVersion
+            }
             lastPublishedSnapshot = stamped
             _state.value = stamped
-            targets = subscribers.values.toList()
-        }
-        for (channel in targets) {
-            channel.trySend(stamped)
+            for (channel in subscribers.values) {
+                channel.trySend(stamped)
+            }
         }
     }
 
@@ -1029,14 +1042,18 @@ internal class SyncCoordinator(
                 val fetched = api.fetchPublished(ifNoneMatch = null)
                 checkGeneration(generation)
                 if (fetched is SyncPublishedFetchResult.Modified) {
-                    val updated = store.applyPublished(
+                    val (updated, didApply) = store.applyPublishedIfEmpty(
                         published = fetched.published,
                         etag = fetched.etag,
                         installId = install.installId,
                     )
-                    store.reconcileEdgeEventsWithPublished()
-                    publish(updated)
-                    classifiedViaEdge = true
+                    if (didApply) {
+                        publish(updated)
+                    }
+                    if (updated.published != null) {
+                        store.reconcileEdgeEventsWithPublished()
+                        classifiedViaEdge = true
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1445,9 +1462,56 @@ internal class SyncCoordinator(
         }
     }
 
-    suspend fun fetchPublished(): SyncPublished? {
+    suspend fun fetchPublished(onlyIfEmpty: Boolean = false): SyncPublished? {
         ensureOperationAllowed()
         val generation = currentInstallGeneration()
+        if (onlyIfEmpty) {
+            val install = store.installState()
+            if (install.isTombstoned) {
+                throw SyncCoordinatorError.Tombstoned
+            }
+            val initialState = store.snapshot()
+            if (initialState.published?.hasUsableCatalog == true) {
+                return initialState.published
+            }
+            val ifNoneMatch = initialState.publishedETag ?: initialState.publishedTag
+            // Keep startup Edge requests and provisional admission off the serialized
+            // sync lane so neither a stalled Edge GET nor a slow origin `/v1/sync`
+            // delays the other. `SyncStore.applyPublishedIfEmpty` fences admission
+            // atomically against `installId` and `hasUsableCatalog`, while
+            // `storeCommitVersion` prevents out-of-order `publish` rollbacks.
+            val result = api.fetchPublished(ifNoneMatch = ifNoneMatch)
+            checkGeneration(generation)
+            return when (result) {
+                is SyncPublishedFetchResult.Modified -> {
+                    val (snapshot, didApply) = try {
+                        withContext(NonCancellable) {
+                            checkGeneration(generation)
+                            store.applyPublishedIfEmpty(
+                                published = result.published,
+                                etag = result.etag,
+                                installId = install.installId,
+                            )
+                        }
+                    } catch (_: SyncStoreError.InstallMismatch) {
+                        checkGeneration(generation)
+                        throw SyncCoordinatorError.InstallResetInFlight
+                    } catch (_: SyncStoreError.Tombstoned) {
+                        throw SyncCoordinatorError.Tombstoned
+                    }
+                    checkGeneration(generation)
+                    if (didApply) {
+                        publish(snapshot)
+                        withContext(NonCancellable) {
+                            runCatching { store.reconcileEdgeEventsWithPublished() }
+                        }
+                    }
+                    currentCoroutineContext().ensureActive()
+                    snapshot.published
+                }
+                is SyncPublishedFetchResult.NotModified -> store.snapshot().published
+            }
+        }
         return runSerialized(entryGeneration = generation) {
             ensureOperationAllowed()
             val install = store.installState()
@@ -1460,7 +1524,7 @@ internal class SyncCoordinator(
             checkGeneration(generation)
             when (result) {
                 is SyncPublishedFetchResult.Modified -> {
-                    withContext(NonCancellable) {
+                    val persisted = withContext(NonCancellable) {
                         checkGeneration(generation)
                         val updated = store.applyPublished(
                             published = result.published,
@@ -1469,9 +1533,10 @@ internal class SyncCoordinator(
                         )
                         runCatching { store.reconcileEdgeEventsWithPublished() }
                         publish(updated)
+                        updated.published
                     }
                     currentCoroutineContext().ensureActive()
-                    result.published
+                    persisted
                 }
                 is SyncPublishedFetchResult.NotModified -> state.published
             }
