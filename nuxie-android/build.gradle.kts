@@ -70,7 +70,7 @@ android {
   }
 
   // runtimeFetch verifies the staged engine in runtime/prebuilt by default.
-  // Set NUXIE_RUNTIME_USE_LOCAL=0 to fetch the pin in runtime/artifact.json.
+  // Set NUX_RUNTIME_USE_LOCAL=0 to fetch the pin in runtime/artifact.json.
   val runtimePrebuilt = rootProject.file("runtime/prebuilt")
   externalNativeBuild {
     cmake {
@@ -136,8 +136,8 @@ publishing {
 
 val releaseSigningKey = providers.environmentVariable("NUXIE_SIGNING_KEY")
 fun requirePublishedRuntime() {
-  check(providers.environmentVariable("NUXIE_RUNTIME_USE_LOCAL").orNull == "0") {
-    "Release publishing requires NUXIE_RUNTIME_USE_LOCAL=0 for the pinned runtime."
+  check(providers.environmentVariable("NUX_RUNTIME_USE_LOCAL").orNull == "0") {
+    "Release publishing requires NUX_RUNTIME_USE_LOCAL=0 for the pinned runtime."
   }
 }
 tasks.withType<AbstractPublishToMaven>().configureEach {

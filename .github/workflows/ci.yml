@@ -24,7 +24,7 @@ jobs:
       NUXIE_BAZEL_JOBS: "2"
       # CI builds against the pinned release restored into runtime/prebuilt;
       # nothing stages a local runtime here.
-      NUXIE_RUNTIME_USE_LOCAL: "0"
+      NUX_RUNTIME_USE_LOCAL: "0"
 
     steps:
       - name: Check out repository
@@ -75,7 +75,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: runtime/prebuilt
-          key: ${{ runner.os }}-nuxie-runtime-${{ hashFiles('runtime/artifact.json') }}
+          key: ${{ runner.os }}-nux-runtime-${{ hashFiles('runtime/artifact.json') }}
 
       - name: Verify cross-SDK fixtures
         run: scripts/verify-fixtures.sh

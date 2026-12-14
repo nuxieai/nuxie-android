@@ -51,8 +51,8 @@ def save(path, value, exclusive=False):
 
 
 def prepare(version, public_key, fingerprint, directory):
-    if os.environ.get('NUXIE_RUNTIME_USE_LOCAL') != '0':
-        raise ValueError('Release preparation requires NUXIE_RUNTIME_USE_LOCAL=0 for the public pinned runtime')
+    if os.environ.get('NUX_RUNTIME_USE_LOCAL') != '0':
+        raise ValueError('Release preparation requires NUX_RUNTIME_USE_LOCAL=0 for the public pinned runtime')
     head = tagged_source(version)
     if not os.environ.get('NUXIE_SIGNING_KEY'):
         raise ValueError('NUXIE_SIGNING_KEY is required for release preparation')

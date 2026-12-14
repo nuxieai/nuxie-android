@@ -11,7 +11,7 @@ import ai.nuxie.sdk.nux.NuxMachineShown
 import ai.nuxie.sdk.nux.NuxMachineSwipeWould
 import ai.nuxie.sdk.nux.NuxMachineValue
 
-// Status codes matching `nuxie_machine_abi.h` / `nux_machine.h`.
+// Status codes matching `nux_machine_abi.h` / `nux_machine.h`.
 internal const val NUX_MACHINE_OK = 0
 internal const val NUX_MACHINE_NULL_ARGUMENT = 1
 internal const val NUX_MACHINE_NOT_A_SESSION = 2
@@ -129,7 +129,7 @@ internal const val NUX_SCENE_COMMAND_OBJECT_ID = 2
 internal const val NUX_MACHINE_DECLINED_WRONG = 64
 
 // ============================================================================
-// JNI construction shapes (exact descriptors referenced by nuxie_machine_jni.c
+// JNI construction shapes (descriptors referenced by nux_machine_jni.c
 // and nuxie_runtime_android.c).
 // ============================================================================
 

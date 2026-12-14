@@ -22,7 +22,7 @@ FILES = (
 
 LOCAL_RUNTIME_REQUIRED = (
     "Local runtime isn't staged. Build the Android runtime from nux and run "
-    "scripts/stage-runtime.sh <runtime checkout>, or set NUXIE_RUNTIME_USE_LOCAL=0 for the pinned release."
+    "scripts/stage-runtime.sh <runtime checkout>, or set NUX_RUNTIME_USE_LOCAL=0 for the pinned release."
 )
 
 
@@ -178,11 +178,11 @@ def verify_local(tree, provenance_path, maximum):
 
 
 def select_runtime(tree, provenance_path, maximum):
-    mode = os.environ.get("NUXIE_RUNTIME_USE_LOCAL")
+    mode = os.environ.get("NUX_RUNTIME_USE_LOCAL")
     if mode == "0":
         return "published"
     if mode not in (None, "1"):
-        raise ValueError("NUXIE_RUNTIME_USE_LOCAL must be unset, 1 or 0")
+        raise ValueError("NUX_RUNTIME_USE_LOCAL must be unset, 1 or 0")
     verify_local(tree, provenance_path, maximum)
     return "local"
 

@@ -343,7 +343,7 @@ internal class NuxieMachineVideoPlayback(
                     }
                     // Notify runtime via videoReclaimDecoder(blocked = false) so runtime
                     // clears its `ready` flag and advances generation; otherwise real
-                    // nuxie-runtime returns [] on Ready (obs 1) and never re-emits
+                    // nux runtime returns [] on Ready (obs 1) and never re-emits
                     // Rate/Volume/Play to the replacement decoder (UNIV-8370 P2 #5).
                     val nextGeneration = runCatching {
                         player.videoReclaimDecoder(componentId, false)

@@ -39,9 +39,9 @@ class RuntimeSelectionTests(unittest.TestCase):
     def select(self, mode):
         # Override the request runner's =1, including a truly unset environment.
         environment = os.environ.copy()
-        environment.pop('NUXIE_RUNTIME_USE_LOCAL', None)
+        environment.pop('NUX_RUNTIME_USE_LOCAL', None)
         if mode is not None:
-            environment['NUXIE_RUNTIME_USE_LOCAL'] = mode
+            environment['NUX_RUNTIME_USE_LOCAL'] = mode
         return subprocess.run([
             sys.executable, str(VERIFIER), 'select', '--tree', str(self.tree),
             '--provenance', str(self.provenance), '--budget', str(self.budget),
@@ -64,7 +64,7 @@ class RuntimeSelectionTests(unittest.TestCase):
                 result = self.select(mode)
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stdout, '')
-                self.assertEqual(result.stderr, 'NUXIE_RUNTIME_USE_LOCAL must be unset, 1 or 0\n')
+                self.assertEqual(result.stderr, 'NUX_RUNTIME_USE_LOCAL must be unset, 1 or 0\n')
 
     def assert_not_staged(self):
         for mode in (None, '1'):
@@ -103,8 +103,8 @@ class RuntimeSelectionTests(unittest.TestCase):
             with self.subTest(mode=mode), patch.dict(os.environ, {}, clear=True), \
                  patch.object(bundler.subprocess, 'run') as run:
                 if mode is not None:
-                    os.environ['NUXIE_RUNTIME_USE_LOCAL'] = mode
-                with self.assertRaisesRegex(ValueError, 'NUXIE_RUNTIME_USE_LOCAL=0'):
+                    os.environ['NUX_RUNTIME_USE_LOCAL'] = mode
+                with self.assertRaisesRegex(ValueError, 'NUX_RUNTIME_USE_LOCAL=0'):
                     bundler.bundle(self.directory, '1.0.0', self.directory / 'key.asc', 'A' * 40,
                                    self.directory / 'bundle.zip')
                 run.assert_not_called()

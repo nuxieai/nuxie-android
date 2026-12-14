@@ -199,7 +199,7 @@ def _dispatch(mode, arguments, *, output=None, command=None, input_files=None, e
     if output is not None and not any(a == '--output' or a.startswith('--output=') for a in args):
         args += ['--output', str(output)]
     input_files = dict(input_files or {}); environment = dict(environment or {})
-    if SDK == 'android' and os.environ.get('NUXIE_RUNTIME_USE_LOCAL') != '0':
+    if SDK == 'android' and os.environ.get('NUX_RUNTIME_USE_LOCAL') != '0':
         local_provenance = ROOT / 'runtime/local-artifact.json'
         local_prebuilt = ROOT / 'runtime/prebuilt'
         if local_provenance.is_file() and local_prebuilt.is_dir():
