@@ -147,6 +147,7 @@ internal class PrimerMachineEdge(
     },
     private val preStartReadWaiter: (suspend (IntArray) -> Unit)? = null,
     private val preStartReadTimeoutMillis: Long = DEFAULT_PRE_START_READ_TIMEOUT_MILLIS,
+    private val trustsNativeShaders: Boolean = false,
 ) : PrimerMachinePresenterEdge {
 
     internal class PageRuntime(
@@ -235,9 +236,12 @@ internal class PrimerMachineEdge(
     private val inFlightServerCalls = LinkedHashMap<PrimerMachineCallID, Job>()
     private val pendingAsyncDispatches = ArrayList<() -> Unit>()
     private val suppliedBytes = LinkedHashMap<String, ByteArray>()
+    private val suppliedShaderBytes = LinkedHashMap<String, ByteArray>()
     private val suppliedFiles = LinkedHashMap<String, File>()
     private val failedAssets = LinkedHashMap<String, PrimerMachineAssetFailureReason>()
+    private val failedShaderAssets = LinkedHashMap<String, PrimerMachineAssetFailureReason>()
     private val fetchingAssets = LinkedHashSet<String>()
+    private val fetchingShaderAssets = LinkedHashSet<String>()
 
     private var ownedRenderer: NuxieAndroidVulkanRenderer? = null
     private var nextRenderOrder: Long = 0L
@@ -463,6 +467,7 @@ internal class PrimerMachineEdge(
     override suspend fun refreshAssets() = inTurn {
         try {
             failedAssets.clear()
+            failedShaderAssets.clear()
             val shown = runCatching { session.readPresented() }.getOrElse { emptyList() }
             val hostRows = mutableListOf<PrimerMachineHostRow>()
             reconcilePagesAndAssets(shown, hostRows)
@@ -1286,6 +1291,7 @@ internal class PrimerMachineEdge(
                 unansweredCalls.clear()
                 knownPlaces.clear()
                 fetchingAssets.clear()
+                fetchingShaderAssets.clear()
                 detachedSurfaces.clear()
                 closeAllPagesAndSurfaces()
                 closeOwnedRenderer()
@@ -1907,17 +1913,20 @@ internal class PrimerMachineEdge(
         assets: List<NuxieMachineSceneAsset>,
         hostRows: MutableList<PrimerMachineHostRow>,
     ): Boolean {
-        val requiredNonVideoPaths = assets.mapNotNull { asset ->
+        val requiredNonShaderPaths = assets.mapNotNull { asset ->
             when (asset) {
                 is NuxieMachineSceneAsset.Picture -> asset.path.takeIf { it.isNotEmpty() }
                 is NuxieMachineSceneAsset.Font -> asset.path
                 is NuxieMachineSceneAsset.Script -> asset.path
-                is NuxieMachineSceneAsset.Shader -> asset.path
                 is NuxieMachineSceneAsset.Model3d -> asset.path
+                is NuxieMachineSceneAsset.Shader,
                 is NuxieMachineSceneAsset.PlatformFont,
                 is NuxieMachineSceneAsset.Video -> null
             }
         }.distinct()
+        val shaderPaths = assets.filterIsInstance<NuxieMachineSceneAsset.Shader>()
+            .map { it.path }
+            .distinct()
         val model3dPaths = assets.filterIsInstance<NuxieMachineSceneAsset.Model3d>()
             .map { it.path }
             .toSet()
@@ -1926,10 +1935,15 @@ internal class PrimerMachineEdge(
             .filter { it.isNotEmpty() }
             .distinct()
 
-        for (path in requiredNonVideoPaths) {
+        for (path in requiredNonShaderPaths) {
             if (path !in suppliedBytes && path !in failedAssets && fetchingAssets.add(path)) {
                 val fetchKind = if (path in model3dPaths) AssetFetchKind.MODEL3D else AssetFetchKind.REQUIRED
                 pendingAsyncDispatches.add { launchAssetFetch(path, fetchKind) }
+            }
+        }
+        for (path in shaderPaths) {
+            if (path !in suppliedShaderBytes && path !in failedShaderAssets && fetchingShaderAssets.add(path)) {
+                pendingAsyncDispatches.add { launchAssetFetch(path, AssetFetchKind.SHADER) }
             }
         }
         for (path in videoPaths) {
@@ -1938,19 +1952,38 @@ internal class PrimerMachineEdge(
             }
         }
 
-        val requiredFailures = requiredNonVideoPaths.mapNotNull { path ->
-            failedAssets[path]?.let { reason -> PrimerMachineAssetFailure(path, reason) }
+        val requiredFailures = buildList {
+            val seen = HashSet<String>()
+            for (path in requiredNonShaderPaths) {
+                failedAssets[path]?.let { reason ->
+                    if (seen.add(path)) add(PrimerMachineAssetFailure(path, reason))
+                }
+            }
+            for (path in shaderPaths) {
+                failedShaderAssets[path]?.let { reason ->
+                    if (seen.add(path)) add(PrimerMachineAssetFailure(path, reason))
+                }
+            }
         }
         if (requiredFailures.isNotEmpty()) {
             emitAssetsState(PrimerMachineAssets.Failed(requiredFailures), hostRows)
             return false
         }
-        val pendingRequired = requiredNonVideoPaths.filter { it !in suppliedBytes }
+        val pendingRequired = buildList {
+            val seen = HashSet<String>()
+            for (path in requiredNonShaderPaths) {
+                if (path !in suppliedBytes && seen.add(path)) add(path)
+            }
+            for (path in shaderPaths) {
+                if (path !in suppliedShaderBytes && seen.add(path)) add(path)
+            }
+        }
         if (pendingRequired.isNotEmpty()) {
             emitAssetsState(PrimerMachineAssets.Waiting(pendingRequired), hostRows)
             return false
         }
-        if (requiredNonVideoPaths.isNotEmpty() || lastAssetsState is PrimerMachineAssets.Waiting ||
+        if (requiredNonShaderPaths.isNotEmpty() || shaderPaths.isNotEmpty() ||
+            lastAssetsState is PrimerMachineAssets.Waiting ||
             lastAssetsState is PrimerMachineAssets.Failed
         ) {
             emitAssetsState(PrimerMachineAssets.Ready, hostRows)
@@ -1961,6 +1994,7 @@ internal class PrimerMachineEdge(
     private enum class AssetFetchKind {
         REQUIRED,
         MODEL3D,
+        SHADER,
         VIDEO,
     }
 
@@ -1982,6 +2016,9 @@ internal class PrimerMachineEdge(
                     AssetFetchKind.MODEL3D -> {
                         fetchedBytes = byteSource.model3dBytes(path)
                     }
+                    AssetFetchKind.SHADER -> {
+                        fetchedBytes = byteSource.shaderBytes(path)
+                    }
                     AssetFetchKind.REQUIRED -> {
                         fetchedBytes = byteSource.bytes(path)
                     }
@@ -1994,6 +2031,7 @@ internal class PrimerMachineEdge(
             dispatchOnPresenter {
                 onAssetFetchFinished(
                     path = path,
+                    kind = kind,
                     bytes = fetchedBytes,
                     file = fetchedFile,
                     failureReason = failureReason,
@@ -2005,36 +2043,46 @@ internal class PrimerMachineEdge(
 
     private suspend fun onAssetFetchFinished(
         path: String,
+        kind: AssetFetchKind,
         bytes: ByteArray?,
         file: File?,
         failureReason: PrimerMachineAssetFailureReason?,
         nowMillis: Long,
     ) = inTurn {
-        fetchingAssets.remove(path)
-        if (failureReason != null) {
-            failedAssets[path] = failureReason
-            for (page in pages.values) {
-                page.videoPlayback?.updateSource(path, file = null, fetchFailed = true)
+        if (kind == AssetFetchKind.SHADER) {
+            fetchingShaderAssets.remove(path)
+            if (failureReason != null) {
+                failedShaderAssets[path] = failureReason
+            } else if (bytes != null) {
+                suppliedShaderBytes[path] = bytes
             }
         } else {
-            if (file != null) suppliedFiles[path] = file
-            if (bytes != null) suppliedBytes[path] = bytes
-            if (pages.isNotEmpty() && (file != null || bytes != null)) {
+            fetchingAssets.remove(path)
+            if (failureReason != null) {
+                failedAssets[path] = failureReason
                 for (page in pages.values) {
-                    val playback = page.videoPlayback ?: continue
-                    val resolvedFile = file ?: bytes?.let { data ->
-                        val dir = videoCacheDirectory
-                        val temp = if (dir != null) {
-                            dir.mkdirs()
-                            File.createTempFile("nux-video-late-", ".bin", dir)
-                        } else {
-                            File.createTempFile("nux-video-late-", ".bin")
+                    page.videoPlayback?.updateSource(path, file = null, fetchFailed = true)
+                }
+            } else {
+                if (file != null) suppliedFiles[path] = file
+                if (bytes != null) suppliedBytes[path] = bytes
+                if (pages.isNotEmpty() && (file != null || bytes != null)) {
+                    for (page in pages.values) {
+                        val playback = page.videoPlayback ?: continue
+                        val resolvedFile = file ?: bytes?.let { data ->
+                            val dir = videoCacheDirectory
+                            val temp = if (dir != null) {
+                                dir.mkdirs()
+                                File.createTempFile("nux-video-late-", ".bin", dir)
+                            } else {
+                                File.createTempFile("nux-video-late-", ".bin")
+                            }
+                            temp.writeBytes(data)
+                            page.trackTempFile(temp)
+                            temp
                         }
-                        temp.writeBytes(data)
-                        page.trackTempFile(temp)
-                        temp
+                        playback.updateSource(path, file = resolvedFile, fetchFailed = false)
                     }
-                    playback.updateSource(path, file = resolvedFile, fetchFailed = false)
                 }
             }
         }
@@ -2123,7 +2171,7 @@ internal class PrimerMachineEdge(
                     external[asset.ordinal] = bytes
                 }
                 is NuxieMachineSceneAsset.Shader -> {
-                    val bytes = suppliedBytes[asset.path]
+                    val bytes = suppliedShaderBytes[asset.path]
                         ?: throw PrimerMachineEdgeFault("edge.unsupplied-asset", "Missing shader ${asset.path}")
                     external[asset.ordinal] = bytes
                 }
@@ -2300,7 +2348,7 @@ internal class PrimerMachineEdge(
                 is NuxieMachineSceneAsset.Shader -> {
                     val bytes = external[asset.ordinal]
                         ?: throw PrimerMachineEdgeFault("edge.unsupplied-asset", "Missing shader ${asset.path}")
-                    file.registerShader(asset.path, bytes)
+                    file.registerShader(asset.path, bytes, trustedNativeShader = trustsNativeShaders)
                 }
                 is NuxieMachineSceneAsset.Model3d -> {
                     val bytes = external[asset.ordinal]
@@ -2689,6 +2737,7 @@ internal class PrimerMachineEdge(
         unansweredCalls.clear()
         knownPlaces.clear()
         fetchingAssets.clear()
+        fetchingShaderAssets.clear()
         detachedSurfaces.clear()
         val droppedDrawn = synchronized(pointerLock) {
             pendingPointers.clear()
@@ -2883,6 +2932,7 @@ internal object PrimerDefaultRunnerFactory {
         frameScheduler: ((callback: (Long) -> Unit) -> Unit)? = null,
         mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
         workDispatcher: CoroutineDispatcher = Dispatchers.Default,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
         onNeedsFrame: (() -> Unit)? = null,
         onSegmentHostCreated: ((AndroidPrimerSegmentHost) -> Unit)? = null,
         onEdgeCreated: ((PrimerMachineEdge) -> Unit)? = null,
@@ -2897,6 +2947,7 @@ internal object PrimerDefaultRunnerFactory {
             frameScheduler = frameScheduler,
             mainDispatcher = mainDispatcher,
             workDispatcher = workDispatcher,
+            ioDispatcher = ioDispatcher,
             onNeedsFrame = onNeedsFrame,
             onSegmentHostCreated = onSegmentHostCreated,
             onEdgeCreated = onEdgeCreated,
@@ -2921,6 +2972,7 @@ internal object PrimerDefaultRunnerFactory {
         frameScheduler: ((callback: (Long) -> Unit) -> Unit)? = null,
         mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
         workDispatcher: CoroutineDispatcher = Dispatchers.Default,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
         onNeedsFrame: (() -> Unit)? = null,
         onSegmentHostCreated: ((AndroidPrimerSegmentHost) -> Unit)? = null,
         onEdgeCreated: ((PrimerMachineEdge) -> Unit)? = null,
@@ -2987,6 +3039,7 @@ internal object PrimerDefaultRunnerFactory {
                 base = request.assetBase,
                 files = request.files,
                 onAskingChanged = request.onDownloadChanged,
+                ioDispatcher = ioDispatcher,
             )
 
             val managedHost = object : PrimerMachineSegmentHost by segmentHost {
@@ -3035,6 +3088,7 @@ internal object PrimerDefaultRunnerFactory {
                         workDispatcher = workDispatcher,
                         scheduleOnPresenter = { work -> presenter.scheduleEdgeTurn(work) },
                         linkOpener = AndroidPrimerLinkOpener(contextProvider = { currentActivity() ?: appContext }),
+                        trustsNativeShaders = true,
                     )
                     activeEdge = created
                     onEdgeCreated?.invoke(created)

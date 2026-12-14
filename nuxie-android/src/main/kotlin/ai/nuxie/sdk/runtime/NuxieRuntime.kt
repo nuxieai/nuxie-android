@@ -312,8 +312,16 @@ internal class NuxieRuntimeFile(
         "register file script '$name'",
     )
 
-    fun registerShader(name: String, bytes: ByteArray) = requireNativeSuccess(
-        native.registerFileShader(owned.require(), name, bytes),
+    fun registerShader(
+        name: String,
+        bytes: ByteArray,
+        trustedNativeShader: Boolean = false,
+    ) = requireNativeSuccess(
+        if (trustedNativeShader) {
+            native.registerFileShaderWithTrustedWgsl(owned.require(), name, bytes)
+        } else {
+            native.registerFileShader(owned.require(), name, bytes)
+        },
         "register file shader '$name'",
     )
 

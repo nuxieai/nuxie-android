@@ -128,6 +128,16 @@ internal object NuxieRuntimeBridge {
     /** Register a shader asset on an empty CSS-mode surface file in machine ordinal order (Stage 8). */
     external fun nativeFileRegisterShader(file: Long, nameUtf8: ByteArray, bytes: ByteArray): Int
 
+    /**
+     * Register a verified published shader asset with trusted native WGSL/SPIR-V provenance on an
+     * empty CSS-mode surface file in machine ordinal order.
+     */
+    external fun nativeFileRegisterShaderWithTrustedWgsl(
+        file: Long,
+        nameUtf8: ByteArray,
+        bytes: ByteArray,
+    ): Int
+
     /** Register a glTF 2.0 `.glb` 3D model asset on an empty CSS-mode surface file in machine ordinal order. */
     external fun nativeFileRegisterModel3d(file: Long, nameUtf8: ByteArray, bytes: ByteArray): Int
 

@@ -454,6 +454,9 @@ internal interface NuxieTypedRuntimeNative : NuxieSemanticNative {
     fun registerFileShader(fileHandle: Long, name: String, bytes: ByteArray): Int =
         error("registerFileShader is not implemented")
 
+    fun registerFileShaderWithTrustedWgsl(fileHandle: Long, name: String, bytes: ByteArray): Int =
+        error("registerFileShaderWithTrustedWgsl is not implemented")
+
     fun registerFileModel3d(fileHandle: Long, name: String, bytes: ByteArray): Int =
         error("registerFileModel3d is not implemented")
 
@@ -762,6 +765,13 @@ internal object JniNuxieTypedRuntimeNative : NuxieTypedRuntimeNative {
 
     override fun registerFileShader(fileHandle: Long, name: String, bytes: ByteArray): Int =
         NuxieRuntimeBridge.nativeFileRegisterShader(fileHandle, name.encodeToByteArray(), bytes)
+
+    override fun registerFileShaderWithTrustedWgsl(fileHandle: Long, name: String, bytes: ByteArray): Int =
+        NuxieRuntimeBridge.nativeFileRegisterShaderWithTrustedWgsl(
+            fileHandle,
+            name.encodeToByteArray(),
+            bytes,
+        )
 
     override fun registerFileModel3d(fileHandle: Long, name: String, bytes: ByteArray): Int =
         NuxieRuntimeBridge.nativeFileRegisterModel3d(fileHandle, name.encodeToByteArray(), bytes)
