@@ -40,18 +40,52 @@ internal sealed class NuxFileFault(message: String) : IOException(message) {
  * prune is running is never deleted.
  */
 internal class NuxKeptFiles {
+    private sealed class Mode {
+        data class Full(val named: Set<String>) : Mode()
+        data class Partial(val named: Set<String>, val baseline: Set<String>?) : Mode()
+    }
+
     private val lock = Any()
-    private var named: Set<String> = emptySet()
+    private var mode: Mode = Mode.Full(emptySet())
 
     fun name(hashes: Set<String>) {
         synchronized(lock) {
-            named = hashes.toSet()
+            mode = Mode.Full(hashes.toSet())
+        }
+    }
+
+    /**
+     * Names [hashes] for an incomplete catalog: immediately protects all
+     * existing on-disk files (snapshotted once on entry) so omitted experiences'
+     * shared assets survive even across restarts, while later superseded fetches
+     * outside `baseline` and [hashes] are still pruned.
+     */
+    fun namePartial(hashes: Set<String>) {
+        synchronized(lock) {
+            val existingBaseline = (mode as? Mode.Partial)?.baseline
+            mode = Mode.Partial(named = hashes.toSet(), baseline = existingBaseline)
+        }
+    }
+
+    internal fun initializePartialBaselineIfNeeded(existingNames: List<String>) {
+        synchronized(lock) {
+            val current = mode
+            if (current is Mode.Partial && current.baseline == null) {
+                mode = Mode.Partial(named = current.named, baseline = existingNames.toSet())
+            }
         }
     }
 
     internal fun removeUnlessNamed(sha256: String, file: File): Boolean {
         synchronized(lock) {
-            if (sha256 in named) return false
+            val shouldDelete = when (val current = mode) {
+                is Mode.Full -> sha256 !in current.named
+                is Mode.Partial -> {
+                    val baseline = current.baseline ?: return false
+                    sha256 !in current.named && sha256 !in baseline
+                }
+            }
+            if (!shouldDelete) return false
             return file.delete()
         }
     }
@@ -281,7 +315,16 @@ internal class NuxFiles(
     internal fun keep(kept: NuxKeptFiles, beforeCheckingFile: ((String) -> Unit)?) {
         val pruneStartEpoch = synchronized(lock) { promotionEpoch }
         val storedDir = File(directory, "sha256")
-        val files = storedDir.listFiles() ?: return
+        val files = storedDir.listFiles()
+        if (files == null) {
+            // Only initialize an empty baseline when `sha256/` genuinely does not
+            // exist yet; on transient I/O read errors, leave uninitialized to retry.
+            if (!storedDir.exists()) {
+                kept.initializePartialBaselineIfNeeded(emptyList())
+            }
+            return
+        }
+        kept.initializePartialBaselineIfNeeded(files.map { it.name })
         for (file in files) {
             val name = file.name
             beforeCheckingFile?.invoke(name)

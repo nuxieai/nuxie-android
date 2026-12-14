@@ -8,6 +8,8 @@ import ai.nuxie.sdk.identity.IdentityService
 import ai.nuxie.sdk.network.HttpTransport
 import ai.nuxie.sdk.sync.NuxieSyncApi
 import ai.nuxie.sdk.sync.SyncCoordinator
+import ai.nuxie.sdk.sync.SyncPublishedFile
+import ai.nuxie.sdk.sync.SyncPublishedManifest
 import ai.nuxie.sdk.sync.SyncStore
 import ai.nuxie.sdk.sync.SyncTimestamp
 import ai.nuxie.sdk.testsupport.FakeTransport
@@ -209,6 +211,25 @@ class NuxSdkWiringTest {
         val runner = RecordingRunner()
         val nowIso = SyncTimestamp.format(System.currentTimeMillis())
 
+        val signedEntry = signDevPublishedExperience(
+            experience = "exp_1",
+            version = "ver_1",
+            manifest = SyncPublishedManifest(
+                schema = "nuxie.nux-publication.v1",
+                experienceId = "exp_1",
+                experienceVersionId = "ver_1",
+                versionNumber = 1,
+                environment = "test",
+                appPlatformId = "plat_1",
+                buildId = "build_1",
+                plan = SyncPublishedFile(
+                    key = "plans/p.bin",
+                    sha256 = "a".repeat(64),
+                    sizeBytes = 12L,
+                ),
+                assets = emptyList(),
+            ),
+        )
         val syncJson = """
             {
               "taken": 0,
@@ -223,21 +244,7 @@ class NuxSdkWiringTest {
                 "asset_base_url": "https://assets.example.com/",
                 "counted_events": [],
                 "experiences": [
-                  {
-                    "experience": "exp_1",
-                    "version": "ver_1",
-                    "manifest": {
-                      "schema": "nuxie.nux-publication.v1",
-                      "experienceId": "exp_1",
-                      "experienceVersionId": "ver_1",
-                      "versionNumber": 1,
-                      "environment": "test",
-                      "appPlatformId": "plat_1",
-                      "buildId": "build_1",
-                      "plan": { "key": "plans/p.bin", "sha256": "${"a".repeat(64)}", "sizeBytes": 12 },
-                      "assets": []
-                    }
-                  }
+                  ${signedEntry.toJsonObject()}
                 ]
               }
             }

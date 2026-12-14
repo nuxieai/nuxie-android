@@ -1,6 +1,9 @@
 {
   "sourceRepo": "nuxieai/nuxie-ios",
   "sourceCommit": "ad97dd360d7f329929472939b6f7125b9cf45888",
+  "sourceCommitOverrides": {
+    "signing/published-experience-admission.json": "6ed56c7e8eee7d1b4b1b148de3e147e3c88a9d50"
+  },
   "files": {
     "README.md": "264418356e4737989b888a6d34ebc0779abfe2eece7de6b37b92916ce43bbcca",
     "accessibility/control-state.json": "6a4e35c6c2f55575344f4a26a2bdb5f22728a41845464c3beeb93251082e97f2",
@@ -777,6 +780,7 @@
     "sdk/shutdown.json": "49ce1489c0be052e32f87ba57a8f8db2461361532cdf98588410e1642637058e",
     "sdk/warm-start-recovery.json": "9bdcf0b8f3761ac3199e75945ca1aae1759fd7a34aec9d4a3d10b630bed21988",
     "sheets-export-manifest.json": "d717dad4572ef6d56531c151b7ce9a57e1c6c11815f923bff02deba53251d81b",
+    "signing/published-experience-admission.json": "6d1b5eb6724bffb8ba9d1f790d492920db2b07837c8e1e340c9d701c4f028682",
     "unicode/GraphemeBreakTest-16.0.0.txt": "ee2b9354d270ac061b29f09662cafea06341d77e704b8cc6bd72aaeeda363cb5",
     "unicode/LICENSE.txt": "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96",
     "unicode/grapheme-properties-16.0.0.json": "84c942f0030116e6341c2fb3cd57a8d619b8cf82f613860766493b8b99498cf4",

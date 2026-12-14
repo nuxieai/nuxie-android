@@ -158,6 +158,8 @@ internal class NuxieCore(
         databaseFile = NuxInstall.syncDatabaseFile(storageBase, apiKey, apiEndpoint),
         initialDistinctId = IdentityService.generateAnonymousId(),
         nowMillis = nowMillis,
+        publicationTrustRoots = NuxTrustRoots.keys(environment),
+        defaultPublicationEnvironment = if (apiKey.startsWith("pk_test_")) "test" else "live",
     ).also { store -> construction?.onFailure { store.closeSync() } }
 
     // Frame-0 lock-free reads from hydrated SyncStore!
@@ -462,19 +464,32 @@ internal class NuxieCore(
             // in strict monotonic `stateSequence` order for both publications and `410` tombstones.
             // Only keep the legacy observer bridge for custom/test `NuxExperienceRunner` implementations.
             if (runner !is NuxHost) {
-                val cachedSnapshot = initialSnapshot
                 nuxObserverJob = scope.launch {
                     nuxReady.await()
+                    // Use the coordinator's monotonic replay stream as the sole source of
+                    // startup and live catalogs so startup delivery can never roll back a
+                    // newer catalog committed while the runner was starting.
                     val updates = syncCoordinator.stateUpdates(replayCurrent = true)
-                    var lastDelivered: Triple<Long, Long?, String>? = null
-                    cachedSnapshot.published?.let { cachedPub ->
-                        val scopeNow = identity.captureScope()
-                        lastDelivered = Triple(scopeNow.revision, scopeNow.person, cachedPub.tag)
-                        deliverPublications(cachedPub, cachedSnapshot.assetBaseUrl, runner, defaultEnv)
-                    }
+                    data class ObservedCatalogInput(
+                        val revision: Long,
+                        val person: Long?,
+                        val distinctId: String,
+                        val assetBaseUrl: String?,
+                        val published: SyncPublished,
+                    )
+                    data class DeliveredCatalogKey(
+                        val revision: Long,
+                        val person: Long?,
+                        val distinctId: String,
+                        val baseUri: URI,
+                        val publications: List<NuxPublication>,
+                    )
+                    var lastSeenInput: ObservedCatalogInput? = null
+                    var lastDelivered: DeliveredCatalogKey? = null
 
                     updates.collect { snap ->
                         if (snap.isTombstoned) {
+                            lastSeenInput = null
                             lastDelivered = null
                             val liveInstall = syncCoordinator.installState()
                             if (!liveInstall.isTombstoned || snap.installId != liveInstall.installId) {
@@ -488,10 +503,33 @@ internal class NuxieCore(
                         if (snap.distinctId != null && snap.distinctId != scopeNow.distinctId) {
                             return@collect
                         }
-                        val key = Triple(scopeNow.revision, scopeNow.person, pub.tag)
+                        val observedInput = ObservedCatalogInput(
+                            revision = scopeNow.revision,
+                            person = scopeNow.person,
+                            distinctId = scopeNow.distinctId,
+                            assetBaseUrl = snap.assetBaseUrl?.toExternalForm(),
+                            published = pub,
+                        )
+                        if (lastSeenInput == observedInput) {
+                            return@collect
+                        }
+                        lastSeenInput = observedInput
+                        val resolved = resolvePublications(pub, snap.assetBaseUrl, defaultEnv) ?: return@collect
+                        val key = DeliveredCatalogKey(
+                            revision = scopeNow.revision,
+                            person = scopeNow.person,
+                            distinctId = scopeNow.distinctId,
+                            baseUri = resolved.first,
+                            publications = resolved.second,
+                        )
                         if (lastDelivered != key) {
                             lastDelivered = key
-                            deliverPublications(pub, snap.assetBaseUrl, runner, defaultEnv)
+                            runner.profile(
+                                resolved.second,
+                                assetBase = resolved.first,
+                                person = identity.snapshot().personGeneration,
+                                admission = nextNuxAdmission(),
+                            )
                         }
                     }
                 }
@@ -508,9 +546,9 @@ internal class NuxieCore(
         if (!effectiveSuppressBackgroundWork) {
             syncCoordinator.startForeground()
             scheduleForegroundEventFlush(delayMillis = FOREGROUND_EVENT_FLUSH_COALESCE_MILLIS)
-            if (initialSnapshot.published == null) {
-                producerScope.launch {
-                    runCatching { syncCoordinator.fetchPublished() }
+            producerScope.launch {
+                if (syncStore.snapshot().published?.hasUsableCatalog != true) {
+                    runCatching { syncCoordinator.fetchPublished(onlyIfEmpty = true) }
                 }
             }
             if (!testStoreEnabled) {
@@ -660,17 +698,20 @@ internal class NuxieCore(
         }
     }
 
-    private suspend fun deliverPublications(
+    private fun resolvePublications(
         published: SyncPublished,
         assetBaseUrl: URL?,
-        runner: NuxExperienceRunner,
         defaultEnv: String,
-    ) {
+    ): Pair<URI, List<NuxPublication>>? {
         val resolvedBase = assetBaseUrl
             ?: published.assetBaseUrl?.let(SyncEndpoints::validatedOrigin)
             ?: apiEndpoint
-        val baseUri = runCatching { URI(resolvedBase.toExternalForm()) }.getOrNull() ?: return
+        val baseUri = runCatching { URI(resolvedBase.toExternalForm()) }.getOrNull() ?: return null
         val trustRoots = NuxTrustRoots.keys(environment)
+        val preverified = published.verifiedCatalog
+        if (preverified != null && preverified.matches(defaultEnvironment = defaultEnv, trustRoots = trustRoots)) {
+            return baseUri to preverified.publications
+        }
         val publications = published.experiences.mapNotNull { entry ->
             NuxPublication.fromSyncEntry(
                 entry,
@@ -678,9 +719,7 @@ internal class NuxieCore(
                 trustedKeys = trustRoots,
             )
         }
-        val person = identity.snapshot().personGeneration
-        val admission = nextNuxAdmission()
-        runner.profile(publications, assetBase = baseUri, person = person, admission = admission)
+        return baseUri to publications
     }
 
     private fun hydrateFeatureInfoSynchronously(

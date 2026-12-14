@@ -47,6 +47,12 @@ internal object NuxEd25519Verifier {
         return !isSmallOrder(point)
     }
 
+    fun isCanonicalSignatureEncoding(signature: ByteArray): Boolean {
+        if (signature.size != 64) return false
+        if (!isCanonicalNonSmallOrderPoint(signature.copyOfRange(0, 32))) return false
+        return decodeScalar(signature.copyOfRange(32, 64)) < L
+    }
+
     fun verifyStrict(publicKey: ByteArray, message: ByteArray, signature: ByteArray): Boolean {
         if (publicKey.size != 32 || signature.size != 64) return false
         val a = decodePoint(publicKey) ?: return false
