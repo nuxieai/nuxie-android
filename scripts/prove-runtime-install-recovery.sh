@@ -29,13 +29,13 @@ rsync -a \
 
 write_pin() {
   local checksum="${1}"
-  local url="${2:-https://example.invalid/NuxieRuntimeAndroid.zip}"
+  local url="${2:-https://example.invalid/NuxRuntimeAndroid.zip}"
   cat > "${WORKSPACE}/runtime/artifact.json" <<EOF
 {
   "release": "proof-release",
   "url": "${url}",
   "checksum": "${checksum}",
-  "sourceRepo": "nuxieai/nuxie-runtime",
+  "sourceRepo": "nuxieai/nux",
   "sourceBranch": "main",
   "sourceCommit": "4879fee60d6b91fe2d1b50859ee8d87bb96eb90a",
   "luauBytecodeVersionMin": 3,

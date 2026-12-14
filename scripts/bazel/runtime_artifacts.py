@@ -21,7 +21,7 @@ FILES = (
 )
 
 LOCAL_RUNTIME_REQUIRED = (
-    "Local runtime isn't staged. Build the Android runtime from nuxie-runtime and run "
+    "Local runtime isn't staged. Build the Android runtime from nux and run "
     "scripts/stage-runtime.sh <runtime checkout>, or set NUXIE_RUNTIME_USE_LOCAL=0 for the pinned release."
 )
 

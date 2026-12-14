@@ -34,8 +34,8 @@ callbacks registered after completion run inline. Kotlin retains only handle
 ownership holds, so concurrent waits cannot lose the handle while cleanup is
 still pending.
 
-Run the focused executor contracts with a prepared host runtime. From a
-`nuxie-runtime` checkout, build the portable library (GPU and scripting features
+Run the focused executor checks with a prepared host runtime. From a
+`nux` checkout, build the portable library (GPU and scripting features
 are unnecessary):
 
 ```sh
@@ -45,7 +45,7 @@ python3 tools/bazel/runtime.py build -p nux-capi
 Then, from this Android SDK checkout:
 
 ```sh
-NUXIE_HOST_CAPI_LIB=/absolute/path/to/nuxie-runtime/target/debug/libnux_capi.dylib \
+NUXIE_HOST_CAPI_LIB=/absolute/path/to/nux/target/debug/libnux_capi.dylib \
   ./gradlew :nuxie-android:executorContractTest
 ```
 

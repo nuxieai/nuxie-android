@@ -1,7 +1,7 @@
 package ai.nuxie.sdk.sync
 
 import ai.nuxie.sdk.logging.NuxieLog
-import ai.nuxie.sdk.primer.PrimerSignatureEnvelope
+import ai.nuxie.sdk.nux.NuxSignatureEnvelope
 import java.net.URI
 import java.net.URL
 import java.security.SecureRandom
@@ -913,7 +913,6 @@ internal data class SyncPublishedAsset(
 internal data class SyncPublishedManifest(
     val schema: String = SUPPORTED_SCHEMA,
     val plan: SyncPublishedFile,
-    val views: SyncPublishedFile,
     val assets: List<SyncPublishedAsset> = emptyList(),
     val experienceId: String? = null,
     val experienceVersionId: String? = null,
@@ -926,7 +925,6 @@ internal data class SyncPublishedManifest(
         buildMap {
             put("schema", JsonPrimitive(schema))
             put("plan", plan.toJsonObject())
-            put("views", views.toJsonObject())
             put("assets", JsonArray(assets.map(SyncPublishedAsset::toJsonObject)))
             if (experienceId != null) put("experienceId", JsonPrimitive(experienceId))
             if (experienceVersionId != null) put("experienceVersionId", JsonPrimitive(experienceVersionId))
@@ -949,16 +947,12 @@ internal data class SyncPublishedManifest(
             val plan = SyncPublishedFile.fromJson(
                 obj["plan"] ?: throw SyncJsonDecodeException("Missing required field 'plan'"),
             )
-            val views = SyncPublishedFile.fromJson(
-                obj["views"] ?: throw SyncJsonDecodeException("Missing required field 'views'"),
-            )
             val assets = SyncJsonCodec.optionalArray(obj, "assets")
                 ?.map(SyncPublishedAsset::fromJson)
                 ?: emptyList()
             return SyncPublishedManifest(
                 schema = schema,
                 plan = plan,
-                views = views,
                 assets = assets,
                 experienceId = SyncJsonCodec.optionalString(obj, "experienceId"),
                 experienceVersionId = SyncJsonCodec.optionalString(obj, "experienceVersionId"),
@@ -976,7 +970,7 @@ internal data class SyncPublishedExperience(
     val version: String,
     val manifest: SyncPublishedManifest,
     val manifestBytesBase64: String? = null,
-    val signature: PrimerSignatureEnvelope? = null,
+    val signature: NuxSignatureEnvelope? = null,
 ) {
     fun toJsonObject(): JsonObject = JsonObject(
         buildMap {
@@ -1009,7 +1003,7 @@ internal data class SyncPublishedExperience(
             val manifestBytesBase64 = SyncJsonCodec.optionalString(obj, "manifestBytesBase64")
             val rawSignature = obj["signature"]
             val signature = if (rawSignature != null && rawSignature !is JsonNull) {
-                PrimerSignatureEnvelope.fromJson(rawSignature)
+                NuxSignatureEnvelope.fromJson(rawSignature)
             } else {
                 null
             }

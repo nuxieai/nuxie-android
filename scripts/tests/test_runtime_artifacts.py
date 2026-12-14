@@ -258,8 +258,8 @@ class RuntimePinValidationTests(unittest.TestCase):
             runtime.verify_pin(duplicate_path)
 
         for valid_url in (
-            'https://github.com:443/nuxieai/nuxie-runtime/releases/download/v1.3.0/runtime%20v1.zip',
-            'HTTPS://github.com/nuxieai/nuxie-runtime/releases/download/v1.3.0/runtime.zip',
+            'https://github.com:443/nuxieai/nux/releases/download/v1.3.0/runtime%20v1.zip',
+            'HTTPS://github.com/nuxieai/nux/releases/download/v1.3.0/runtime.zip',
             'https://artifacts.example',
             'https://artifacts.example/',
             'https://artifacts.example/?file=runtime.zip',

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Stage the prebuilt Nuxie engine (nux_capi) from a built nuxie-runtime
+# Stage the prebuilt Nux engine (nux_capi) from a built nux
 # checkout into runtime/prebuilt/ for the default local development builds.
 # NUXIE_RUNTIME_USE_LOCAL=0 selects the pinned release in runtime/artifact.json.
 set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
-if [[ $# -ne 1 ]]; then
-  echo "Usage: $(basename -- "$0") <path-to-nuxie-runtime-checkout>" >&2
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+  echo "Usage: $(basename -- "$0") <path-to-nux-checkout> [runtime-build-dir]" >&2
   exit 64
 fi
 DEST="${REPO_ROOT}/runtime/prebuilt"
@@ -49,9 +49,9 @@ SRC="$(cd -- "$1" && pwd -P)"
 # Consume the runtime builder's verified publication tree rather than
 # reconstructing one from arbitrary Cargo and locally installed NDK outputs.
 # Its captured build inputs make the NDK source of libc++_shared.so explicit.
-RUNTIME_BUILD="${SRC}/target/nux-capi-android"
+RUNTIME_BUILD="${2:-${SRC}/target/nux-capi-android}"
 RUNTIME_PREBUILT="${RUNTIME_BUILD}/build/prebuilt"
-RUNTIME_BUILD_INPUTS="${RUNTIME_BUILD}/NuxieRuntimeAndroid-BUILD_INPUTS.json"
+RUNTIME_BUILD_INPUTS="${RUNTIME_BUILD}/NuxRuntimeAndroid-BUILD_INPUTS.json"
 if [[ ! -f "${RUNTIME_BUILD_INPUTS}" ]]; then
   echo "Runtime build provenance is missing: ${RUNTIME_BUILD_INPUTS}" >&2
   exit 66

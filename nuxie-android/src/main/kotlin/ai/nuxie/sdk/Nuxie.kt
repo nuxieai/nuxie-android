@@ -16,8 +16,8 @@ import ai.nuxie.sdk.features.FeatureInfo
 import ai.nuxie.sdk.features.SpendResult
 import ai.nuxie.sdk.identity.IdentityService
 import ai.nuxie.sdk.logging.NuxieLog as Log
-import ai.nuxie.sdk.primer.PrimerEvent
-import ai.nuxie.sdk.primer.PrimerWithdrawal
+import ai.nuxie.sdk.nux.NuxEvent
+import ai.nuxie.sdk.nux.NuxWithdrawal
 import ai.nuxie.sdk.sync.SyncUuid
 import android.app.Activity
 import android.content.Context
@@ -177,7 +177,7 @@ object Nuxie {
                 val idSnapshot = core.identity.snapshot()
                 val enriched = core.contextBuilder.buildEnrichedProperties(sanitized)
                 val wireProps = JsonValueConverter.fromMap(enriched)
-                val nuxEvent = PrimerEvent.fromProperties(
+                val nuxEvent = NuxEvent.fromProperties(
                     name = trimmed,
                     properties = sanitized,
                     person = idSnapshot.personGeneration,
@@ -292,7 +292,7 @@ object Nuxie {
                 }
                 if (result.changed) {
                     if (result.personChanged) {
-                        core.clearPrimerOwnershipCache()
+                        core.clearNuxOwnershipCache()
                     }
                     core.featureInfo.reset(
                         identityGeneration = result.snapshot.personGeneration,
@@ -303,9 +303,9 @@ object Nuxie {
                         val admission = core.nextNuxAdmission()
                         runner.personIs(result.snapshot.personGeneration, trimmed)
                         if (result.personChanged) {
-                            runner.withdraw(admission, PrimerWithdrawal.PERSON_CHANGED)
+                            runner.withdraw(admission, NuxWithdrawal.PERSON_CHANGED)
                         } else {
-                            runner.withdraw(admission, PrimerWithdrawal.SIGNED_IN)
+                            runner.withdraw(admission, NuxWithdrawal.SIGNED_IN)
                         }
                     }
                     core.features.handleIdentityChanged(
@@ -353,7 +353,7 @@ object Nuxie {
                     val snap = synchronized(identityAdmissionLock) {
                         core.identity.applyReset(freshAnon)
                     }
-                    core.clearPrimerOwnershipCache()
+                    core.clearNuxOwnershipCache()
                     core.featureInfo.reset(
                         identityGeneration = snap.personGeneration,
                         notifyListener = true,
@@ -362,7 +362,7 @@ object Nuxie {
                         core.awaitNuxReady()
                         val admission = core.nextNuxAdmission()
                         runner.personIs(snap.personGeneration, freshAnon)
-                        runner.withdraw(admission, PrimerWithdrawal.PERSON_CHANGED)
+                        runner.withdraw(admission, NuxWithdrawal.PERSON_CHANGED)
                     }
                     core.features.handleIdentityChanged(
                         distinctId = freshAnon,

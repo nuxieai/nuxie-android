@@ -26,7 +26,7 @@
 #include "nuxie_logging_policy.h"
 #include "nuxie_host_installs.h"
 #include "nuxie_jni_attachment.h"
-#include "primer_machine_abi.h"
+#include "nux_machine_abi.h"
 
 static void *resolve_nux_capi_ext_symbol(const char *name) {
   void *sym = dlsym(RTLD_DEFAULT, name);
@@ -3284,9 +3284,9 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerFocusState(
 }
 
 typedef struct OwnedSceneObject {
-  PrimerMachineSceneObject scene;
-  PrimerMachineScenePathSegment *path;
-  PrimerMachineSceneRowKey *row_keys;
+  NuxMachineSceneObject scene;
+  NuxMachineScenePathSegment *path;
+  NuxMachineSceneRowKey *row_keys;
   uint8_t **row_key_buffers;
   size_t row_key_count;
 } OwnedSceneObject;
@@ -5499,7 +5499,7 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerIslandFrames(
 
   typedef NuxStatus (*IslandFramesFn)(const struct NuxPlayer *,
                                       const struct NuxPlayerStepResult *,
-                                      const PrimerMachineSceneObject *, size_t,
+                                      const NuxMachineSceneObject *, size_t,
                                       NuxExtIslandFrame *, NuxExtIslandClip *, size_t, size_t *);
   IslandFramesFn frames_fn = NULL;
   void *sym = resolve_nux_capi_ext_symbol("nux_player_island_frames");
@@ -5537,7 +5537,7 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerIslandFrames(
   }
 
   OwnedSceneObject *owned = calloc((size_t)count, sizeof(*owned));
-  PrimerMachineSceneObject *scene_boxes = calloc((size_t)count, sizeof(*scene_boxes));
+  NuxMachineSceneObject *scene_boxes = calloc((size_t)count, sizeof(*scene_boxes));
   NuxExtIslandFrame *raw_frames = calloc((size_t)count, sizeof(*raw_frames));
   NuxExtIslandClip *raw_clips = NULL;
   jobjectArray out_frames = NULL;
@@ -5783,7 +5783,7 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerTextFields(
 
     native_objs[i].struct_size = (uint32_t)sizeof(native_objs[i]);
     native_objs[i].field = owned_fields[i].scene;
-    native_objs[i].placeholder.struct_size = (uint32_t)sizeof(PrimerMachineSceneObject);
+    native_objs[i].placeholder.struct_size = (uint32_t)sizeof(NuxMachineSceneObject);
 
     jobject pitem = (*env)->GetObjectArrayElement(env, placeholder_objs, i);
     if (clear_jni_exception(env)) {
@@ -5869,7 +5869,7 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerSceneTextCopy(
   }
   typedef NuxStatus (*SceneTextCopyFn)(const struct NuxPlayer *,
                                        const struct NuxPlayerStepResult *,
-                                       const PrimerMachineSceneObject *, uint8_t *, size_t,
+                                       const NuxMachineSceneObject *, uint8_t *, size_t,
                                        size_t *);
   SceneTextCopyFn copy_fn = NULL;
   void *sym = resolve_nux_capi_ext_symbol("nux_player_scene_text_copy");
@@ -5960,7 +5960,7 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerSemanticNodeForObject(
   }
   typedef NuxStatus (*SemanticNodeForObjectFn)(const struct NuxPlayer *,
                                                const struct NuxSemanticSnapshot *,
-                                               const PrimerMachineSceneObject *, uint32_t *);
+                                               const NuxMachineSceneObject *, uint32_t *);
   SemanticNodeForObjectFn fn = NULL;
   void *sym = resolve_nux_capi_ext_symbol("nux_player_semantic_node_for_object");
   if (sym != NULL) memcpy(&fn, &sym, sizeof(sym));
@@ -6014,7 +6014,7 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerIslandNaturalSizeSet(
   (void)self;
   if (player == 0 || scene_object == NULL) return (jint)NUX_STATUS_NULL_ARGUMENT;
   typedef NuxStatus (*IslandNaturalSizeSetFn)(struct NuxPlayer *,
-                                              const PrimerMachineSceneObject *, uint32_t, float,
+                                              const NuxMachineSceneObject *, uint32_t, float,
                                               float);
   IslandNaturalSizeSetFn fn = NULL;
   void *sym = resolve_nux_capi_ext_symbol("nux_player_island_natural_size_set");
@@ -6050,7 +6050,7 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerTextInputState(
   }
   typedef NuxStatus (*TextInputStateFn)(const struct NuxPlayer *,
                                         const struct NuxPlayerStepResult *,
-                                        const PrimerMachineSceneObject *, NuxExtTextInputState *);
+                                        const NuxMachineSceneObject *, NuxExtTextInputState *);
   TextInputStateFn fn = NULL;
   void *sym = resolve_nux_capi_ext_symbol("nux_player_text_input_state");
   if (sym != NULL) memcpy(&fn, &sym, sizeof(sym));
@@ -6133,7 +6133,7 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerTextInputCaretRect(
   }
   typedef NuxStatus (*TextInputCaretRectFn)(const struct NuxPlayer *,
                                             const struct NuxPlayerStepResult *,
-                                            const PrimerMachineSceneObject *, uint32_t,
+                                            const NuxMachineSceneObject *, uint32_t,
                                             NuxExtTextInputRect *);
   TextInputCaretRectFn fn = NULL;
   void *sym = resolve_nux_capi_ext_symbol("nux_player_text_input_caret_rect");
@@ -6216,7 +6216,7 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerTextInputSelectionRects
   }
   typedef NuxStatus (*TextInputSelectionRectsFn)(
       const struct NuxPlayer *, const struct NuxPlayerStepResult *,
-      const PrimerMachineSceneObject *, uint32_t, uint32_t, NuxExtTextInputRect *, size_t,
+      const NuxMachineSceneObject *, uint32_t, uint32_t, NuxExtTextInputRect *, size_t,
       size_t *);
   TextInputSelectionRectsFn fn = NULL;
   void *sym = resolve_nux_capi_ext_symbol("nux_player_text_input_selection_rects");
@@ -6335,7 +6335,7 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerTextInputOffsetAt(
   }
   typedef NuxStatus (*TextInputOffsetAtFn)(const struct NuxPlayer *,
                                            const struct NuxPlayerStepResult *,
-                                           const PrimerMachineSceneObject *, float, float,
+                                           const NuxMachineSceneObject *, float, float,
                                            uint32_t *);
   TextInputOffsetAtFn fn = NULL;
   void *sym = resolve_nux_capi_ext_symbol("nux_player_text_input_offset_at");
