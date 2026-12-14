@@ -36,6 +36,7 @@ import ai.nuxie.sdk.primer.PrimerHost
 import ai.nuxie.sdk.primer.PrimerInstall
 import ai.nuxie.sdk.primer.PrimerProductDiskCache
 import ai.nuxie.sdk.primer.PrimerPublication
+import ai.nuxie.sdk.primer.PrimerTrustRoots
 import ai.nuxie.sdk.primer.PrimerWithdrawal
 import ai.nuxie.sdk.primer.NuxieStoreService
 import ai.nuxie.sdk.primer.NuxieTrackService
@@ -437,6 +438,7 @@ internal class NuxieCore(
                 syncChannel = DefaultPrimerSyncChannel(
                     coordinator = syncCoordinator,
                     fallbackAssetBaseUrl = apiEndpoint,
+                    publicationTrustRoots = PrimerTrustRoots.keys(environment),
                 ),
             )
             // Serialize initial identity + runner.begin on the FIFO facade lane before
@@ -668,8 +670,13 @@ internal class NuxieCore(
             ?: published.assetBaseUrl?.let(SyncEndpoints::validatedOrigin)
             ?: apiEndpoint
         val baseUri = runCatching { URI(resolvedBase.toExternalForm()) }.getOrNull() ?: return
+        val trustRoots = PrimerTrustRoots.keys(environment)
         val publications = published.experiences.mapNotNull { entry ->
-            PrimerPublication.fromSyncEntry(entry, defaultEnvironment = defaultEnv)
+            PrimerPublication.fromSyncEntry(
+                entry,
+                defaultEnvironment = defaultEnv,
+                trustedKeys = trustRoots,
+            )
         }
         val person = identity.snapshot().personGeneration
         val admission = nextNuxAdmission()

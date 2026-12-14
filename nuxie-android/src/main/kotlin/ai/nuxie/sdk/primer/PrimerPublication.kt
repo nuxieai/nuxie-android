@@ -1,9 +1,11 @@
 package ai.nuxie.sdk.primer
 
 import ai.nuxie.sdk.logging.NuxieLog
+import ai.nuxie.sdk.sync.SyncJsonCodec
 import ai.nuxie.sdk.sync.SyncPublishedAsset
 import ai.nuxie.sdk.sync.SyncPublishedExperience
 import ai.nuxie.sdk.sync.SyncPublishedFile
+import ai.nuxie.sdk.sync.SyncPublishedManifest
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -31,6 +33,11 @@ internal data class PrimerPublication(
     val plan: File,
     val views: File,
     val assets: List<Asset>,
+    /**
+     * `true` only when the manifest bytes passed strict Ed25519 verification
+     * against pinned trust roots before JSON parsing.
+     */
+    val hasVerifiedEd25519Signature: Boolean = false,
 ) {
     /**
      * A stored file: its key under the asset base URL, and the SHA-256
@@ -129,12 +136,78 @@ internal data class PrimerPublication(
         /**
          * Builds a validated [PrimerPublication] from a `published.experiences[]` entry
          * returned by `apps/nuxie-device` or `apps/nuxie-device-edge`.
+         *
+         * When `manifestBytesBase64` and `signature` are present, strict Ed25519
+         * verification runs over `"nux-bundle-sig-v1\0" || manifestBytes` BEFORE
+         * parsing the manifest directly from those verified bytes. Partial or
+         * invalid signatures fail closed (returning `null`). Unsigned legacy rows
+         * fail when [requireSignedManifests] is `true`, and otherwise carry
+         * `hasVerifiedEd25519Signature = false` (gating native shaders off).
          */
         fun fromSyncEntry(
             entry: SyncPublishedExperience,
             defaultEnvironment: String,
+            trustedKeys: List<PrimerPinnedPublicKey> = emptyList(),
+            requireSignedManifests: Boolean = false,
         ): PrimerPublication? {
-            val manifest = entry.manifest
+            val encodedBytes = entry.manifestBytesBase64
+            val envelope = entry.signature
+            val manifest: SyncPublishedManifest
+            val verifiedEd25519: Boolean
+
+            if (encodedBytes != null && envelope != null) {
+                val rawManifestBytes = PrimerBundleSignatureVerifier.decodeBase64Strict(encodedBytes)
+                if (rawManifestBytes == null ||
+                    PrimerBundleSignatureVerifier.verifyManifestSignature(
+                        manifestBytes = rawManifestBytes,
+                        envelope = envelope,
+                        pinnedKeys = trustedKeys,
+                    ) == null
+                ) {
+                    NuxieLog.w(
+                        "NuxieSync",
+                        "SyncPublished dropped experience due to failed Ed25519 manifest verification",
+                        null,
+                        NuxieLog.sensitive("experienceId", entry.experience),
+                    )
+                    return null
+                }
+                val parsedManifest = runCatching {
+                    SyncPublishedManifest.fromJson(SyncJsonCodec.parseObject(rawManifestBytes))
+                }.getOrNull()
+                if (parsedManifest == null) {
+                    NuxieLog.w(
+                        "NuxieSync",
+                        "SyncPublished dropped experience with unreadable signed manifest JSON",
+                        null,
+                        NuxieLog.sensitive("experienceId", entry.experience),
+                    )
+                    return null
+                }
+                manifest = parsedManifest
+                verifiedEd25519 = true
+            } else if (encodedBytes != null || envelope != null) {
+                NuxieLog.w(
+                    "NuxieSync",
+                    "SyncPublished dropped experience due to partial signature envelope",
+                    null,
+                    NuxieLog.sensitive("experienceId", entry.experience),
+                )
+                return null
+            } else {
+                if (requireSignedManifests) {
+                    NuxieLog.w(
+                        "NuxieSync",
+                        "SyncPublished dropped unsigned experience",
+                        null,
+                        NuxieLog.sensitive("experienceId", entry.experience),
+                    )
+                    return null
+                }
+                manifest = entry.manifest
+                verifiedEd25519 = false
+            }
+
             if (manifest.schema != SUPPORTED_SCHEMA ||
                 entry.experience.isEmpty() ||
                 entry.version.isEmpty()
@@ -179,6 +252,7 @@ internal data class PrimerPublication(
                 plan = plan,
                 views = views,
                 assets = parsedAssets,
+                hasVerifiedEd25519Signature = verifiedEd25519,
             )
         }
 

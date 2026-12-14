@@ -3088,7 +3088,11 @@ internal object PrimerDefaultRunnerFactory {
                         workDispatcher = workDispatcher,
                         scheduleOnPresenter = { work -> presenter.scheduleEdgeTurn(work) },
                         linkOpener = AndroidPrimerLinkOpener(contextProvider = { currentActivity() ?: appContext }),
-                        trustsNativeShaders = true,
+                        // Native Vulkan shaders are trusted only when the publication's
+                        // manifest bytes passed strict Ed25519 verification against
+                        // pinned trust roots before JSON parsing (`shaderBytes(path)`
+                        // additionally enforces kind, media type, byte size, and SHA-256).
+                        trustsNativeShaders = request.publication.hasVerifiedEd25519Signature,
                     )
                     activeEdge = created
                     onEdgeCreated?.invoke(created)

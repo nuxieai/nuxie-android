@@ -23,6 +23,8 @@ internal interface PrimerSyncChannel {
     val defaultPublicationEnvironment: String
     val fallbackAssetBaseUrl: URL?
         get() = null
+    val publicationTrustRoots: List<PrimerPinnedPublicKey>
+        get() = emptyList()
     val state: StateFlow<SyncStateSnapshot>
 
     suspend fun currentState(): SyncStateSnapshot
@@ -78,6 +80,7 @@ internal interface PrimerSyncChannel {
 internal class DefaultPrimerSyncChannel(
     private val coordinator: SyncCoordinator,
     override val fallbackAssetBaseUrl: URL? = null,
+    override val publicationTrustRoots: List<PrimerPinnedPublicKey> = emptyList(),
 ) : PrimerSyncChannel {
     override val defaultPublicationEnvironment: String
         get() = coordinator.defaultPublicationEnvironment
