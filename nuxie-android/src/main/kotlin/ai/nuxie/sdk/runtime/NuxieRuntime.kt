@@ -48,7 +48,7 @@ internal class NuxieRuntime(
             }
         }
 
-    /** Opens an empty CSS-mode surface file (zero-`.riv` `views.bin` v3 scenes). */
+    /** Opens an empty CSS-mode surface file (zero-`.riv` scenes). */
     fun newEmptyFile(
         renderer: NuxieAndroidVulkanRenderer?,
         width: Float = 390f,

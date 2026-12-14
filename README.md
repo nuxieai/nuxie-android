@@ -57,10 +57,10 @@ adb -s "$ANDROID_SERIAL" shell am instrument -w -r \
 
 Bazel and Gradle default to the local runtime in `runtime/prebuilt`, verifying
 its header and both ABI libraries against `runtime/local-artifact.json`.
-First build the Android distribution in a `nuxie-runtime` checkout and stage it:
+First build the Android distribution in a `nux` checkout and stage it:
 
 ```bash
-scripts/stage-runtime.sh /absolute/path/to/nuxie-runtime
+scripts/stage-runtime.sh /absolute/path/to/nux
 ```
 
 Then build and test normally:
@@ -113,11 +113,11 @@ release/
     └── ... files at their descriptor keys, relative to release/
 ```
 
-Build the host runtime from a `nuxie-runtime` checkout:
+Build the host runtime from a `nux` checkout:
 
 ```bash
 python3 tools/bazel/runtime.py build -p nux-capi --features android-authored-wgsl,android-vulkan,scripting
-export NUXIE_HOST_CAPI_LIB=/absolute/path/to/nuxie-runtime/target/debug/libnux_capi.dylib
+export NUXIE_HOST_CAPI_LIB=/absolute/path/to/nux/target/debug/libnux_capi.dylib
 ```
 
 The host adapter requires the same Vulkan and scripting capabilities as the

@@ -17,12 +17,12 @@ fn push_var_uint(bytes: &mut Vec<u8>, mut value: u64) {
 }
 
 fn property_key(type_name: &str, property_name: &str) -> u16 {
-    let definition = nuxie_schema::definition_by_name(type_name).expect("semantic-text fixture type");
+    let definition = nux_schema::definition_by_name(type_name).expect("semantic-text fixture type");
     definition
         .properties
         .iter()
         .chain(definition.ancestors.iter().flat_map(|ancestor| {
-            nuxie_schema::definition_by_name(ancestor)
+            nux_schema::definition_by_name(ancestor)
                 .expect("semantic-text fixture ancestor")
                 .properties
                 .iter()
@@ -37,7 +37,7 @@ fn push_object(bytes: &mut Vec<u8>, type_name: &str, body: impl FnOnce(&mut Vec<
     push_var_uint(
         bytes,
         u64::from(
-            nuxie_schema::definition_by_name(type_name)
+            nux_schema::definition_by_name(type_name)
                 .expect("semantic-text fixture type")
                 .type_key
                 .int,

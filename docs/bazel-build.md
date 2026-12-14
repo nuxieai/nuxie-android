@@ -125,7 +125,7 @@ the `adb` exit code, including failures, crashes, and runs that execute no tests
 ## Worktree caches
 
 Bazel shares action products, dependency downloads, and fetched repositories
-with `nuxie-runtime` and the other Nuxie SDKs under `~/.cache/nuxie/bazel`.
+with `nux` and the other Nuxie SDKs under `~/.cache/nuxie/bazel`.
 Each checkout retains its own output base, `bazel-*` links, and prepared SDK
 outputs. Matching compile actions reuse the shared cache across worktrees.
 

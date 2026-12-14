@@ -26,20 +26,20 @@ import ai.nuxie.sdk.identity.IdentityService
 import ai.nuxie.sdk.logging.NuxieLog as Log
 import ai.nuxie.sdk.network.HttpTransport
 import ai.nuxie.sdk.network.HttpUrlConnectionTransport
-import ai.nuxie.sdk.primer.DefaultPrimerSyncChannel
-import ai.nuxie.sdk.primer.PrimerDefaultRunnerFactory
-import ai.nuxie.sdk.primer.PrimerEvent
-import ai.nuxie.sdk.primer.PrimerExperienceRunner
-import ai.nuxie.sdk.primer.PrimerExperienceServices
-import ai.nuxie.sdk.primer.PrimerFiles
-import ai.nuxie.sdk.primer.PrimerHost
-import ai.nuxie.sdk.primer.PrimerInstall
-import ai.nuxie.sdk.primer.PrimerProductDiskCache
-import ai.nuxie.sdk.primer.PrimerPublication
-import ai.nuxie.sdk.primer.PrimerTrustRoots
-import ai.nuxie.sdk.primer.PrimerWithdrawal
-import ai.nuxie.sdk.primer.NuxieStoreService
-import ai.nuxie.sdk.primer.NuxieTrackService
+import ai.nuxie.sdk.nux.DefaultNuxSyncChannel
+import ai.nuxie.sdk.nux.NuxDefaultRunnerFactory
+import ai.nuxie.sdk.nux.NuxEvent
+import ai.nuxie.sdk.nux.NuxExperienceRunner
+import ai.nuxie.sdk.nux.NuxExperienceServices
+import ai.nuxie.sdk.nux.NuxFiles
+import ai.nuxie.sdk.nux.NuxHost
+import ai.nuxie.sdk.nux.NuxInstall
+import ai.nuxie.sdk.nux.NuxProductDiskCache
+import ai.nuxie.sdk.nux.NuxPublication
+import ai.nuxie.sdk.nux.NuxTrustRoots
+import ai.nuxie.sdk.nux.NuxWithdrawal
+import ai.nuxie.sdk.nux.NuxieStoreService
+import ai.nuxie.sdk.nux.NuxieTrackService
 import ai.nuxie.sdk.sync.NuxieSyncApi
 import ai.nuxie.sdk.sync.NuxieSyncApiClient
 import ai.nuxie.sdk.sync.SyncCoordinator
@@ -74,7 +74,7 @@ import kotlinx.coroutines.launch
 /**
  * Constructor-injected composition root (iOS `NuxieCore` parity):
  * wires `SyncStore` (`sync-*.db`) -> `SyncCoordinator` -> `IdentityService` +
- * `FeatureService` + `PurchaseService` + `PrimerExperienceRunner` + `NuxieLifecycleCoordinator`.
+ * `FeatureService` + `PurchaseService` + `NuxExperienceRunner` + `NuxieLifecycleCoordinator`.
  */
 internal class NuxieCore(
     context: Context,
@@ -115,7 +115,7 @@ internal class NuxieCore(
         val testStore: NuxieTestStore? = null,
         val customStoragePath: File? = null,
         val suppressBackgroundWork: Boolean? = null,
-        val nuxExperiences: PrimerExperienceRunner? = null,
+        val nuxExperiences: NuxExperienceRunner? = null,
         val disableDefaultNuxRunner: Boolean = false,
         val debugBuild: Boolean? = null,
     )
@@ -155,7 +155,7 @@ internal class NuxieCore(
     private val transport: HttpTransport = overrides.transport ?: httpTransportOverride ?: HttpUrlConnectionTransport()
 
     val syncStore: SyncStore = SyncStore(
-        databaseFile = PrimerInstall.syncDatabaseFile(storageBase, apiKey, apiEndpoint),
+        databaseFile = NuxInstall.syncDatabaseFile(storageBase, apiKey, apiEndpoint),
         initialDistinctId = IdentityService.generateAnonymousId(),
         nowMillis = nowMillis,
     ).also { store -> construction?.onFailure { store.closeSync() } }
@@ -203,11 +203,11 @@ internal class NuxieCore(
         onConnected = { purchaseService.recover() },
     ).also { conn -> construction?.onFailure { conn.close() } }
 
-    internal val nuxExperiences: PrimerExperienceRunner? = overrides.nuxExperiences
+    internal val nuxExperiences: NuxExperienceRunner? = overrides.nuxExperiences
         ?: if (overrides.disableDefaultNuxRunner) {
             null
         } else {
-            PrimerDefaultRunnerFactory.createIfAvailable(
+            NuxDefaultRunnerFactory.createIfAvailable(
                 appContext = appContext,
                 currentActivity = { lifecycleCoordinator.purchaseActivity() },
             )
@@ -216,13 +216,13 @@ internal class NuxieCore(
     private val nuxDirectory: File? = if (nuxExperiences == null) {
         null
     } else {
-        PrimerInstall.directory(storageBase, apiKey, apiEndpoint)
+        NuxInstall.directory(storageBase, apiKey, apiEndpoint)
     }
-    private var nuxFiles: PrimerFiles? = null
-    internal var nuxProductCache: PrimerProductDiskCache? = null
+    private var nuxFiles: NuxFiles? = null
+    internal var nuxProductCache: NuxProductDiskCache? = null
         private set
 
-    internal fun clearPrimerOwnershipCache() {
+    internal fun clearNuxOwnershipCache() {
         nuxProductCache?.clearOwnership()
     }
     private var nuxObserverJob: Job? = null
@@ -409,14 +409,14 @@ internal class NuxieCore(
         val runner = nuxExperiences
         val dir = nuxDirectory
         if (runner != null && dir != null) {
-            val files = PrimerFiles(directory = dir, transport = transport)
+            val files = NuxFiles(directory = dir, transport = transport)
             nuxFiles = files
-            val productCache = PrimerProductDiskCache(
+            val productCache = NuxProductDiskCache(
                 file = File(dir, "product-cache.json"),
                 clockMillis = nowMillis,
             )
             nuxProductCache = productCache
-            val services = PrimerExperienceServices(
+            val services = NuxExperienceServices(
                 directory = dir,
                 files = files,
                 install = initialInstall.installId,
@@ -435,10 +435,10 @@ internal class NuxieCore(
                     contextBuilder = contextBuilder,
                     onCaptured = { nuxEvent -> runner.offer(nuxEvent) },
                 ),
-                syncChannel = DefaultPrimerSyncChannel(
+                syncChannel = DefaultNuxSyncChannel(
                     coordinator = syncCoordinator,
                     fallbackAssetBaseUrl = apiEndpoint,
-                    publicationTrustRoots = PrimerTrustRoots.keys(environment),
+                    publicationTrustRoots = NuxTrustRoots.keys(environment),
                 ),
             )
             // Serialize initial identity + runner.begin on the FIFO facade lane before
@@ -458,10 +458,10 @@ internal class NuxieCore(
                 nuxReady.complete(Unit)
             }
             val defaultEnv = syncCoordinator.defaultPublicationEnvironment
-            // `PrimerHost` subscribes directly to `DefaultPrimerSyncChannel.stateUpdates(replayCurrent = true)`
+            // `NuxHost` subscribes directly to `DefaultNuxSyncChannel.stateUpdates(replayCurrent = true)`
             // in strict monotonic `stateSequence` order for both publications and `410` tombstones.
-            // Only keep the legacy observer bridge for custom/test `PrimerExperienceRunner` implementations.
-            if (runner !is PrimerHost) {
+            // Only keep the legacy observer bridge for custom/test `NuxExperienceRunner` implementations.
+            if (runner !is NuxHost) {
                 val cachedSnapshot = initialSnapshot
                 nuxObserverJob = scope.launch {
                     nuxReady.await()
@@ -480,7 +480,7 @@ internal class NuxieCore(
                             if (!liveInstall.isTombstoned || snap.installId != liveInstall.installId) {
                                 return@collect
                             }
-                            runner.withdraw(nextNuxAdmission(), PrimerWithdrawal.CLEARED)
+                            runner.withdraw(nextNuxAdmission(), NuxWithdrawal.CLEARED)
                             return@collect
                         }
                         val pub = snap.published ?: return@collect
@@ -630,7 +630,7 @@ internal class NuxieCore(
             nuxExperiences?.let { runner ->
                 awaitNuxReady()
                 runner.offer(
-                    PrimerEvent.fromProperties(
+                    NuxEvent.fromProperties(
                         name = name,
                         properties = sanitized,
                         person = person,
@@ -663,16 +663,16 @@ internal class NuxieCore(
     private suspend fun deliverPublications(
         published: SyncPublished,
         assetBaseUrl: URL?,
-        runner: PrimerExperienceRunner,
+        runner: NuxExperienceRunner,
         defaultEnv: String,
     ) {
         val resolvedBase = assetBaseUrl
             ?: published.assetBaseUrl?.let(SyncEndpoints::validatedOrigin)
             ?: apiEndpoint
         val baseUri = runCatching { URI(resolvedBase.toExternalForm()) }.getOrNull() ?: return
-        val trustRoots = PrimerTrustRoots.keys(environment)
+        val trustRoots = NuxTrustRoots.keys(environment)
         val publications = published.experiences.mapNotNull { entry ->
-            PrimerPublication.fromSyncEntry(
+            NuxPublication.fromSyncEntry(
                 entry,
                 defaultEnvironment = defaultEnv,
                 trustedKeys = trustRoots,

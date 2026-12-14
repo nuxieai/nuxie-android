@@ -1,6 +1,6 @@
 package ai.nuxie.sdk.sync
 
-import ai.nuxie.sdk.primer.DefaultPrimerSyncChannel
+import ai.nuxie.sdk.nux.DefaultNuxSyncChannel
 import java.io.File
 import java.net.URL
 import java.util.UUID
@@ -404,8 +404,8 @@ class SyncCoordinatorTest {
             assertEquals(7L, spendResp.balance)
             assertEquals(14L, coordinator.state.value.facts?.revision)
 
-            // 4. Call succeeds via DefaultPrimerSyncChannel and rejects invalid JSON.
-            val channel = DefaultPrimerSyncChannel(coordinator)
+            // 4. Call succeeds via DefaultNuxSyncChannel and rejects invalid JSON.
+            val channel = DefaultNuxSyncChannel(coordinator)
             val installId = store.installState().installId
             val callResp = channel.callServer(
                 experience = "exp_1",
@@ -557,7 +557,7 @@ class SyncCoordinatorTest {
         val api = FakeSyncApi(apiKey = "pk_test_xyz")
         val store = SyncStore(databaseFile = db, initialDistinctId = "u_nux")
         val coordinator = SyncCoordinator(api = api, store = store)
-        val channel = DefaultPrimerSyncChannel(coordinator)
+        val channel = DefaultNuxSyncChannel(coordinator)
         try {
             assertEquals("test", channel.defaultPublicationEnvironment)
             val installId = channel.installState().installId

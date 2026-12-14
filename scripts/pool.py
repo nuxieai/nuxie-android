@@ -199,6 +199,12 @@ def _dispatch(mode, arguments, *, output=None, command=None, input_files=None, e
     if output is not None and not any(a == '--output' or a.startswith('--output=') for a in args):
         args += ['--output', str(output)]
     input_files = dict(input_files or {}); environment = dict(environment or {})
+    if SDK == 'android' and os.environ.get('NUXIE_RUNTIME_USE_LOCAL') != '0':
+        local_provenance = ROOT / 'runtime/local-artifact.json'
+        local_prebuilt = ROOT / 'runtime/prebuilt'
+        if local_provenance.is_file() and local_prebuilt.is_dir():
+            input_files['runtime/local-artifact.json'] = local_provenance
+            input_files['runtime/prebuilt'] = local_prebuilt
     for project in ([] if focused_outputs else ROOT.iterdir()):
         if project.is_dir() and (project / 'build.gradle.kts').is_file():
             for directory in ('outputs', 'reports', 'test-results', 'libs'):

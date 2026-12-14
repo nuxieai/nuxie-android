@@ -34,7 +34,7 @@ def test_owners(source):
 
 EXCLUDED_HOST_TESTS = frozenset({
     "HostRenderSmokeTest",
-    "PrimerMachineNativeHostTest",
+    "NuxMachineNativeHostTest",
 })
 
 

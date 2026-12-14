@@ -18,18 +18,18 @@ ASSET = ROOT / "nuxie-android/src/androidTest/assets/semantic_text.riv"
 
 
 def workspace(runtime):
-    if not (runtime / "MODULE.bazel").is_file() or not (runtime / "crates/nuxie-schema/BUILD.bazel").is_file():
+    if not (runtime / "MODULE.bazel").is_file() or not (runtime / "crates/nux-schema/BUILD.bazel").is_file():
         raise ValueError("Selected runtime checkout has no Bazel schema interface; use its Bazel migration branch without changing this SDK's artifact pin")
     directory = ROOT / "build/semantic-fixture"
     directory.mkdir(parents=True, exist_ok=True)
     contents = {
         "MODULE.bazel": 'module(name = "nuxie_android_semantic_fixture")\n'
-                        'bazel_dep(name = "nuxie_runtime", version = "0.1.0")\n'
+                        'bazel_dep(name = "nux", version = "0.1.0")\n'
                         'bazel_dep(name = "rules_rust", version = "0.74.0")\n'
-                        'local_path_override(module_name = "nuxie_runtime", path = ' + json.dumps(str(runtime)) + ')\n',
+                        'local_path_override(module_name = "nux", path = ' + json.dumps(str(runtime)) + ')\n',
         "BUILD.bazel": 'load("@rules_rust//rust:defs.bzl", "rust_binary")\n'
                        'rust_binary(name = "generate", srcs = ["semantic-text.rs"], crate_root = "semantic-text.rs", '
-                       'edition = "2021", deps = ["@nuxie_runtime//crates/nuxie-schema:nuxie-schema__host"])\n',
+                       'edition = "2021", deps = ["@nux//crates/nux-schema:nux-schema__host"])\n',
         ".bazelversion": (ROOT / ".bazelversion").read_text(),
         ".bazelrc": "import %workspace%/.bazel-cache.bazelrc\n",
         ".bazel-cache.bazelrc": (ROOT / ".bazel-cache.bazelrc").read_text(),
@@ -46,7 +46,7 @@ def workspace(runtime):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("runtime", type=Path, nargs="?", default=ROOT / "../../third_party/nuxie-runtime")
+    parser.add_argument("runtime", type=Path, nargs="?", default=ROOT / "../../third_party/nux")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     runtime = args.runtime.resolve(strict=True)
