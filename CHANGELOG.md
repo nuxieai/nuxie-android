@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.10.0
+
+Updates the embedded runtime to [nux-android-v0.10.0](https://github.com/nuxieai/nux/releases/tag/nux-android-v0.10.0).
+
+Nux Android runtime 0.10.0
+
+Source: `96ea74a20ea3dd4ebe4d3b16d8c85ab87897844c`
+C ABI runtime: `0.10.0@96ea74a20ea3dd4ebe4d3b16d8c85ab87897844c`
+
+Pinned release cut:
+
+- Rust 1.94.1
+- Bazel 9.3.0 (`//crates/nux-capi:nux-capi__android__cdylib`)
+- Android NDK 29.0.14206865
+- Android API 23
+- ABIs: arm64-v8a, x86_64
+- Features: android-authored-wgsl, android-vulkan, scripting
+
+Archive bytes: 15683287
+Expanded bytes: 42957675
+Archive SHA-256: `fc8caf2fd5572b9e9fbe428985ffc7ec352b97d386d790e0f01e74d5b80f25d5`
+
+Android downloads and their release evidence use the `NuxAndroid` filenames.
+
 ## 1.1.0
 
 Updates the embedded runtime to [android-runtime-v1.2.0](https://github.com/nuxieai/nuxie-runtime/releases/tag/android-runtime-v1.2.0).
