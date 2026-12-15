@@ -1,10 +1,10 @@
 {
-  "release": "android-runtime-v1.3.0",
-  "url": "https://github.com/nuxieai/nux/releases/download/android-runtime-v1.3.0/NuxieRuntimeAndroid.zip",
-  "checksum": "47e74949c2a5d0244eb24b55dfedced21a82a1c3206b495cad736b5c0cd06189",
+  "release": "android-runtime-v0.10.0",
+  "url": "https://github.com/nuxieai/nux/releases/download/android-runtime-v0.10.0/NuxRuntimeAndroid.zip",
+  "checksum": "1835b7c7b93292d0abb94bed93fc7f030a306196db366dfeeefa685f85a290f4",
   "sourceRepo": "nuxieai/nux",
   "sourceBranch": "main",
-  "sourceCommit": "4879fee60d6b91fe2d1b50859ee8d87bb96eb90a",
+  "sourceCommit": "2045df96cbed5d6b2e570db9e787befe3ff4ce87",
   "luauBytecodeVersionMin": 3,
   "luauBytecodeVersionMax": 11,
   "features": [
