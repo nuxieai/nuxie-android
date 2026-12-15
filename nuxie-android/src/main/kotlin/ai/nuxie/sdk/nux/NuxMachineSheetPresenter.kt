@@ -184,6 +184,10 @@ internal class NuxMachineAddressRouter {
         }
     }
 
+    fun clear() {
+        synchronized(lock) { current = null }
+    }
+
     fun navigate(address: String): Boolean {
         val target = synchronized(lock) { current } ?: return false
         return target.navigate(address)
@@ -516,9 +520,11 @@ internal class NuxMachineSheetPresenter(
             if (ended) return@synchronized false
             ended = true
             started = true
+            canTakeAddresses = false
             true
         }
         if (!firstEnd) return
+        addressRouter?.release(this)
         cancelWakeJob()
         scope.launch {
             pendingEvents.clear()
@@ -539,8 +545,9 @@ internal class NuxMachineSheetPresenter(
 
     /** Delivers a deep-link address if this presenter is open, unblocked, and showing a page. */
     override fun navigate(address: String): Boolean {
-        if (!takesAddresses()) return false
-        val currentEdge = activeEdge() ?: return false
+        val currentEdge = synchronized(lock) {
+            if (ended || !canTakeAddresses || laneStopped || edgeClosePosted) null else edge
+        } ?: return false
         val would = try {
             currentEdge.navigateWould(address)
         } catch (error: Throwable) {
@@ -565,23 +572,34 @@ internal class NuxMachineSheetPresenter(
             null,
             NuxieLog.sensitive("wouldTake", would),
         )
-        postToLane {
-            val taken = runDelivery { edgeInLane, now ->
-                edgeInLane.navigate(address, now)
-            }
-            if (taken != null) {
-                _navigationsDelivered.add(taken)
-                if (taken != would) {
-                    NuxieLog.i(
-                        LOG_TAG,
-                        "Nux address navigation outcome differed from pre-check",
-                        null,
-                        NuxieLog.sensitive("taken", taken),
-                    )
-                }
+        val posted = synchronized(lock) {
+            if (ended || !canTakeAddresses || laneStopped || edgeClosePosted || edge !== currentEdge) {
+                false
+            } else {
+                ensureLaneWorkerStartedLocked()
+                laneChannel.trySend(
+                    LaneItem(
+                        run = {
+                            val taken = runDelivery { edgeInLane, now ->
+                                edgeInLane.navigate(address, now)
+                            }
+                            if (taken != null) {
+                                _navigationsDelivered.add(taken)
+                                if (taken != would) {
+                                    NuxieLog.i(
+                                        LOG_TAG,
+                                        "Nux address navigation outcome differed from pre-check",
+                                        null,
+                                        NuxieLog.sensitive("taken", taken),
+                                    )
+                                }
+                            }
+                        },
+                    ),
+                ).isSuccess
             }
         }
-        return would
+        return if (posted) would else false
     }
 
     /** Notifies the presenter that the host Activity was destroyed so the record retires cleanly. */
@@ -1166,6 +1184,7 @@ internal class NuxMachineSheetPresenter(
         val closingEdge = synchronized(lock) {
             if (edgeClosePosted) return@synchronized null
             edgeClosePosted = true
+            canTakeAddresses = false
             edge
         } ?: return
         val posted = postToLane {
@@ -1230,8 +1249,6 @@ internal class NuxMachineSheetPresenter(
         }
     }
 
-    private fun takesAddresses(): Boolean = synchronized(lock) { !ended && canTakeAddresses }
-
     private fun syncAddressSlot() {
         val takes = !isEnded() &&
             state.record is NuxMachineSheetState.Record.Open &&
@@ -1255,26 +1272,30 @@ internal class NuxMachineSheetPresenter(
 
     private fun ensureLaneWorkerStarted() {
         synchronized(lock) {
-            if (laneWorker != null) return
-            laneWorker = scope.launch {
-                try {
-                    for (item in laneChannel) {
-                        try {
-                            item.run()
-                        } catch (cancelled: CancellationException) {
-                            if (!currentCoroutineContext().isActive) throw cancelled
-                        } catch (error: Throwable) {
-                            NuxieLog.e(LOG_TAG, "Nux machine presenter lane item failed", error)
-                        }
-                        if (isLaneStopped()) break
+            ensureLaneWorkerStartedLocked()
+        }
+    }
+
+    private fun ensureLaneWorkerStartedLocked() {
+        if (laneWorker != null) return
+        laneWorker = scope.launch {
+            try {
+                for (item in laneChannel) {
+                    try {
+                        item.run()
+                    } catch (cancelled: CancellationException) {
+                        if (!currentCoroutineContext().isActive) throw cancelled
+                    } catch (error: Throwable) {
+                        NuxieLog.e(LOG_TAG, "Nux machine presenter lane item failed", error)
                     }
-                } finally {
-                    val failure = CancellationException("NuxMachineSheetPresenter lane closed")
-                    laneChannel.close()
-                    while (true) {
-                        val remaining = laneChannel.tryReceive().getOrNull() ?: break
-                        remaining.onCancelled(failure)
-                    }
+                    if (isLaneStopped()) break
+                }
+            } finally {
+                val failure = CancellationException("NuxMachineSheetPresenter lane closed")
+                laneChannel.close()
+                while (true) {
+                    val remaining = laneChannel.tryReceive().getOrNull() ?: break
+                    remaining.onCancelled(failure)
                 }
             }
         }
@@ -1365,7 +1386,11 @@ internal class NuxMachineSheetPresenter(
     /** Cancels background coroutines owned by this presenter after it is done. */
     fun closeScope() {
         cancelWakeJob()
-        synchronized(lock) { laneStopped = true }
+        synchronized(lock) {
+            laneStopped = true
+            canTakeAddresses = false
+        }
+        addressRouter?.release(this)
         laneChannel.close()
         scope.cancel()
         val failure = CancellationException("NuxMachineSheetPresenter lane closed")

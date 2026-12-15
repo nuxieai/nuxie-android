@@ -101,6 +101,8 @@ public final class ai/nuxie/sdk/Nuxie {
 	public static synthetic fun identify$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;Ljava/util/Map;Ljava/util/Map;ILjava/lang/Object;)V
 	public final fun isIdentified ()Z
 	public final fun isSetup ()Z
+	public final fun navigate (Landroid/net/Uri;)Z
+	public final fun navigate (Ljava/lang/String;)Z
 	public final fun purchase (Landroid/app/Activity;Lai/nuxie/sdk/billing/StoreProduct;Lai/nuxie/sdk/billing/SubscriptionReplacement;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static synthetic fun purchase$default (Lai/nuxie/sdk/Nuxie;Landroid/app/Activity;Lai/nuxie/sdk/billing/StoreProduct;Lai/nuxie/sdk/billing/SubscriptionReplacement;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 	public final fun refreshFeatures (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
@@ -122,6 +124,7 @@ public final class ai/nuxie/sdk/NuxieConfiguration {
 	public fun <init> (Ljava/lang/String;)V
 	public final fun getApiKey ()Ljava/lang/String;
 	public final fun getEnvironment ()Lai/nuxie/sdk/NuxieEnvironment;
+	public final fun getExperiencesEnabled ()Z
 	public final fun getLogLevel ()Lai/nuxie/sdk/LogLevel;
 	public final fun getPurchaseDelegate ()Lai/nuxie/sdk/billing/NuxiePurchaseDelegate;
 	public final fun getPurchaseHandlingMode ()Lai/nuxie/sdk/billing/PurchaseHandlingMode;
@@ -129,6 +132,7 @@ public final class ai/nuxie/sdk/NuxieConfiguration {
 	public final fun getTestStoreEnabled ()Z
 	public final fun getTestingOverrides ()Lai/nuxie/sdk/NuxieTestingOverrides;
 	public final fun setEnvironment (Lai/nuxie/sdk/NuxieEnvironment;)V
+	public final fun setExperiencesEnabled (Z)V
 	public final fun setLogLevel (Lai/nuxie/sdk/LogLevel;)V
 	public final fun setPurchaseDelegate (Lai/nuxie/sdk/billing/NuxiePurchaseDelegate;)V
 	public final fun setPurchaseHandlingMode (Lai/nuxie/sdk/billing/PurchaseHandlingMode;)V
