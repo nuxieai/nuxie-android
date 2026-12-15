@@ -29,7 +29,7 @@ rsync -a \
 
 write_pin() {
   local checksum="${1}"
-  local url="${2:-https://example.invalid/NuxRuntimeAndroid.zip}"
+  local url="${2:-https://example.invalid/NuxAndroid.zip}"
   cat > "${WORKSPACE}/runtime/artifact.json" <<EOF
 {
   "release": "proof-release",
