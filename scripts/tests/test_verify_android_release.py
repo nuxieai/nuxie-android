@@ -11,10 +11,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 VERIFIER = REPO_ROOT / "scripts" / "verify-android-release.py"
 
 
-def elf64(*, alignment: int = 0x4000, offset: int = 0, virtual_address: int = 0) -> bytes:
+def elf64(*, alignment: int = 0x4000, offset: int = 0, virtual_address: int = 0, machine: int = 183) -> bytes:
     header = bytearray(64)
     header[:16] = b"\x7fELF\x02\x01\x01" + bytes(9)
-    struct.pack_into("<HHIQQQIHHHHHH", header, 16, 3, 183, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    struct.pack_into("<HHIQQQIHHHHHH", header, 16, 3, machine, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0)
     program_header = struct.pack(
         "<IIQQQQQQ",
         1,
@@ -44,7 +44,7 @@ class VerifyAndroidReleaseTest(unittest.TestCase):
             archive = Path(directory) / "sdk.aar"
             with zipfile.ZipFile(archive, "w") as output:
                 output.writestr("jni/arm64-v8a/libnux_capi.so", elf64())
-                output.writestr("jni/x86_64/libnuxie_runtime_android.so", elf64(alignment=0x10000))
+                output.writestr("jni/x86_64/libnuxie_runtime_android.so", elf64(alignment=0x10000, machine=62))
 
             result = self.run_verifier("elf-archive", str(archive))
 
@@ -69,7 +69,7 @@ class VerifyAndroidReleaseTest(unittest.TestCase):
             archive = Path(directory) / "app.apk"
             with zipfile.ZipFile(archive, "w") as output:
                 output.writestr("lib/arm64-v8a/libfirst.so", elf64(alignment=0x1000))
-                output.writestr("lib/x86_64/libsecond.so", elf64(alignment=0x2000))
+                output.writestr("lib/x86_64/libsecond.so", elf64(alignment=0x2000, machine=62))
 
             result = self.run_verifier("elf-archive", str(archive))
 
@@ -107,7 +107,7 @@ class VerifyAndroidReleaseTest(unittest.TestCase):
             archive = Path(directory) / "sdk.aar"
             with zipfile.ZipFile(archive, "w") as output:
                 output.writestr("jni/arm64-v8a/libnux_capi.so", elf64())
-                output.writestr("jni/x86_64/libnux_capi.so", elf64())
+                output.writestr("jni/x86_64/libnux_capi.so", elf64(machine=62))
                 output.writestr("jni/arm64-v8a/libnuxie_runtime_android.so", elf64())
 
             result = self.run_verifier(
@@ -165,6 +165,61 @@ class VerifyAndroidReleaseTest(unittest.TestCase):
             self.assertIn("PAGE_ALIGNMENT_16K", accepted.stdout)
             self.assertEqual(rejected.returncode, 1)
             self.assertIn("does not declare PAGE_ALIGNMENT_16K", rejected.stderr)
+
+    def test_elf_command_verifies_individual_shared_libraries_and_abi_architecture(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            arm64 = root / "arm64-v8a" / "libgood.so"
+            x86_64 = root / "x86_64" / "libgood.so"
+            wrong_abi = root / "x86_64" / "libwrong.so"
+            bad_align = root / "arm64-v8a" / "libbad.so"
+            arm64.parent.mkdir(parents=True)
+            x86_64.parent.mkdir(parents=True)
+            arm64.write_bytes(elf64(machine=183))
+            x86_64.write_bytes(elf64(machine=62))
+            wrong_abi.write_bytes(elf64(machine=183))
+            bad_align.write_bytes(elf64(alignment=0x1000, machine=183))
+
+            accepted = self.run_verifier("elf", str(arm64), str(x86_64))
+            rejected_align = self.run_verifier("elf", str(arm64), str(bad_align))
+            rejected_abi = self.run_verifier("elf", str(arm64), str(wrong_abi))
+
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            self.assertIn("Verified 2 ELF files", accepted.stdout)
+            self.assertEqual(rejected_align.returncode, 1)
+            self.assertIn("libbad.so", rejected_align.stderr)
+            self.assertEqual(rejected_abi.returncode, 1)
+            self.assertIn("does not match ABI x86_64", rejected_abi.stderr)
+
+    def test_rejects_archive_with_abi_architecture_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "sdk.aar"
+            with zipfile.ZipFile(archive, "w") as output:
+                output.writestr("jni/arm64-v8a/libnux_machine_capi.so", elf64(machine=183))
+                output.writestr("jni/x86_64/libnux_machine_capi.so", elf64(machine=183))
+
+            result = self.run_verifier("elf-archive", str(archive))
+
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("does not match ABI x86_64", result.stderr)
+
+    def test_rejects_archive_containing_forbidden_native_library(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "sdk.aar"
+            with zipfile.ZipFile(archive, "w") as output:
+                output.writestr("jni/arm64-v8a/libnux_capi.so", elf64())
+                output.writestr("jni/arm64-v8a/libnux_machine_capi.so", elf64())
+
+            result = self.run_verifier(
+                "elf-archive",
+                str(archive),
+                "--forbidden-library",
+                "libnux_machine_capi.so",
+            )
+
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("forbidden native libraries", result.stderr)
+            self.assertIn("libnux_machine_capi.so", result.stderr)
 
 
 if __name__ == "__main__":

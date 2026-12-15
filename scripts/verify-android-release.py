@@ -13,20 +13,44 @@ from pathlib import Path
 
 MINIMUM_PAGE_ALIGNMENT = 0x4000
 PT_LOAD = 1
+ABI_ELF_SPECS: dict[str, tuple[int, int, int]] = {
+    "arm64-v8a": (2, 1, 183),   # ELFCLASS64, ELFDATA2LSB, EM_AARCH64
+    "x86_64": (2, 1, 62),       # ELFCLASS64, ELFDATA2LSB, EM_X86_64
+    "armeabi-v7a": (1, 1, 40),  # ELFCLASS32, ELFDATA2LSB, EM_ARM
+    "x86": (1, 1, 3),           # ELFCLASS32, ELFDATA2LSB, EM_386
+}
 
 
 class VerificationError(Exception):
     pass
 
 
-def read_program_headers(data: bytes, label: str) -> list[tuple[int, int, int]]:
-    if len(data) < 16 or data[:4] != b"\x7fELF":
+def infer_abi(path_like: str) -> str | None:
+    parts = Path(path_like).parts
+    if len(parts) >= 2 and parts[-2] in ABI_ELF_SPECS:
+        return parts[-2]
+    return None
+
+
+def read_program_headers(data: bytes, label: str, expected_abi: str | None = None) -> list[tuple[int, int, int]]:
+    if len(data) < 20 or data[:4] != b"\x7fELF":
         raise VerificationError(f"{label}: not an ELF file")
     elf_class = data[4]
     encoding = data[5]
     if encoding not in (1, 2):
         raise VerificationError(f"{label}: unsupported ELF byte order {encoding}")
     byte_order = "<" if encoding == 1 else ">"
+    e_machine = struct.unpack_from(f"{byte_order}H", data, 18)[0]
+    if expected_abi is not None:
+        if expected_abi not in ABI_ELF_SPECS:
+            raise VerificationError(f"{label}: unsupported expected ABI {expected_abi}")
+        expected_spec = ABI_ELF_SPECS[expected_abi]
+        if (elf_class, encoding, e_machine) != expected_spec:
+            raise VerificationError(
+                f"{label}: ELF architecture (class={elf_class}, data={encoding}, e_machine={e_machine}) "
+                f"does not match ABI {expected_abi} (expected class={expected_spec[0]}, "
+                f"data={expected_spec[1]}, e_machine={expected_spec[2]})"
+            )
 
     if elf_class == 1:
         header_size = 52
@@ -71,8 +95,8 @@ def read_program_headers(data: bytes, label: str) -> list[tuple[int, int, int]]:
     return load_segments
 
 
-def verify_elf(data: bytes, label: str) -> None:
-    for index, (offset, virtual_address, alignment) in enumerate(read_program_headers(data, label)):
+def verify_elf(data: bytes, label: str, expected_abi: str | None = None) -> None:
+    for index, (offset, virtual_address, alignment) in enumerate(read_program_headers(data, label, expected_abi)):
         if alignment < MINIMUM_PAGE_ALIGNMENT or alignment & (alignment - 1):
             raise VerificationError(
                 f"{label}: PT_LOAD[{index}] p_align must be a power of two >= 0x4000 "
@@ -85,10 +109,28 @@ def verify_elf(data: bytes, label: str) -> None:
             )
 
 
+def verify_elf_files(paths: list[Path]) -> int:
+    if not paths:
+        raise VerificationError("At least one ELF file path is required")
+    failures: list[str] = []
+    for path in paths:
+        if not path.is_file():
+            failures.append(f"ELF file does not exist: {path}")
+            continue
+        try:
+            verify_elf(path.read_bytes(), str(path), expected_abi=infer_abi(path.as_posix()))
+        except VerificationError as error:
+            failures.append(str(error))
+    if failures:
+        raise VerificationError("\n".join(failures))
+    return len(paths)
+
+
 def verify_elf_archive(
     archive_path: Path,
     expected_abis: list[str] | None = None,
     expected_libraries: list[str] | None = None,
+    forbidden_libraries: list[str] | None = None,
 ) -> int:
     if not archive_path.is_file():
         raise VerificationError(f"Archive does not exist: {archive_path}")
@@ -99,6 +141,7 @@ def verify_elf_archive(
                 raise VerificationError(f"{archive_path}: archive contains no .so files")
             expected_abis = expected_abis or []
             expected_libraries = expected_libraries or []
+            forbidden_libraries = forbidden_libraries or []
             if bool(expected_abis) != bool(expected_libraries):
                 raise VerificationError("Expected ABIs and libraries must be supplied together")
             failures: list[str] = []
@@ -113,9 +156,22 @@ def verify_elf_archive(
                 failures.append(
                     f"{archive_path}: archive is missing expected native libraries: {', '.join(missing)}"
                 )
+            forbidden = sorted(
+                name
+                for name in names
+                if any(name == library or name.endswith(f"/{library}") for library in forbidden_libraries)
+            )
+            if forbidden:
+                failures.append(
+                    f"{archive_path}: archive contains forbidden native libraries: {', '.join(forbidden)}"
+                )
             for entry in elf_entries:
                 try:
-                    verify_elf(archive.read(entry), f"{archive_path}!/{entry.filename}")
+                    verify_elf(
+                        archive.read(entry),
+                        f"{archive_path}!/{entry.filename}",
+                        expected_abi=infer_abi(entry.filename),
+                    )
                 except VerificationError as error:
                     failures.append(str(error))
             if failures:
@@ -130,10 +186,11 @@ def verify_apk(
     zipalign: Path,
     expected_abis: list[str] | None = None,
     expected_libraries: list[str] | None = None,
+    forbidden_libraries: list[str] | None = None,
 ) -> int:
     failures: list[str] = []
     try:
-        count = verify_elf_archive(apk_path, expected_abis, expected_libraries)
+        count = verify_elf_archive(apk_path, expected_abis, expected_libraries, forbidden_libraries)
     except VerificationError as error:
         failures.append(str(error))
         count = 0
@@ -170,15 +227,19 @@ def verify_bundle_config(config_path: Path) -> None:
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser()
     commands = root.add_subparsers(dest="command", required=True)
+    elf = commands.add_parser("elf")
+    elf.add_argument("files", type=Path, nargs="+")
     archive = commands.add_parser("elf-archive")
     archive.add_argument("archive", type=Path)
     archive.add_argument("--expected-abi", action="append", default=[])
     archive.add_argument("--expected-library", action="append", default=[])
+    archive.add_argument("--forbidden-library", action="append", default=[])
     apk = commands.add_parser("apk")
     apk.add_argument("archive", type=Path)
     apk.add_argument("--zipalign", type=Path, required=True)
     apk.add_argument("--expected-abi", action="append", default=[])
     apk.add_argument("--expected-library", action="append", default=[])
+    apk.add_argument("--forbidden-library", action="append", default=[])
     bundle_config = commands.add_parser("bundle-config")
     bundle_config.add_argument("config", type=Path)
     return root
@@ -187,8 +248,17 @@ def parser() -> argparse.ArgumentParser:
 def main(arguments: list[str] | None = None) -> int:
     args = parser().parse_args(arguments)
     try:
+        if args.command == "elf":
+            count = verify_elf_files(args.files)
+            print(f"Verified {count} ELF files.")
+            return 0
         if args.command == "elf-archive":
-            count = verify_elf_archive(args.archive, args.expected_abi, args.expected_library)
+            count = verify_elf_archive(
+                args.archive,
+                args.expected_abi,
+                args.expected_library,
+                args.forbidden_library,
+            )
             print(f"Verified {count} ELF files in {args.archive}.")
             return 0
         if args.command == "apk":
@@ -197,6 +267,7 @@ def main(arguments: list[str] | None = None) -> int:
                 args.zipalign,
                 args.expected_abi,
                 args.expected_library,
+                args.forbidden_library,
             )
             print(f"Verified {count} ELF files and APK ZIP alignment in {args.archive}.")
             return 0

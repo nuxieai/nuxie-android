@@ -2,10 +2,12 @@ import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import java.io.ByteArrayOutputStream
 import java.net.URI
+import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.Properties
 import java.util.UUID
@@ -76,11 +78,18 @@ val runtimeDirectory = layout.projectDirectory.dir("runtime").asFile
 val runtimeArtifactPin = runtimeDirectory.resolve("artifact.json")
 val runtimeSizeBudget = runtimeDirectory.resolve("size-budget.json")
 val runtimePrebuilt = runtimeDirectory.resolve("prebuilt")
+val machineArtifactPin = runtimeDirectory.resolve("machine-artifact.json")
+val machineSizeBudget = runtimeDirectory.resolve("machine-size-budget.json")
+val machinePrebuilt = runtimeDirectory.resolve("machine-prebuilt")
+val machineLocalProvenance = runtimeDirectory.resolve("local-machine-artifact.json")
+val machineVerifier = layout.projectDirectory.file("scripts/bazel/machine_artifacts.py").asFile
+val releaseVerifier = layout.projectDirectory.file("scripts/verify-android-release.py").asFile
 val runtimeArtifactTests by tasks.registering(Exec::class) {
   group = "verification"
-  description = "Checks runtime selection, provenance and release publishing boundaries."
+  description = "Checks runtime and NuxMachine selection, provenance and release publishing boundaries."
   commandLine(
     "python3", "-m", "unittest", "scripts/tests/test_runtime_artifacts.py",
+    "scripts/tests/test_machine_artifacts.py",
     "scripts/tests/test_publish_maven_release.py", "scripts/tests/test_bazel_sdk.py",
   )
 }
@@ -93,6 +102,11 @@ val requiredRuntimeArtifacts = setOf(
   "jniLibs/arm64-v8a/libnux_capi.so",
   "jniLibs/x86_64/libc++_shared.so",
   "jniLibs/x86_64/libnux_capi.so",
+)
+val requiredMachineArtifacts = setOf(
+  "include/nux_machine.h",
+  "jniLibs/arm64-v8a/libnux_machine_capi.so",
+  "jniLibs/x86_64/libnux_machine_capi.so",
 )
 
 fun readJsonObject(file: File): Map<*, *> {
@@ -137,26 +151,30 @@ fun atomicMoveDirectory(source: Path, destination: Path) {
   }
 }
 
-fun runtimeInstallSiblings(suffix: String): List<Path> =
+fun installSiblings(prefix: String, suffix: String): List<Path> =
   Files.list(runtimeDirectory.toPath()).use { paths ->
     paths
       .filter { path ->
         val name = path.fileName.toString()
-        name.startsWith(".prebuilt-") && name.endsWith(suffix)
+        name.startsWith(prefix) && name.endsWith(suffix)
       }
       .toList()
       .sortedBy { it.fileName.toString() }
   }
 
-fun recoverRuntimeInstall(validationFailure: (Path) -> String?) {
-  val prebuiltPath = runtimePrebuilt.toPath()
-  val backups = runtimeInstallSiblings(".backup")
+fun recoverDirectoryInstall(
+  targetDirectory: Path,
+  siblingPrefix: String,
+  label: String,
+  validationFailure: (Path) -> String?,
+) {
+  val backups = installSiblings(siblingPrefix, ".backup")
   if (backups.isNotEmpty()) {
     // Never prune the last good tree on the strength of a directory merely
     // existing: a corrupted or tampered live tree would otherwise destroy
     // the only recoverable copy. Validate first; an invalid live tree is
     // discarded and the newest valid backup restored instead.
-    val liveValid = validationFailure(prebuiltPath) == null
+    val liveValid = validationFailure(targetDirectory) == null
     if (liveValid) {
       backups.forEach(::deleteRecursively)
     } else {
@@ -167,24 +185,33 @@ fun recoverRuntimeInstall(validationFailure: (Path) -> String?) {
         )
         .firstOrNull { backup -> validationFailure(backup) == null }
       if (recovery != null) {
-        if (Files.exists(prebuiltPath)) {
-          deleteRecursively(prebuiltPath)
-          logger.lifecycle("Discarded an invalid runtime/prebuilt/ tree in favor of its backup.")
+        if (Files.exists(targetDirectory)) {
+          deleteRecursively(targetDirectory)
+          logger.lifecycle("Discarded an invalid $label tree in favor of its backup.")
         }
-        atomicMoveDirectory(recovery, prebuiltPath)
+        atomicMoveDirectory(recovery, targetDirectory)
         backups.filter { it != recovery }.forEach(::deleteRecursively)
-        logger.lifecycle("Recovered runtime/prebuilt/ from an interrupted installation.")
+        logger.lifecycle("Recovered $label from an interrupted installation.")
       }
     }
   }
-  runtimeInstallSiblings(".tmp").forEach(::deleteRecursively)
+  installSiblings(siblingPrefix, ".tmp").forEach(::deleteRecursively)
 }
 
-fun runtimeArtifactFiles(directory: Path): Set<String> {
-  if (!Files.isDirectory(directory)) return emptySet()
+fun recoverRuntimeInstall(validationFailure: (Path) -> String?) {
+  recoverDirectoryInstall(runtimePrebuilt.toPath(), ".prebuilt-", "runtime/prebuilt/", validationFailure)
+}
+
+fun artifactFiles(directory: Path): Set<String> {
+  if (Files.isSymbolicLink(directory) || !Files.isDirectory(directory)) return emptySet()
   return Files.walk(directory).use { paths ->
     paths
-      .filter(Files::isRegularFile)
+      .filter { path ->
+        if (Files.isSymbolicLink(path)) {
+          throw GradleException("Artifact directory must not contain symlinks: ${directory.relativize(path)}")
+        }
+        Files.isRegularFile(path)
+      }
       .map { directory.relativize(it).toString().replace(File.separatorChar, '/') }
       .filter { it != ".artifact-checksum" }
       .toList()
@@ -192,41 +219,50 @@ fun runtimeArtifactFiles(directory: Path): Set<String> {
   }
 }
 
-fun runtimeArtifactSize(directory: Path): Long = requiredRuntimeArtifacts.sumOf { relativePath ->
+fun artifactSize(directory: Path, requiredFiles: Set<String>, label: String): Long = requiredFiles.sumOf { relativePath ->
   val artifact = directory.resolve(relativePath)
-  if (!Files.isRegularFile(artifact)) {
-    throw GradleException("Runtime artifact is missing $relativePath.")
+  if (!Files.isRegularFile(artifact) || Files.isSymbolicLink(artifact)) {
+    throw GradleException("$label artifact is missing $relativePath.")
   }
   Files.size(artifact)
 }
 
-fun runtimeArtifactDigests(directory: Path): Map<String, String> =
-  requiredRuntimeArtifacts.sorted().associateWith { relativePath -> sha256(directory.resolve(relativePath)) }
+fun artifactDigests(directory: Path, requiredFiles: Set<String>): Map<String, String> =
+  requiredFiles.sorted().associateWith { relativePath -> sha256(directory.resolve(relativePath)) }
 
-fun verifyArtifactSet(directory: Path, maximumBytes: Long) {
-  val actualFiles = runtimeArtifactFiles(directory)
-  if (actualFiles != requiredRuntimeArtifacts) {
-    val missing = (requiredRuntimeArtifacts - actualFiles).sorted()
-    val unexpected = (actualFiles - requiredRuntimeArtifacts).sorted()
+fun verifyArtifactSet(
+  directory: Path,
+  maximumBytes: Long,
+  requiredFiles: Set<String> = requiredRuntimeArtifacts,
+  label: String = "Runtime",
+) {
+  val actualFiles = artifactFiles(directory)
+  if (actualFiles != requiredFiles) {
+    val missing = (requiredFiles - actualFiles).sorted()
+    val unexpected = (actualFiles - requiredFiles).sorted()
     val details = buildList {
       if (missing.isNotEmpty()) add("missing: ${missing.joinToString()}")
       if (unexpected.isNotEmpty()) add("unexpected: ${unexpected.joinToString()}")
     }.joinToString("; ")
-    throw GradleException("Runtime artifact set is invalid ($details).")
+    throw GradleException("$label artifact set is invalid ($details).")
   }
 
-  val extractedBytes = runtimeArtifactSize(directory)
+  val extractedBytes = artifactSize(directory, requiredFiles, label)
   if (extractedBytes > maximumBytes) {
     throw GradleException(
-      "Runtime artifact size $extractedBytes bytes exceeds the committed budget of $maximumBytes bytes.",
+      "$label artifact size $extractedBytes bytes exceeds the committed budget of $maximumBytes bytes.",
     )
   }
 }
 
-fun writeChecksumManifest(directory: Path, archiveChecksum: String) {
+fun writeChecksumManifest(
+  directory: Path,
+  archiveChecksum: String,
+  requiredFiles: Set<String> = requiredRuntimeArtifacts,
+) {
   val manifest = linkedMapOf(
     "archiveChecksum" to archiveChecksum,
-    "files" to runtimeArtifactDigests(directory),
+    "files" to artifactDigests(directory, requiredFiles),
   )
   Files.writeString(
     directory.resolve(".artifact-checksum"),
@@ -234,12 +270,15 @@ fun writeChecksumManifest(directory: Path, archiveChecksum: String) {
   )
 }
 
-fun cachedRuntimeValidationFailure(
+fun cachedArtifactValidationFailure(
   directory: Path,
   expectedArchiveChecksum: String,
   maximumBytes: Long,
+  requiredFiles: Set<String>,
+  label: String,
+  directoryLabel: String,
 ): String? {
-  if (!Files.isDirectory(directory)) return "runtime/prebuilt/ is missing"
+  if (Files.isSymbolicLink(directory) || !Files.isDirectory(directory)) return "$directoryLabel is missing"
   val manifestFile = directory.resolve(".artifact-checksum").toFile()
   if (!manifestFile.isFile) return "the checksum manifest is missing"
 
@@ -251,19 +290,19 @@ fun cachedRuntimeValidationFailure(
 
   val recordedFiles = manifest["files"] as? Map<*, *>
     ?: return "the checksum manifest has no per-file digests"
-  if (recordedFiles.keys != requiredRuntimeArtifacts) {
-    return "the checksum manifest does not describe the complete runtime artifact set"
+  if (recordedFiles.keys != requiredFiles) {
+    return "the checksum manifest does not describe the complete $label artifact set"
   }
   val invalidDigest = recordedFiles.entries.firstOrNull { (path, digest) ->
     path !is String || digest !is String || !digest.matches(Regex("[0-9a-f]{64}"))
   }
   if (invalidDigest != null) return "the checksum manifest contains an invalid per-file digest"
 
-  runCatching { verifyArtifactSet(directory, maximumBytes) }
+  runCatching { verifyArtifactSet(directory, maximumBytes, requiredFiles, label) }
     .exceptionOrNull()
-    ?.let { return it.message ?: "the runtime artifact set is invalid" }
+    ?.let { return it.message ?: "the $label artifact set is invalid" }
 
-  for (relativePath in requiredRuntimeArtifacts.sorted()) {
+  for (relativePath in requiredFiles.sorted()) {
     val expectedDigest = recordedFiles[relativePath] as String
     val actualDigest = sha256(directory.resolve(relativePath))
     if (actualDigest != expectedDigest) {
@@ -271,6 +310,47 @@ fun cachedRuntimeValidationFailure(
     }
   }
   return null
+}
+
+fun cachedRuntimeValidationFailure(
+  directory: Path,
+  expectedArchiveChecksum: String,
+  maximumBytes: Long,
+): String? = cachedArtifactValidationFailure(
+  directory = directory,
+  expectedArchiveChecksum = expectedArchiveChecksum,
+  maximumBytes = maximumBytes,
+  requiredFiles = requiredRuntimeArtifacts,
+  label = "Runtime",
+  directoryLabel = "runtime/prebuilt/",
+)
+
+fun selectMachineMode(): String {
+  val selection = providers.exec {
+    commandLine(
+      "python3", machineVerifier, "select",
+      "--tree", machinePrebuilt,
+      "--provenance", machineLocalProvenance,
+      "--pin", machineArtifactPin,
+      "--budget", machineSizeBudget,
+      "--toolchain", androidToolchainFile,
+    )
+    isIgnoreExitValue = true
+  }
+  if (selection.result.get().exitValue != 0) {
+    val detail = selection.standardError.asText.get().trim()
+      .ifEmpty { "NuxMachine artifact selection failed." }
+    throw GradleException(detail)
+  }
+  return selection.standardOutput.asText.get().trim()
+}
+
+fun <T> withMachineInstallLock(action: () -> T): T {
+  val lockPath = runtimeDirectory.resolve(".machine-install.lock").toPath()
+  Files.createDirectories(lockPath.parent)
+  return FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { channel ->
+    channel.lock().use { action() }
+  }
 }
 
 val runtimeFetch by tasks.registering {
@@ -412,7 +492,7 @@ val runtimeFetch by tasks.registering {
       deleteRecursively(backupDirectory)
       logger.lifecycle(
         "Verified and extracted Nuxie runtime $release " +
-          "(${runtimeArtifactSize(prebuiltPath)} / $maximumBytes bytes).",
+          "(${artifactSize(prebuiltPath, requiredRuntimeArtifacts, "Runtime")} / $maximumBytes bytes).",
       )
     } catch (error: Exception) {
       throw GradleException(
@@ -426,6 +506,172 @@ val runtimeFetch by tasks.registering {
       // A backup is removed on successful install (or consumed by a
       // successful restore). If restoration itself fails, leave it in place
       // so the previous prebuilt remains recoverable.
+    }
+  }
+}
+
+val machineFetch by tasks.registering {
+  group = "runtime"
+  description = "Verifies staged local NuxMachine, fetches the pinned release when configured, or removes stale local NuxMachine files when unpinned."
+  inputs.file(machineArtifactPin)
+  inputs.file(machineSizeBudget)
+
+  doLast {
+    withMachineInstallLock {
+      val budget = readJsonObject(machineSizeBudget)
+      val maximumBytes = (budget["maximumBytes"] as? Number)?.toLong()?.takeIf { it > 0L }
+        ?: throw GradleException("runtime/machine-size-budget.json must contain a positive 'maximumBytes' number.")
+
+      when (val mode = selectMachineMode()) {
+        "none" -> {
+          deleteRecursively(machinePrebuilt.toPath())
+          Files.deleteIfExists(machineLocalProvenance.toPath())
+          installSiblings(".machine-prebuilt-", ".tmp").forEach(::deleteRecursively)
+          installSiblings(".machine-prebuilt-", ".backup").forEach(::deleteRecursively)
+          installSiblings(".local-machine-artifact-", ".tmp").forEach(Files::deleteIfExists)
+          installSiblings(".local-machine-artifact-", ".backup").forEach(Files::deleteIfExists)
+          installSiblings(".machine-", ".zip").forEach(Files::deleteIfExists)
+          logger.lifecycle("NuxMachine is unpinned; ensured runtime/machine-prebuilt/ is absent.")
+          return@withMachineInstallLock
+        }
+        "local" -> {
+          logger.lifecycle("Using locally staged NuxMachine from runtime/machine-prebuilt/.")
+          return@withMachineInstallLock
+        }
+        "published" -> Unit
+        else -> throw GradleException("Unexpected NuxMachine selection mode: $mode")
+      }
+
+      val pinVerification = providers.exec {
+        commandLine(
+          "python3", machineVerifier, "verify-pin",
+          "--pin", machineArtifactPin, "--require-pinned", "--print-json",
+        )
+        isIgnoreExitValue = true
+      }
+      if (pinVerification.result.get().exitValue != 0) {
+        val detail = pinVerification.standardError.asText.get().trim()
+          .ifEmpty { "runtime/machine-artifact.json pin validation failed." }
+        throw GradleException(detail)
+      }
+      val pin = runCatching { JsonSlurper().parseText(pinVerification.standardOutput.asText.get()) as? Map<*, *> }
+        .getOrNull()
+        ?: throw GradleException("runtime/machine-artifact.json must contain a JSON object.")
+      val release = requiredString(pin, "release", machineArtifactPin)
+      val url = requiredString(pin, "url", machineArtifactPin)
+      val expectedChecksum = requiredString(pin, "checksum", machineArtifactPin)
+      if (!expectedChecksum.matches(Regex("[0-9a-f]{64}"))) {
+        throw GradleException("runtime/machine-artifact.json checksum must be a lowercase SHA-256 digest.")
+      }
+      val pinnedUrl = runCatching { URI(url).toURL() }.getOrElse {
+        throw GradleException("runtime/machine-artifact.json url must be a valid absolute URL.", it)
+      }
+
+      val prebuiltPath = machinePrebuilt.toPath()
+      recoverDirectoryInstall(prebuiltPath, ".machine-prebuilt-", "runtime/machine-prebuilt/") { candidate ->
+        cachedArtifactValidationFailure(
+          directory = candidate,
+          expectedArchiveChecksum = expectedChecksum,
+          maximumBytes = maximumBytes,
+          requiredFiles = requiredMachineArtifacts,
+          label = "NuxMachine",
+          directoryLabel = "runtime/machine-prebuilt/",
+        )
+      }
+
+      val reuseFailure = cachedArtifactValidationFailure(
+        directory = prebuiltPath,
+        expectedArchiveChecksum = expectedChecksum,
+        maximumBytes = maximumBytes,
+        requiredFiles = requiredMachineArtifacts,
+        label = "NuxMachine",
+        directoryLabel = "runtime/machine-prebuilt/",
+      )
+      if (reuseFailure == null) {
+        Files.deleteIfExists(machineLocalProvenance.toPath())
+        logger.lifecycle("Using verified NuxMachine $release from runtime/machine-prebuilt/.")
+        return@withMachineInstallLock
+      }
+      logger.lifecycle("Cached NuxMachine cannot be reused ($reuseFailure); refetching $release.")
+
+      val token = "${System.currentTimeMillis()}-${UUID.randomUUID()}"
+      val downloadedZip = runtimeDirectory.resolve(".machine-$token.zip").toPath()
+      val extractedDirectory = runtimeDirectory.resolve(".machine-prebuilt-$token.tmp").toPath()
+      val backupDirectory = runtimeDirectory.resolve(".machine-prebuilt-$token.backup").toPath()
+
+      try {
+        logger.lifecycle("Downloading pinned NuxMachine $release.")
+        pinnedUrl.openConnection().apply {
+          connectTimeout = 30_000
+          readTimeout = 60_000
+        }.getInputStream().buffered().use { input ->
+          Files.newOutputStream(downloadedZip).buffered().use(input::copyTo)
+        }
+
+        val actualChecksum = sha256(downloadedZip)
+        if (actualChecksum != expectedChecksum) {
+          throw GradleException(
+            "NuxMachine checksum mismatch for $release: expected $expectedChecksum, got $actualChecksum. " +
+              "The archive was not extracted.",
+          )
+        }
+
+        val extractResult = providers.exec {
+          commandLine(
+            "python3", machineVerifier, "extract",
+            "--archive", downloadedZip.toFile(),
+            "--output", extractedDirectory.toFile(),
+            "--budget", machineSizeBudget,
+          )
+          isIgnoreExitValue = true
+        }
+        if (extractResult.result.get().exitValue != 0) {
+          val detail = extractResult.standardError.asText.get().trim()
+            .ifEmpty { "NuxMachine archive extraction failed." }
+          throw GradleException(detail)
+        }
+
+        verifyArtifactSet(extractedDirectory, maximumBytes, requiredMachineArtifacts, "NuxMachine")
+        val elfCheck = providers.exec {
+          commandLine(
+            "python3", releaseVerifier, "elf",
+            extractedDirectory.resolve("jniLibs/arm64-v8a/libnux_machine_capi.so").toFile(),
+            extractedDirectory.resolve("jniLibs/x86_64/libnux_machine_capi.so").toFile(),
+          )
+          isIgnoreExitValue = true
+        }
+        if (elfCheck.result.get().exitValue != 0) {
+          val detail = elfCheck.standardError.asText.get().trim()
+            .ifEmpty { "NuxMachine ELF 16 KiB verification failed." }
+          throw GradleException(detail)
+        }
+        writeChecksumManifest(extractedDirectory, expectedChecksum, requiredMachineArtifacts)
+
+        if (Files.exists(prebuiltPath)) atomicMoveDirectory(prebuiltPath, backupDirectory)
+        try {
+          atomicMoveDirectory(extractedDirectory, prebuiltPath)
+        } catch (error: Exception) {
+          if (Files.exists(backupDirectory) && !Files.exists(prebuiltPath)) {
+            atomicMoveDirectory(backupDirectory, prebuiltPath)
+          }
+          throw error
+        }
+        deleteRecursively(backupDirectory)
+        Files.deleteIfExists(machineLocalProvenance.toPath())
+        logger.lifecycle(
+          "Verified and extracted NuxMachine $release " +
+            "(${artifactSize(prebuiltPath, requiredMachineArtifacts, "NuxMachine")} / $maximumBytes bytes).",
+        )
+      } catch (error: Exception) {
+        throw GradleException(
+          "Cached NuxMachine failed integrity validation ($reuseFailure), and the verified refetch of " +
+            "$release failed: ${error.message}. Refusing to use unverified NuxMachine contents.",
+          error,
+        )
+      } finally {
+        Files.deleteIfExists(downloadedZip)
+        deleteRecursively(extractedDirectory)
+      }
     }
   }
 }
@@ -658,8 +904,8 @@ val runtimeBoundary by tasks.registering {
 project(":runtime") {
   tasks.register("fetch") {
     group = "runtime"
-    description = "Verifies the staged local runtime, or fetches the explicitly selected pinned release."
-    dependsOn(runtimeFetch)
+    description = "Verifies the staged local runtime and NuxMachine, or fetches the explicitly selected pinned releases."
+    dependsOn(runtimeFetch, machineFetch)
   }
   tasks.register("boundary") {
     group = "verification"
@@ -688,15 +934,28 @@ project(":nuxie-android") {
   }
 }
 
-val releaseVerifier = layout.projectDirectory.file("scripts/verify-android-release.py").asFile
 val releaseVerifierTests = layout.projectDirectory.file("scripts/tests/test_verify_android_release.py").asFile
-val expectedNativeInventoryArguments = listOf(
+val baseExpectedNativeInventoryArguments = listOf(
   "--expected-abi", "arm64-v8a",
   "--expected-abi", "x86_64",
   "--expected-library", "libc++_shared.so",
   "--expected-library", "libnux_capi.so",
   "--expected-library", "libnuxie_runtime_android.so",
 )
+
+fun expectedNativeInventoryArguments(): List<String> {
+  val mode = selectMachineMode()
+  return buildList {
+    addAll(baseExpectedNativeInventoryArguments)
+    if (mode == "local" || mode == "published") {
+      add("--expected-library")
+      add("libnux_machine_capi.so")
+    } else {
+      add("--forbidden-library")
+      add("libnux_machine_capi.so")
+    }
+  }
+}
 
 fun configuredAndroidSdk(): File {
   val environmentPath = sequenceOf("ANDROID_SDK_ROOT", "ANDROID_HOME")
@@ -732,7 +991,7 @@ val verifyReleaseAar16KiB = project(":nuxie-android").tasks.register<Exec>("veri
       releaseVerifier,
       "elf-archive",
       releaseAar.get().asFile,
-      *expectedNativeInventoryArguments.toTypedArray(),
+      *expectedNativeInventoryArguments().toTypedArray(),
     )
   }
 }
@@ -757,7 +1016,7 @@ val verifyExampleApk16KiB = project(":example-app").tasks.register<Exec>("verify
       exampleDebugApk.get().asFile,
       "--zipalign",
       zipalign,
-      *expectedNativeInventoryArguments.toTypedArray(),
+      *expectedNativeInventoryArguments().toTypedArray(),
     )
   }
 }
@@ -801,7 +1060,7 @@ val verifyExampleBundleElfs16KiB = project(":example-app").tasks.register<Exec>(
       releaseVerifier,
       "elf-archive",
       exampleReleaseBundle.get().asFile,
-      *expectedNativeInventoryArguments.toTypedArray(),
+      *expectedNativeInventoryArguments().toTypedArray(),
     )
   }
 }

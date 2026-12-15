@@ -381,6 +381,9 @@ class BazelSdkPackagingTests(unittest.TestCase):
         provenance = self.directory / "provenance.json"
         provenance.write_text(json.dumps({"mode": "published", "sourceRevision": "b" * 40}))
         inputs["@nuxie_runtime_android//:provenance.json"] = provenance
+        machine_provenance = self.directory / "machine-provenance.json"
+        machine_provenance.write_text(json.dumps({"mode": "none"}))
+        inputs["@nuxie_machine_android//:provenance.json"] = machine_provenance
         output = self.directory / "prepared"
         args = SimpleNamespace(output=output, maven_version="0.2.0-" + "a" * 40, sign=False)
         with patch.object(sdk, "source_identity", return_value=("a" * 40, False)), \

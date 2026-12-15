@@ -1,1 +1,7 @@
-exports_files(["artifact.json", "size-budget.json", "android-toolchain.properties"])
+exports_files([
+    "artifact.json",
+    "size-budget.json",
+    "machine-artifact.json",
+    "machine-size-budget.json",
+    "android-toolchain.properties",
+])
