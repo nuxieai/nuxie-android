@@ -78,6 +78,7 @@ internal const val NUX_MACHINE_ASSET_VIDEO = 6
 internal const val NUX_MACHINE_ASSET_SCRIPT = 7
 internal const val NUX_MACHINE_ASSET_SHADER = 8
 internal const val NUX_MACHINE_ASSET_MODEL3D = 9
+internal const val NUX_MACHINE_ASSET_AUDIO = 10
 
 // Failure codes.
 internal const val NUX_MACHINE_FAILURE_OFFLINE = 0
@@ -655,6 +656,7 @@ internal sealed class NuxieMachineSceneAsset {
     data class Script(override val ordinal: Int, val path: String) : NuxieMachineSceneAsset()
     data class Shader(override val ordinal: Int, val path: String) : NuxieMachineSceneAsset()
     data class Model3d(override val ordinal: Int, val path: String) : NuxieMachineSceneAsset()
+    data class Audio(override val ordinal: Int, val path: String) : NuxieMachineSceneAsset()
 }
 
 internal sealed class NuxieMachineEffectRow {
