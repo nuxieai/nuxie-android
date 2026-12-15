@@ -18,6 +18,7 @@ __pycache__/
 # OS
 .DS_Store
 runtime/prebuilt/
+runtime/machine-prebuilt/
 .cxx/
 */.cxx/
 .kotlin/
@@ -27,6 +28,10 @@ runtime/prebuilt/
 /bazel-*
 /runtime/local-artifact.json
 /runtime/.local-artifact-*.tmp
+/runtime/local-machine-artifact.json
+/runtime/.local-machine-artifact-*.tmp
+/runtime/.local-machine-artifact-*.backup
+/runtime/.machine-*
 /.bazel-cache.local.bazelrc
 /.bazel-cache.*.tmp
 /output/

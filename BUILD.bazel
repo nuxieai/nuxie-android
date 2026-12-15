@@ -71,6 +71,7 @@ sdk_aar(
     lint = ":lint",
     shim = ":libnuxie_runtime_android.so",
     runtime = "@nuxie_runtime_android//:jni_libraries",
+    machine = "@nuxie_machine_android//:jni_libraries",
     consumer_rules = "nuxie-android/consumer-rules.pro",
 )
 

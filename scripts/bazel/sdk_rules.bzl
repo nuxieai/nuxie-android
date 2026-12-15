@@ -74,6 +74,9 @@ def _aar_impl(ctx):
     for file in ctx.files.runtime:
         args.add("--runtime", file)
         inputs.append(file)
+    for file in ctx.files.machine:
+        args.add("--machine", file)
+        inputs.append(file)
     ctx.actions.run(
         executable = ctx.executable._packager,
         arguments = [args],
@@ -90,6 +93,7 @@ sdk_aar = rule(
         "lint": attr.label(mandatory = True, providers = [JavaInfo]),
         "shim": attr.label(mandatory = True, cfg = _abis),
         "runtime": attr.label(mandatory = True, allow_files = True),
+        "machine": attr.label(mandatory = True, allow_files = True),
         "consumer_rules": attr.label(mandatory = True, allow_single_file = True),
         "arm64_platform": attr.label(default = Label("//:android_arm64")),
         "x86_64_platform": attr.label(default = Label("//:android_x86_64")),

@@ -7,6 +7,15 @@ complete trees with sibling-directory atomic renames. Interrupted installs are
 recovered at the start of the next fetch or local stage. The extracted set is
 subject to `size-budget.json`.
 
+`machine-artifact.json` pins the optional hosted `NuxMachine` Android product
+archive (`libnux_machine_capi.so` across `arm64-v8a` and `x86_64` plus
+`include/nux_machine.h`) and its SHA-256, subject to `machine-size-budget.json`.
+Leave all four fields empty when unpinned. To test a locally built product
+directory, stage it with `scripts/stage-machine.sh <staged-product-dir>` and
+run builds with `NUX_MACHINE_USE_LOCAL=1`. Release preparation refuses
+`NUX_MACHINE_USE_LOCAL=1`, and unpinned Gradle fetches remove any stale
+`runtime/machine-prebuilt/` tree so local binaries cannot leak into an AAR.
+
 `android-toolchain.properties` is the shared Android release-toolchain pin.
 Gradle, CI, and `scripts/stage-runtime.sh` use its exact NDK revision; local
 staging rejects a different NDK instead of selecting whichever revision happens
