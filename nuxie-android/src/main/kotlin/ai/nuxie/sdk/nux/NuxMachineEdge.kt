@@ -148,6 +148,7 @@ internal class NuxMachineEdge(
     private val preStartReadWaiter: (suspend (IntArray) -> Unit)? = null,
     private val preStartReadTimeoutMillis: Long = DEFAULT_PRE_START_READ_TIMEOUT_MILLIS,
     private val trustsNativeShaders: Boolean = false,
+    private val scene3dAudio: Scene3dAudioPlayer = Scene3dAudioPlayer(cacheDirectory = videoCacheDirectory),
 ) : NuxMachinePresenterEdge {
 
     internal class PageRuntime(
@@ -167,6 +168,7 @@ internal class NuxMachineEdge(
         var videoActive: Boolean = false
         var lastRenderedOrder: Long = 0L
         var hasSteppedOnce: Boolean = false
+        val activeAudioKeys: MutableSet<Scene3dAudioVoiceKey> = LinkedHashSet()
         private val resolvedTypefaces = HashMap<Int, Typeface?>()
 
         internal fun typefaceFor(
@@ -347,6 +349,7 @@ internal class NuxMachineEdge(
     override suspend fun presence(here: Boolean, nowMillis: Long) = inTurn {
         try {
             isAppHere = here
+            scene3dAudio.setPaused(!here)
             val rows = session.setPresenceWithEffects(here, nowMillis)
             for (page in pages.values) {
                 page.videoPlayback?.setSuspended(NuxieMachineVideoSuspensionReason.BACKGROUND, !here)
@@ -1293,6 +1296,7 @@ internal class NuxMachineEdge(
                 fetchingAssets.clear()
                 fetchingShaderAssets.clear()
                 detachedSurfaces.clear()
+                scene3dAudio.release()
                 closeAllPagesAndSurfaces()
                 closeOwnedRenderer()
                 reportedNaturalSizes.clear()
@@ -1553,12 +1557,16 @@ internal class NuxMachineEdge(
         textEdits: List<NuxiePlayerTextEdit> = emptyList(),
     ): NuxiePlayerStepOutcome? {
         return try {
-            page.player.stepTyped(
+            val outcome = page.player.stepTyped(
                 pointers = pointers,
                 elapsedSeconds = elapsedSeconds,
                 focusInputs = focusInputs,
                 textEdits = textEdits,
             )
+            if (outcome.hostCommands.isNotEmpty()) {
+                handleScene3dAudioCommands(page, outcome.hostCommands)
+            }
+            outcome
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
@@ -1870,7 +1878,11 @@ internal class NuxMachineEdge(
         val activePagesById = shown.filter { it.isPage }.associateBy { it.shown }
         val toClose = pages.keys.filter { it !in activePagesById }
         for (id in toClose) {
-            pages.remove(id)?.close()
+            val removed = pages.remove(id)
+            if (removed != null) {
+                stopPageAudio(removed)
+                removed.close()
+            }
             knownPlaces.remove(id)
             detachedSurfaces.remove(id)
             dropQueuedPointers(id)
@@ -1919,6 +1931,7 @@ internal class NuxMachineEdge(
                 is NuxieMachineSceneAsset.Font -> asset.path
                 is NuxieMachineSceneAsset.Script -> asset.path
                 is NuxieMachineSceneAsset.Model3d -> asset.path
+                is NuxieMachineSceneAsset.Audio -> asset.path
                 is NuxieMachineSceneAsset.Shader,
                 is NuxieMachineSceneAsset.PlatformFont,
                 is NuxieMachineSceneAsset.Video -> null
@@ -2180,6 +2193,12 @@ internal class NuxMachineEdge(
                         ?: throw NuxMachineEdgeFault("edge.unsupplied-asset", "Missing model3d ${asset.path}")
                     external[asset.ordinal] = bytes
                 }
+                is NuxieMachineSceneAsset.Audio -> {
+                    val bytes = suppliedBytes[asset.path]
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: throw NuxMachineEdgeFault("edge.unsupplied-asset", "Missing audio ${asset.path}")
+                    scene3dAudio.registerClip(asset.path, bytes)
+                }
                 is NuxieMachineSceneAsset.Video -> {
                     val isEmptyPath = asset.path.isEmpty()
                     val directFile = if (isEmptyPath) null else suppliedFiles[asset.path]
@@ -2354,6 +2373,10 @@ internal class NuxMachineEdge(
                     val bytes = external[asset.ordinal]
                         ?: throw NuxMachineEdgeFault("edge.unsupplied-asset", "Missing model3d ${asset.path}")
                     file.registerModel3d(asset.path, bytes)
+                }
+                is NuxieMachineSceneAsset.Audio -> {
+                    // Audio clips are played by `Scene3dAudioPlayer` on the host
+                    // from `"scene3d.audio"` commands and are never registered on `nux::File`.
                 }
                 is NuxieMachineSceneAsset.Video -> {
                     if (asset.path.isEmpty()) {
@@ -2747,15 +2770,38 @@ internal class NuxMachineEdge(
         }
         finishDrawnActions(droppedDrawn)
         reportedNaturalSizes.clear()
+        scene3dAudio.stopAll()
         closeAllPagesAndSurfaces()
         closeOwnedRenderer()
         onReport(NuxMachineEdgeReport.Fault(fault))
+    }
+
+    private fun handleScene3dAudioCommands(
+        page: PageRuntime,
+        commands: List<ai.nuxie.sdk.runtime.NuxieHostCommand>,
+    ) {
+        for (raw in commands) {
+            val command = Scene3dAudioCommand.parse(raw) ?: continue
+            when (command.action) {
+                Scene3dAudioCommand.Action.PLAY -> page.activeAudioKeys.add(command.voiceKey)
+                Scene3dAudioCommand.Action.STOP -> page.activeAudioKeys.remove(command.voiceKey)
+            }
+            scene3dAudio.handle(command)
+        }
+    }
+
+    private fun stopPageAudio(page: PageRuntime) {
+        if (page.activeAudioKeys.isNotEmpty()) {
+            scene3dAudio.stopKeys(page.activeAudioKeys)
+            page.activeAudioKeys.clear()
+        }
     }
 
     private fun closeAllPagesAndSurfaces() {
         val openPages = pages.values.toList()
         pages.clear()
         for (page in openPages.asReversed()) {
+            stopPageAudio(page)
             page.close()
         }
         val active = rendererProvider() ?: ownedRenderer

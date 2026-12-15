@@ -1295,6 +1295,7 @@ internal class NuxMachineNativeSession internal constructor(
                 NUX_MACHINE_ASSET_SCRIPT -> NuxieMachineSceneAsset.Script(ordinal, item.path.orEmpty())
                 NUX_MACHINE_ASSET_SHADER -> NuxieMachineSceneAsset.Shader(ordinal, item.path.orEmpty())
                 NUX_MACHINE_ASSET_MODEL3D -> NuxieMachineSceneAsset.Model3d(ordinal, item.path.orEmpty())
+                NUX_MACHINE_ASSET_AUDIO -> NuxieMachineSceneAsset.Audio(ordinal, item.path.orEmpty())
                 else -> null
             }
         }
