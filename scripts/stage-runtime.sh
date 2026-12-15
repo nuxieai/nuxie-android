@@ -51,7 +51,7 @@ SRC="$(cd -- "$1" && pwd -P)"
 # Its captured build inputs make the NDK source of libc++_shared.so explicit.
 RUNTIME_BUILD="${2:-${SRC}/target/nux-capi-android}"
 RUNTIME_PREBUILT="${RUNTIME_BUILD}/build/prebuilt"
-RUNTIME_BUILD_INPUTS="${RUNTIME_BUILD}/NuxRuntimeAndroid-BUILD_INPUTS.json"
+RUNTIME_BUILD_INPUTS="${RUNTIME_BUILD}/NuxAndroid-BUILD_INPUTS.json"
 if [[ ! -f "${RUNTIME_BUILD_INPUTS}" ]]; then
   echo "Runtime build provenance is missing: ${RUNTIME_BUILD_INPUTS}" >&2
   exit 66
