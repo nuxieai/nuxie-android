@@ -16,11 +16,13 @@ import ai.nuxie.sdk.features.FeatureInfo
 import ai.nuxie.sdk.features.SpendResult
 import ai.nuxie.sdk.identity.IdentityService
 import ai.nuxie.sdk.logging.NuxieLog as Log
+import ai.nuxie.sdk.nux.ExperienceAddresses
 import ai.nuxie.sdk.nux.NuxEvent
 import ai.nuxie.sdk.nux.NuxWithdrawal
 import ai.nuxie.sdk.sync.SyncUuid
 import android.app.Activity
 import android.content.Context
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import java.lang.ref.WeakReference
@@ -116,6 +118,7 @@ object Nuxie {
                     purchaseDelegate = configuration.purchaseDelegate,
                     purchaseHandlingMode = configuration.purchaseHandlingMode,
                     testStoreEnabled = configuration.testStoreEnabled,
+                    experiencesEnabled = configuration.experiencesEnabled,
                     apiEndpointOverride = configuration.testingOverrides.apiEndpoint,
                     customStoragePath = configuration.testingOverrides.customStoragePath,
                     suppressBackgroundWork = configuration.testingOverrides.suppressBackgroundWork,
@@ -403,6 +406,35 @@ object Nuxie {
         lifecycle.execute(operation) { core ->
             core.awaitNuxReady()
             core.nuxExperiences?.dismiss()
+        }
+    }
+
+    /**
+     * Routes an incoming deep link [uri] to the currently presented Nux Experience, if any.
+     *
+     * Returns `true` when an Experience is on screen and accepts the normalized address, or
+     * `false` when the SDK is not configured, Experiences are disabled, the URL is invalid, or
+     * no on-screen Experience handles the address.
+     */
+    fun navigate(uri: Uri): Boolean = navigate(uri.toString())
+
+    /**
+     * Routes an incoming deep link [url] to the currently presented Nux Experience, if any.
+     *
+     * Returns `true` when an Experience is on screen and accepts the normalized address, or
+     * `false` when the SDK is not configured, Experiences are disabled, the URL is invalid, or
+     * no on-screen Experience handles the address.
+     */
+    fun navigate(url: String): Boolean {
+        val operation = lifecycle.admit() ?: return false
+        val core = operation.graph
+        return try {
+            if (!core.experiencesEnabled) return false
+            val address = ExperienceAddresses.addressOf(url)
+            if (address.isNullOrEmpty()) return false
+            core.addressRouter.navigate(address)
+        } finally {
+            operation.finish()
         }
     }
 

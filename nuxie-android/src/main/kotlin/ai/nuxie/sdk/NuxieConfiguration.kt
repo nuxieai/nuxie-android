@@ -26,6 +26,14 @@ class NuxieConfiguration(val apiKey: String) {
 
     var purchaseDelegate: NuxiePurchaseDelegate? = null
 
+    /**
+     * Enables published Nux Experience execution when the native runtime is available (default: `true`).
+     *
+     * Set to `false` to disable Experience presentation and file downloads while continuing to use
+     * Feature gating, event tracking, identity, and Google Play billing.
+     */
+    var experiencesEnabled: Boolean = true
+
     /** Explicit test-host overrides. Production integrations should leave these unset. */
     val testingOverrides: NuxieTestingOverrides = NuxieTestingOverrides()
 }

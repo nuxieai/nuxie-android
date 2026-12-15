@@ -34,6 +34,7 @@ import ai.nuxie.sdk.nux.NuxExperienceServices
 import ai.nuxie.sdk.nux.NuxFiles
 import ai.nuxie.sdk.nux.NuxHost
 import ai.nuxie.sdk.nux.NuxInstall
+import ai.nuxie.sdk.nux.NuxMachineAddressRouter
 import ai.nuxie.sdk.nux.NuxProductDiskCache
 import ai.nuxie.sdk.nux.NuxPublication
 import ai.nuxie.sdk.nux.NuxTrustRoots
@@ -85,6 +86,7 @@ internal class NuxieCore(
     purchaseDelegate: NuxiePurchaseDelegate? = null,
     purchaseHandlingMode: PurchaseHandlingMode = PurchaseHandlingMode.NUXIE_MANAGED,
     val testStoreEnabled: Boolean = false,
+    val experiencesEnabled: Boolean = true,
     apiEndpointOverride: URL? = null,
     customStoragePath: File? = null,
     val suppressBackgroundWork: Boolean = false,
@@ -205,15 +207,22 @@ internal class NuxieCore(
         onConnected = { purchaseService.recover() },
     ).also { conn -> construction?.onFailure { conn.close() } }
 
-    internal val nuxExperiences: NuxExperienceRunner? = overrides.nuxExperiences
-        ?: if (overrides.disableDefaultNuxRunner) {
-            null
-        } else {
-            NuxDefaultRunnerFactory.createIfAvailable(
-                appContext = appContext,
-                currentActivity = { lifecycleCoordinator.purchaseActivity() },
-            )
-        }
+    internal val addressRouter: NuxMachineAddressRouter = NuxMachineAddressRouter()
+
+    internal val nuxExperiences: NuxExperienceRunner? = if (!experiencesEnabled) {
+        null
+    } else {
+        overrides.nuxExperiences
+            ?: if (overrides.disableDefaultNuxRunner) {
+                null
+            } else {
+                NuxDefaultRunnerFactory.createIfAvailable(
+                    appContext = appContext,
+                    currentActivity = { lifecycleCoordinator.purchaseActivity() },
+                    addressRouter = addressRouter,
+                )
+            }
+    }
 
     private val nuxDirectory: File? = if (nuxExperiences == null) {
         null
@@ -614,6 +623,7 @@ internal class NuxieCore(
         { features.stop() },
         { nuxObserverJob?.cancel(); nuxObserverJob?.join() },
         { nuxExperiences?.end() },
+        { addressRouter.clear() },
         { nuxFiles?.close() },
         { syncCoordinator.close() },
         {

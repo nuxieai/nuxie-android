@@ -1,0 +1,34 @@
+{
+  "suite": "sdk/experiences-enabled",
+  "version": 1,
+  "notes": [
+    "Cross-SDK contract for `NuxieConfiguration.experiencesEnabled` (matching iOS `NuxieConfiguration.experiencesEnabled` and `NuxieSDK.navigate(to:)`).",
+    "`experiencesEnabled` defaults to `true` and is snapshotted at `setup`; subsequent mutations on the configuration object do not affect the running SDK.",
+    "When `experiencesEnabled` is `false`, no Experience runner starts (including any injected test runner override), no Experience files download, `dismiss()` is a safe no-op, and `navigate(...)` returns `false` even if an address taker is registered.",
+    "Core SDK capabilities (`hasFeature`, `spendFeature`, `identify`, `trigger`, `restorePurchases`, and `reset`) remain fully operational while `experiencesEnabled` is `false`.",
+    "Re-enabling `experiencesEnabled = true` on a fresh setup after shutdown wires the Experience runner and routes `navigate(...)` normally."
+  ],
+  "defaultEnabled": true,
+  "setupSnapshotImmutable": true,
+  "whenDisabled": {
+    "runnerStarts": false,
+    "runnerReceivesOffers": false,
+    "runnerReceivesDismiss": false,
+    "runnerReceivesEnd": false,
+    "navigateHandled": false,
+    "coreApisRemainAvailable": [
+      "hasFeature",
+      "spendFeature",
+      "identify",
+      "trigger",
+      "restorePurchases",
+      "dismiss",
+      "reset"
+    ]
+  },
+  "whenReEnabledAfterShutdown": {
+    "runnerStarts": true,
+    "runnerReceivesOffers": true,
+    "navigateRoutesToActiveTaker": true
+  }
+}
