@@ -98,6 +98,7 @@
 }
 -keep class ai.nuxie.sdk.runtime.NativeMachineSceneObject { *; }
 -keep class ai.nuxie.sdk.runtime.NativeMachineStartEvent { *; }
+-keep class ai.nuxie.sdk.runtime.NativeMachineResourceInfo { *; }
 -keep class ai.nuxie.sdk.runtime.NativeMachineTrack { *; }
 -keep class ai.nuxie.sdk.runtime.NativeMachineEffect { *; }
 -keep class ai.nuxie.sdk.runtime.NativeMachineArgument { *; }

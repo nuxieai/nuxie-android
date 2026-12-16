@@ -94,9 +94,9 @@ class SyncModelsTest {
     @Test
     fun nuxSaidV5TagsAndItemSerializationRoundTrip() {
         assertEquals(1.toByte(), SyncNuxSaidKind.WORD.wireTag)
-        assertEquals(2.toByte(), SyncNuxSaidKind.TOLD_WIRE_TAG)
-        assertNull(SyncNuxSaidKind.fromWireTag(SyncNuxSaidKind.TOLD_WIRE_TAG))
-        assertNull(SyncNuxSaidKind.fromWireName(SyncNuxSaidKind.TOLD_WIRE_NAME))
+        assertEquals(2.toByte(), SyncNuxSaidKind.TOLD.wireTag)
+        assertEquals(SyncNuxSaidKind.TOLD, SyncNuxSaidKind.fromWireTag(SyncNuxSaidKind.TOLD_WIRE_TAG))
+        assertEquals(SyncNuxSaidKind.TOLD, SyncNuxSaidKind.fromWireName(SyncNuxSaidKind.TOLD_WIRE_NAME))
         assertEquals(3.toByte(), SyncNuxSaidKind.START.wireTag)
         assertEquals(4.toByte(), SyncNuxSaidKind.OPENED.wireTag)
         assertEquals(5.toByte(), SyncNuxSaidKind.SAVED.wireTag)
@@ -277,7 +277,7 @@ class SyncModelsTest {
         assertEquals("exp_good_1", published.experiences[0].experience)
         assertEquals("exp_good_2", published.experiences[1].experience)
 
-        val devKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT)
+        val devKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true)
         val pub1 = NuxPublication.fromSyncEntry(published.experiences[0], defaultEnvironment = "live", trustedKeys = devKeys)
         assertNotNull(pub1)
         assertTrue(pub1!!.hasVerifiedEd25519Signature)

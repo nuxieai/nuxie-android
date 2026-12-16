@@ -519,11 +519,13 @@ class NuxMachineNativeSessionTest {
         assertTrue(openErr is NuxMachineError.BytesRefused)
         assertTrue(openErr!!.message!!.contains("bad version"))
 
-        // TOO_MUCH_UNSAID does not throw on delivery.
-        NuxMachineNativeSession.checkDeliveryStatus(NUX_MACHINE_TOO_MUCH_UNSAID, "presence")
+        NuxMachineNativeSession.checkDeliveryStatus(NUX_MACHINE_OK, "presence")
         assertTrue(runCatching { NuxMachineNativeSession.checkStatus(NUX_MACHINE_ENDED, "wake") }.exceptionOrNull() is NuxMachineError.Ended)
         assertTrue(runCatching { NuxMachineNativeSession.checkStatus(NUX_MACHINE_UNKNOWN_CALL, "reply") }.exceptionOrNull() is NuxMachineError.UnknownCall)
         assertTrue(runCatching { NuxMachineNativeSession.checkStatus(NUX_MACHINE_NO_RECORD, "wake") }.exceptionOrNull() is NuxMachineError.NoRecord)
+        assertTrue(runCatching { NuxMachineNativeSession.checkStatus(NUX_MACHINE_SERVER_UNAVAILABLE, "copy") }.exceptionOrNull() is NuxMachineError.ServerUnavailable)
+        assertTrue(runCatching { NuxMachineNativeSession.checkStatus(NUX_MACHINE_UNKNOWN_RESOURCE, "setResource") }.exceptionOrNull() is NuxMachineError.UnknownResource)
+        assertTrue(runCatching { NuxMachineNativeSession.checkStatus(NUX_MACHINE_RESOURCE_DOES_NOT_FIT, "setResource") }.exceptionOrNull() is NuxMachineError.ResourceDoesNotFit)
         assertTrue(runCatching { NuxMachineNativeSession.checkStatus(NUX_MACHINE_FAULTED, "step") }.exceptionOrNull() is NuxMachineError.Fault)
     }
 
@@ -612,6 +614,103 @@ class NuxMachineNativeSessionTest {
         assertEquals(NuxieMachineEffectRow.End(ending = null, faultCode = "step.boom"), fault.rows[1])
         session.close()
     }
+
+    @Test
+    fun standaloneSessionResourcesResumeCallLibraryAndTypedErrors() {
+        val api = RecordingMachineNativeApi()
+        api.resourceInfosResult = arrayOf(
+            NativeMachineResourceInfo(
+                name = "user_profile",
+                valueKind = NUX_MACHINE_VALUE_SHAPE,
+                optional = false,
+                place = NUX_MACHINE_PLACE_CLIENT,
+                hostSettable = true,
+            ),
+            NativeMachineResourceInfo(
+                name = "device",
+                valueKind = NUX_MACHINE_VALUE_SHAPE,
+                optional = false,
+                place = NUX_MACHINE_PLACE_CLIENT,
+                hostSettable = false,
+            ),
+        )
+        api.resumeResult = true
+        api.roundRefusalStatus = NUX_MACHINE_SERVER_UNAVAILABLE
+        api.effectsResult = arrayOf(
+            NativeMachineEffect(
+                kind = NUX_MACHINE_ROW_CALL,
+                route = null,
+                instance = 0L,
+                presentation = 0,
+                hasReason = false,
+                reason = null,
+                callRecord = 7L,
+                callGeneration = 1,
+                callCounter = 42L,
+                externName = "open_link",
+                awaited = false,
+                place = NUX_MACHINE_PLACE_CLIENT,
+                hasMoment = false,
+                momentMillis = 0L,
+                endOrNoteCode = 0,
+                arguments = arrayOf(
+                    NativeMachineArgument("delay", NUX_MACHINE_VALUE_DURATION, false, 0.0, 2500L, "", 0),
+                    NativeMachineArgument("tags", NUX_MACHINE_VALUE_LIST, false, 0.0, 0L, "", 2),
+                    NativeMachineArgument("", NUX_MACHINE_VALUE_TEXT, false, 0.0, 0L, "alpha", 0),
+                    NativeMachineArgument("", NUX_MACHINE_VALUE_TEXT, false, 0.0, 0L, "beta", 0),
+                ),
+                library = "nux/app",
+            ),
+        )
+
+        val session = NuxMachineNativeSession.openStandalone(byteArrayOf(30), api)
+        assertTrue(api.openedStandalone)
+
+        val resources = session.resources()
+        assertEquals(2, resources.size)
+        assertEquals("user_profile", resources[0].name)
+        assertTrue(resources[0].hostSettable)
+        assertFalse(resources[1].hostSettable)
+
+        val (resumed, resumeRows) = session.resume(1_000L)
+        assertTrue(resumed)
+        val callRow = resumeRows.single() as NuxieMachineEffectRow.Call
+        assertEquals("nux/app", callRow.library)
+        assertEquals("open_link", callRow.externName)
+        assertEquals(NuxMachineValue.DurationValue(2500L), callRow.arguments[0].value)
+        assertEquals(
+            NuxMachineValue.ListValue(
+                listOf(NuxMachineValue.TextValue("alpha"), NuxMachineValue.TextValue("beta")),
+            ),
+            callRow.arguments[1].value,
+        )
+
+        session.setResource("tier", NuxMachineValue.TextValue("pro"), 1_500L)
+        assertEquals("tier", api.lastSetResourceName)
+        session.setResourceJson("user_profile", """{"name":"Alex"}""", 2_000L)
+        assertEquals("user_profile", api.lastSetResourceJson?.first)
+        assertEquals("""{"name":"Alex"}""", api.lastSetResourceJson?.second)
+
+        assertEquals(NUX_MACHINE_SERVER_UNAVAILABLE, session.takeRoundRefusal())
+        assertNull(session.takeRoundRefusal())
+
+        api.nextSetResourceStatus = NUX_MACHINE_UNKNOWN_RESOURCE
+        assertTrue(
+            runCatching { session.setResourceJson("missing", "{}", 2_100L) }.exceptionOrNull()
+                is NuxMachineError.UnknownResource,
+        )
+        api.nextSetResourceStatus = NUX_MACHINE_RESOURCE_DOES_NOT_FIT
+        assertTrue(
+            runCatching { session.setResourceJson("device", "{}", 2_200L) }.exceptionOrNull()
+                is NuxMachineError.ResourceDoesNotFit,
+        )
+        api.nextSetResourceStatus = NUX_MACHINE_SERVER_UNAVAILABLE
+        assertTrue(
+            runCatching { session.setResourceJson("user_profile", "{}", 2_300L) }.exceptionOrNull()
+                is NuxMachineError.ServerUnavailable,
+        )
+        session.close()
+    }
 }
 
 internal class RecordingMachineNativeApi : NuxMachineNativeApi {
@@ -621,6 +720,13 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
 
     var nextOpenStatus: Int = NUX_MACHINE_OK
     var nextOpenRefusal: String? = null
+    var openedStandalone: Boolean = false
+    var resourceInfosResult: Array<NativeMachineResourceInfo> = emptyArray()
+    var resumeResult: Boolean = false
+    var roundRefusalStatus: Int = NUX_MACHINE_OK
+    var nextSetResourceStatus: Int = NUX_MACHINE_OK
+    var lastSetResourceName: String? = null
+    var lastSetResourceJson: Pair<String, String>? = null
     var startEventsResult: Array<NativeMachineStartEvent> = emptyArray()
     var startEntryClientReadsByIndex: MutableMap<Int, IntArray> = LinkedHashMap()
     var startEntryClientReadsStatus: Int = NUX_MACHINE_OK
@@ -1180,6 +1286,55 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
         val id = if (objectKind == NUX_SCENE_COMMAND_OBJECT_ID) createdId else localId
         slideCalls.add(Triple(NuxMachineShown(journey, instance), id, normalized))
         return NUX_MACHINE_OK
+    }
+
+    override fun sessionOpenStandalone(
+        plan: ByteArray,
+        planNameOut: LongArray,
+        refusalsOut: Array<String?>,
+        statusOut: IntArray,
+    ): Long {
+        openedStandalone = true
+        return sessionOpen(plan, planNameOut, refusalsOut, statusOut)
+    }
+
+    override fun takeRoundRefusal(handle: Long, refusalStatusOut: IntArray): Int {
+        refusalStatusOut[0] = roundRefusalStatus
+        roundRefusalStatus = NUX_MACHINE_OK
+        return NUX_MACHINE_OK
+    }
+
+    override fun resume(handle: Long, nowMillis: Long, resumedOut: BooleanArray): Int {
+        resumedOut[0] = resumeResult
+        return NUX_MACHINE_OK
+    }
+
+    override fun resourceInfos(handle: Long, statusOut: IntArray): Array<NativeMachineResourceInfo> {
+        statusOut[0] = NUX_MACHINE_OK
+        return resourceInfosResult
+    }
+
+    override fun setResource(
+        handle: Long,
+        nameUtf8: ByteArray,
+        valueKind: Int,
+        booleanValue: Boolean,
+        numberValue: Double,
+        textUtf8: ByteArray?,
+        nowMillis: Long,
+    ): Int {
+        lastSetResourceName = nameUtf8.decodeToString()
+        return nextSetResourceStatus
+    }
+
+    override fun setResourceJson(
+        handle: Long,
+        nameUtf8: ByteArray,
+        jsonUtf8: ByteArray,
+        nowMillis: Long,
+    ): Int {
+        lastSetResourceJson = nameUtf8.decodeToString() to jsonUtf8.decodeToString()
+        return nextSetResourceStatus
     }
 }
 

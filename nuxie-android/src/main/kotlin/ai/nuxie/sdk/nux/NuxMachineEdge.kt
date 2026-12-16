@@ -1701,7 +1701,11 @@ internal class NuxMachineEdge(
         }
         pendingAsyncDispatches.add {
             val deferred = store.perform(
-                NuxMachineCall(externName = call.externName, arguments = call.arguments),
+                NuxMachineCall(
+                    externName = call.externName,
+                    arguments = call.arguments,
+                    library = call.library,
+                ),
             )
             workScope.launch {
                 val outcome = try {

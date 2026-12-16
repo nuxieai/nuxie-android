@@ -328,7 +328,8 @@ internal class FakeNuxSyncChannel(
     initialDistinctId: String = "anon_test",
     override val defaultPublicationEnvironment: String = "live",
     override val fallbackAssetBaseUrl: URL? = URL("https://cdn.nuxie.test/nux/"),
-    override val publicationTrustRoots: List<NuxPinnedPublicKey> = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT),
+    override val publicationTrustRoots: List<NuxPinnedPublicKey> =
+        NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
 ) : NuxSyncChannel {
     private var sequenceCounter: ULong = 0uL
     private var outboxSequence: Long = 0L

@@ -1,8 +1,12 @@
 package ai.nuxie.sdk.nux
 
 import ai.nuxie.sdk.NuxieEnvironment
+import ai.nuxie.sdk.network.StrictJsonValidator
+import ai.nuxie.sdk.runtime.NuxMachineNativeCrypto
 import ai.nuxie.sdk.sync.SyncJsonCodec
 import ai.nuxie.sdk.sync.SyncJsonDecodeException
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -132,7 +136,11 @@ internal data class NuxVerifiedSignature(
 
 /**
  * Environment-scoped Nuxie Cloud Ed25519 trust roots, matching `sdks/nuxie-ios`.
+ *
  * Production never trusts staging or the deterministic development keypair.
+ * Non-debuggable release host applications (`allowDebugKeys == false`) never trust
+ * non-production staging or development keys even if [NuxieEnvironment.DEVELOPMENT]
+ * is selected.
  */
 internal object NuxTrustRoots {
     const val TEST_ONLY_DEV_KEY_ID = "TEST_ONLY_DEV_KEYPAIR"
@@ -147,16 +155,24 @@ internal object NuxTrustRoots {
     const val PRODUCTION_PUBLIC_KEY_BASE64 =
         "tcoCFOAFJLj7A5LJ+T/jWfnvpgvmP7vhDoaHZitBpiY="
 
-    fun keys(environment: NuxieEnvironment): List<NuxPinnedPublicKey> = when (environment) {
+    fun keys(
+        environment: NuxieEnvironment,
+        allowDebugKeys: Boolean = false,
+    ): List<NuxPinnedPublicKey> = when (environment) {
         NuxieEnvironment.PRODUCTION -> listOf(
             mustPin(PRODUCTION_KEY_ID, PRODUCTION_PUBLIC_KEY_BASE64),
         )
         // Development defaults to SyncEndpoints.STAGING and also supports local dev
-        // (`pnpm run dev`) signed with TEST_ONLY_DEV_KEYPAIR.
-        NuxieEnvironment.DEVELOPMENT -> listOf(
-            mustPin(STAGING_KEY_ID, STAGING_PUBLIC_KEY_BASE64),
-            mustPin(TEST_ONLY_DEV_KEY_ID, TEST_ONLY_DEV_PUBLIC_KEY_BASE64),
-        )
+        // (`pnpm run dev`) signed with TEST_ONLY_DEV_KEYPAIR — strictly gated on
+        // debuggable builds (`ApplicationInfo.FLAG_DEBUGGABLE`).
+        NuxieEnvironment.DEVELOPMENT -> if (allowDebugKeys) {
+            listOf(
+                mustPin(STAGING_KEY_ID, STAGING_PUBLIC_KEY_BASE64),
+                mustPin(TEST_ONLY_DEV_KEY_ID, TEST_ONLY_DEV_PUBLIC_KEY_BASE64),
+            )
+        } else {
+            emptyList()
+        }
     }
 
     private fun mustPin(keyId: String, base64: String): NuxPinnedPublicKey =
@@ -172,6 +188,8 @@ internal object NuxBundleSignatureVerifier {
     val DOMAIN_PREFIX: ByteArray = "nux-bundle-sig-v1\u0000".encodeToByteArray()
     const val PUBLIC_KEY_PREFIX = "nuxpub1:"
     const val MAX_MANIFEST_BYTES = 1024 * 1024
+    const val MAX_SIGNATURE_JSON_BYTES = 64 * 1024
+    const val MAX_PINNED_KEYS = 16
     const val MAX_SIGNATURES = 8
     const val MAX_SIGNED_AT_BYTES = 64
     const val MAX_PUBLIC_KEY_TEXT_BYTES = 256
@@ -350,6 +368,83 @@ internal object NuxBundleSignatureVerifier {
     }
 
     /**
+     * Verifies raw `signature.json` bytes against raw [manifestBytes] and [pinnedKeys]
+     * BEFORE parsing the manifest JSON. Delegates to the native `ed25519-dalek`
+     * `nux_machine_verify_manifest_signature` JNI entrypoint when `libnux_machine_capi`
+     * is loaded (Android API 23+), falling back to the strict pure-Kotlin RFC 8032
+     * verifier when native libraries are absent (e.g. pure-JVM unit tests).
+     */
+    fun verifyManifestSignatureRawBytes(
+        manifestBytes: ByteArray,
+        signatureJsonBytes: ByteArray,
+        pinnedKeys: List<NuxPinnedPublicKey>,
+    ): NuxVerifiedSignature? {
+        if (manifestBytes.isEmpty() ||
+            manifestBytes.size > MAX_MANIFEST_BYTES ||
+            signatureJsonBytes.isEmpty() ||
+            signatureJsonBytes.size > MAX_SIGNATURE_JSON_BYTES ||
+            pinnedKeys.isEmpty() ||
+            pinnedKeys.size > MAX_PINNED_KEYS
+        ) {
+            return null
+        }
+
+        val keyIdsUtf8 = Array<ByteArray?>(pinnedKeys.size) { i ->
+            pinnedKeys[i].keyId?.encodeToByteArray()
+        }
+        val publicKeys32 = Array(pinnedKeys.size) { i ->
+            pinnedKeys[i].publicKeyBytes
+        }
+        val nativeMatched = NuxMachineNativeCrypto.verifyManifestSignatureOrNull(
+            manifestBytes = manifestBytes,
+            signatureJsonBytes = signatureJsonBytes,
+            keyIdsUtf8 = keyIdsUtf8,
+            publicKeys32 = publicKeys32,
+        )
+        if (nativeMatched != null && nativeMatched < 0) {
+            return null
+        }
+
+        val envelope = runCatching {
+            val text = StrictJsonValidator.validateUtf8Json(
+                Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(signatureJsonBytes))
+                    .toString(),
+            )
+            NuxSignatureEnvelope.fromJson(SyncJsonCodec.parseObject(text))
+        }.getOrNull() ?: return null
+
+        if (nativeMatched != null) {
+            if (nativeMatched !in pinnedKeys.indices) return null
+            val pin = pinnedKeys[nativeMatched]
+            val actualSha256 = sha256Hex(manifestBytes)
+            if (envelope.manifestSha256 != actualSha256) return null
+            val matchingEntry = if (envelope.signatures.size == 1) {
+                envelope.signatures.first().takeIf { pin.keyId == null || pin.keyId == it.keyId }
+            } else {
+                val payload = buildSigningPayload(manifestBytes)
+                envelope.signatures.firstOrNull { entry ->
+                    if (pin.keyId != null && pin.keyId != entry.keyId) return@firstOrNull false
+                    val sigBytes = decodeBase64Strict(entry.signature, maxDecodedBytes = 64)
+                        ?: return@firstOrNull false
+                    NuxEd25519Verifier.verifyStrict(pin.publicKeyBytes, payload, sigBytes)
+                }
+            } ?: return null
+            return NuxVerifiedSignature(
+                keyId = matchingEntry.keyId,
+                publicKey = formatPublicKey(pin.publicKeyBytes),
+                manifestSha256 = actualSha256,
+                signedAt = matchingEntry.signedAt,
+                pinnedIndex = nativeMatched,
+            )
+        }
+
+        return verifyManifestSignature(manifestBytes, envelope, pinnedKeys)
+    }
+
+    /**
      * Verifies a detached `nux.signature.v1` envelope over raw [manifestBytes]
      * against [pinnedKeys] BEFORE parsing the manifest JSON.
      */
@@ -361,6 +456,7 @@ internal object NuxBundleSignatureVerifier {
         if (manifestBytes.isEmpty() ||
             manifestBytes.size > MAX_MANIFEST_BYTES ||
             pinnedKeys.isEmpty() ||
+            pinnedKeys.size > MAX_PINNED_KEYS ||
             envelope.schema != NuxSignatureEnvelope.SUPPORTED_SCHEMA ||
             envelope.signatures.isEmpty() ||
             envelope.signatures.size > MAX_SIGNATURES

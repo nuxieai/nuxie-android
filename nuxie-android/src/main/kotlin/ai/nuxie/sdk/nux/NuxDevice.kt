@@ -1692,14 +1692,21 @@ internal class NuxDevice(
             for (report in orderedSaids) {
                 if (ended || refused) return PostOutcome.FAILED
                 val syncKind = report.kind.deviceSyncKind
-                if (syncKind == null) {
-                    acknowledgedPrefixMax = report.number
-                    continue
-                }
                 val currentAllowedIds = allowedDeviceDistinctIds()
                 if (currentAllowedIds.isEmpty()) return PostOutcome.FAILED
                 val saidExperience = if (syncKind == SyncNuxSaidKind.WORD) null else kept.experience
-                val saidPlan = if (syncKind == SyncNuxSaidKind.START) kept.plan else null
+                val saidPlan = when (syncKind) {
+                    SyncNuxSaidKind.START,
+                    SyncNuxSaidKind.TOLD,
+                    SyncNuxSaidKind.SAVED,
+                    SyncNuxSaidKind.NOTE,
+                    SyncNuxSaidKind.SEND,
+                    SyncNuxSaidKind.ENDING,
+                    -> kept.plan
+                    SyncNuxSaidKind.WORD,
+                    SyncNuxSaidKind.OPENED,
+                    -> null
+                }
                 try {
                     sync.enqueueNuxReport(
                         sessionId = activeSessionId,

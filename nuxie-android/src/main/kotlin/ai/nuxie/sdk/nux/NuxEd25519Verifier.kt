@@ -1,5 +1,6 @@
 package ai.nuxie.sdk.nux
 
+import ai.nuxie.sdk.runtime.NuxMachineNativeCrypto
 import java.math.BigInteger
 import java.security.MessageDigest
 
@@ -54,6 +55,11 @@ internal object NuxEd25519Verifier {
     }
 
     fun verifyStrict(publicKey: ByteArray, message: ByteArray, signature: ByteArray): Boolean {
+        NuxMachineNativeCrypto.verifyEd25519StrictOrNull(message, signature, publicKey)?.let { return it }
+        return verifyStrictPortable(publicKey, message, signature)
+    }
+
+    fun verifyStrictPortable(publicKey: ByteArray, message: ByteArray, signature: ByteArray): Boolean {
         if (publicKey.size != 32 || signature.size != 64) return false
         val a = decodePoint(publicKey) ?: return false
         if (isSmallOrder(a)) return false

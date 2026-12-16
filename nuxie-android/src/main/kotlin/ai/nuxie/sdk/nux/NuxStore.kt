@@ -18,15 +18,19 @@ internal sealed class NuxMachineValue {
     data class NumberValue(val value: Double) : NuxMachineValue()
     data class TextValue(val value: String) : NuxMachineValue()
     data class EnumValue(val name: String) : NuxMachineValue()
+    data class DurationValue(val milliseconds: Long) : NuxMachineValue()
+    data class MomentValue(val milliseconds: Long) : NuxMachineValue()
+    data class ListValue(val items: List<NuxMachineValue>) : NuxMachineValue()
     data class ShapeValue(val fields: List<NamedField>) : NuxMachineValue()
 
     data class NamedField(val name: String, val value: NuxMachineValue)
 }
 
-/** One extern call emitted by a Nux machine (`nuxie/store` etc.). */
+/** One extern call emitted by a Nux machine (`nuxie/store`, `nux/app`, etc.). */
 internal data class NuxMachineCall(
     val externName: String,
     val arguments: List<NuxMachineValue.NamedField>,
+    val library: String? = null,
 )
 
 /** Machine-level failure reported back to a Nux session for an extern call. */

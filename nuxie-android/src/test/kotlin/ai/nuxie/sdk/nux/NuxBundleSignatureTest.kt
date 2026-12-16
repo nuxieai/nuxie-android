@@ -106,11 +106,17 @@ class NuxBundleSignatureTest {
     }
 
     @Test
-    fun environmentTrustRootsIsolateProductionAndVerifyRealStagingKey() {
+    fun environmentTrustRootsIsolateProductionAndGateDebugKeysOnBuildType() {
         val prodKeys = NuxTrustRoots.keys(NuxieEnvironment.PRODUCTION)
-        val devKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT)
+        val prodDebugKeys = NuxTrustRoots.keys(NuxieEnvironment.PRODUCTION, allowDebugKeys = true)
+        val releaseDevKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = false)
+        val defaultDevKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT)
+        val devKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true)
 
         assertEquals(listOf(NuxTrustRoots.PRODUCTION_KEY_ID), prodKeys.map { it.keyId })
+        assertEquals(prodKeys, prodDebugKeys)
+        assertTrue("Non-debuggable release builds must never trust development/staging roots", releaseDevKeys.isEmpty())
+        assertTrue("Default allowDebugKeys=false must fail closed for DEVELOPMENT", defaultDevKeys.isEmpty())
         assertEquals(
             listOf(NuxTrustRoots.STAGING_KEY_ID, NuxTrustRoots.TEST_ONLY_DEV_KEY_ID),
             devKeys.map { it.keyId },
@@ -229,7 +235,7 @@ class NuxBundleSignatureTest {
         val verifiedPub = NuxPublication.fromSyncEntry(
             entry = roundTripped,
             defaultEnvironment = "live",
-            trustedKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT),
+            trustedKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
         )
         assertNotNull(verifiedPub)
         assertTrue(verifiedPub!!.hasVerifiedEd25519Signature)
@@ -241,14 +247,14 @@ class NuxBundleSignatureTest {
             NuxPublication.fromSyncEntry(
                 entry = signedEntry.copy(experience = "exp_other"),
                 defaultEnvironment = "live",
-                trustedKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT),
+                trustedKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
             ),
         )
         assertNull(
             NuxPublication.fromSyncEntry(
                 entry = signedEntry.copy(version = "ver_other"),
                 defaultEnvironment = "live",
-                trustedKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT),
+                trustedKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
             ),
         )
 
@@ -265,7 +271,7 @@ class NuxBundleSignatureTest {
             NuxBundleSignatureVerifier.verifyManifestSignature(
                 manifestBytes = signedManifestBytes,
                 envelope = envelope.copy(signatures = listOf(validSigEntry, malformedSigEntry)),
-                pinnedKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT),
+                pinnedKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
             ),
         )
         val envelopeWithUnknownKey = SyncJsonCodec.parseObject(
@@ -298,7 +304,7 @@ class NuxBundleSignatureTest {
                     manifestBytesBase64 = NuxBundleSignatureVerifier.encodeBase64(tamperedBytes),
                 ),
                 defaultEnvironment = "live",
-                trustedKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT),
+                trustedKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
             ),
         )
 
@@ -309,7 +315,7 @@ class NuxBundleSignatureTest {
                     manifestBytesBase64 = " ${signedEntry.manifestBytesBase64} ",
                 ),
                 defaultEnvironment = "live",
-                trustedKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT),
+                trustedKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
             ),
         )
         assertNull(
@@ -326,7 +332,7 @@ class NuxBundleSignatureTest {
                         envelope.signatures.first().copy(signedAt = "2".repeat(65)),
                     ),
                 ),
-                pinnedKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT),
+                pinnedKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
             ),
         )
 
@@ -384,7 +390,7 @@ class NuxBundleSignatureTest {
             val devStore = SyncStore(
                 databaseFile = dbFile,
                 initialDistinctId = "anon_1",
-                publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT),
+                publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
             )
             val installId = devStore.installState().installId
 
@@ -416,7 +422,7 @@ class NuxBundleSignatureTest {
             val warmDevStore = SyncStore(
                 databaseFile = dbFile,
                 initialDistinctId = "anon_1",
-                publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT),
+                publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
             )
             val warmHydrated = warmDevStore.snapshot()
             assertEquals(listOf("exp_valid"), warmHydrated.published?.experiences?.map { it.experience })
@@ -498,7 +504,7 @@ class NuxBundleSignatureTest {
             val store = SyncStore(
                 databaseFile = dbFile,
                 initialDistinctId = "anon_repair",
-                publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT),
+                publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
             )
             val coordinator = SyncCoordinator(api = api, store = store)
             try {
@@ -604,7 +610,7 @@ class NuxBundleSignatureTest {
     fun offCurveSiblingRAndEdgeSyncRacesPreserveInvariants() = runBlocking {
         val tempDir = Files.createTempDirectory("nux-ed25519-races").toFile()
         try {
-            val devKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT)
+            val devKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true)
             val planHash = "e".repeat(64)
             val validEntry = signDevPublishedExperience(
                 experience = "exp_repaired",
@@ -1236,7 +1242,7 @@ class NuxBundleSignatureTest {
         val root = SyncJsonCodec.parseObject(fixtureFile.readText(Charsets.UTF_8))
         assertEquals("signing/published-experience-admission", root["suite"]?.jsonPrimitive?.content)
 
-        val devKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT)
+        val devKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true)
         val prodKeys = NuxTrustRoots.keys(NuxieEnvironment.PRODUCTION)
 
         val cases = root["cases"]!!.jsonArray
@@ -1325,6 +1331,64 @@ class NuxBundleSignatureTest {
             transport = HttpTransport { HttpTransport.Response(200, utf16Bytes) },
         )
         assertTrue(runCatching { utf16Api.fetchPublished() }.isFailure)
+    }
+
+    @Test
+    fun verifyManifestSignatureRawBytesValidatesDuplicateKeysAndTamperingBeforeParsing() {
+        val manifestBytes = """{"schema":"nux.bundle.v2","id":"com.acme.test"}""".encodeToByteArray()
+        val sha256 = NuxBundleSignatureVerifier.sha256Hex(manifestBytes)
+        val sigBytes = signWithDevKey(NuxBundleSignatureVerifier.buildSigningPayload(manifestBytes))
+        val sigB64 = NuxBundleSignatureVerifier.encodeBase64(sigBytes)
+        val validSigJson = """
+            {"schema":"nux.signature.v1","manifestSha256":"$sha256","signatures":[{"algorithm":"ed25519","keyId":"${NuxTrustRoots.TEST_ONLY_DEV_KEY_ID}","signedAt":"2026-12-16T00:00:00Z","signature":"$sigB64"}]}
+        """.trimIndent().encodeToByteArray()
+        val devPin = NuxPinnedPublicKey.parse(
+            NuxTrustRoots.TEST_ONLY_DEV_PUBLIC_KEY_BASE64,
+            keyId = NuxTrustRoots.TEST_ONLY_DEV_KEY_ID,
+        )!!
+        val wildcardPin = NuxPinnedPublicKey.parse(
+            NuxTrustRoots.TEST_ONLY_DEV_PUBLIC_KEY_BASE64,
+            keyId = null,
+        )!!
+
+        val verified = NuxBundleSignatureVerifier.verifyManifestSignatureRawBytes(
+            manifestBytes = manifestBytes,
+            signatureJsonBytes = validSigJson,
+            pinnedKeys = listOf(devPin),
+        )
+        assertNotNull(verified)
+        assertEquals(NuxTrustRoots.TEST_ONLY_DEV_KEY_ID, verified!!.keyId)
+        assertEquals(0, verified.pinnedIndex)
+
+        val verifiedWildcard = NuxBundleSignatureVerifier.verifyManifestSignatureRawBytes(
+            manifestBytes = manifestBytes,
+            signatureJsonBytes = validSigJson,
+            pinnedKeys = listOf(wildcardPin),
+        )
+        assertNotNull(verifiedWildcard)
+        assertEquals(0, verifiedWildcard!!.pinnedIndex)
+
+        // Tampered manifest fails closed.
+        val tampered = manifestBytes.copyOf().apply { this[0] = ' '.code.toByte() }
+        assertNull(
+            NuxBundleSignatureVerifier.verifyManifestSignatureRawBytes(
+                manifestBytes = tampered,
+                signatureJsonBytes = validSigJson,
+                pinnedKeys = listOf(devPin),
+            ),
+        )
+
+        // Duplicate JSON member in signature.json fails closed.
+        val dupSigJson = """
+            {"schema":"nux.signature.v1","schema":"nux.signature.v1","manifestSha256":"$sha256","signatures":[{"algorithm":"ed25519","keyId":"${NuxTrustRoots.TEST_ONLY_DEV_KEY_ID}","signedAt":"2026-12-16T00:00:00Z","signature":"$sigB64"}]}
+        """.trimIndent().encodeToByteArray()
+        assertNull(
+            NuxBundleSignatureVerifier.verifyManifestSignatureRawBytes(
+                manifestBytes = manifestBytes,
+                signatureJsonBytes = dupSigJson,
+                pinnedKeys = listOf(devPin),
+            ),
+        )
     }
 
     private fun signWithDevKey(message: ByteArray): ByteArray {

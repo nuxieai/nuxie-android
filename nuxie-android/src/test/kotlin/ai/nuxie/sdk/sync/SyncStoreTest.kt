@@ -427,6 +427,40 @@ class SyncStoreTest {
             }.exceptionOrNull()
             assertTrue(badErr is SyncStoreError.InvalidState)
 
+            // TOLD requires matching experience + plan; missing plan is rejected.
+            val toldMissingPlanErr = runCatching {
+                store.enqueueNuxReport(
+                    sessionId = "s1",
+                    experience = "exp_1",
+                    plan = plan,
+                    reportNumber = 99uL,
+                    kind = SyncNuxSaidKind.TOLD,
+                    saidExperience = "exp_1",
+                    saidPlan = null,
+                    said = validSaid(SyncNuxSaidKind.TOLD),
+                    expectedInstallId = installId,
+                    expectedDistinctIds = listOf("u1"),
+                )
+            }.exceptionOrNull()
+            assertTrue(toldMissingPlanErr is SyncStoreError.InvalidState)
+
+            // SAVED rejects a mismatched plan while accepting matching plan or null.
+            val savedMismatchErr = runCatching {
+                store.enqueueNuxReport(
+                    sessionId = "s1",
+                    experience = "exp_1",
+                    plan = plan,
+                    reportNumber = 98uL,
+                    kind = SyncNuxSaidKind.SAVED,
+                    saidExperience = "exp_1",
+                    saidPlan = "d".repeat(64),
+                    said = validSaid(SyncNuxSaidKind.SAVED),
+                    expectedInstallId = installId,
+                    expectedDistinctIds = listOf("u1"),
+                )
+            }.exceptionOrNull()
+            assertTrue(savedMismatchErr is SyncStoreError.InvalidState)
+
             // First enqueue inserts; duplicate returns didInsert = false with same outboxSequence.
             val first = store.enqueueNuxReport(
                 sessionId = "s1",
