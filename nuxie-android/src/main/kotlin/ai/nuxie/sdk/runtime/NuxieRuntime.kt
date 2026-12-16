@@ -12,6 +12,8 @@ internal class NuxieRuntime(
 
     fun info(): String = native.runtimeInfo()
 
+    fun sceneCommandSchemaDigest(): Long = native.sceneCommandSchemaDigest()
+
     fun inspectFileAssets(bytes: ByteArray): List<ExpectedFileAsset>? =
         native.inspectFileAssets(bytes)
 
@@ -818,6 +820,15 @@ internal class NuxieRuntimePlayer internal constructor(
         if (status != NUX_STATUS_OK) throw NuxieRuntimeCallException("set player layout size", status)
     }
 
+    /** Installs a one-shot driver applying an NXCB command buffer on the next player step. */
+    fun installOneShotSceneCommands(commands: ByteArray) {
+        require(commands.isNotEmpty()) { "Scene command buffer must not be empty" }
+        requireNativeSuccess(
+            native.installOneShotSceneCommands(requireHandle(), commands),
+            "install one-shot scene commands",
+        )
+    }
+
     /** Read after a zero step has settled the new root size. */
     fun layoutSize(): Pair<Float, Float> {
         val size = requireNativeValue(native.playerLayoutSize(requireHandle()), "read player layout size")
@@ -1106,8 +1117,9 @@ internal class NuxieRuntimePlayer internal constructor(
         return checkNotNull(result.value) == 1
     }
 
-    private fun readFocusState(): NuxieFocusState {
+    private fun readFocusState(): NuxieFocusState? {
         val result = native.playerFocusState(requireHandle())
+        if (result.status == 3) return null // NUX_STATUS_NOT_FOUND
         if (result.status != NUX_STATUS_OK) throw NuxieRuntimeCallException("read focus state", result.status)
         return checkNotNull(result.value) { "Native runtime returned no focus state" }
     }

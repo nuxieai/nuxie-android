@@ -8,6 +8,7 @@ import ai.nuxie.sdk.testsupport.FakeTransport
 import ai.nuxie.sdk.testsupport.InertBillingClientAdapter
 import android.os.Looper
 import java.io.File
+import java.lang.ref.Reference
 import java.net.URL
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
@@ -116,6 +117,7 @@ class FeatureAccessListenerDeliveryTest {
             callbacks,
         )
         assertEquals(expected, Nuxie.features.all.value.getValue("pro"))
+        Reference.reachabilityFence(listener)
     }
 
     @Test
@@ -184,6 +186,7 @@ class FeatureAccessListenerDeliveryTest {
         looper.idle()
         assertTrue(workerFinished.await(2, TimeUnit.SECONDS))
         assertTrue("stale identity callback must be fenced on main thread", callbacks.isEmpty())
+        Reference.reachabilityFence(listener)
     }
 
     private data class Callback(

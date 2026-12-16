@@ -251,7 +251,7 @@
     "//scripts/bazel:repositories.bzl%runtime_artifacts": {
       "general": {
         "bzlTransitiveDigest": "RnFSDE526uOHujCE4/OdIc+4MdRybuDX5KeFV/wbk/w=",
-        "usagesDigest": "4K3VtyRKD9hskiko70V7OMewOTpQj95yW0f1+J/6wrg=",
+        "usagesDigest": "14dz6BQECHeUj9QSFH6bi7x2sIkxDBjjd8cs2V3FqdY=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
           "nuxie_runtime_android": {
@@ -269,10 +269,32 @@
         }
       }
     },
+    "@@pybind11_bazel+//:internal_configure.bzl%internal_configure_extension": {
+      "general": {
+        "bzlTransitiveDigest": "BsgERqYptkJeeC8wFaLj251IoTZTSy/58WA6kVp0q8I=",
+        "usagesDigest": "D1r3lfzMuUBFxgG8V6o0bQTLMk3GkaGOaPzw53wrwyw=",
+        "recordedInputs": [
+          "REPO_MAPPING:pybind11_bazel+,bazel_tools bazel_tools",
+          "FILE:@@pybind11_bazel+//MODULE.bazel e6f4c20442eaa7c90d7190d8dc539d0ab422f95c65a57cc59562170c58ae3d34"
+        ],
+        "generatedRepoSpecs": {
+          "pybind11": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "build_file": "@@pybind11_bazel+//:pybind11-BUILD.bazel",
+              "strip_prefix": "pybind11-2.12.0",
+              "urls": [
+                "https://github.com/pybind/pybind11/archive/v2.12.0.zip"
+              ]
+            }
+          }
+        }
+      }
+    },
     "@@rules_android_ndk+//:extension.bzl%android_ndk_repository_extension": {
       "general": {
         "bzlTransitiveDigest": "j+NMXk5/a1vnDypModKL+ToEo/4o7DJeXSFhTfbJ7rI=",
-        "usagesDigest": "WTAtg4RMqU9IMebjtbXdn+K4ZtyxLCbvI3/qzQAcHAQ=",
+        "usagesDigest": "LEAvyMb5eXrE5sVZQ3KkFq1C4ZQVT0dBtvizvaE0GMQ=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
           "androidndk": {
@@ -288,7 +310,7 @@
     "@@rules_kotlin+//src/main/starlark/core/repositories:bzlmod_setup.bzl%rules_kotlin_extensions": {
       "general": {
         "bzlTransitiveDigest": "1eDDuTFD39r/W+K8QY/4BN9y/SvxQjD9Z0bTSo8NWTM=",
-        "usagesDigest": "ygVRI5FJwh7LoK1gjWiOLW3yOx+qCA/tK7z7TUnWqXg=",
+        "usagesDigest": "O0N3IvE6GqMO9KrjNwFh2sKi6jT6AatClaoVaDYaL/k=",
         "recordedInputs": [
           "REPO_MAPPING:rules_kotlin+,bazel_tools bazel_tools"
         ],

@@ -6373,3 +6373,106 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerTextInputOffsetAt(
   set_status_out(env, status_out, status);
   return status == NUX_STATUS_OK ? (jint)offset : 0;
 }
+
+#if defined(NUX_SCENE_COMMAND_SCHEMA_DIGEST)
+typedef struct OneShotSceneCommandsDriver {
+  uint8_t *commands;
+  size_t len;
+  bool applied;
+} OneShotSceneCommandsDriver;
+
+static NuxStatus oneshot_scene_commands_drive(
+    void *context,
+    const struct NuxPlayerDriverRound *round,
+    struct NuxSceneWriter *writer) {
+  (void)round;
+  OneShotSceneCommandsDriver *state = (OneShotSceneCommandsDriver *)context;
+  if (state == NULL || writer == NULL) return NUX_STATUS_NULL_ARGUMENT;
+  if (state->applied) return NUX_STATUS_OK;
+  state->applied = true;
+
+  struct NuxSceneObject target;
+  memset(&target, 0, sizeof(target));
+  target.struct_size = (uint32_t)sizeof(target);
+  target.local_id = 0;
+  target.object_kind = NUX_SCENE_COMMAND_OBJECT_LOADED;
+
+  struct NuxSceneCommandOutcome outcome;
+  memset(&outcome, 0, sizeof(outcome));
+  outcome.struct_size = (uint32_t)sizeof(outcome);
+
+  NuxStatus status = nux_scene_writer_apply_commands(
+      writer, &target, state->commands, state->len, &outcome);
+  if (status != NUX_STATUS_OK) return status;
+  if (outcome.refusal != NUX_SCENE_COMMAND_REFUSAL_NONE) {
+    return NUX_STATUS_INVALID_ARGUMENT;
+  }
+  return NUX_STATUS_OK;
+}
+
+static void oneshot_scene_commands_release(void *context) {
+  OneShotSceneCommandsDriver *state = (OneShotSceneCommandsDriver *)context;
+  if (state == NULL) return;
+  free(state->commands);
+  free(state);
+}
+#endif
+
+JNIEXPORT jlong JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeSceneCommandSchemaDigest(
+    JNIEnv *env, jobject self) {
+  (void)env;
+  (void)self;
+#if defined(NUX_SCENE_COMMAND_SCHEMA_DIGEST)
+  return (jlong)NUX_SCENE_COMMAND_SCHEMA_DIGEST;
+#else
+  return 0;
+#endif
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerInstallOneShotSceneCommands(
+    JNIEnv *env, jobject self, jlong player, jbyteArray commands) {
+  (void)self;
+#if defined(NUX_SCENE_COMMAND_SCHEMA_DIGEST)
+  if (player == 0 || commands == NULL) return (jint)NUX_STATUS_NULL_ARGUMENT;
+  jsize len = (*env)->GetArrayLength(env, commands);
+  if (len <= 0) return (jint)NUX_STATUS_INVALID_ARGUMENT;
+
+  OneShotSceneCommandsDriver *state =
+      (OneShotSceneCommandsDriver *)calloc(1, sizeof(*state));
+  if (state == NULL) return (jint)NUX_STATUS_RUNTIME_ERROR;
+  state->commands = (uint8_t *)malloc((size_t)len);
+  if (state->commands == NULL) {
+    free(state);
+    return (jint)NUX_STATUS_RUNTIME_ERROR;
+  }
+  (*env)->GetByteArrayRegion(env, commands, 0, len, (jbyte *)state->commands);
+  if (clear_jni_exception(env)) {
+    free(state->commands);
+    free(state);
+    return (jint)NUX_STATUS_RUNTIME_ERROR;
+  }
+  state->len = (size_t)len;
+  state->applied = false;
+
+  struct NuxPlayerDriver driver;
+  memset(&driver, 0, sizeof(driver));
+  driver.struct_size = (uint32_t)sizeof(driver);
+  driver.context = state;
+  driver.drive = oneshot_scene_commands_drive;
+  driver.release = oneshot_scene_commands_release;
+
+  NuxStatus status = nux_player_driver_set(
+      (struct NuxPlayer *)from_handle(player), &driver);
+  if (status != NUX_STATUS_OK) {
+    oneshot_scene_commands_release(state);
+  }
+  return (jint)status;
+#else
+  (void)env;
+  (void)player;
+  (void)commands;
+  return (jint)NUX_STATUS_NOT_FOUND;
+#endif
+}

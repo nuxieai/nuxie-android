@@ -31,7 +31,7 @@ class SystemFontFallbackDeviceTest {
             } finally { SystemFontFallback.selectionObserver = null }
         }
         val activity = instrumentation.startActivitySync(android.content.Intent(instrumentation.targetContext,
-            ai.nuxie.sdk.presentation.SurfaceCompatibilityHostActivity::class.java)
+            SurfaceCompatibilityHostActivity::class.java)
             .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
         val firstDraw = java.util.concurrent.CountDownLatch(1)
         try {

@@ -193,6 +193,15 @@ class NuxieExperiencePlayerTest {
         player.close()
     }
 
+    @Test fun `focus state not found degrades cleanly to null`() {
+        val native = RecordingNative().apply { focusStateStatus = 3 }
+        val player = NuxieRuntimePlayer(10, native)
+        val outcome = player.stepTyped(elapsedSeconds = 0.016)
+        assertNull(outcome.focusState)
+        assertEquals(listOf(10L to 1), native.focusReads)
+        player.close()
+    }
+
     private data class Step(val handle: Long, val elapsed: Float, val inputs: List<String>, val pointers: Int, val correlation: Long)
     private class RecordingNative : NuxieTypedRuntimeNative {
         val globalBindings = mutableListOf<Triple<Long, String, Long>>()
@@ -204,10 +213,15 @@ class NuxieExperiencePlayerTest {
         val playerKinds = mutableMapOf(10L to 1, 11L to 1)
         val focusBatches = mutableListOf<Pair<Long, List<NativeFocusInput>>>()
         val focusReads = mutableListOf<Pair<Long, Int>>()
+        var focusStateStatus = 0
         override fun playerKind(playerHandle: Long) = NativeCallResult(0, playerKinds.getValue(playerHandle))
         override fun playerFocusState(playerHandle: Long): NativeCallResult<NuxieFocusState> {
             focusReads += playerHandle to steps.size
-            return NativeCallResult(0, NuxieFocusState(true, false))
+            return if (focusStateStatus == 0) {
+                NativeCallResult(0, NuxieFocusState(true, false))
+            } else {
+                NativeCallResult(focusStateStatus, null)
+            }
         }
         var semanticActionStatus = 0
         override fun captureSemantics(player: Long) = NativeCallResult(0, 99L)

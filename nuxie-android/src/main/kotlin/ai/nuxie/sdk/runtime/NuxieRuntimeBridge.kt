@@ -417,6 +417,12 @@ internal object NuxieRuntimeBridge {
 
     external fun nativePlayerStep(player: Long, elapsedSeconds: Double): Int
 
+    /** Returns the pinned `NUX_SCENE_COMMAND_SCHEMA_DIGEST` for NXCB command buffers. */
+    external fun nativeSceneCommandSchemaDigest(): Long
+
+    /** Installs a one-shot player driver that applies an NXCB command buffer on the next step. */
+    external fun nativePlayerInstallOneShotSceneCommands(player: Long, commands: ByteArray): Int
+
     external fun nativePlayerStepTyped(
         player: Long,
         inputKinds: IntArray,
