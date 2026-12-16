@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.11.0]
+
+- Adds procedural `<scene3d>` Luau 3D + `Material3D` runtime support on Android Vulkan.
+- Adds bounded Android `MediaPlayer`-backed `<scene3d>` audio playback (`Scene3dAudioPlayer` / `AndroidMediaPlayerScene3dBackend`) with voice limits, `(ownerId, path)` isolation, loop deduplication, mute/pause lifecycle handling, and deterministic temp-file cleanup.
+- Updates the embedded runtime to [nux-android-v0.11.0](https://github.com/nuxieai/nux/releases/tag/nux-android-v0.11.0).
+- Updates the embedded NuxMachine native artifact to [nux-machine-v0.11.0](https://github.com/nuxieai/nuxie-android/releases/tag/nux-machine-v0.11.0).
+
+Nux Android runtime 0.11.0
+
+Source: `7c4b74b44693db91d4dc1aa28dc544414a0599d3`
+C ABI runtime: `0.11.0@7c4b74b44693db91d4dc1aa28dc544414a0599d3`
+
+Pinned release cut:
+
+- Rust 1.94.1
+- Bazel 9.3.0 (`//crates/nux-capi:nux-capi__android__cdylib`)
+- Android NDK 29.0.14206865
+- Android API 23
+- ABIs: arm64-v8a, x86_64
+- Features: android-authored-wgsl, android-vulkan, scripting
+- Luau bytecode versions: 3..=11
+
+Archive bytes: 16718248
+Expanded bytes: 45513892
+Archive SHA-256: `9c882d995971e801b6f462bcf23709f6a8f3e5cdbf94eb42fe12728551975ce7`
+
 ## 0.10.0
 
 Updates the embedded runtime to [nux-android-v0.10.0](https://github.com/nuxieai/nux/releases/tag/nux-android-v0.10.0).
