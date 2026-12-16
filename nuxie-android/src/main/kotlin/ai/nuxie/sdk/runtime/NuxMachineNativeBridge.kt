@@ -97,6 +97,16 @@ internal object NuxMachineNativeBridge {
         statusOut: IntArray,
     ): Long
 
+    external fun nativeSessionOpenStandalone(
+        plan: ByteArray,
+        planNameOut: LongArray,
+        refusalsOut: Array<String?>,
+        statusOut: IntArray,
+    ): Long
+
+    external fun nativeTakeRoundRefusal(handle: Long, refusalStatusOut: IntArray): Int
+    external fun nativeResume(handle: Long, nowMillis: Long, resumedOut: BooleanArray): Int
+
     external fun nativeSessionFree(handle: Long): Int
 
     external fun nativeStartEvents(handle: Long, statusOut: IntArray): Array<NativeMachineStartEvent>?
@@ -359,5 +369,41 @@ internal object NuxMachineNativeBridge {
         instance: Long,
         commit: Boolean,
         velocity: Float,
+    ): Int
+
+    external fun nativeResourceInfos(
+        handle: Long,
+        statusOut: IntArray,
+    ): Array<NativeMachineResourceInfo>?
+
+    external fun nativeSetResource(
+        handle: Long,
+        nameUtf8: ByteArray,
+        valueKind: Int,
+        booleanValue: Boolean,
+        numberValue: Double,
+        textUtf8: ByteArray?,
+        nowMillis: Long,
+    ): Int
+
+    external fun nativeSetResourceJson(
+        handle: Long,
+        nameUtf8: ByteArray,
+        jsonUtf8: ByteArray,
+        nowMillis: Long,
+    ): Int
+
+    external fun nativeVerifyEd25519Strict(
+        message: ByteArray,
+        signature: ByteArray,
+        publicKey: ByteArray,
+    ): Int
+
+    external fun nativeVerifyManifestSignature(
+        manifestBytes: ByteArray,
+        signatureJsonBytes: ByteArray,
+        keyIdsUtf8: Array<ByteArray?>,
+        publicKeys32: Array<ByteArray>,
+        matchedIndexOut: IntArray,
     ): Int
 }

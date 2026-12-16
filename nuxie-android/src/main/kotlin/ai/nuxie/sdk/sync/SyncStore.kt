@@ -2619,26 +2619,39 @@ internal class SyncStore(
                         throw SyncStoreError.InvalidState("Nux word report must not include experience or plan")
                     }
                 }
-                SyncNuxSaidKind.START -> {
+                SyncNuxSaidKind.START,
+                SyncNuxSaidKind.TOLD,
+                -> {
                     if (saidExperience == null || !isValidWireText(saidExperience) || saidExperience != experience ||
                         saidPlan == null || !isValidWireText(saidPlan) || saidPlan != plan
                     ) {
                         throw SyncStoreError.InvalidState(
-                            "Nux start report requires matching valid experience and plan",
+                            "Nux ${kind.wireName} report requires matching valid experience and plan",
                         )
                     }
                 }
-                SyncNuxSaidKind.OPENED,
+                SyncNuxSaidKind.OPENED -> {
+                    if (saidExperience == null || !isValidWireText(saidExperience) || saidExperience != experience ||
+                        saidPlan != null
+                    ) {
+                        throw SyncStoreError.InvalidState(
+                            "Nux opened report requires matching valid experience and no plan",
+                        )
+                    }
+                }
                 SyncNuxSaidKind.SAVED,
                 SyncNuxSaidKind.NOTE,
                 SyncNuxSaidKind.SEND,
                 SyncNuxSaidKind.ENDING,
                 -> {
-                    if (saidExperience == null || !isValidWireText(saidExperience) || saidExperience != experience ||
-                        saidPlan != null
-                    ) {
+                    if (saidExperience == null || !isValidWireText(saidExperience) || saidExperience != experience) {
                         throw SyncStoreError.InvalidState(
-                            "Nux ${kind.wireName} report requires matching valid experience and no plan",
+                            "Nux ${kind.wireName} report requires matching valid experience",
+                        )
+                    }
+                    if (saidPlan != null && (!isValidWireText(saidPlan) || saidPlan != plan)) {
+                        throw SyncStoreError.InvalidState(
+                            "Nux ${kind.wireName} report plan must match originating plan",
                         )
                     }
                 }

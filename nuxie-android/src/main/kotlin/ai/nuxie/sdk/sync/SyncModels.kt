@@ -563,15 +563,13 @@ internal data class HeldCopies(
 
 /**
  * `nux_conversation` v5 `Said` kinds accepted as items on `POST /v1/sync`.
- *
- * Wire tag 2 (`TOLD_WIRE_TAG`) is reserved for `Told` in `nux_conversation` v5 (`encode_said`)
- * and is not accepted as an individual sync item by `apps/nuxie-device`.
  */
 internal enum class SyncNuxSaidKind(
     val wireName: String,
     val wireTag: Byte,
 ) {
     WORD("word", 1),
+    TOLD("told", 2),
     START("start", 3),
     OPENED("opened", 4),
     SAVED("saved", 5),
@@ -586,7 +584,6 @@ internal enum class SyncNuxSaidKind(
         const val CONVERSATION_VERSION: Int = 5
         const val CONVERSATION_HEADER_LENGTH: Int = 7
 
-        /** Reserved `nux_conversation` v5 tag for `Said::Told` (not taken on `/v1/sync`). */
         const val TOLD_WIRE_TAG: Byte = 2
         const val TOLD_WIRE_NAME: String = "told"
 

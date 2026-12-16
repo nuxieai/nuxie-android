@@ -44,6 +44,42 @@ internal interface NuxMachineNativeApi {
         statusOut: IntArray,
     ): Long
 
+    fun sessionOpenStandalone(
+        plan: ByteArray,
+        planNameOut: LongArray,
+        refusalsOut: Array<String?>,
+        statusOut: IntArray,
+    ): Long {
+        statusOut[0] = NUX_MACHINE_JNI_UNAVAILABLE
+        return 0L
+    }
+
+    fun takeRoundRefusal(handle: Long, refusalStatusOut: IntArray): Int = NUX_MACHINE_JNI_UNAVAILABLE
+
+    fun resume(handle: Long, nowMillis: Long, resumedOut: BooleanArray): Int = NUX_MACHINE_JNI_UNAVAILABLE
+
+    fun resourceInfos(handle: Long, statusOut: IntArray): Array<NativeMachineResourceInfo>? {
+        statusOut[0] = NUX_MACHINE_JNI_UNAVAILABLE
+        return null
+    }
+
+    fun setResource(
+        handle: Long,
+        nameUtf8: ByteArray,
+        valueKind: Int,
+        booleanValue: Boolean,
+        numberValue: Double,
+        textUtf8: ByteArray?,
+        nowMillis: Long,
+    ): Int = NUX_MACHINE_JNI_UNAVAILABLE
+
+    fun setResourceJson(
+        handle: Long,
+        nameUtf8: ByteArray,
+        jsonUtf8: ByteArray,
+        nowMillis: Long,
+    ): Int = NUX_MACHINE_JNI_UNAVAILABLE
+
     fun sessionFree(handle: Long): Int
     fun startEvents(handle: Long, statusOut: IntArray): Array<NativeMachineStartEvent>?
     fun startEntryClientReads(handle: Long, startIndex: Int, statusOut: IntArray): IntArray? =
@@ -284,6 +320,41 @@ internal object JniNuxMachineNativeApi : NuxMachineNativeApi {
         refusalsOut: Array<String?>,
         statusOut: IntArray,
     ): Long = NuxMachineNativeBridge.nativeSessionOpen(plan, planNameOut, refusalsOut, statusOut)
+
+    override fun sessionOpenStandalone(
+        plan: ByteArray,
+        planNameOut: LongArray,
+        refusalsOut: Array<String?>,
+        statusOut: IntArray,
+    ): Long = NuxMachineNativeBridge.nativeSessionOpenStandalone(plan, planNameOut, refusalsOut, statusOut)
+
+    override fun takeRoundRefusal(handle: Long, refusalStatusOut: IntArray): Int =
+        NuxMachineNativeBridge.nativeTakeRoundRefusal(handle, refusalStatusOut)
+
+    override fun resume(handle: Long, nowMillis: Long, resumedOut: BooleanArray): Int =
+        NuxMachineNativeBridge.nativeResume(handle, nowMillis, resumedOut)
+
+    override fun resourceInfos(handle: Long, statusOut: IntArray): Array<NativeMachineResourceInfo>? =
+        NuxMachineNativeBridge.nativeResourceInfos(handle, statusOut)
+
+    override fun setResource(
+        handle: Long,
+        nameUtf8: ByteArray,
+        valueKind: Int,
+        booleanValue: Boolean,
+        numberValue: Double,
+        textUtf8: ByteArray?,
+        nowMillis: Long,
+    ): Int = NuxMachineNativeBridge.nativeSetResource(
+        handle, nameUtf8, valueKind, booleanValue, numberValue, textUtf8, nowMillis,
+    )
+
+    override fun setResourceJson(
+        handle: Long,
+        nameUtf8: ByteArray,
+        jsonUtf8: ByteArray,
+        nowMillis: Long,
+    ): Int = NuxMachineNativeBridge.nativeSetResourceJson(handle, nameUtf8, jsonUtf8, nowMillis)
 
     override fun sessionFree(handle: Long): Int = NuxMachineNativeBridge.nativeSessionFree(handle)
     override fun startEvents(handle: Long, statusOut: IntArray): Array<NativeMachineStartEvent>? =
@@ -659,6 +730,61 @@ internal object NuxMachineNativeAvailability {
         get() = isAvailable && isSceneWriterTableComplete && NuxieRuntime.shared.isAvailable
 }
 
+/**
+ * Native `ed25519-dalek` verification seam exposed from `ai.nuxie.sdk.runtime`
+ * (API 23+ uniform native crypto without requiring JCA Ed25519). Returns `null`
+ * when `libnux_machine_capi` is unavailable (e.g. pure-JVM unit tests) so callers
+ * can fall back to the strict pure-Kotlin RFC 8032 verifier.
+ */
+internal object NuxMachineNativeCrypto {
+    fun verifyEd25519StrictOrNull(
+        message: ByteArray,
+        signature: ByteArray,
+        publicKey: ByteArray,
+    ): Boolean? {
+        if (!NuxMachineNativeBridge.isAvailable) return null
+        return when (NuxMachineNativeBridge.nativeVerifyEd25519Strict(message, signature, publicKey)) {
+            NUX_MACHINE_OK -> true
+            NUX_MACHINE_SIGNATURE_INVALID,
+            NUX_MACHINE_KEY_INVALID,
+            NUX_MACHINE_NULL_ARGUMENT -> false
+            NUX_MACHINE_JNI_UNAVAILABLE -> null
+            else -> false
+        }
+    }
+
+    /**
+     * Returns matched pinned key index (`>= 0`) on valid signature, `-1` on invalid
+     * signature / malformed envelope / key mismatch, or `null` when native verification
+     * is unavailable.
+     */
+    fun verifyManifestSignatureOrNull(
+        manifestBytes: ByteArray,
+        signatureJsonBytes: ByteArray,
+        keyIdsUtf8: Array<ByteArray?>,
+        publicKeys32: Array<ByteArray>,
+    ): Int? {
+        if (!NuxMachineNativeBridge.isAvailable) return null
+        val matchedOut = intArrayOf(-1)
+        return when (
+            NuxMachineNativeBridge.nativeVerifyManifestSignature(
+                manifestBytes,
+                signatureJsonBytes,
+                keyIdsUtf8,
+                publicKeys32,
+                matchedOut,
+            )
+        ) {
+            NUX_MACHINE_OK -> matchedOut[0].takeIf { it >= 0 } ?: -1
+            NUX_MACHINE_SIGNATURE_INVALID,
+            NUX_MACHINE_KEY_INVALID,
+            NUX_MACHINE_NULL_ARGUMENT -> -1
+            NUX_MACHINE_JNI_UNAVAILABLE -> null
+            else -> -1
+        }
+    }
+}
+
 /** Result of `nux_machine_start_with`. */
 internal sealed class NuxMachineStartOutcome {
     data class Started(val rows: List<NuxieMachineEffectRow>, val dropped: String) : NuxMachineStartOutcome()
@@ -709,7 +835,7 @@ internal class NuxMachineNativeSession internal constructor(
     }
 
     private fun finishDeliveryStatus(status: Int, op: String): List<NuxieMachineEffectRow> {
-        if (status == NUX_MACHINE_OK || status == NUX_MACHINE_TOO_MUCH_UNSAID) {
+        if (status == NUX_MACHINE_OK) {
             val rows = readEffects()
             if (capturingDeliveryEffects) {
                 capturedDeliveryEffects.addAll(rows)
@@ -728,6 +854,97 @@ internal class NuxMachineNativeSession internal constructor(
         val current = handle
         if (current == 0L) throw NuxMachineError.Ended("Nux machine session is closed")
         return current
+    }
+
+    /** Resumes an open standalone checkpoint restored via [restore]. */
+    fun resume(nowMillis: Long): Pair<Boolean, List<NuxieMachineEffectRow>> {
+        val resumedOut = booleanArrayOf(false)
+        val status = api.resume(requireHandle(), nowMillis, resumedOut)
+        val rows = finishDeliveryStatus(status, "resume")
+        return resumedOut[0] to rows
+    }
+
+    /** Lists every `resource` declared by the plan (`nux_machine_resource_count/info`). */
+    fun resources(): List<NuxMachineResourceInfo> {
+        val statusOut = intArrayOf(NUX_MACHINE_OK)
+        val raw = api.resourceInfos(requireHandle(), statusOut)
+        checkStatus(statusOut[0], "resources")
+        return raw.orEmpty().map { info ->
+            NuxMachineResourceInfo(
+                name = info.name,
+                valueKind = info.valueKind,
+                optional = info.optional,
+                isServer = info.place == NUX_MACHINE_PLACE_SERVER,
+                hostSettable = info.hostSettable,
+            )
+        }
+    }
+
+    /** Sets a scalar host-supplied `resource client` (`nux_machine_set_resource`). */
+    fun setResource(name: String, value: NuxMachineValue, nowMillis: Long): List<NuxieMachineEffectRow> {
+        val kind: Int
+        var boolVal = false
+        var numVal = 0.0
+        var textBytes: ByteArray? = null
+        when (value) {
+            is NuxMachineValue.NothingValue -> kind = NUX_MACHINE_VALUE_NONE
+            is NuxMachineValue.BoolValue -> {
+                kind = NUX_MACHINE_VALUE_BOOLEAN
+                boolVal = value.value
+            }
+            is NuxMachineValue.NumberValue -> {
+                kind = NUX_MACHINE_VALUE_NUMBER
+                numVal = value.value
+            }
+            is NuxMachineValue.TextValue -> {
+                kind = NUX_MACHINE_VALUE_TEXT
+                textBytes = value.value.encodeToByteArray()
+            }
+            is NuxMachineValue.EnumValue -> {
+                kind = NUX_MACHINE_VALUE_ENUM
+                textBytes = value.name.encodeToByteArray()
+            }
+            is NuxMachineValue.DurationValue,
+            is NuxMachineValue.MomentValue,
+            is NuxMachineValue.ListValue,
+            is NuxMachineValue.ShapeValue -> {
+                throw NuxMachineError.ResourceDoesNotFit(
+                    "Non-scalar resource '$name' must be set via setResourceJson",
+                )
+            }
+        }
+        val status = api.setResource(
+            handle = requireHandle(),
+            nameUtf8 = name.encodeToByteArray(),
+            valueKind = kind,
+            booleanValue = boolVal,
+            numberValue = numVal,
+            textUtf8 = textBytes,
+            nowMillis = nowMillis,
+        )
+        return finishDeliveryStatus(status, "setResource")
+    }
+
+    /** Sets any host-supplied `resource client` from UTF-8 JSON (`nux_machine_set_resource_json`). */
+    fun setResourceJson(name: String, json: String, nowMillis: Long): List<NuxieMachineEffectRow> {
+        val status = api.setResourceJson(
+            handle = requireHandle(),
+            nameUtf8 = name.encodeToByteArray(),
+            jsonUtf8 = json.encodeToByteArray(),
+            nowMillis = nowMillis,
+        )
+        return finishDeliveryStatus(status, "setResourceJson")
+    }
+
+    /**
+     * Reads and clears the last non-fatal refusal recorded during a driver round
+     * (`nux_machine_take_round_refusal`), returning `null` when no refusal occurred.
+     */
+    fun takeRoundRefusal(): Int? {
+        val out = intArrayOf(NUX_MACHINE_OK)
+        val status = api.takeRoundRefusal(requireHandle(), out)
+        checkStatus(status, "takeRoundRefusal")
+        return out[0].takeIf { it != NUX_MACHINE_OK }
     }
 
     override fun startEvents(): Set<String> {
@@ -1003,6 +1220,15 @@ internal class NuxMachineNativeSession internal constructor(
                     kinds[i] = NUX_MACHINE_VALUE_ENUM
                     texts[i] = f.name.encodeToByteArray()
                 }
+                is NuxMachineValue.DurationValue -> {
+                    kinds[i] = NUX_MACHINE_VALUE_NUMBER
+                    numbers[i] = f.milliseconds.toDouble()
+                }
+                is NuxMachineValue.MomentValue -> {
+                    kinds[i] = NUX_MACHINE_VALUE_NUMBER
+                    numbers[i] = f.milliseconds.toDouble()
+                }
+                is NuxMachineValue.ListValue,
                 is NuxMachineValue.ShapeValue -> kinds[i] = NUX_MACHINE_VALUE_NONE
             }
         }
@@ -1553,6 +1779,17 @@ internal class NuxMachineNativeSession internal constructor(
         fun open(
             plan: ByteArray,
             api: NuxMachineNativeApi = JniNuxMachineNativeApi,
+        ): NuxMachineNativeSession = openInternal(plan, standalone = false, api = api)
+
+        fun openStandalone(
+            plan: ByteArray,
+            api: NuxMachineNativeApi = JniNuxMachineNativeApi,
+        ): NuxMachineNativeSession = openInternal(plan, standalone = true, api = api)
+
+        private fun openInternal(
+            plan: ByteArray,
+            standalone: Boolean,
+            api: NuxMachineNativeApi,
         ): NuxMachineNativeSession {
             if (!api.isAvailable) {
                 throw NuxMachineError.Fault("libnux_machine_capi is unavailable")
@@ -1560,19 +1797,24 @@ internal class NuxMachineNativeSession internal constructor(
             val planNameOut = LongArray(1)
             val refusalsOut = arrayOfNulls<String>(1)
             val statusOut = intArrayOf(NUX_MACHINE_OK)
-            val handle = api.sessionOpen(plan, planNameOut, refusalsOut, statusOut)
+            val handle = if (standalone) {
+                api.sessionOpenStandalone(plan, planNameOut, refusalsOut, statusOut)
+            } else {
+                api.sessionOpen(plan, planNameOut, refusalsOut, statusOut)
+            }
+            val opName = if (standalone) "sessionOpenStandalone" else "sessionOpen"
             if (statusOut[0] == NUX_MACHINE_REFUSED) {
                 throw NuxMachineError.BytesRefused(
                     refusalsOut[0]?.takeIf(String::isNotBlank) ?: "Nux machine refused plan",
                 )
             }
-            checkStatus(statusOut[0], "sessionOpen")
-            if (handle == 0L) throw NuxMachineError.Fault("nux_machine_session_open returned null handle")
+            checkStatus(statusOut[0], opName)
+            if (handle == 0L) throw NuxMachineError.Fault("$opName returned null handle")
             return NuxMachineNativeSession(handle, planNameOut[0], api)
         }
 
         internal fun checkDeliveryStatus(status: Int, op: String) {
-            if (status == NUX_MACHINE_OK || status == NUX_MACHINE_TOO_MUCH_UNSAID) return
+            if (status == NUX_MACHINE_OK) return
             checkStatus(status, op)
         }
 
@@ -1585,6 +1827,9 @@ internal class NuxMachineNativeSession internal constructor(
                 NUX_MACHINE_BYTES_REFUSED,
                 NUX_MACHINE_DISK_REFUSED,
                 NUX_MACHINE_REFUSED -> throw NuxMachineError.BytesRefused("Machine refused bytes during $op (status=$status)")
+                NUX_MACHINE_SERVER_UNAVAILABLE -> throw NuxMachineError.ServerUnavailable("Standalone session refused server operation during $op")
+                NUX_MACHINE_UNKNOWN_RESOURCE -> throw NuxMachineError.UnknownResource("Unknown resource during $op")
+                NUX_MACHINE_RESOURCE_DOES_NOT_FIT -> throw NuxMachineError.ResourceDoesNotFit("Resource value does not fit during $op")
                 NUX_MACHINE_FAULTED -> throw NuxMachineError.Fault("Machine faulted during $op")
                 NUX_MACHINE_JNI_UNAVAILABLE -> throw NuxMachineError.Fault("Native Nux machine bridge unavailable during $op")
                 else -> throw NuxMachineError.Fault("Nux machine $op failed with status=$status")

@@ -198,11 +198,13 @@ enum {
   NUX_MACHINE_ROW_STEP_DOES_NOT_FIT = 34,
   NUX_MACHINE_CLOCK_DOES_NOT_FIT = 35,
   NUX_MACHINE_BYTES_REFUSED = 36,
-  NUX_MACHINE_TOO_MUCH_UNSAID = 37,
   NUX_MACHINE_NOT_NEW = 38,
   NUX_MACHINE_DISK_REFUSED = 39,
   NUX_MACHINE_SIGNATURE_INVALID = 40,
   NUX_MACHINE_KEY_INVALID = 41,
+  NUX_MACHINE_SERVER_UNAVAILABLE = 42,
+  NUX_MACHINE_UNKNOWN_RESOURCE = 43,
+  NUX_MACHINE_RESOURCE_DOES_NOT_FIT = 44,
 };
 enum {
   NUX_MACHINE_ROW_PRESENT = 1,
@@ -286,6 +288,11 @@ uint32_t nux_machine_session_open(const uint8_t *plan, size_t plan_len,
                                   NuxMachineSession **out_session,
                                   uint64_t *out_plan_name, uint8_t *refusals,
                                   size_t refusals_capacity, size_t *out_refusals_len);
+uint32_t nux_machine_session_open_standalone(const uint8_t *plan, size_t plan_len,
+                                             NuxMachineSession **out_session,
+                                             uint64_t *out_plan_name, uint8_t *refusals,
+                                             size_t refusals_capacity, size_t *out_refusals_len);
+uint32_t nux_machine_take_round_refusal(NuxMachineSession *session, uint32_t *out_status);
 uint32_t nux_machine_session_free(NuxMachineSession *session);
 uint32_t nux_machine_start_count(const NuxMachineSession *session, size_t *out_count);
 uint32_t nux_machine_start_event(const NuxMachineSession *session, size_t index,
@@ -294,6 +301,7 @@ uint32_t nux_machine_start_entry_client_reads(const NuxMachineSession *session, 
                                                  uint32_t *out_read_ids, size_t capacity, size_t *out_count);
 uint32_t nux_machine_start(NuxMachineSession *session, NuxMachineStr event, int64_t now,
                            NuxMachineStr *out_declined);
+uint32_t nux_machine_resume(NuxMachineSession *session, int64_t now, bool *out_resumed);
 uint32_t nux_machine_start_with(NuxMachineSession *session, NuxMachineStr event,
                                 const NuxMachineNamedValue *values, size_t value_count,
                                 int64_t now, NuxMachineStr *out_declined,
@@ -327,6 +335,15 @@ uint32_t nux_machine_wake(NuxMachineSession *session, int64_t now);
 uint32_t nux_machine_presence(NuxMachineSession *session, bool here, int64_t now);
 uint32_t nux_machine_clear(NuxMachineSession *session, bool clear, int64_t now);
 uint32_t nux_machine_online(NuxMachineSession *session, bool online, int64_t now);
+uint32_t nux_machine_resource_count(const NuxMachineSession *session, size_t *out_count);
+uint32_t nux_machine_resource_info(const NuxMachineSession *session, size_t index,
+                                   NuxMachineStr *out_name, uint32_t *out_value_kind,
+                                   bool *out_optional, uint32_t *out_place,
+                                   bool *out_host_settable);
+uint32_t nux_machine_set_resource(NuxMachineSession *session, NuxMachineStr name,
+                                  NuxMachineValue value, int64_t now);
+uint32_t nux_machine_set_resource_json(NuxMachineSession *session, NuxMachineStr name,
+                                       NuxMachineStr json, int64_t now);
 typedef struct NuxMachineClock {
   uint32_t struct_size;
   void *context;
@@ -395,6 +412,8 @@ uint32_t nux_machine_effect_dismiss(const NuxMachineSession *session, size_t ind
 uint32_t nux_machine_effect_call(const NuxMachineSession *session, size_t index,
                                  NuxMachineCallId *out_id, NuxMachineStr *out_extern_name,
                                  bool *out_awaited, uint32_t *out_place);
+uint32_t nux_machine_row_call_library(const NuxMachineSession *session, size_t index,
+                                      NuxMachineStr *out_library);
 uint32_t nux_machine_effect_call_argument_count(const NuxMachineSession *session, size_t index,
                                                 size_t *out_count);
 uint32_t nux_machine_effect_call_argument(const NuxMachineSession *session, size_t index,

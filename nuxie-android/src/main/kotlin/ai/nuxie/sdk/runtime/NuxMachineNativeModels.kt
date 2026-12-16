@@ -42,9 +42,13 @@ internal const val NUX_MACHINE_IN_A_PAGE = 33
 internal const val NUX_MACHINE_ROW_STEP_DOES_NOT_FIT = 34
 internal const val NUX_MACHINE_CLOCK_DOES_NOT_FIT = 35
 internal const val NUX_MACHINE_BYTES_REFUSED = 36
-internal const val NUX_MACHINE_TOO_MUCH_UNSAID = 37
 internal const val NUX_MACHINE_NOT_NEW = 38
 internal const val NUX_MACHINE_DISK_REFUSED = 39
+internal const val NUX_MACHINE_SIGNATURE_INVALID = 40
+internal const val NUX_MACHINE_KEY_INVALID = 41
+internal const val NUX_MACHINE_SERVER_UNAVAILABLE = 42
+internal const val NUX_MACHINE_UNKNOWN_RESOURCE = 43
+internal const val NUX_MACHINE_RESOURCE_DOES_NOT_FIT = 44
 internal const val NUX_MACHINE_JNI_UNAVAILABLE = 1000
 
 // Row kinds.
@@ -143,6 +147,22 @@ internal data class NativeMachineStartEvent(
     val place: Int,
 )
 
+internal data class NativeMachineResourceInfo(
+    val name: String,
+    val valueKind: Int,
+    val optional: Boolean,
+    val place: Int,
+    val hostSettable: Boolean,
+)
+
+internal data class NuxMachineResourceInfo(
+    val name: String,
+    val valueKind: Int,
+    val optional: Boolean,
+    val isServer: Boolean,
+    val hostSettable: Boolean,
+)
+
 internal data class NativeMachineTrack(
     val record: Long,
     val generation: Int,
@@ -179,6 +199,7 @@ internal class NativeMachineEffect(
     val momentMillis: Long,
     val endOrNoteCode: Int,
     val arguments: Array<NativeMachineArgument>,
+    val library: String? = null,
 )
 
 internal data class NativeMachineDetent(
@@ -676,6 +697,7 @@ internal sealed class NuxieMachineEffectRow {
         val awaited: Boolean,
         val isServer: Boolean,
         val arguments: List<NuxMachineValue.NamedField>,
+        val library: String? = null,
     ) : NuxieMachineEffectRow()
 
     data class WakeAt(val momentMillis: Long?) : NuxieMachineEffectRow()
@@ -773,9 +795,9 @@ internal fun decodeMachineArguments(nodes: Array<NativeMachineArgument>): List<N
             NUX_MACHINE_VALUE_TEXT -> NuxMachineValue.TextValue(node.textValue)
             NUX_MACHINE_VALUE_ENUM -> NuxMachineValue.EnumValue(node.textValue)
             NUX_MACHINE_VALUE_NONE -> NuxMachineValue.NothingValue
-            NUX_MACHINE_VALUE_DURATION, NUX_MACHINE_VALUE_MOMENT ->
-                NuxMachineValue.NumberValue(node.milliseconds.toDouble())
-            NUX_MACHINE_VALUE_SHAPE, NUX_MACHINE_VALUE_LIST -> {
+            NUX_MACHINE_VALUE_DURATION -> NuxMachineValue.DurationValue(node.milliseconds)
+            NUX_MACHINE_VALUE_MOMENT -> NuxMachineValue.MomentValue(node.milliseconds)
+            NUX_MACHINE_VALUE_SHAPE -> {
                 val fields = ArrayList<NuxMachineValue.NamedField>(node.childrenCount)
                 repeat(node.childrenCount) {
                     if (cursor < nodes.size) {
@@ -784,6 +806,16 @@ internal fun decodeMachineArguments(nodes: Array<NativeMachineArgument>): List<N
                     }
                 }
                 NuxMachineValue.ShapeValue(fields)
+            }
+            NUX_MACHINE_VALUE_LIST -> {
+                val items = ArrayList<NuxMachineValue>(node.childrenCount)
+                repeat(node.childrenCount) {
+                    if (cursor < nodes.size) {
+                        val (_, childValue) = readNode()
+                        items.add(childValue)
+                    }
+                }
+                NuxMachineValue.ListValue(items)
             }
             else -> NuxMachineValue.NothingValue
         }
@@ -811,6 +843,7 @@ internal fun NativeMachineEffect.toEffectRow(): NuxieMachineEffectRow? = when (k
         awaited = awaited,
         isServer = place == NUX_MACHINE_PLACE_SERVER,
         arguments = decodeMachineArguments(arguments),
+        library = library?.takeIf { it.isNotEmpty() },
     )
     NUX_MACHINE_ROW_WAKE_AT -> NuxieMachineEffectRow.WakeAt(
         momentMillis = momentMillis.takeIf { hasMoment },

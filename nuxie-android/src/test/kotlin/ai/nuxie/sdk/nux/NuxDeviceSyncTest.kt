@@ -355,10 +355,10 @@ class NuxDeviceSyncTest {
         assertNull("Ending host must clear its own haveProvider", syncChannel.haveProvider)
     }
 
-    // MARK: - Said reporting, TOLD skip, PayloadTooLarge prefix, taken(through), dedup pruning
+    // MARK: - Said reporting, TOLD + plan tagging, PayloadTooLarge prefix, taken(through), dedup pruning
 
     @Test
-    fun saidReportingSkipsToldHandlesPayloadTooLargePrefixRetiresTakenAndPrunesDedupOnlyWhenDiskHeld() = runTest {
+    fun saidReportingForwardsToldWithPlanHandlesPayloadTooLargePrefixRetiresTakenAndPrunesDedupOnlyWhenDiskHeld() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val installId = UUID.fromString("55555555-5555-4555-8555-555555555555")
         val kept = NuxDisk.Kept(person = 1L, experience = "exp_said", plan = "a".repeat(64))
@@ -367,7 +367,7 @@ class NuxDeviceSyncTest {
             queuedReports.addAll(
                 listOf(
                     NuxMachineReportSaid(1uL, NuxMachineSaidKind.WORD, "w".encodeToByteArray()),
-                    NuxMachineReportSaid(2uL, NuxMachineSaidKind.TOLD, "skip-me".encodeToByteArray()),
+                    NuxMachineReportSaid(2uL, NuxMachineSaidKind.TOLD, "td".encodeToByteArray()),
                     NuxMachineReportSaid(3uL, NuxMachineSaidKind.START, "st".encodeToByteArray()),
                     NuxMachineReportSaid(4uL, NuxMachineSaidKind.OPENED, "op".encodeToByteArray()),
                     NuxMachineReportSaid(5uL, NuxMachineSaidKind.SAVED, "sv".encodeToByteArray()),
@@ -413,18 +413,25 @@ class NuxDeviceSyncTest {
             actorDispatcher = dispatcher,
         )
 
-        // Pass 1: report #2 (TOLD) is skipped; report #6 throws PayloadTooLarge;
+        // Pass 1: report #2 (TOLD) is forwarded with plan; report #6 throws PayloadTooLarge;
         // acknowledged prefix stops at #5 so taken(through = 5) is delivered and #6..#8 remain!
         device.launch()
         advanceUntilIdle()
 
-        assertTrue(
-            "TOLD reports must never be enqueued",
-            syncChannel.enqueuedReports.none { it.reportNumber == 2uL },
+        val prefixReports = syncChannel.enqueuedReports.filter { it.reportNumber <= 5uL }
+        assertEquals(
+            listOf(
+                SyncNuxSaidKind.WORD,
+                SyncNuxSaidKind.TOLD,
+                SyncNuxSaidKind.START,
+                SyncNuxSaidKind.OPENED,
+                SyncNuxSaidKind.SAVED,
+            ),
+            prefixReports.map { it.kind },
         )
         assertEquals(
-            listOf(SyncNuxSaidKind.WORD, SyncNuxSaidKind.START, SyncNuxSaidKind.OPENED, SyncNuxSaidKind.SAVED),
-            syncChannel.enqueuedReports.filter { it.reportNumber <= 5uL }.map { it.kind },
+            listOf(null, kept.plan, kept.plan, null, kept.plan),
+            prefixReports.map { it.saidPlan },
         )
         assertEquals(listOf(5uL), session.takenThroughLog)
         assertEquals(listOf(5uL), syncChannel.prunedDedup.map { it.through })
@@ -440,6 +447,13 @@ class NuxDeviceSyncTest {
         device.reconnected()
         advanceUntilIdle()
 
+        // Pass 1 logged the rejected attempt for #6 before throwing PayloadTooLarge; Pass 2 succeeded for #6..#8.
+        val tailReports = syncChannel.enqueuedReports.filter { it.reportNumber >= 6uL }.takeLast(3)
+        assertEquals(
+            listOf(SyncNuxSaidKind.NOTE, SyncNuxSaidKind.SEND, SyncNuxSaidKind.ENDING),
+            tailReports.map { it.kind },
+        )
+        assertEquals(listOf(kept.plan, kept.plan, kept.plan), tailReports.map { it.saidPlan })
         assertEquals(listOf(5uL, 8uL), session.takenThroughLog)
         assertEquals(
             "Dedup must NOT be pruned when session disk failed to persist",

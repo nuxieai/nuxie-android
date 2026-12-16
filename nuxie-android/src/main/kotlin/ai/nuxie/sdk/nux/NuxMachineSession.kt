@@ -117,11 +117,11 @@ internal enum class NuxMachineSaidKind(val cKind: Int) {
     ENDING(8),
     ;
 
-    /** Maps to `POST /v1/sync`'s [SyncNuxSaidKind], or `null` for [TOLD]. */
-    val deviceSyncKind: SyncNuxSaidKind?
+    /** Maps to `POST /v1/sync`'s [SyncNuxSaidKind]. */
+    val deviceSyncKind: SyncNuxSaidKind
         get() = when (this) {
             WORD -> SyncNuxSaidKind.WORD
-            TOLD -> null
+            TOLD -> SyncNuxSaidKind.TOLD
             START -> SyncNuxSaidKind.START
             OPENED -> SyncNuxSaidKind.OPENED
             SAVED -> SyncNuxSaidKind.SAVED
@@ -245,6 +245,9 @@ internal sealed class NuxMachineError(message: String) : Exception(message) {
     class UnknownCall(message: String = "Unknown Nux machine call") : NuxMachineError(message)
     class NoRecord(message: String = "No Nux machine record open") : NuxMachineError(message)
     class BytesRefused(message: String = "Nux machine refused answer bytes") : NuxMachineError(message)
+    class ServerUnavailable(message: String = "Standalone Nux machine has no cloud server") : NuxMachineError(message)
+    class UnknownResource(message: String = "Unknown Nux machine resource") : NuxMachineError(message)
+    class ResourceDoesNotFit(message: String = "Nux machine resource value does not fit") : NuxMachineError(message)
     class Fault(
         message: String,
         val rows: List<ai.nuxie.sdk.runtime.NuxieMachineEffectRow> = emptyList(),

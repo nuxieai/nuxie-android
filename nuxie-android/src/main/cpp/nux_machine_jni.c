@@ -17,12 +17,18 @@ typedef struct {
   uint32_t (*session_open)(const uint8_t *plan, size_t plan_len, NuxMachineSession **out_session,
                            uint64_t *out_plan_name, uint8_t *refusals, size_t refusals_capacity,
                            size_t *out_refusals_len);
+  uint32_t (*session_open_standalone)(const uint8_t *plan, size_t plan_len,
+                                      NuxMachineSession **out_session, uint64_t *out_plan_name,
+                                      uint8_t *refusals, size_t refusals_capacity,
+                                      size_t *out_refusals_len);
+  uint32_t (*take_round_refusal)(NuxMachineSession *session, uint32_t *out_status);
   uint32_t (*session_free)(NuxMachineSession *session);
   uint32_t (*start_count)(const NuxMachineSession *session, size_t *out_count);
   uint32_t (*start_event)(const NuxMachineSession *session, size_t index, NuxMachineStr *out_event,
                           uint32_t *out_place);
   uint32_t (*start_entry_client_reads)(const NuxMachineSession *session, size_t start_index,
                                        uint32_t *out_read_ids, size_t capacity, size_t *out_count);
+  uint32_t (*resume)(NuxMachineSession *session, int64_t now, bool *out_resumed);
   uint32_t (*start_with)(NuxMachineSession *session, NuxMachineStr event,
                          const NuxMachineNamedValue *values, size_t value_count, int64_t now,
                          NuxMachineStr *out_declined, NuxMachineStr *out_dropped);
@@ -36,6 +42,14 @@ typedef struct {
   uint32_t (*presence)(NuxMachineSession *session, bool here, int64_t now);
   uint32_t (*clear)(NuxMachineSession *session, bool clear, int64_t now);
   uint32_t (*online)(NuxMachineSession *session, bool online, int64_t now);
+  uint32_t (*resource_count)(const NuxMachineSession *session, size_t *out_count);
+  uint32_t (*resource_info)(const NuxMachineSession *session, size_t index,
+                            NuxMachineStr *out_name, uint32_t *out_value_kind,
+                            bool *out_optional, uint32_t *out_place, bool *out_host_settable);
+  uint32_t (*set_resource)(NuxMachineSession *session, NuxMachineStr name,
+                           NuxMachineValue value, int64_t now);
+  uint32_t (*set_resource_json)(NuxMachineSession *session, NuxMachineStr name,
+                                NuxMachineStr json, int64_t now);
   uint32_t (*clock)(NuxMachineSession *session, const NuxMachineClock *clock, int64_t now);
   uint32_t (*environment)(NuxMachineSession *session, const NuxMachineEnvironment *environment,
                           int64_t now);
@@ -76,6 +90,8 @@ typedef struct {
                              NuxMachineStr *out_reason);
   uint32_t (*effect_call)(const NuxMachineSession *session, size_t index, NuxMachineCallId *out_id,
                           NuxMachineStr *out_extern_name, bool *out_awaited, uint32_t *out_place);
+  uint32_t (*row_call_library)(const NuxMachineSession *session, size_t index,
+                               NuxMachineStr *out_library);
   uint32_t (*effect_call_argument_count)(const NuxMachineSession *session, size_t index,
                                          size_t *out_count);
   uint32_t (*effect_call_argument)(const NuxMachineSession *session, size_t index, size_t node,
@@ -164,6 +180,14 @@ typedef struct {
                          float progress);
   uint32_t (*move_release)(NuxMachineSession *session, uint64_t journey, uint64_t instance,
                            bool commit, float velocity);
+  uint32_t (*verify_ed25519_strict)(const uint8_t *message, size_t message_len,
+                                    const uint8_t *signature, size_t signature_len,
+                                    const uint8_t *public_key, size_t public_key_len);
+  uint32_t (*verify_manifest_signature)(const uint8_t *manifest_bytes, size_t manifest_len,
+                                        const uint8_t *signature_json_bytes,
+                                        size_t signature_json_len,
+                                        const NuxMachinePinnedKey *pinned_keys,
+                                        size_t pinned_key_count, size_t *out_matched_key_index);
   bool ready;
 } MachineApi;
 
@@ -207,10 +231,13 @@ static bool populate_machine_api_locked(void *handle) {
   MachineApi api;
   memset(&api, 0, sizeof(api));
   RESOLVE_REQ(handle, api.session_open, "nux_machine_session_open");
+  RESOLVE_OPT(handle, api.session_open_standalone, "nux_machine_session_open_standalone");
+  RESOLVE_OPT(handle, api.take_round_refusal, "nux_machine_take_round_refusal");
   RESOLVE_REQ(handle, api.session_free, "nux_machine_session_free");
   RESOLVE_REQ(handle, api.start_count, "nux_machine_start_count");
   RESOLVE_REQ(handle, api.start_event, "nux_machine_start_event");
   RESOLVE_OPT(handle, api.start_entry_client_reads, "nux_machine_start_entry_client_reads");
+  RESOLVE_OPT(handle, api.resume, "nux_machine_resume");
   RESOLVE_REQ(handle, api.start_with, "nux_machine_start_with");
   RESOLVE_REQ(handle, api.declined_reason, "nux_machine_declined_reason");
   RESOLVE_REQ(handle, api.closed, "nux_machine_closed");
@@ -220,6 +247,10 @@ static bool populate_machine_api_locked(void *handle) {
   RESOLVE_REQ(handle, api.presence, "nux_machine_presence");
   RESOLVE_REQ(handle, api.clear, "nux_machine_clear");
   RESOLVE_REQ(handle, api.online, "nux_machine_online");
+  RESOLVE_OPT(handle, api.resource_count, "nux_machine_resource_count");
+  RESOLVE_OPT(handle, api.resource_info, "nux_machine_resource_info");
+  RESOLVE_OPT(handle, api.set_resource, "nux_machine_set_resource");
+  RESOLVE_OPT(handle, api.set_resource_json, "nux_machine_set_resource_json");
   RESOLVE_REQ(handle, api.clock, "nux_machine_clock");
   RESOLVE_REQ(handle, api.environment, "nux_machine_environment");
   RESOLVE_REQ(handle, api.place, "nux_machine_place");
@@ -246,6 +277,7 @@ static bool populate_machine_api_locked(void *handle) {
   RESOLVE_REQ(handle, api.effect_pop, "nux_machine_effect_pop");
   RESOLVE_REQ(handle, api.effect_dismiss, "nux_machine_effect_dismiss");
   RESOLVE_REQ(handle, api.effect_call, "nux_machine_effect_call");
+  RESOLVE_OPT(handle, api.row_call_library, "nux_machine_row_call_library");
   RESOLVE_REQ(handle, api.effect_call_argument_count, "nux_machine_effect_call_argument_count");
   RESOLVE_REQ(handle, api.effect_call_argument, "nux_machine_effect_call_argument");
   RESOLVE_REQ(handle, api.effect_save_value_count, "nux_machine_effect_save_value_count");
@@ -291,6 +323,8 @@ static bool populate_machine_api_locked(void *handle) {
   RESOLVE_OPT(handle, api.scene_slide, "nux_machine_scene_slide");
   RESOLVE_OPT(handle, api.move_scrub, "nux_machine_move_scrub");
   RESOLVE_OPT(handle, api.move_release, "nux_machine_move_release");
+  RESOLVE_OPT(handle, api.verify_ed25519_strict, "nux_machine_verify_ed25519_strict");
+  RESOLVE_OPT(handle, api.verify_manifest_signature, "nux_machine_verify_manifest_signature");
   api.ready = true;
   g_machine_api = api;
   return true;
@@ -769,13 +803,11 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSupportsScenePress(
 // Session lifecycle
 // ============================================================================
 
-JNIEXPORT jlong JNICALL
-Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSessionOpen(
-    JNIEnv *env, jobject self, jbyteArray plan_bytes,
+static jlong session_open_common(
+    JNIEnv *env, bool standalone, jbyteArray plan_bytes,
     jlongArray plan_name_out, jobjectArray refusals_out, jintArray status_out) {
-  (void)self;
   const MachineApi *api = ensure_machine_api();
-  if (api == NULL) {
+  if (api == NULL || (standalone && api->session_open_standalone == NULL)) {
     set_status_out(env, status_out, NUX_MACHINE_JNI_UNAVAILABLE);
     return 0;
   }
@@ -797,9 +829,13 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSessionOpen(
   NuxMachineSession *session = NULL;
   uint64_t plan_name = 0;
 
-  uint32_t status = api->session_open(
-      (const uint8_t *)plan_ptr, (size_t)plan_len,
-      &session, &plan_name, refusal_buf, refusal_buf != NULL ? refusal_cap : 0u, &refusal_len);
+  uint32_t status = standalone
+      ? api->session_open_standalone(
+            (const uint8_t *)plan_ptr, (size_t)plan_len,
+            &session, &plan_name, refusal_buf, refusal_buf != NULL ? refusal_cap : 0u, &refusal_len)
+      : api->session_open(
+            (const uint8_t *)plan_ptr, (size_t)plan_len,
+            &session, &plan_name, refusal_buf, refusal_buf != NULL ? refusal_cap : 0u, &refusal_len);
 
   if (plan_ptr != NULL) (*env)->ReleaseByteArrayElements(env, plan_bytes, plan_ptr, JNI_ABORT);
 
@@ -832,6 +868,58 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSessionOpen(
     clear_jni_exception(env);
   }
   return to_box_handle(box);
+}
+
+JNIEXPORT jlong JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSessionOpen(
+    JNIEnv *env, jobject self, jbyteArray plan_bytes,
+    jlongArray plan_name_out, jobjectArray refusals_out, jintArray status_out) {
+  (void)self;
+  return session_open_common(env, false, plan_bytes, plan_name_out, refusals_out, status_out);
+}
+
+JNIEXPORT jlong JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSessionOpenStandalone(
+    JNIEnv *env, jobject self, jbyteArray plan_bytes,
+    jlongArray plan_name_out, jobjectArray refusals_out, jintArray status_out) {
+  (void)self;
+  return session_open_common(env, true, plan_bytes, plan_name_out, refusals_out, status_out);
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeTakeRoundRefusal(
+    JNIEnv *env, jobject self, jlong handle, jintArray refusal_status_out) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->take_round_refusal == NULL) return NUX_MACHINE_JNI_UNAVAILABLE;
+  if (handle == 0) return NUX_MACHINE_NOT_A_SESSION;
+  uint32_t refusal_status = NUX_MACHINE_OK;
+  uint32_t status = api->take_round_refusal(from_box_handle(handle)->session, &refusal_status);
+  if (status == NUX_MACHINE_OK && refusal_status_out != NULL &&
+      (*env)->GetArrayLength(env, refusal_status_out) > 0) {
+    jint out_val = (jint)refusal_status;
+    (*env)->SetIntArrayRegion(env, refusal_status_out, 0, 1, &out_val);
+    clear_jni_exception(env);
+  }
+  return (jint)status;
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeResume(
+    JNIEnv *env, jobject self, jlong handle, jlong now_millis, jbooleanArray resumed_out) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->resume == NULL) return NUX_MACHINE_JNI_UNAVAILABLE;
+  if (handle == 0) return NUX_MACHINE_NOT_A_SESSION;
+  bool resumed = false;
+  uint32_t status = api->resume(from_box_handle(handle)->session, (int64_t)now_millis, &resumed);
+  if (status == NUX_MACHINE_OK && resumed_out != NULL &&
+      (*env)->GetArrayLength(env, resumed_out) > 0) {
+    jboolean out_val = resumed ? JNI_TRUE : JNI_FALSE;
+    (*env)->SetBooleanArrayRegion(env, resumed_out, 0, 1, &out_val);
+    clear_jni_exception(env);
+  }
+  return (jint)status;
 }
 
 JNIEXPORT jint JNICALL
@@ -1053,8 +1141,7 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSetClock(
   c_clock.next_time_of_day = clock_next_time_of_day;
 
   uint32_t status = api->clock(box->session, &c_clock, (int64_t)now_millis);
-  if (status == NUX_MACHINE_OK || status == NUX_MACHINE_TOO_MUCH_UNSAID ||
-      status == NUX_MACHINE_FAULTED) {
+  if (status == NUX_MACHINE_OK || status == NUX_MACHINE_FAULTED) {
     ClockBox *old = box->clock_box;
     box->clock_box = new_clock;
     free_clock_box(env, old);
@@ -2068,7 +2155,7 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReadEffects(
   jmethodID effect_ctor = (*env)->GetMethodID(
       env, effect_cls, "<init>",
       "(ILjava/lang/String;JIZLjava/lang/String;JIJLjava/lang/String;ZIZJI"
-      "[Lai/nuxie/sdk/runtime/NativeMachineArgument;)V");
+      "[Lai/nuxie/sdk/runtime/NativeMachineArgument;Ljava/lang/String;)V");
   jobjectArray out = (arg_ctor != NULL && effect_ctor != NULL)
                          ? (*env)->NewObjectArray(env, (jsize)count, effect_cls, NULL)
                          : NULL;
@@ -2099,6 +2186,7 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReadEffects(
     jlong moment_ms = 0;
     jint code = 0;
     jobjectArray args = NULL;
+    jstring call_library = NULL;
 
     switch (kind) {
       case NUX_MACHINE_ROW_PRESENT: {
@@ -2141,8 +2229,21 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReadEffects(
         extern_name = copy_utf8_string(env, ename);
         awaited = aw ? JNI_TRUE : JNI_FALSE;
         place = (jint)pl;
+        if (api->row_call_library != NULL) {
+          NuxMachineStr lib = {NULL, 0};
+          uint32_t lib_status = api->row_call_library(box->session, i, &lib);
+          if (lib_status != NUX_MACHINE_OK) {
+            if (extern_name != NULL) (*env)->DeleteLocalRef(env, extern_name);
+            status = lib_status;
+            goto fail_effects;
+          }
+          if (lib.ptr != NULL && lib.len > 0) {
+            call_library = copy_utf8_string(env, lib);
+          }
+        }
         args = read_argument_nodes(env, api, box->session, i, false, arg_cls, arg_ctor, &status);
         if (status != NUX_MACHINE_OK) {
+          if (call_library != NULL) (*env)->DeleteLocalRef(env, call_library);
           if (extern_name != NULL) (*env)->DeleteLocalRef(env, extern_name);
           goto fail_effects;
         }
@@ -2192,8 +2293,10 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReadEffects(
                           ? (*env)->NewObject(env, effect_cls, effect_ctor, (jint)kind, route,
                                               instance, presentation, has_reason, reason,
                                               call_record, call_gen, call_counter, extern_name,
-                                              awaited, place, has_moment, moment_ms, code, args)
+                                              awaited, place, has_moment, moment_ms, code, args,
+                                              call_library)
                           : NULL;
+    if (call_library != NULL) (*env)->DeleteLocalRef(env, call_library);
     if (args != NULL) (*env)->DeleteLocalRef(env, args);
     if (extern_name != NULL) (*env)->DeleteLocalRef(env, extern_name);
     if (reason != NULL) (*env)->DeleteLocalRef(env, reason);
@@ -3086,4 +3189,296 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeMoveRelease(
   if (handle == 0) return NUX_MACHINE_NOT_A_SESSION;
   return (jint)api->move_release(from_box_handle(handle)->session, (uint64_t)journey,
                                  (uint64_t)instance, commit == JNI_TRUE, (float)velocity);
+}
+
+// ============================================================================
+// Standalone host-supplied resources & Ed25519 manifest verification (v0.12.0)
+// ============================================================================
+
+JNIEXPORT jobjectArray JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeResourceInfos(
+    JNIEnv *env, jobject self, jlong handle, jintArray status_out) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->resource_count == NULL || api->resource_info == NULL) {
+    set_status_out(env, status_out, NUX_MACHINE_JNI_UNAVAILABLE);
+    return NULL;
+  }
+  if (handle == 0) {
+    set_status_out(env, status_out, NUX_MACHINE_NOT_A_SESSION);
+    return NULL;
+  }
+  SessionBox *box = from_box_handle(handle);
+  size_t count = 0;
+  uint32_t status = api->resource_count(box->session, &count);
+  if (status != NUX_MACHINE_OK || count > (size_t)INT32_MAX) {
+    set_status_out(env, status_out, status != NUX_MACHINE_OK ? status : NUX_MACHINE_OUT_OF_RANGE);
+    return NULL;
+  }
+  jclass cls = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativeMachineResourceInfo");
+  if (clear_jni_exception(env) || cls == NULL) {
+    set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
+  jmethodID ctor = (*env)->GetMethodID(env, cls, "<init>", "(Ljava/lang/String;IZIZ)V");
+  jobjectArray out = ctor != NULL ? (*env)->NewObjectArray(env, (jsize)count, cls, NULL) : NULL;
+  if (clear_jni_exception(env) || out == NULL) {
+    (*env)->DeleteLocalRef(env, cls);
+    set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
+  for (size_t i = 0; i < count; i++) {
+    NuxMachineStr name = {NULL, 0};
+    uint32_t value_kind = 0;
+    bool optional = false;
+    uint32_t place = 0;
+    bool host_settable = false;
+    status = api->resource_info(box->session, i, &name, &value_kind, &optional, &place,
+                                &host_settable);
+    if (status != NUX_MACHINE_OK) {
+      (*env)->DeleteLocalRef(env, out);
+      (*env)->DeleteLocalRef(env, cls);
+      set_status_out(env, status_out, status);
+      return NULL;
+    }
+    jstring jname = copy_utf8_string(env, name);
+    jobject item = (jname != NULL)
+                       ? (*env)->NewObject(env, cls, ctor, jname, (jint)value_kind,
+                                           optional ? JNI_TRUE : JNI_FALSE, (jint)place,
+                                           host_settable ? JNI_TRUE : JNI_FALSE)
+                       : NULL;
+    if (jname != NULL) (*env)->DeleteLocalRef(env, jname);
+    if (clear_jni_exception(env) || item == NULL) {
+      if (item != NULL) (*env)->DeleteLocalRef(env, item);
+      (*env)->DeleteLocalRef(env, out);
+      (*env)->DeleteLocalRef(env, cls);
+      set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+      return NULL;
+    }
+    (*env)->SetObjectArrayElement(env, out, (jsize)i, item);
+    (*env)->DeleteLocalRef(env, item);
+  }
+  (*env)->DeleteLocalRef(env, cls);
+  set_status_out(env, status_out, NUX_MACHINE_OK);
+  return out;
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSetResource(
+    JNIEnv *env, jobject self, jlong handle, jbyteArray name_utf8, jint value_kind,
+    jboolean boolean_value, jdouble number_value, jbyteArray text_utf8, jlong now_millis) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->set_resource == NULL) return NUX_MACHINE_JNI_UNAVAILABLE;
+  if (handle == 0) return NUX_MACHINE_NOT_A_SESSION;
+  if (name_utf8 == NULL) return NUX_MACHINE_NULL_ARGUMENT;
+
+  jsize name_len = (*env)->GetArrayLength(env, name_utf8);
+  jbyte *name_ptr = name_len > 0 ? (*env)->GetByteArrayElements(env, name_utf8, NULL) : NULL;
+  if (name_len > 0 && name_ptr == NULL) return NUX_MACHINE_NULL_ARGUMENT;
+
+  jsize text_len = text_utf8 != NULL ? (*env)->GetArrayLength(env, text_utf8) : 0;
+  jbyte *text_ptr = text_len > 0 ? (*env)->GetByteArrayElements(env, text_utf8, NULL) : NULL;
+  if (text_len > 0 && text_ptr == NULL) {
+    if (name_ptr != NULL) (*env)->ReleaseByteArrayElements(env, name_utf8, name_ptr, JNI_ABORT);
+    return NUX_MACHINE_NULL_ARGUMENT;
+  }
+
+  NuxMachineStr cname = {(const uint8_t *)name_ptr, (size_t)name_len};
+  NuxMachineValue cval;
+  memset(&cval, 0, sizeof(cval));
+  cval.kind = (uint32_t)value_kind;
+  cval.boolean = boolean_value == JNI_TRUE;
+  cval.number = (double)number_value;
+  cval.text.ptr = (const uint8_t *)text_ptr;
+  cval.text.len = (size_t)text_len;
+
+  uint32_t status =
+      api->set_resource(from_box_handle(handle)->session, cname, cval, (int64_t)now_millis);
+
+  if (text_ptr != NULL) (*env)->ReleaseByteArrayElements(env, text_utf8, text_ptr, JNI_ABORT);
+  if (name_ptr != NULL) (*env)->ReleaseByteArrayElements(env, name_utf8, name_ptr, JNI_ABORT);
+  return (jint)status;
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSetResourceJson(
+    JNIEnv *env, jobject self, jlong handle, jbyteArray name_utf8, jbyteArray json_utf8,
+    jlong now_millis) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->set_resource_json == NULL) return NUX_MACHINE_JNI_UNAVAILABLE;
+  if (handle == 0) return NUX_MACHINE_NOT_A_SESSION;
+  if (name_utf8 == NULL || json_utf8 == NULL) return NUX_MACHINE_NULL_ARGUMENT;
+
+  jsize name_len = (*env)->GetArrayLength(env, name_utf8);
+  jbyte *name_ptr = name_len > 0 ? (*env)->GetByteArrayElements(env, name_utf8, NULL) : NULL;
+  if (name_len > 0 && name_ptr == NULL) return NUX_MACHINE_NULL_ARGUMENT;
+
+  jsize json_len = (*env)->GetArrayLength(env, json_utf8);
+  jbyte *json_ptr = json_len > 0 ? (*env)->GetByteArrayElements(env, json_utf8, NULL) : NULL;
+  if (json_len > 0 && json_ptr == NULL) {
+    if (name_ptr != NULL) (*env)->ReleaseByteArrayElements(env, name_utf8, name_ptr, JNI_ABORT);
+    return NUX_MACHINE_NULL_ARGUMENT;
+  }
+
+  NuxMachineStr cname = {(const uint8_t *)name_ptr, (size_t)name_len};
+  NuxMachineStr cjson = {(const uint8_t *)json_ptr, (size_t)json_len};
+  uint32_t status =
+      api->set_resource_json(from_box_handle(handle)->session, cname, cjson, (int64_t)now_millis);
+
+  if (json_ptr != NULL) (*env)->ReleaseByteArrayElements(env, json_utf8, json_ptr, JNI_ABORT);
+  if (name_ptr != NULL) (*env)->ReleaseByteArrayElements(env, name_utf8, name_ptr, JNI_ABORT);
+  return (jint)status;
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeVerifyEd25519Strict(
+    JNIEnv *env, jobject self, jbyteArray message, jbyteArray signature, jbyteArray public_key) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->verify_ed25519_strict == NULL) return NUX_MACHINE_JNI_UNAVAILABLE;
+  if (message == NULL || signature == NULL || public_key == NULL) return NUX_MACHINE_NULL_ARGUMENT;
+
+  jsize msg_len = (*env)->GetArrayLength(env, message);
+  jsize sig_len = (*env)->GetArrayLength(env, signature);
+  jsize key_len = (*env)->GetArrayLength(env, public_key);
+
+  jbyte *msg_ptr = msg_len > 0 ? (*env)->GetByteArrayElements(env, message, NULL) : NULL;
+  if (msg_len > 0 && msg_ptr == NULL) return NUX_MACHINE_NULL_ARGUMENT;
+
+  jbyte *sig_ptr = sig_len > 0 ? (*env)->GetByteArrayElements(env, signature, NULL) : NULL;
+  if (sig_len > 0 && sig_ptr == NULL) {
+    if (msg_ptr != NULL) (*env)->ReleaseByteArrayElements(env, message, msg_ptr, JNI_ABORT);
+    return NUX_MACHINE_NULL_ARGUMENT;
+  }
+
+  jbyte *key_ptr = key_len > 0 ? (*env)->GetByteArrayElements(env, public_key, NULL) : NULL;
+  if (key_len > 0 && key_ptr == NULL) {
+    if (sig_ptr != NULL) (*env)->ReleaseByteArrayElements(env, signature, sig_ptr, JNI_ABORT);
+    if (msg_ptr != NULL) (*env)->ReleaseByteArrayElements(env, message, msg_ptr, JNI_ABORT);
+    return NUX_MACHINE_NULL_ARGUMENT;
+  }
+
+  uint32_t status = api->verify_ed25519_strict(
+      (const uint8_t *)msg_ptr, (size_t)msg_len,
+      (const uint8_t *)sig_ptr, (size_t)sig_len,
+      (const uint8_t *)key_ptr, (size_t)key_len);
+
+  if (key_ptr != NULL) (*env)->ReleaseByteArrayElements(env, public_key, key_ptr, JNI_ABORT);
+  if (sig_ptr != NULL) (*env)->ReleaseByteArrayElements(env, signature, sig_ptr, JNI_ABORT);
+  if (msg_ptr != NULL) (*env)->ReleaseByteArrayElements(env, message, msg_ptr, JNI_ABORT);
+  return (jint)status;
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeVerifyManifestSignature(
+    JNIEnv *env, jobject self, jbyteArray manifest_bytes, jbyteArray signature_json_bytes,
+    jobjectArray key_ids_utf8, jobjectArray public_keys_32, jintArray matched_index_out) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->verify_manifest_signature == NULL) return NUX_MACHINE_JNI_UNAVAILABLE;
+  if (manifest_bytes == NULL || signature_json_bytes == NULL || key_ids_utf8 == NULL ||
+      public_keys_32 == NULL) {
+    return NUX_MACHINE_NULL_ARGUMENT;
+  }
+
+  jsize pin_count = (*env)->GetArrayLength(env, public_keys_32);
+  if (pin_count <= 0 || pin_count > 16 || (*env)->GetArrayLength(env, key_ids_utf8) != pin_count) {
+    return NUX_MACHINE_KEY_INVALID;
+  }
+
+  jsize man_len = (*env)->GetArrayLength(env, manifest_bytes);
+  jsize sig_len = (*env)->GetArrayLength(env, signature_json_bytes);
+  jbyte *man_ptr = man_len > 0 ? (*env)->GetByteArrayElements(env, manifest_bytes, NULL) : NULL;
+  if (man_len > 0 && man_ptr == NULL) return NUX_MACHINE_NULL_ARGUMENT;
+
+  jbyte *sig_ptr =
+      sig_len > 0 ? (*env)->GetByteArrayElements(env, signature_json_bytes, NULL) : NULL;
+  if (sig_len > 0 && sig_ptr == NULL) {
+    if (man_ptr != NULL) (*env)->ReleaseByteArrayElements(env, manifest_bytes, man_ptr, JNI_ABORT);
+    return NUX_MACHINE_NULL_ARGUMENT;
+  }
+
+  NuxMachinePinnedKey pinned[16];
+  jbyteArray key_id_refs[16];
+  jbyte *key_id_ptrs[16];
+  memset(pinned, 0, sizeof(pinned));
+  memset(key_id_refs, 0, sizeof(key_id_refs));
+  memset(key_id_ptrs, 0, sizeof(key_id_ptrs));
+
+  uint32_t status = NUX_MACHINE_OK;
+  for (jsize i = 0; i < pin_count; i++) {
+    jbyteArray pk_arr = (jbyteArray)(*env)->GetObjectArrayElement(env, public_keys_32, i);
+    if (clear_jni_exception(env) || pk_arr == NULL) {
+      if (pk_arr != NULL) (*env)->DeleteLocalRef(env, pk_arr);
+      status = NUX_MACHINE_KEY_INVALID;
+      goto cleanup_manifest_sig;
+    }
+    jsize pk_len = (*env)->GetArrayLength(env, pk_arr);
+    if (pk_len != 32) {
+      (*env)->DeleteLocalRef(env, pk_arr);
+      status = NUX_MACHINE_KEY_INVALID;
+      goto cleanup_manifest_sig;
+    }
+    (*env)->GetByteArrayRegion(env, pk_arr, 0, 32, (jbyte *)pinned[i].public_key);
+    (*env)->DeleteLocalRef(env, pk_arr);
+    if (clear_jni_exception(env)) {
+      status = NUX_MACHINE_KEY_INVALID;
+      goto cleanup_manifest_sig;
+    }
+
+    jbyteArray kid_arr = (jbyteArray)(*env)->GetObjectArrayElement(env, key_ids_utf8, i);
+    if (clear_jni_exception(env)) {
+      if (kid_arr != NULL) (*env)->DeleteLocalRef(env, kid_arr);
+      status = NUX_MACHINE_KEY_INVALID;
+      goto cleanup_manifest_sig;
+    }
+    if (kid_arr != NULL) {
+      jsize kid_len = (*env)->GetArrayLength(env, kid_arr);
+      if (kid_len > 0) {
+        jbyte *kid_ptr = (*env)->GetByteArrayElements(env, kid_arr, NULL);
+        if (kid_ptr == NULL) {
+          (*env)->DeleteLocalRef(env, kid_arr);
+          status = NUX_MACHINE_NULL_ARGUMENT;
+          goto cleanup_manifest_sig;
+        }
+        key_id_refs[i] = kid_arr;
+        key_id_ptrs[i] = kid_ptr;
+        pinned[i].key_id.ptr = (const uint8_t *)kid_ptr;
+        pinned[i].key_id.len = (size_t)kid_len;
+      } else {
+        (*env)->DeleteLocalRef(env, kid_arr);
+      }
+    }
+  }
+
+  size_t matched_index = 0;
+  status = api->verify_manifest_signature(
+      (const uint8_t *)man_ptr, (size_t)man_len,
+      (const uint8_t *)sig_ptr, (size_t)sig_len,
+      pinned, (size_t)pin_count, &matched_index);
+  if (status == NUX_MACHINE_OK && matched_index_out != NULL &&
+      (*env)->GetArrayLength(env, matched_index_out) > 0) {
+    jint out_idx = (jint)matched_index;
+    (*env)->SetIntArrayRegion(env, matched_index_out, 0, 1, &out_idx);
+    clear_jni_exception(env);
+  }
+
+cleanup_manifest_sig:
+  for (jsize i = 0; i < pin_count; i++) {
+    if (key_id_ptrs[i] != NULL) {
+      (*env)->ReleaseByteArrayElements(env, key_id_refs[i], key_id_ptrs[i], JNI_ABORT);
+    }
+    if (key_id_refs[i] != NULL) {
+      (*env)->DeleteLocalRef(env, key_id_refs[i]);
+    }
+  }
+  if (sig_ptr != NULL) {
+    (*env)->ReleaseByteArrayElements(env, signature_json_bytes, sig_ptr, JNI_ABORT);
+  }
+  if (man_ptr != NULL) {
+    (*env)->ReleaseByteArrayElements(env, manifest_bytes, man_ptr, JNI_ABORT);
+  }
+  return (jint)status;
 }

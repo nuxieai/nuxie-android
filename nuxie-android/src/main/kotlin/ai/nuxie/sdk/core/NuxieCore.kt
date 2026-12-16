@@ -123,6 +123,8 @@ internal class NuxieCore(
     )
 
     private val appContext: Context = context.applicationContext ?: context
+    private val isDebuggableApp: Boolean = overrides.debugBuild
+        ?: ((appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0)
     private val registerLifecycle: Boolean = overrides.registerLifecycle
     internal val effectiveSuppressBackgroundWork: Boolean =
         overrides.suppressBackgroundWork ?: suppressBackgroundWork
@@ -160,7 +162,7 @@ internal class NuxieCore(
         databaseFile = NuxInstall.syncDatabaseFile(storageBase, apiKey, apiEndpoint),
         initialDistinctId = IdentityService.generateAnonymousId(),
         nowMillis = nowMillis,
-        publicationTrustRoots = NuxTrustRoots.keys(environment),
+        publicationTrustRoots = NuxTrustRoots.keys(environment, allowDebugKeys = isDebuggableApp),
         defaultPublicationEnvironment = if (apiKey.startsWith("pk_test_")) "test" else "live",
     ).also { store -> construction?.onFailure { store.closeSync() } }
 
@@ -449,7 +451,7 @@ internal class NuxieCore(
                 syncChannel = DefaultNuxSyncChannel(
                     coordinator = syncCoordinator,
                     fallbackAssetBaseUrl = apiEndpoint,
-                    publicationTrustRoots = NuxTrustRoots.keys(environment),
+                    publicationTrustRoots = NuxTrustRoots.keys(environment, allowDebugKeys = isDebuggableApp),
                 ),
             )
             // Serialize initial identity + runner.begin on the FIFO facade lane before
@@ -717,7 +719,7 @@ internal class NuxieCore(
             ?: published.assetBaseUrl?.let(SyncEndpoints::validatedOrigin)
             ?: apiEndpoint
         val baseUri = runCatching { URI(resolvedBase.toExternalForm()) }.getOrNull() ?: return null
-        val trustRoots = NuxTrustRoots.keys(environment)
+        val trustRoots = NuxTrustRoots.keys(environment, allowDebugKeys = isDebuggableApp)
         val preverified = published.verifiedCatalog
         if (preverified != null && preverified.matches(defaultEnvironment = defaultEnv, trustRoots = trustRoots)) {
             return baseUri to preverified.publications
