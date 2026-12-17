@@ -35,8 +35,11 @@ import android.net.Uri
 import java.net.URL
 import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -775,5 +778,172 @@ class WebFunnelTest {
             assertEquals(410, error.statusCode)
             assertFalse(error.isRetryable)
         }
+    }
+
+    @Test
+    fun purchaseViaBreakoutResolvesCompletedOnMatchingBreakoutReturnAndIgnoresMismatchedClaims() = runBlocking {
+        val nowMillis = AtomicLong(1_760_000_000_000L)
+        val syncApi = MockSyncApi(nowProvider = nowMillis::get)
+        val webApi = MockWebFunnelApi(
+            prepareHandler = { _, _, _, _ ->
+                WebBreakoutSession(
+                    breakoutId = "brk_in_place_1",
+                    entryUrl = "https://calm.nuxie.app/b/brk_in_place_entry",
+                    expiresAtMillis = nowMillis.get() + 600_000L,
+                )
+            },
+        )
+        val openedSignal = CompletableDeferred<String>()
+        val activity = Robolectric.buildActivity(Activity::class.java).create().resume().get()
+
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            syncApi = syncApi,
+            webFunnelApi = webApi,
+            openBreakoutUrl = { _, url ->
+                openedSignal.complete(url)
+                true
+            },
+            webFunnelSleepMillis = {},
+            nowMillis = nowMillis::get,
+            registerLifecycle = false,
+            disableDefaultNuxRunner = true,
+            billingClientFactory = InertBillingClientAdapter.factory,
+        )
+        Nuxie.setup(RuntimeEnvironment.getApplication(), makeConfig())
+        Nuxie.identify("user_alice")
+        Nuxie.syncForTesting()
+
+        val purchaseDeferred = async {
+            Nuxie.purchaseViaBreakoutForTesting(
+                activity = activity,
+                request = WebBreakoutRequest(experienceId = "exp_paywall", productId = "price_web_yearly"),
+            )
+        }
+        assertEquals("https://calm.nuxie.app/b/brk_in_place_entry", openedSignal.await())
+
+        webApi.redeemHandler = { token, _, _, _ ->
+            if (token == "WrongBreakout_0123456789abcdef") {
+                WebClaimRedemptionResult(
+                    status = "redeemed",
+                    outcome = "same_person",
+                    kind = "breakout_return",
+                    breakoutId = "brk_other_session",
+                )
+            } else {
+                WebClaimRedemptionResult(
+                    status = "redeemed",
+                    outcome = "same_person",
+                    kind = "breakout_return",
+                    entitlements = mapOf("pro" to true),
+                    breakoutId = "brk_in_place_1",
+                )
+            }
+        }
+
+        Nuxie.redeemWebClaim("WrongBreakout_0123456789abcdef")
+        assertFalse(purchaseDeferred.isCompleted)
+
+        Nuxie.redeemWebClaim("MatchBreakout_0123456789abcdef")
+        assertEquals(WebBreakoutPurchaseOutcome.COMPLETED, purchaseDeferred.await())
+    }
+
+    @Test
+    fun purchaseViaBreakoutManualForegroundReturnConfirmsAccessOrUnblocksCanceled() = runBlocking {
+        val nowMillis = AtomicLong(1_760_000_000_000L)
+        val grantAccess = AtomicBoolean(false)
+        val syncApi = MockSyncApi(nowProvider = nowMillis::get) { request, index, resolvedId ->
+            val access = if (grantAccess.get()) {
+                mapOf(
+                    "pro" to SyncFactAccess(
+                        endsMillis = nowMillis.get() + 3_600_000L,
+                        changedMillis = nowMillis.get(),
+                    ),
+                )
+            } else {
+                emptyMap()
+            }
+            SyncResponse(
+                taken = request.items.lastOrNull()?.n ?: 0L,
+                nowMillis = nowMillis.get(),
+                id = resolvedId,
+                heardMillis = nowMillis.get(),
+                revision = (index + 1).toLong(),
+                facts = SyncFacts(revision = (index + 1).toLong(), access = access),
+            )
+        }
+        val breakoutSeq = AtomicInteger(0)
+        val webApi = MockWebFunnelApi(
+            prepareHandler = { _, _, _, _ ->
+                val idx = breakoutSeq.incrementAndGet()
+                WebBreakoutSession(
+                    breakoutId = "brk_manual_$idx",
+                    entryUrl = "https://calm.nuxie.app/b/brk_manual_$idx",
+                    expiresAtMillis = nowMillis.get() + 600_000L,
+                )
+            },
+        )
+        val activity = Robolectric.buildActivity(Activity::class.java).create().resume().get()
+        var openedSignal = CompletableDeferred<String>()
+
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            syncApi = syncApi,
+            webFunnelApi = webApi,
+            openBreakoutUrl = { _, url ->
+                openedSignal.complete(url)
+                true
+            },
+            webFunnelSleepMillis = {},
+            nowMillis = nowMillis::get,
+            registerLifecycle = false,
+            disableDefaultNuxRunner = true,
+            billingClientFactory = InertBillingClientAdapter.factory,
+        )
+        Nuxie.setup(RuntimeEnvironment.getApplication(), makeConfig())
+        Nuxie.identify("user_alice")
+        Nuxie.syncForTesting()
+
+        // Case 1: Manual return without paying unblocks paywall with CANCELED,
+        // while retaining passive pendingBreakout for delayed settlement.
+        val canceledDeferred = async {
+            Nuxie.purchaseViaBreakoutForTesting(
+                activity = activity,
+                request = WebBreakoutRequest(experienceId = "exp_paywall", productId = "price_web_yearly"),
+            )
+        }
+        openedSignal.await()
+        Nuxie.reconcilePendingBreakoutForTesting()
+        assertEquals(WebBreakoutPurchaseOutcome.CANCELED, canceledDeferred.await())
+
+        grantAccess.set(true)
+        Nuxie.reconcilePendingBreakoutForTesting()
+        assertTrue(Nuxie.hasFeature("pro").allowed)
+
+        // Case 2: Manual return after newly granted access resolves in place as COMPLETED.
+        grantAccess.set(false)
+        Nuxie.refreshFeatures()
+        openedSignal = CompletableDeferred()
+        val completedDeferred = async {
+            Nuxie.purchaseViaBreakoutForTesting(
+                activity = activity,
+                request = WebBreakoutRequest(experienceId = "exp_paywall", productId = "price_web_yearly"),
+            )
+        }
+        openedSignal.await()
+        grantAccess.set(true)
+        Nuxie.reconcilePendingBreakoutForTesting()
+        assertEquals(WebBreakoutPurchaseOutcome.COMPLETED, completedDeferred.await())
+
+        // Case 3: Identity switch mid-Breakout cancels waiting purchase cleanly.
+        grantAccess.set(false)
+        openedSignal = CompletableDeferred()
+        val switchedDeferred = async {
+            Nuxie.purchaseViaBreakoutForTesting(
+                activity = activity,
+                request = WebBreakoutRequest(experienceId = "exp_paywall", productId = "price_web_yearly"),
+            )
+        }
+        openedSignal.await()
+        Nuxie.identify("user_bob")
+        assertEquals(WebBreakoutPurchaseOutcome.CANCELED, switchedDeferred.await())
     }
 }

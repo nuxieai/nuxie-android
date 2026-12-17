@@ -1305,6 +1305,7 @@ public final class ai/nuxie/sdk/NuxieConfiguration {
 	public final fun getRedactSensitiveData ()Z
 	public final fun getTestStoreEnabled ()Z
 	public final fun getTestingOverrides ()Lai/nuxie/sdk/NuxieTestingOverrides;
+	public final fun getWebCheckoutRouting ()Lai/nuxie/sdk/WebCheckoutRouting;
 	public final fun setEnvironment (Lai/nuxie/sdk/NuxieEnvironment;)V
 	public final fun setExperiencesEnabled (Z)V
 	public final fun setLogLevel (Lai/nuxie/sdk/LogLevel;)V
@@ -1312,6 +1313,7 @@ public final class ai/nuxie/sdk/NuxieConfiguration {
 	public final fun setPurchaseHandlingMode (Lai/nuxie/sdk/billing/PurchaseHandlingMode;)V
 	public final fun setRedactSensitiveData (Z)V
 	public final fun setTestStoreEnabled (Z)V
+	public final fun setWebCheckoutRouting (Lai/nuxie/sdk/WebCheckoutRouting;)V
 }
 
 public final class ai/nuxie/sdk/NuxieEnvironment : java/lang/Enum {
@@ -1338,6 +1340,14 @@ public final class ai/nuxie/sdk/NuxieTestingOverrides {
 	public final fun setCustomStoragePath (Ljava/io/File;)V
 	public final fun setSuppressBackgroundWork (Z)V
 	public final fun setWebApiEndpoint (Ljava/net/URL;)V
+}
+
+public final class ai/nuxie/sdk/WebCheckoutRouting : java/lang/Enum {
+	public static final field EXPERIENCE_CONTROLLED Lai/nuxie/sdk/WebCheckoutRouting;
+	public static final field PREFER_WEB_BREAKOUT Lai/nuxie/sdk/WebCheckoutRouting;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/sdk/WebCheckoutRouting;
+	public static fun values ()[Lai/nuxie/sdk/WebCheckoutRouting;
 }
 
 public abstract interface class ai/nuxie/sdk/billing/NuxiePurchaseDelegate {

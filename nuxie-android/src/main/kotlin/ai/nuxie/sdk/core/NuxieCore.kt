@@ -2,6 +2,7 @@ package ai.nuxie.sdk.core
 
 import ai.nuxie.sdk.LogLevel
 import ai.nuxie.sdk.NuxieEnvironment
+import ai.nuxie.sdk.WebCheckoutRouting
 import ai.nuxie.sdk.billing.AndroidTestStoreChoices
 import ai.nuxie.sdk.billing.BillingClientAdapterFactory
 import ai.nuxie.sdk.billing.FilePurchaseEvidenceStore
@@ -89,6 +90,7 @@ internal class NuxieCore(
     val featureInfo: FeatureInfo = FeatureInfo(),
     purchaseDelegate: NuxiePurchaseDelegate? = null,
     purchaseHandlingMode: PurchaseHandlingMode = PurchaseHandlingMode.NUXIE_MANAGED,
+    val webCheckoutRouting: WebCheckoutRouting = WebCheckoutRouting.EXPERIENCE_CONTROLLED,
     val testStoreEnabled: Boolean = false,
     val experiencesEnabled: Boolean = true,
     apiEndpointOverride: URL? = null,
@@ -473,6 +475,8 @@ internal class NuxieCore(
                     activityProvider = { lifecycleCoordinator.purchaseActivity() },
                     testStore = testStore,
                     productCache = productCache,
+                    webFunnel = webFunnel,
+                    webCheckoutRouting = webCheckoutRouting,
                 ),
                 tracks = NuxieTrackService(
                     syncCoordinator = syncCoordinator,

@@ -18,6 +18,7 @@ import androidx.browser.customtabs.CustomTabsIntent
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +28,13 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
+
+/** Outcome of an in-place App2Web Breakout purchase triggered by a native Experience `purchase()` action. */
+internal enum class WebBreakoutPurchaseOutcome {
+    COMPLETED,
+    CANCELED,
+    FAILED,
+}
 
 /**
  * Coordinates Web2App `/r/<token>` claim redemption and App2Web `/b/<entryToken>` Breakout
@@ -42,21 +50,33 @@ internal class WebFunnelService(
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val nowMillis: () -> Long = System::currentTimeMillis,
     private val sleepMillis: suspend (Long) -> Unit = ::delay,
+    private val foregroundBreakoutGraceMillis: Long = DEFAULT_FOREGROUND_BREAKOUT_GRACE_MILLIS,
+    private val foregroundBreakoutRetryMillis: Long = DEFAULT_FOREGROUND_BREAKOUT_RETRY_MILLIS,
     private val openBreakoutUrl: (Activity, String) -> Boolean = ::defaultOpenBreakoutUrl,
     private val onClaimRedeemed: suspend (WebClaimRedemptionResult, Long) -> Unit = { _, _ -> },
 ) {
+    private class BreakoutPurchaseWaiter(
+        val id: UUID = UUID.randomUUID(),
+        val breakoutId: String,
+    ) {
+        val outcome = CompletableDeferred<WebBreakoutPurchaseOutcome>()
+    }
+
     private data class PendingBreakout(
         val breakoutId: String,
         val reconcileUntilMillis: Long,
         val installId: UUID,
         val personGeneration: Long,
         val baselineFeatures: Map<String, FeatureAccess>,
+        val purchaseWaiter: BreakoutPurchaseWaiter? = null,
     )
 
     private val stateLock = Any()
     private val stopped = AtomicBoolean(false)
     private var pendingBreakout: PendingBreakout? = null
     private var reconciliationJob: Job? = null
+    private var activeRedemptionCount: Int = 0
+    private val redemptionIdleWaiters = ArrayList<CompletableDeferred<Unit>>()
 
     // MARK: - Web2App Claim Redemption
 
@@ -71,130 +91,143 @@ internal class WebFunnelService(
             isRetryable = false,
         )
 
-        // Pin the initiating identity & install BEFORE suspending on `/v1/sync`.
-        val startIdentity = identity.snapshot()
-        if (expectedPersonGeneration != null && startIdentity.personGeneration != expectedPersonGeneration) {
-            throw CancellationException("Identity changed before web claim redemption started.")
-        }
-        val startDistinctId = startIdentity.distinctId
-        if (startDistinctId.isEmpty() || startDistinctId.toByteArray(Charsets.UTF_8).size > 2048) {
-            throw WebFunnelException(
-                code = "invalid_request",
-                message = "Active distinctId is invalid for claim redemption.",
-                isRetryable = false,
-            )
-        }
-        val initialInstall = syncCoordinator.installState()
-        if (initialInstall.isTombstoned) {
-            throw WebFunnelException(
-                code = "install_tombstoned",
-                message = "Install has been reset or erased; call reset() before redeeming a web claim.",
-                statusCode = 410,
-                isRetryable = false,
-            )
-        }
-        val startInstallId = initialInstall.installId
+        beginActiveRedemption()
+        var matchedBreakoutWaiter: BreakoutPurchaseWaiter? = null
+        try {
+            // Pin the initiating identity & install BEFORE suspending on `/v1/sync`.
+            val startIdentity = identity.snapshot()
+            if (expectedPersonGeneration != null && startIdentity.personGeneration != expectedPersonGeneration) {
+                throw CancellationException("Identity changed before web claim redemption started.")
+            }
+            val startDistinctId = startIdentity.distinctId
+            if (startDistinctId.isEmpty() || startDistinctId.toByteArray(Charsets.UTF_8).size > 2048) {
+                throw WebFunnelException(
+                    code = "invalid_request",
+                    message = "Active distinctId is invalid for claim redemption.",
+                    isRetryable = false,
+                )
+            }
+            val initialInstall = syncCoordinator.installState()
+            if (initialInstall.isTombstoned) {
+                throw WebFunnelException(
+                    code = "install_tombstoned",
+                    message = "Install has been reset or erased; call reset() before redeeming a web claim.",
+                    statusCode = 410,
+                    isRetryable = false,
+                )
+            }
+            val startInstallId = initialInstall.installId
 
-        syncBeforeWebCall(
-            expectedIdentity = startIdentity,
-            expectedInstallId = startInstallId,
-            forceFullSync = false,
-        )
-
-        var attempt = 0
-        var result: WebClaimRedemptionResult? = null
-        while (result == null) {
-            coroutineContext.ensureActive()
-            verifyPinnedIdentity(
+            syncBeforeWebCall(
                 expectedIdentity = startIdentity,
                 expectedInstallId = startInstallId,
-                currentInstall = syncCoordinator.installState(),
+                forceFullSync = false,
             )
-            try {
-                result = api.redeemClaim(
-                    token = token,
-                    installId = startInstallId,
-                    distinctId = startDistinctId,
+
+            var attempt = 0
+            var result: WebClaimRedemptionResult? = null
+            while (result == null) {
+                coroutineContext.ensureActive()
+                verifyPinnedIdentity(
+                    expectedIdentity = startIdentity,
+                    expectedInstallId = startInstallId,
+                    currentInstall = syncCoordinator.installState(),
                 )
-            } catch (error: WebFunnelException) {
-                if (attempt >= MAX_CLAIM_RETRIES) {
-                    throw error
-                }
-                if (error.statusCode == 403 && error.code == "claim_recipient_unverified") {
+                try {
+                    result = api.redeemClaim(
+                        token = token,
+                        installId = startInstallId,
+                        distinctId = startDistinctId,
+                    )
+                } catch (error: WebFunnelException) {
+                    if (attempt >= MAX_CLAIM_RETRIES) {
+                        throw error
+                    }
+                    if (error.statusCode == 403 && error.code == "claim_recipient_unverified") {
+                        attempt += 1
+                        Log.d(
+                            LOG_TAG,
+                            "Web claim recipient unverified; resyncing install before retry",
+                            null,
+                            Log.status("attempt", attempt),
+                        )
+                        syncBeforeWebCall(
+                            expectedIdentity = startIdentity,
+                            expectedInstallId = startInstallId,
+                            forceFullSync = true,
+                        )
+                        continue
+                    }
+                    val isBusyOrUnavailable =
+                        (error.statusCode == 409 && error.code == "claim_redemption_in_progress") ||
+                            error.statusCode == 503
+                    if (!isBusyOrUnavailable) {
+                        throw error
+                    }
                     attempt += 1
+                    val backoffMillis = 1_000L shl (attempt - 1) // 1s, 2s
+                    val serverHintMillis = error.retryAfterMillis ?: 0L
+                    val delayMillis = maxOf(serverHintMillis, backoffMillis)
+                        .coerceIn(MIN_RETRY_DELAY_MILLIS, MAX_RETRY_DELAY_MILLIS)
                     Log.d(
                         LOG_TAG,
-                        "Web claim recipient unverified; resyncing install before retry",
+                        "Web claim redemption busy; retrying",
                         null,
+                        Log.sensitive("code", error.code),
                         Log.status("attempt", attempt),
                     )
-                    syncBeforeWebCall(
-                        expectedIdentity = startIdentity,
-                        expectedInstallId = startInstallId,
-                        forceFullSync = true,
-                    )
-                    continue
-                }
-                val isBusyOrUnavailable =
-                    (error.statusCode == 409 && error.code == "claim_redemption_in_progress") ||
-                        error.statusCode == 503
-                if (!isBusyOrUnavailable) {
-                    throw error
-                }
-                attempt += 1
-                val backoffMillis = 1_000L shl (attempt - 1) // 1s, 2s
-                val serverHintMillis = error.retryAfterMillis ?: 0L
-                val delayMillis = maxOf(serverHintMillis, backoffMillis)
-                    .coerceIn(MIN_RETRY_DELAY_MILLIS, MAX_RETRY_DELAY_MILLIS)
-                Log.d(
-                    LOG_TAG,
-                    "Web claim redemption busy; retrying",
-                    null,
-                    Log.sensitive("code", error.code),
-                    Log.status("attempt", attempt),
-                )
-                sleepMillis(delayMillis)
-            }
-        }
-        val redeemed = result
-
-        // Only clear the pending Breakout when both the return kind and breakout ID match.
-        if (redeemed.isBreakoutReturn && redeemed.breakoutId != null) {
-            synchronized(stateLock) {
-                if (pendingBreakout?.breakoutId == redeemed.breakoutId) {
-                    pendingBreakout = null
+                    sleepMillis(delayMillis)
                 }
             }
-        }
+            val redeemed = result
 
-        // Non-coalescing post-commit refresh so full account facts and `$web_handoff` hydrate
-        // immediately; transient refresh failure never discards an already-redeemed claim.
-        val postCommitInstall = syncCoordinator.installState()
-        val stillSameCustomer = !stopped.get() &&
-            identity.snapshot().personGeneration == startIdentity.personGeneration &&
-            postCommitInstall.installId == startInstallId &&
-            !postCommitInstall.isTombstoned
-
-        if (stillSameCustomer) {
-            try {
-                features.refreshFeatures(forceFullSync = true)
-            } catch (_: CancellationException) {
-                // Keep post-commit refresh cancellation non-fatal for the already-redeemed result.
-            } catch (error: Throwable) {
-                Log.w(LOG_TAG, "Post-claim feature refresh failed; background sync will reconcile", error)
+            // Only clear the pending Breakout when both the return kind and breakout ID match.
+            // Capture any awaiting native purchase waiter immediately so concurrent foreground
+            // reconciliation cannot race it to CANCELED while post-commit feature refresh runs.
+            if (redeemed.isBreakoutReturn && redeemed.breakoutId != null) {
+                synchronized(stateLock) {
+                    val currentPending = pendingBreakout
+                    if (currentPending != null && currentPending.breakoutId == redeemed.breakoutId) {
+                        matchedBreakoutWaiter = currentPending.purchaseWaiter
+                        pendingBreakout = null
+                    }
+                }
             }
 
-            val postRefreshInstall = syncCoordinator.installState()
-            if (!stopped.get() &&
+            // Non-coalescing post-commit refresh so full account facts and `$web_handoff` hydrate
+            // immediately; transient refresh failure never discards an already-redeemed claim.
+            val postCommitInstall = syncCoordinator.installState()
+            val stillSameCustomer = !stopped.get() &&
                 identity.snapshot().personGeneration == startIdentity.personGeneration &&
-                postRefreshInstall.installId == startInstallId &&
-                !postRefreshInstall.isTombstoned
-            ) {
-                onClaimRedeemed(redeemed, startIdentity.personGeneration)
-            }
-        }
+                postCommitInstall.installId == startInstallId &&
+                !postCommitInstall.isTombstoned
 
-        return redeemed
+            if (stillSameCustomer) {
+                try {
+                    features.refreshFeatures(forceFullSync = true)
+                } catch (_: CancellationException) {
+                    // Keep post-commit refresh cancellation non-fatal for the already-redeemed result.
+                } catch (error: Throwable) {
+                    Log.w(LOG_TAG, "Post-claim feature refresh failed; background sync will reconcile", error)
+                }
+
+                matchedBreakoutWaiter?.outcome?.complete(WebBreakoutPurchaseOutcome.COMPLETED)
+
+                val postRefreshInstall = syncCoordinator.installState()
+                if (!stopped.get() &&
+                    identity.snapshot().personGeneration == startIdentity.personGeneration &&
+                    postRefreshInstall.installId == startInstallId &&
+                    !postRefreshInstall.isTombstoned
+                ) {
+                    onClaimRedeemed(redeemed, startIdentity.personGeneration)
+                }
+            }
+
+            return redeemed
+        } finally {
+            matchedBreakoutWaiter?.outcome?.complete(WebBreakoutPurchaseOutcome.COMPLETED)
+            finishActiveRedemption()
+        }
     }
 
     // MARK: - App2Web Breakout Checkout
@@ -271,6 +304,20 @@ internal class WebFunnelService(
         session: WebBreakoutSession,
         expectedPersonGeneration: Long? = null,
     ) {
+        openBreakoutInternal(
+            activity = activity,
+            session = session,
+            expectedPersonGeneration = expectedPersonGeneration,
+            purchaseWaiter = null,
+        )
+    }
+
+    private suspend fun openBreakoutInternal(
+        activity: Activity,
+        session: WebBreakoutSession,
+        expectedPersonGeneration: Long?,
+        purchaseWaiter: BreakoutPurchaseWaiter?,
+    ) {
         ensureNotStopped()
         if (!WebClaimUrlParser.isSafeWebDestination(session.entryUrl)) {
             throw WebFunnelException(
@@ -327,15 +374,19 @@ internal class WebFunnelService(
             session.expiresAtMillis,
             adjustedNowMillis + CHECKOUT_RECONCILIATION_LIFETIME_MILLIS,
         )
-        synchronized(stateLock) {
+        val supersededWaiter = synchronized(stateLock) {
+            val previous = pendingBreakout?.purchaseWaiter
             pendingBreakout = PendingBreakout(
                 breakoutId = session.breakoutId,
                 reconcileUntilMillis = reconcileUntilMillis,
                 installId = currentInstall.installId,
                 personGeneration = liveIdentity.personGeneration,
                 baselineFeatures = baselineFeatures,
+                purchaseWaiter = purchaseWaiter,
             )
+            previous
         }
+        supersededWaiter?.outcome?.complete(WebBreakoutPurchaseOutcome.CANCELED)
 
         val opened = withContext(mainDispatcher) {
             ensureNotStopped()
@@ -348,6 +399,7 @@ internal class WebFunnelService(
                         pendingBreakout = null
                     }
                 }
+                purchaseWaiter?.outcome?.complete(WebBreakoutPurchaseOutcome.CANCELED)
                 throw CancellationException("Identity changed before Breakout browser launch.")
             }
             if (activity.isFinishing || activity.isDestroyed) {
@@ -362,11 +414,68 @@ internal class WebFunnelService(
                     pendingBreakout = null
                 }
             }
+            purchaseWaiter?.outcome?.complete(WebBreakoutPurchaseOutcome.FAILED)
             throw WebFunnelException(
                 code = "browser_launch_failed",
                 message = "Unable to open the Breakout checkout URL in Chrome Custom Tabs or the system browser.",
                 isRetryable = false,
             )
+        }
+    }
+
+    /**
+     * Prepares and opens a Breakout checkout session for an in-place native Experience `purchase()`
+     * action, suspending until matching `breakout_return` redemption or confirmed foreground
+     * reconciliation settles without dismissing the paywall.
+     */
+    suspend fun purchaseViaBreakout(
+        activity: Activity,
+        request: WebBreakoutRequest,
+        expectedPersonGeneration: Long,
+    ): WebBreakoutPurchaseOutcome {
+        if (stopped.get()) return WebBreakoutPurchaseOutcome.FAILED
+        if (identity.snapshot().personGeneration != expectedPersonGeneration) {
+            Log.i(LOG_TAG, "Nux Web Breakout purchase refused because its person is no longer on this device")
+            return WebBreakoutPurchaseOutcome.FAILED
+        }
+
+        val session = try {
+            prepareBreakout(
+                request = request,
+                expectedPersonGeneration = expectedPersonGeneration,
+            )
+        } catch (cancelled: CancellationException) {
+            coroutineContext.ensureActive()
+            return WebBreakoutPurchaseOutcome.FAILED
+        } catch (error: Throwable) {
+            Log.w(LOG_TAG, "Nux Web Breakout prepare failed", error)
+            return WebBreakoutPurchaseOutcome.FAILED
+        }
+
+        val waiter = BreakoutPurchaseWaiter(breakoutId = session.breakoutId)
+        try {
+            openBreakoutInternal(
+                activity = activity,
+                session = session,
+                expectedPersonGeneration = session.preparedScope?.personGeneration ?: expectedPersonGeneration,
+                purchaseWaiter = waiter,
+            )
+        } catch (cancelled: CancellationException) {
+            waiter.outcome.complete(WebBreakoutPurchaseOutcome.CANCELED)
+            coroutineContext.ensureActive()
+            return WebBreakoutPurchaseOutcome.FAILED
+        } catch (error: Throwable) {
+            waiter.outcome.complete(WebBreakoutPurchaseOutcome.FAILED)
+            Log.w(LOG_TAG, "Nux Web Breakout open failed", error)
+            return WebBreakoutPurchaseOutcome.FAILED
+        }
+
+        return try {
+            waiter.outcome.await()
+        } catch (cancelled: CancellationException) {
+            detachBreakoutWaiter(waiter.id, session.breakoutId)
+            waiter.outcome.complete(WebBreakoutPurchaseOutcome.CANCELED)
+            throw cancelled
         }
     }
 
@@ -400,7 +509,23 @@ internal class WebFunnelService(
 
     suspend fun reconcilePendingBreakoutOnForeground() {
         if (stopped.get()) return
-        val pending = synchronized(stateLock) { pendingBreakout } ?: return
+        val initialPending = synchronized(stateLock) { pendingBreakout } ?: return
+
+        if (initialPending.purchaseWaiter != null) {
+            val hasRedemption = synchronized(stateLock) { activeRedemptionCount > 0 }
+            if (!hasRedemption && foregroundBreakoutGraceMillis > 0L) {
+                sleepMillis(foregroundBreakoutGraceMillis)
+            }
+            waitForActiveRedemptions()
+            coroutineContext.ensureActive()
+            if (stopped.get()) return
+        }
+
+        val pending = synchronized(stateLock) {
+            val current = pendingBreakout
+            if (current != null && current.breakoutId == initialPending.breakoutId) current else null
+        } ?: return
+
         val currentInstall = syncCoordinator.installState()
         val currentSnapshot = syncCoordinator.currentState()
         val currentIdentity = identity.snapshot()
@@ -412,44 +537,176 @@ internal class WebFunnelService(
             pending.personGeneration != currentIdentity.personGeneration ||
             pending.reconcileUntilMillis <= adjustedNowMillis
         ) {
-            synchronized(stateLock) {
+            val expiredWaiter = synchronized(stateLock) {
                 if (pendingBreakout?.breakoutId == pending.breakoutId) {
+                    val waiter = pendingBreakout?.purchaseWaiter
                     pendingBreakout = null
+                    waiter
+                } else {
+                    null
                 }
             }
+            expiredWaiter?.outcome?.complete(WebBreakoutPurchaseOutcome.CANCELED)
             return
         }
 
-        try {
+        if (refreshAndConfirmBreakoutAccess(pending)) {
+            return
+        }
+        coroutineContext.ensureActive()
+        if (stopped.get()) return
+
+        val activeWaiter = synchronized(stateLock) {
+            val current = pendingBreakout
+            if (current != null && current.breakoutId == pending.breakoutId) current.purchaseWaiter else null
+        } ?: return
+
+        val hasRedemptionBeforeRetry = synchronized(stateLock) { activeRedemptionCount > 0 }
+        if (!hasRedemptionBeforeRetry && foregroundBreakoutRetryMillis > 0L) {
+            sleepMillis(foregroundBreakoutRetryMillis)
+        }
+        waitForActiveRedemptions()
+        coroutineContext.ensureActive()
+        if (stopped.get()) return
+
+        val rechecked = synchronized(stateLock) {
+            val current = pendingBreakout
+            if (current != null && current.breakoutId == pending.breakoutId) current else null
+        } ?: return
+
+        if (refreshAndConfirmBreakoutAccess(rechecked)) {
+            return
+        }
+        coroutineContext.ensureActive()
+        if (stopped.get()) return
+
+        // Unblock the waiting native paywall in place while retaining passive `pendingBreakout`
+        // reconciliation until `reconcileUntilMillis` so delayed payment settlements still unlock later.
+        detachAndResolveWaiter(
+            waiterId = activeWaiter.id,
+            breakoutId = pending.breakoutId,
+            outcome = WebBreakoutPurchaseOutcome.CANCELED,
+        )
+    }
+
+    fun handleIdentityChanged() {
+        val waiter: BreakoutPurchaseWaiter?
+        val idleWaiters: List<CompletableDeferred<Unit>>
+        synchronized(stateLock) {
+            waiter = pendingBreakout?.purchaseWaiter
+            pendingBreakout = null
+            reconciliationJob?.cancel()
+            reconciliationJob = null
+            idleWaiters = ArrayList(redemptionIdleWaiters)
+            redemptionIdleWaiters.clear()
+        }
+        waiter?.outcome?.complete(WebBreakoutPurchaseOutcome.CANCELED)
+        idleWaiters.forEach { it.complete(Unit) }
+    }
+
+    fun stop() {
+        stopped.set(true)
+        val waiter: BreakoutPurchaseWaiter?
+        val idleWaiters: List<CompletableDeferred<Unit>>
+        synchronized(stateLock) {
+            waiter = pendingBreakout?.purchaseWaiter
+            pendingBreakout = null
+            reconciliationJob?.cancel()
+            reconciliationJob = null
+            idleWaiters = ArrayList(redemptionIdleWaiters)
+            redemptionIdleWaiters.clear()
+        }
+        waiter?.outcome?.complete(WebBreakoutPurchaseOutcome.CANCELED)
+        idleWaiters.forEach { it.complete(Unit) }
+    }
+
+    private suspend fun refreshAndConfirmBreakoutAccess(pending: PendingBreakout): Boolean {
+        return try {
             val refreshed = features.refreshFeatures(forceFullSync = true)
             if (hasNewOrExtendedAccess(pending.baselineFeatures, refreshed)) {
-                synchronized(stateLock) {
+                val matchedWaiter = synchronized(stateLock) {
                     if (pendingBreakout?.breakoutId == pending.breakoutId) {
+                        val waiter = pendingBreakout?.purchaseWaiter
                         pendingBreakout = null
+                        waiter
+                    } else {
+                        null
                     }
                 }
+                matchedWaiter?.outcome?.complete(WebBreakoutPurchaseOutcome.COMPLETED)
+                true
+            } else {
+                false
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
             Log.d(LOG_TAG, "Foreground Breakout reconciliation refresh failed", error)
+            false
         }
     }
 
-    fun handleIdentityChanged() {
+    private fun detachBreakoutWaiter(waiterId: UUID, breakoutId: String) {
         synchronized(stateLock) {
-            pendingBreakout = null
-            reconciliationJob?.cancel()
-            reconciliationJob = null
+            val current = pendingBreakout
+            if (current != null && current.breakoutId == breakoutId && current.purchaseWaiter?.id == waiterId) {
+                pendingBreakout = current.copy(purchaseWaiter = null)
+            }
         }
     }
 
-    fun stop() {
-        stopped.set(true)
+    private fun detachAndResolveWaiter(
+        waiterId: UUID,
+        breakoutId: String,
+        outcome: WebBreakoutPurchaseOutcome,
+    ) {
+        val waiter = synchronized(stateLock) {
+            val current = pendingBreakout
+            if (current != null && current.breakoutId == breakoutId && current.purchaseWaiter?.id == waiterId) {
+                pendingBreakout = current.copy(purchaseWaiter = null)
+                current.purchaseWaiter
+            } else {
+                null
+            }
+        }
+        waiter?.outcome?.complete(outcome)
+    }
+
+    private fun beginActiveRedemption() {
         synchronized(stateLock) {
-            pendingBreakout = null
-            reconciliationJob?.cancel()
-            reconciliationJob = null
+            activeRedemptionCount += 1
+        }
+    }
+
+    private fun finishActiveRedemption() {
+        val toNotify: List<CompletableDeferred<Unit>> = synchronized(stateLock) {
+            activeRedemptionCount = maxOf(0, activeRedemptionCount - 1)
+            if (activeRedemptionCount == 0 && redemptionIdleWaiters.isNotEmpty()) {
+                ArrayList(redemptionIdleWaiters).also { redemptionIdleWaiters.clear() }
+            } else {
+                emptyList()
+            }
+        }
+        toNotify.forEach { it.complete(Unit) }
+    }
+
+    private suspend fun waitForActiveRedemptions() {
+        while (!stopped.get()) {
+            coroutineContext.ensureActive()
+            val barrier = synchronized(stateLock) {
+                if (activeRedemptionCount == 0 || stopped.get()) {
+                    null
+                } else {
+                    CompletableDeferred<Unit>().also { redemptionIdleWaiters.add(it) }
+                }
+            } ?: return
+            try {
+                barrier.await()
+            } finally {
+                synchronized(stateLock) {
+                    redemptionIdleWaiters.remove(barrier)
+                }
+            }
         }
     }
 
@@ -604,6 +861,8 @@ internal class WebFunnelService(
         const val MIN_RETRY_DELAY_MILLIS = 100L
         const val MAX_RETRY_DELAY_MILLIS = 30_000L
         const val CHECKOUT_RECONCILIATION_LIFETIME_MILLIS = 45L * 60L * 1_000L
+        const val DEFAULT_FOREGROUND_BREAKOUT_GRACE_MILLIS = 500L
+        const val DEFAULT_FOREGROUND_BREAKOUT_RETRY_MILLIS = 1_500L
 
         fun mapSyncApiError(error: NuxieSyncApiError): WebFunnelException = when (error) {
             is NuxieSyncApiError.Gone -> WebFunnelException(

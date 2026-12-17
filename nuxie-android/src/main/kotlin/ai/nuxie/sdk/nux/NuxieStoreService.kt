@@ -1,5 +1,6 @@
 package ai.nuxie.sdk.nux
 
+import ai.nuxie.sdk.WebCheckoutRouting
 import ai.nuxie.sdk.billing.ActivePurchasesResult
 import ai.nuxie.sdk.billing.BillingUnavailableException
 import ai.nuxie.sdk.billing.NuxieTestStore
@@ -20,6 +21,9 @@ import ai.nuxie.sdk.billing.StoreProduct
 import ai.nuxie.sdk.billing.StoredPurchaseState
 import ai.nuxie.sdk.identity.IdentityProvider
 import ai.nuxie.sdk.logging.NuxieLog
+import ai.nuxie.sdk.webfunnel.WebBreakoutPurchaseOutcome
+import ai.nuxie.sdk.webfunnel.WebBreakoutRequest
+import ai.nuxie.sdk.webfunnel.WebFunnelService
 import android.app.Activity
 import com.android.billingclient.api.BillingClient
 import java.math.BigDecimal
@@ -51,7 +55,11 @@ internal class NuxieStoreService(
     private val localeProvider: () -> Locale = Locale::getDefault,
     private val testStore: NuxieTestStore? = null,
     private val productCache: NuxProductDiskCache? = null,
+    private val webFunnel: WebFunnelService? = null,
+    private val webCheckoutRouting: WebCheckoutRouting = WebCheckoutRouting.EXPERIENCE_CONTROLLED,
 ) : NuxStoreService {
+    override val prefersWebBreakout: Boolean
+        get() = webCheckoutRouting == WebCheckoutRouting.PREFER_WEB_BREAKOUT && webFunnel != null
 
     internal data class ParsedProductId(
         val storeProductId: String,
@@ -219,6 +227,53 @@ internal class NuxieStoreService(
                 NuxieLog.w(LOG_TAG, "Nux purchase failed", result.cause, NuxieLog.sensitive("productId", id))
                 NuxPurchaseStatus.FAILED
             }
+        }
+    }
+
+    override suspend fun purchaseViaWebBreakout(
+        webProductId: String,
+        person: Long,
+        publication: NuxPublication,
+    ): NuxPurchaseStatus {
+        val activeWebFunnel = webFunnel
+        if (activeWebFunnel == null) {
+            NuxieLog.w(
+                LOG_TAG,
+                "Nux Web Breakout purchase unavailable because WebFunnelService is not configured",
+                null,
+                NuxieLog.sensitive("productId", webProductId),
+            )
+            return NuxPurchaseStatus.FAILED
+        }
+        val initialIdentity = identity.distinctIdAndPerson()
+        if (initialIdentity.second != person) {
+            NuxieLog.i(
+                LOG_TAG,
+                "Nux Web Breakout purchase refused because its person is no longer on this device",
+                null,
+                NuxieLog.sensitive("productId", webProductId),
+            )
+            return NuxPurchaseStatus.FAILED
+        }
+        val activity = activityProvider()
+        if (activity == null) {
+            NuxieLog.w(
+                LOG_TAG,
+                "Nux Web Breakout purchase failed because no foreground Activity is available",
+                null,
+                NuxieLog.sensitive("productId", webProductId),
+            )
+            return NuxPurchaseStatus.FAILED
+        }
+        val request = WebBreakoutRequest(
+            experienceId = publication.experienceId,
+            productId = webProductId,
+            locale = localeProvider().toLanguageTag(),
+        )
+        return when (activeWebFunnel.purchaseViaBreakout(activity, request, expectedPersonGeneration = person)) {
+            WebBreakoutPurchaseOutcome.COMPLETED -> NuxPurchaseStatus.COMPLETED
+            WebBreakoutPurchaseOutcome.CANCELED -> NuxPurchaseStatus.CANCELLED
+            WebBreakoutPurchaseOutcome.FAILED -> NuxPurchaseStatus.FAILED
         }
     }
 
