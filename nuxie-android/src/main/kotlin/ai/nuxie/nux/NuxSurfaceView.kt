@@ -120,6 +120,8 @@ internal class NuxStandalonePresentationController(
     private val sessionClosed = AtomicBoolean(false)
 
     private val router: NuxExternRouter
+    private var configuredStoreRef: NuxStoreDelegate? = configuration.store
+    private var activeBoundStore: NuxStoreDelegate?
     private var ownedStoreAdapter: NuxPlayBillingAdapter?
     private var outcomeHandler: ((NuxOutcome) -> Unit)? = configuration.onOutcome
     private var currentColorScheme: NuxColorSchemeMode = configuration.colorScheme
@@ -166,6 +168,7 @@ internal class NuxStandalonePresentationController(
             app = configuration.app,
             store = configuration.store,
         )
+        activeBoundStore = effectiveStore
         ownedStoreAdapter = ownedStore
         router = NuxExternRouter(
             sendHandlers = configuration.sendHandlers,
@@ -252,11 +255,21 @@ internal class NuxStandalonePresentationController(
         app: NuxAppAdapter?,
         store: NuxStoreDelegate?,
     ) {
-        val (effectiveApp, effectiveStore, newOwnedStore) = bindAdapters(app = app, store = store)
-        val previousOwned = synchronized(stateLock) {
-            val prev = ownedStoreAdapter
-            ownedStoreAdapter = newOwnedStore
-            if (prev !== newOwnedStore) prev else null
+        val (effectiveApp, effectiveStore, previousOwned) = synchronized(stateLock) {
+            val boundApp = when (app) {
+                is NuxDefaultAppAdapter -> app.withContextProvider { currentActivity() ?: appContext }
+                else -> app
+            }
+            if (store === configuredStoreRef) {
+                Triple(boundApp, activeBoundStore, null)
+            } else {
+                val (_, boundStore, newOwned) = bindAdapters(app = null, store = store)
+                val prev = ownedStoreAdapter
+                configuredStoreRef = store
+                activeBoundStore = boundStore
+                ownedStoreAdapter = newOwned
+                Triple(boundApp, boundStore, if (prev !== newOwned) prev else null)
+            }
         }
         router.update(
             sendHandlers = sendHandlers,
@@ -319,11 +332,12 @@ internal class NuxStandalonePresentationController(
         }
         withContext(NonCancellable) {
             try {
+                var earlyRemovalGen = 0L
                 withContext(ioDispatcher) {
                     if (writer != null) {
                         writer.retireAndRemove()
                     } else {
-                        NuxCheckpointWriter.removeFile(configuration.persistenceFile)
+                        earlyRemovalGen = NuxCheckpointWriter.removeFile(configuration.persistenceFile)
                     }
                 }
                 currentLoadJob?.cancelAndJoin()
@@ -334,8 +348,8 @@ internal class NuxStandalonePresentationController(
                 withContext(ioDispatcher) {
                     if (latestWriter != null) {
                         latestWriter.retireAndRemove()
-                    } else {
-                        NuxCheckpointWriter.removeFile(configuration.persistenceFile)
+                    } else if (earlyRemovalGen > 0L) {
+                        NuxCheckpointWriter.removeFileIfCurrent(configuration.persistenceFile, earlyRemovalGen)
                     }
                 }
                 val finalReason = synchronized(stateLock) { explicitDismissReason ?: machineDismissReason }
@@ -744,19 +758,22 @@ internal class NuxStandalonePresentationController(
         }
 
         createdPresenter.start(beginning) { makeEdge -> makeEdge(session) }
-        val startedCleanly = synchronized(stateLock) {
-            if (isTornDown || dismissedExplicitly) {
-                false
+        val (startedCleanly, edgeWasBuilt) = synchronized(stateLock) {
+            val built = edgeOwnedByPresenter
+            if (isTornDown || dismissedExplicitly || !built) {
+                false to built
             } else {
                 presenterStarted = true
                 worldDraining = true
-                true
+                true to true
             }
         }
         if (!startedCleanly) {
-            if (!synchronized(stateLock) { edgeOwnedByPresenter }) {
+            if (!edgeWasBuilt) {
+                stopWorldMonitor()
                 closeSessionOnce()
                 closeOwnedStore()
+                notifyFinishedIfNotShowing()
             }
             return
         }
@@ -1227,9 +1244,11 @@ class NuxSurfaceView @JvmOverloads constructor(
         val active = controller
         if (active != null) {
             active.dismiss(reason)
-            if (mountGeneration == gen && controller === active) {
+            if (mountGeneration == gen) {
                 lastOutcome = active.outcome ?: NuxOutcome.Dismissed(reason)
-                controller = null
+                if (controller === active) {
+                    controller = null
+                }
             }
         } else {
             val dismissed = NuxOutcome.Dismissed(reason)
@@ -1238,15 +1257,17 @@ class NuxSurfaceView @JvmOverloads constructor(
             // Record terminal outcome synchronously BEFORE suspending on I/O so an
             // intervening `onAttachedToWindow()` cannot mount a zombie controller.
             lastOutcome = dismissed
-            withContext(NonCancellable + Dispatchers.IO) {
-                NuxCheckpointWriter.removeFile(persistenceFile)
-            }
-            callback?.let { cb ->
-                val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
-                if (mainLooper != null && Looper.myLooper() !== mainLooper) {
-                    Handler(mainLooper).post { cb.invoke(dismissed) }
-                } else {
-                    cb.invoke(dismissed)
+            withContext(NonCancellable) {
+                withContext(Dispatchers.IO) {
+                    NuxCheckpointWriter.removeFile(persistenceFile)
+                }
+                callback?.let { cb ->
+                    val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+                    if (mainLooper != null && Looper.myLooper() !== mainLooper) {
+                        Handler(mainLooper).post { cb.invoke(dismissed) }
+                    } else {
+                        cb.invoke(dismissed)
+                    }
                 }
             }
         }

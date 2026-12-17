@@ -199,6 +199,14 @@ class NuxStandaloneUiTest {
         assertNull(host.segmentDialog(root.shown))
         assertNull(host.segmentDialog(sheet.shown))
         assertEquals(2, container.childCount)
+        assertEquals(
+            View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+            host.inlineSegmentView(root.shown)!!.importantForAccessibility,
+        )
+        assertEquals(
+            View.IMPORTANT_FOR_ACCESSIBILITY_AUTO,
+            host.inlineSegmentView(sheet.shown)!!.importantForAccessibility,
+        )
 
         // FitContent height updates inline sheet child height.
         host.updateContentHeight(sheet.shown, 200f)
@@ -218,6 +226,10 @@ class NuxStandaloneUiTest {
         assertEquals(1, container.childCount)
         assertNull(host.pageView(sheet.shown))
         assertNotNull(host.pageView(root.shown))
+        assertEquals(
+            View.IMPORTANT_FOR_ACCESSIBILITY_AUTO,
+            host.inlineSegmentView(root.shown)!!.importantForAccessibility,
+        )
 
         host.onReleased()
         assertEquals(0, container.childCount)
@@ -1113,6 +1125,13 @@ class NuxStandaloneUiTest {
             NuxCheckpointWriter.removeFile(checkpointFile)
             ioScheduler.advanceUntilIdle()
             assertFalse("superseded async write must not recreate deleted checkpoint", checkpointFile.exists())
+
+            // Queued checkpoint bytes are visible to a remount via readBytesSynchronized
+            // even before ioDispatcher drains them to disk.
+            val writerQ = NuxCheckpointWriter(checkpointFile)
+            assertTrue(writerQ.enqueueWriteIfActive("queued-latest".toByteArray(), ioDispatcher))
+            assertEquals("queued-latest", NuxCheckpointWriter.readBytesSynchronized(checkpointFile)?.decodeToString())
+            ioScheduler.advanceUntilIdle()
 
             // New mount writer supersedes any older writer for the same path.
             val writerA = NuxCheckpointWriter(checkpointFile)
