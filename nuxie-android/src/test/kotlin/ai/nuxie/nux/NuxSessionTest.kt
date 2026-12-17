@@ -10,6 +10,7 @@ import ai.nuxie.sdk.runtime.NUX_MACHINE_ROW_CALL
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ROW_DISMISS
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ROW_END
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ROW_WAKE_AT
+import ai.nuxie.sdk.runtime.NUX_MACHINE_SERVER_UNAVAILABLE
 import ai.nuxie.sdk.runtime.NUX_MACHINE_UNKNOWN_RESOURCE
 import ai.nuxie.sdk.runtime.NUX_MACHINE_VALUE_NUMBER
 import ai.nuxie.sdk.runtime.NUX_MACHINE_VALUE_TEXT
@@ -31,6 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
@@ -136,9 +138,10 @@ class NuxSessionTest {
         assertEquals("1", api.resourceValues["count"])
         assertEquals("launch", api.startedEvent)
 
-        // Unknown / bad-shape resource throws NuxError.MachineFault WITHOUT faulting the session
+        // Unknown / bad-shape / server-unavailable resource throws NuxError.MachineFault WITHOUT faulting the session
         api.rejectedResources["unknown_key"] = NUX_MACHINE_UNKNOWN_RESOURCE
         api.rejectedResources["bad_shape"] = NUX_MACHINE_RESOURCE_DOES_NOT_FIT
+        api.rejectedResources["server_key"] = NUX_MACHINE_SERVER_UNAVAILABLE
         try {
             session.setResourceForTesting("unknown_key", NuxValue.Bool(true), nowMillis = 1_100L)
             fail("Expected MachineFault on unknown resource")
@@ -150,6 +153,12 @@ class NuxSessionTest {
             fail("Expected MachineFault on bad shape")
         } catch (err: NuxError.MachineFault) {
             assertEquals("machine.resource_does_not_fit", err.code)
+        }
+        try {
+            session.setResourceForTesting("server_key", NuxValue.Bool(true), nowMillis = 1_175L)
+            fail("Expected MachineFault on server_unavailable resource")
+        } catch (err: NuxError.MachineFault) {
+            assertEquals("machine.server_unavailable", err.code)
         }
 
         // Session is still healthy and accepts valid reactive updates (and diffs unchanged keys)
@@ -469,6 +478,170 @@ class NuxSessionTest {
         assertEquals(NuxOutcome.Exited, session.outcome)
     }
 
+    @Test
+    fun unawaitedSendPrecedingEndStillExecutesAndOverdueWakeRunsBeforeAsyncReply() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val bundle = loadSignedTestBundle()
+
+        // 1. Unawaited send followed immediately by End survives terminal edge teardown
+        val unawaitedFinished = CompletableDeferred<String>()
+        val api1 = ScriptedStandaloneMachineApi(
+            starts = arrayOf(NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT)),
+        )
+        api1.onStartEffects = listOf(
+            callEffect(
+                counter = 1L,
+                library = "acme/api",
+                externName = "fire_and_forget",
+                awaited = false,
+                args = arrayOf(textArg("msg", "survived")),
+            ),
+            endEffect(endingCode = 0),
+        )
+        val s1 = createSession(
+            bundle = bundle,
+            api = api1,
+            configuration = NuxConfiguration(
+                sendHandlers = mapOf(
+                    NuxExternKey("acme/api", "fire_and_forget") to NuxExternHandler { args ->
+                        delay(20L)
+                        unawaitedFinished.complete((args["msg"] as NuxValue.StringValue).value)
+                        NuxExternResult.Ok(null)
+                    },
+                ),
+            ),
+            dispatcher = dispatcher,
+        )
+        s1.startForTesting(nowMillis = 1_000L)
+        testScheduler.advanceUntilIdle()
+        assertEquals(NuxOutcome.Exited, s1.outcome)
+        assertEquals("survived", unawaitedFinished.await())
+
+        // 2. Overdue wake runs BEFORE an asynchronous awaited extern reply is delivered
+        var clockNow = 10_000L
+        val eventsOrder = mutableListOf<String>()
+        val allowHandlerFinish = CompletableDeferred<Unit>()
+        val replyDone = CompletableDeferred<Unit>()
+        val api2 = ScriptedStandaloneMachineApi(
+            starts = arrayOf(NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT)),
+        )
+        api2.onStartEffects = listOf(
+            wakeAtEffect(10_500L),
+            callEffect(counter = 2L, library = "acme/api", externName = "slow", awaited = true),
+        )
+        api2.onWakeCallback = { eventsOrder.add("wake@$it") }
+        api2.onReplyCallback = { _, _ ->
+            eventsOrder.add("reply")
+            replyDone.complete(Unit)
+        }
+        val s2 = NuxSession(
+            bundle = bundle,
+            configuration = NuxConfiguration(
+                sourceHandlers = mapOf(
+                    NuxExternKey("acme/api", "slow") to NuxExternHandler {
+                        allowHandlerFinish.await()
+                        NuxExternResult.Ok(NuxValue.StringValue("ok"))
+                    },
+                ),
+            ),
+            context = null,
+            sessionOpener = { planBytes -> NuxMachineNativeSession.openStandalone(planBytes, api2) },
+            clockMillis = { clockNow },
+            presenterDispatcher = dispatcher,
+            workDispatcher = dispatcher,
+            worldMonitorFactory = { _, _, _ ->
+                object : NuxWorldMonitorHandle {
+                    override fun startAndReadInitialOnline(): Boolean = true
+                    override fun stop() {}
+                }
+            },
+        )
+        // Start using wall-clock mode (manualClockActive = false) so overdue wake catch-up runs
+        s2.start()
+        testScheduler.runCurrent()
+        // Advance wall clock past 10_500L without letting wake timer sleep finish first
+        clockNow = 11_000L
+        allowHandlerFinish.complete(Unit)
+        testScheduler.advanceUntilIdle()
+        replyDone.await()
+        assertEquals(listOf("wake@10500", "reply"), eventsOrder)
+        s2.closeAsync()
+    }
+
+    @Test
+    fun awaitedHandlerTimeoutDeliversStructuredTimeoutReply() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val bundle = loadSignedTestBundle()
+        val capturedReply = CompletableDeferred<ScriptedStandaloneMachineApi.RecordedReply>()
+        val api = ScriptedStandaloneMachineApi(
+            starts = arrayOf(NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT)),
+        )
+        api.onStartEffects = listOf(
+            callEffect(counter = 7L, library = "acme/api", externName = "timed", awaited = true),
+        )
+        api.onReplyCallback = { _, reply -> capturedReply.complete(reply) }
+
+        val session = createSession(
+            bundle = bundle,
+            api = api,
+            configuration = NuxConfiguration(
+                sourceHandlers = mapOf(
+                    NuxExternKey("acme/api", "timed") to NuxExternHandler {
+                        withTimeout(50L) {
+                            delay(5_000L)
+                            NuxExternResult.Ok(null)
+                        }
+                    },
+                ),
+            ),
+            dispatcher = dispatcher,
+        )
+        session.startForTesting(nowMillis = 1_000L)
+        testScheduler.advanceUntilIdle()
+        val reply = capturedReply.await()
+        assertTrue(reply.hasFailure)
+        assertEquals("timeout", reply.failureReason)
+        session.closeAsync()
+    }
+
+    @Test
+    fun synchronousCloseSerializesNativeTeardownAndStopsStartupMonitor() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val bundle = loadSignedTestBundle()
+        val api = ScriptedStandaloneMachineApi(
+            starts = arrayOf(NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT)),
+        )
+        var monitorStopped = false
+        lateinit var session: NuxSession
+        session = NuxSession(
+            bundle = bundle,
+            configuration = NuxConfiguration(),
+            context = null,
+            sessionOpener = { planBytes -> NuxMachineNativeSession.openStandalone(planBytes, api) },
+            clockMillis = { 10_000L },
+            presenterDispatcher = dispatcher,
+            workDispatcher = dispatcher,
+            worldMonitorFactory = { _, _, _ ->
+                object : NuxWorldMonitorHandle {
+                    override fun startAndReadInitialOnline(): Boolean {
+                        // Simulate synchronous close() racing while startup monitor initializes
+                        session.close()
+                        return true
+                    }
+                    override fun stop() {
+                        monitorStopped = true
+                    }
+                }
+            },
+        )
+        session.startForTesting(nowMillis = 1_000L)
+        testScheduler.advanceUntilIdle()
+
+        assertTrue(monitorStopped)
+        assertNull(api.startedEvent)
+        assertTrue(api.sessionFreed)
+    }
+
     // MARK: - Helpers
 
     private suspend fun loadSignedTestBundle(): NuxLoadedBundle {
@@ -678,6 +851,7 @@ class NuxSessionTest {
         var onNextSetResourceEffects: List<NativeMachineEffect> = emptyList()
         var onClosedEffects: List<NativeMachineEffect> = emptyList()
         var onReplyCallback: ((Long, RecordedReply) -> Unit)? = null
+        var onWakeCallback: ((Long) -> Unit)? = null
 
         private var pendingEffects: Array<NativeMachineEffect> = emptyArray()
 
@@ -845,6 +1019,7 @@ class NuxSessionTest {
         override fun wake(handle: Long, nowMillis: Long): Int {
             wakeCallCount++
             pendingEffects = emptyArray()
+            onWakeCallback?.invoke(nowMillis)
             return NUX_MACHINE_OK
         }
 

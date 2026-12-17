@@ -1,6 +1,9 @@
 package ai.nuxie.nux
 
 import ai.nuxie.sdk.billing.ActivePurchasesResult
+import ai.nuxie.sdk.billing.BillingClientAdapter
+import ai.nuxie.sdk.billing.BillingClientAdapterFactory
+import ai.nuxie.sdk.billing.BillingUnavailableException
 import ai.nuxie.sdk.billing.PlayOneTimePurchaseOffer
 import ai.nuxie.sdk.billing.PlayPricingPhase
 import ai.nuxie.sdk.billing.PlayProductDetails
@@ -26,14 +29,32 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import com.android.billingclient.api.AcknowledgePurchaseParams
+import com.android.billingclient.api.AcknowledgePurchaseResponseListener
 import com.android.billingclient.api.BillingClient
+import com.android.billingclient.api.BillingClientStateListener
+import com.android.billingclient.api.BillingFlowParams
 import com.android.billingclient.api.BillingResult
+import com.android.billingclient.api.ConsumeParams
+import com.android.billingclient.api.ConsumeResponseListener
+import com.android.billingclient.api.ProductDetailsResponseListener
+import com.android.billingclient.api.PurchasesResponseListener
+import com.android.billingclient.api.PurchasesUpdatedListener
+import com.android.billingclient.api.QueryProductDetailsParams
+import com.android.billingclient.api.QueryPurchasesParams
 import java.io.File
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.nio.file.Files
 import java.util.Locale
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -269,7 +290,8 @@ class NuxAdaptersAndRouterTest {
             backendFactory = null,
             prebuiltBackend = backend,
             purchaseTimeoutMillis = 5_000L,
-            hasExplicitBinding = true,
+            hasExplicitContext = true,
+            hasExplicitActivityProvider = true,
         )
 
         // Subscription with composite base plan + free trial intro offer
@@ -381,7 +403,9 @@ class NuxAdaptersAndRouterTest {
             fail("Expected NuxStoreError.Offline")
         } catch (_: NuxStoreError.Offline) {
         }
-        backend.queryErrorCode = BillingClient.BillingResponseCode.SERVICE_TIMEOUT
+        @Suppress("DEPRECATION")
+        val serviceTimeoutCode = BillingClient.BillingResponseCode.SERVICE_TIMEOUT
+        backend.queryErrorCode = serviceTimeoutCode
         try {
             adapter.product("pro_sub:annual")
             fail("Expected NuxStoreError.Timeout")
@@ -411,11 +435,220 @@ class NuxAdaptersAndRouterTest {
             },
             prebuiltBackend = null,
             purchaseTimeoutMillis = 5_000L,
-            hasExplicitBinding = true,
+            hasExplicitContext = true,
+            hasExplicitActivityProvider = true,
         )
         assertEquals(0, factoryCalls)
         adapter.close()
         assertEquals(0, factoryCalls)
+    }
+
+    @Test
+    fun playBillingAdapterVerifiesAlreadyOwnedRejectsUnrelatedPurchasesAndDoesNotMaskSubsFailure() = runTest {
+        val activity = Robolectric.buildActivity(Activity::class.java).create().start().resume().get()
+        val backend = FakeStandalonePlayBillingBackend()
+        backend.productsByKey["pro_sub" to BillingClient.ProductType.SUBS] = PlayProductDetails(
+            productId = "pro_sub",
+            productType = BillingClient.ProductType.SUBS,
+            rawProduct = null,
+            oneTimePurchaseOfferToken = null,
+            oneTimePurchaseOffers = emptyList(),
+            subscriptionOffers = listOf(
+                PlaySubscriptionOffer(
+                    basePlanId = "annual",
+                    offerId = null,
+                    offerToken = "tok-base",
+                    offerTags = emptyList(),
+                    pricingPhases = listOf(
+                        PlayPricingPhase(
+                            priceAmountMicros = 59_990_000L,
+                            billingPeriod = "P1Y",
+                            billingCycleCount = 0,
+                            recurrenceMode = PlayRecurrenceMode.INFINITE,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val adapter = NuxPlayBillingAdapter(
+            contextProvider = { RuntimeEnvironment.getApplication() },
+            activityProvider = { activity },
+            localeProvider = { Locale.US },
+            backendFactory = null,
+            prebuiltBackend = backend,
+            purchaseTimeoutMillis = 5_000L,
+            hasExplicitContext = true,
+            hasExplicitActivityProvider = true,
+        )
+
+        // Unrelated product in OK update must NOT complete purchase for pro_sub
+        backend.nextPurchaseUpdate = PurchaseUpdate(
+            billingResult(BillingClient.BillingResponseCode.OK),
+            listOf(
+                PlayPurchase(
+                    purchaseToken = "tok-other",
+                    packageName = "ai.nuxie.test",
+                    products = listOf("unrelated_sku"),
+                    state = StoredPurchaseState.PURCHASED,
+                    acknowledged = false,
+                    obfuscatedAccountId = null,
+                    originalJson = "{}",
+                    signature = "",
+                ),
+            ),
+        )
+        assertEquals(NuxStorePurchaseStatus.FAILED, adapter.purchase("pro_sub:annual"))
+        assertTrue(backend.acknowledgedTokens.isEmpty())
+
+        // ITEM_ALREADY_OWNED with no actual active purchase returns FAILED (stale ownership)
+        backend.nextPurchaseUpdate = PurchaseUpdate(
+            billingResult(BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED),
+            null,
+        )
+        assertEquals(NuxStorePurchaseStatus.FAILED, adapter.purchase("pro_sub:annual"))
+
+        // ITEM_ALREADY_OWNED with unacknowledged active purchase verifies & acknowledges -> COMPLETED
+        backend.activeSubs = listOf(
+            PlayPurchase(
+                purchaseToken = "tok-already-owned",
+                packageName = "ai.nuxie.test",
+                products = listOf("pro_sub"),
+                state = StoredPurchaseState.PURCHASED,
+                acknowledged = false,
+                obfuscatedAccountId = null,
+                originalJson = "{}",
+                signature = "",
+            ),
+        )
+        assertEquals(NuxStorePurchaseStatus.COMPLETED, adapter.purchase("pro_sub:annual"))
+        assertEquals(listOf("tok-already-owned"), backend.acknowledgedTokens)
+
+        // Composite subscription has() must NOT query INAPP or mask SUBS failure as false
+        backend.activeSubsErrorCode = BillingClient.BillingResponseCode.NETWORK_ERROR
+        backend.activeInApp = emptyList()
+        try {
+            adapter.has("pro_sub:annual")
+            fail("Expected NuxStoreError.Offline when SUBS ownership query fails")
+        } catch (_: NuxStoreError.Offline) {
+        }
+        assertEquals(0, backend.queryActiveInAppCount)
+
+        // Explicit activityProvider without context is preserved when binding session defaults
+        var explicitProviderCalled = false
+        val explicitOnlyActivity = NuxPlayBillingAdapter(activityProvider = {
+            explicitProviderCalled = true
+            activity
+        })
+        val (bound, owns) = explicitOnlyActivity.bindContextIfNeeded(
+            contextProvider = { RuntimeEnvironment.getApplication() },
+            activityProvider = { null },
+        )
+        assertTrue(owns)
+        // Close before touching real Google Play; verify binding retained caller's activityProvider
+        val field = NuxPlayBillingAdapter::class.java.getDeclaredField("activityProvider")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val boundProvider = field.get(bound) as () -> Activity?
+        assertEquals(activity, boundProvider())
+        assertTrue(explicitProviderCalled)
+        bound.close()
+    }
+
+    @Test
+    fun lazyBillingBackendSettlesWaitersOnDisconnectAndSynchronousStartFailure() = runTest {
+        var stateListener: BillingClientStateListener? = null
+        var throwOnStart = false
+        val fakeClient = object : BillingClientAdapter {
+            override val isReady: Boolean = false
+            override fun startConnection(listener: BillingClientStateListener) {
+                if (throwOnStart) throw IllegalStateException("start failed")
+                stateListener = listener
+            }
+            override fun endConnection() {}
+            override fun queryProductDetailsAsync(params: QueryProductDetailsParams, listener: ProductDetailsResponseListener) {}
+            override fun launchBillingFlow(activity: Activity, params: BillingFlowParams): BillingResult = billingResult(BillingClient.BillingResponseCode.ERROR)
+            override fun queryPurchasesAsync(params: QueryPurchasesParams, listener: PurchasesResponseListener) {}
+            override fun acknowledgePurchase(params: AcknowledgePurchaseParams, listener: AcknowledgePurchaseResponseListener) {}
+            override fun consumeAsync(params: ConsumeParams, listener: ConsumeResponseListener) {}
+        }
+
+        val backend = LazyGooglePlayBillingBackend(
+            factory = BillingClientAdapterFactory { fakeClient },
+            recoveryScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)),
+        )
+
+        // Disconnect while setup is outstanding settles awaiting query instead of stranding
+        val pending = async { runCatching { backend.queryActive(BillingClient.ProductType.SUBS) } }
+        testScheduler.runCurrent()
+        assertNotNull(stateListener)
+        stateListener!!.onBillingServiceDisconnected()
+        val disconnectErr = pending.await().exceptionOrNull() as? BillingUnavailableException
+        assertNotNull("Expected BillingUnavailableException on disconnect", disconnectErr)
+        assertEquals(BillingClient.BillingResponseCode.SERVICE_DISCONNECTED, disconnectErr!!.responseCode)
+
+        // Synchronous exception from startConnection resets state cleanly
+        throwOnStart = true
+        try {
+            backend.queryActive(BillingClient.ProductType.SUBS)
+            fail("Expected IllegalStateException from startConnection")
+        } catch (_: IllegalStateException) {
+        }
+        backend.close()
+    }
+
+    @Test
+    fun externRouterMapsHandlerTimeoutCancellationToTimeoutFailure() = runTest {
+        val router = NuxExternRouter(
+            sourceHandlers = mapOf(
+                NuxExternKey("acme/api", "slow") to NuxExternHandler {
+                    withTimeout(10L) {
+                        delay(1_000L)
+                        NuxExternResult.Ok(null)
+                    }
+                },
+            ),
+        )
+        val result = router.route(
+            NuxExternCall("acme/api", "slow", awaited = true),
+            allowsHostExterns = true,
+        ) as NuxExternResult.Failure
+        assertEquals(NuxFailureCode.TIMEOUT, result.code)
+        assertEquals("timeout", result.reason)
+    }
+
+    @Test
+    fun worldMonitorPreservesConnectivityCallbackArrivingDuringStartup() {
+        val app = RuntimeEnvironment.getApplication()
+        val onlineEvents = mutableListOf<Boolean>()
+        var onlineCallback: ((Boolean) -> Unit)? = null
+
+        val monitor = NuxStandaloneWorldMonitor(
+            context = app,
+            onClockChange = {},
+            onOnlineChange = { onlineEvents.add(it) },
+            onPresenceChange = {},
+            connectionWatcher = NuxConnectionWatcher { cb ->
+                onlineCallback = cb
+                object : NuxConnectionHandle {
+                    override val currentlyOnline: Boolean = true
+                    override fun stop() {}
+                }
+            },
+            timeZoneWatcher = NuxTimeZoneWatcher {
+                // Simulate connectivity dropping to offline BEFORE monitor startup finishes!
+                onlineCallback?.invoke(false)
+                object : NuxTimeZoneHandle {
+                    override fun stop() {}
+                }
+            },
+        )
+        assertTrue(monitor.startAndReadInitialOnline())
+        assertEquals(listOf(false), onlineEvents)
+
+        // Transitioning back to true MUST NOT be suppressed as a duplicate of stale initialOnline=true
+        onlineCallback?.invoke(true)
+        assertEquals(listOf(false, true), onlineEvents)
+        monitor.stop()
     }
 
     // MARK: - NuxExternRouter
@@ -684,6 +917,8 @@ class NuxAdaptersAndRouterTest {
         val productsByKey = HashMap<Pair<String, String>, PlayProductDetails>()
         var activeSubs: List<PlayPurchase> = emptyList()
         var activeInApp: List<PlayPurchase> = emptyList()
+        var activeSubsErrorCode: Int? = null
+        var queryActiveInAppCount: Int = 0
         var queryErrorCode: Int? = null
         var nextPurchaseUpdate: PurchaseUpdate? = null
         var acknowledgeResponseCode: Int = BillingClient.BillingResponseCode.OK
@@ -698,8 +933,12 @@ class NuxAdaptersAndRouterTest {
         }
 
         override suspend fun queryActive(productType: String): ActivePurchasesResult {
-            val list = if (productType == BillingClient.ProductType.SUBS) activeSubs else activeInApp
-            return ActivePurchasesResult.Success(list)
+            if (productType == BillingClient.ProductType.SUBS) {
+                activeSubsErrorCode?.let { return ActivePurchasesResult.Failed(it, "subs error $it") }
+                return ActivePurchasesResult.Success(activeSubs)
+            }
+            queryActiveInAppCount += 1
+            return ActivePurchasesResult.Success(activeInApp)
         }
 
         override suspend fun launchPurchase(
