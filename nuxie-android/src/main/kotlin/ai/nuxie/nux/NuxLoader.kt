@@ -124,13 +124,13 @@ class NuxLoader internal constructor(
 
     /**
      * Resolves ONE durable default watermark directory across ALL source types
-     * (`Asset`, `Directory`, `Archive`, `Remote`) so a version watermark advanced
-     * by a remote load cannot be bypassed by a local file load or cache eviction.
+     * (`Asset`, `Directory`, `Archive`, `Remote`) backed by `context.filesDir`.
+     * Returns `null` when no Android `Context` is available so callers enabling
+     * `enforceMonotonicVersion` without an explicit `watermarkStoreFile` fail closed
+     * instead of storing watermarks in evictable cache/temp directories.
      */
-    private fun resolveDurableWatermarkDir(context: Context?): File =
-        context?.filesDir
-            ?: appContext?.filesDir
-            ?: resolveCacheRoot(context)
+    private fun resolveDurableWatermarkDir(context: Context?): File? =
+        context?.filesDir ?: appContext?.filesDir
 
     // MARK: - Tier (b): APK / AAB AssetManager Bundle
 
@@ -188,7 +188,8 @@ class NuxLoader internal constructor(
         ) ?: throw NuxError.AssetNotFound(manifest.program.key)
         verifyPlanBytes(planBytes, manifest)
         currentCoroutineContext().ensureActive()
-        commitAntiRollbackIfNeeded(manifest, source.trust, watermarkDir)
+        val manifestSha256 = NuxBundleSignatureVerifier.sha256Hex(manifestBytes)
+        checkOrCommitAntiRollback(manifest, manifestSha256, source.trust, watermarkDir, record = true)
 
         val assetReader = object : NuxAssetReader {
             override suspend fun readAssetBytes(asset: NuxManifestAsset): ByteArray {
@@ -267,7 +268,8 @@ class NuxLoader internal constructor(
         val planBytes = readFileBounded(planFile, manifest.program.sizeBytes, manifest.program.key)
         verifyPlanBytes(planBytes, manifest)
         currentCoroutineContext().ensureActive()
-        commitAntiRollbackIfNeeded(manifest, source.trust, resolveDurableWatermarkDir(context))
+        val manifestSha256 = NuxBundleSignatureVerifier.sha256Hex(manifestBytes)
+        checkOrCommitAntiRollback(manifest, manifestSha256, source.trust, resolveDurableWatermarkDir(context), record = true)
 
         val cacheRoot = resolveCacheRoot(context)
         val reader = object : NuxAssetReader {
@@ -357,13 +359,20 @@ class NuxLoader internal constructor(
         )
     }
 
-    private suspend fun verifyAndBuildArchiveBundle(
+    private data class VerifiedArchiveResult(
+        val manifest: NuxBundleManifest,
+        val manifestSha256: String,
+        val planBytes: ByteArray,
+        val verifiedSignature: NuxVerifiedSignatureInfo?,
+        val archive: NuxArchiveReader,
+    )
+
+    private suspend fun verifyArchiveContents(
         archiveFile: File,
         trust: NuxTrustPolicy,
-        watermarkDir: File,
-        streamDir: File,
-        commitWatermark: Boolean,
-    ): NuxLoadedBundle {
+        watermarkDir: File?,
+        recordWatermark: Boolean,
+    ): VerifiedArchiveResult {
         currentCoroutineContext().ensureActive()
         val archive = NuxArchiveReader(archiveFile)
         if (!archive.contains("manifest.json")) {
@@ -376,6 +385,7 @@ class NuxLoader internal constructor(
         } else {
             null
         }
+        val manifestSha256 = NuxBundleSignatureVerifier.sha256Hex(manifestBytes)
 
         val (manifest, verifiedSig) = verifySignatureAndParseManifest(
             manifestBytes = manifestBytes,
@@ -401,9 +411,11 @@ class NuxLoader internal constructor(
         val planBytes = archive.readEntry(manifest.program.key, maxBytes = planMax)
         verifyPlanBytes(planBytes, manifest)
 
-        // Verify ALL declared archive assets and Web DOM files BEFORE advancing the
-        // anti-rollback watermark or promoting the archive into cache.
+        // Verify each DISTINCT storage key once across declared assets and Web DOM files
+        // BEFORE advancing the anti-rollback watermark or promoting the archive into cache.
+        val verifiedKeys = HashSet<String>(manifest.assets.size + manifest.webDomFiles.size)
         for (asset in manifest.assets) {
+            if (!verifiedKeys.add(asset.key)) continue
             currentCoroutineContext().ensureActive()
             archive.verifyEntrySha256(
                 path = asset.key,
@@ -412,6 +424,7 @@ class NuxLoader internal constructor(
             )
         }
         for (web in manifest.webDomFiles) {
+            if (!verifiedKeys.add(web.key)) continue
             currentCoroutineContext().ensureActive()
             archive.verifyEntrySha256(
                 path = web.key,
@@ -421,41 +434,116 @@ class NuxLoader internal constructor(
         }
 
         currentCoroutineContext().ensureActive()
-        if (commitWatermark) {
-            commitAntiRollbackIfNeeded(manifest, trust, watermarkDir)
-        }
+        checkOrCommitAntiRollback(manifest, manifestSha256, trust, watermarkDir, record = recordWatermark)
+        return VerifiedArchiveResult(
+            manifest = manifest,
+            manifestSha256 = manifestSha256,
+            planBytes = planBytes,
+            verifiedSignature = verifiedSig,
+            archive = archive,
+        )
+    }
 
+    private fun buildArchiveLoadedBundle(
+        verified: VerifiedArchiveResult,
+        trust: NuxTrustPolicy,
+        streamDir: File,
+        recoverArchive: (suspend (expectedManifestSha256: String) -> NuxArchiveReader)? = null,
+    ): NuxLoadedBundle {
         val reader = object : NuxAssetReader {
+            @Volatile
+            private var activeArchive: NuxArchiveReader = verified.archive
+
+            override val supportsRefetchAfterEviction: Boolean = recoverArchive != null
+
             override suspend fun readAssetBytes(asset: NuxManifestAsset): ByteArray {
                 val limit = asset.sizeBytes.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                return archive.readEntry(asset.key, maxBytes = limit)
+                return try {
+                    activeArchive.readEntry(asset.key, maxBytes = limit)
+                } catch (err: Throwable) {
+                    if (recoverArchive != null && (err is NuxError.IoError || err is NuxError.InvalidArchive || err is NuxError.IntegrityMismatch)) {
+                        val repaired = recoverArchive.invoke(verified.manifestSha256)
+                        activeArchive = repaired
+                        repaired.readEntry(asset.key, maxBytes = limit)
+                    } else {
+                        throw err
+                    }
+                }
             }
 
             override suspend fun writeAssetToFile(asset: NuxManifestAsset, destination: File): Boolean {
                 val limit = asset.sizeBytes.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                archive.extractEntryToFile(
-                    path = asset.key,
-                    destination = destination,
-                    expectedSize = asset.sizeBytes,
-                    expectedSha256 = asset.sha256,
-                    maxBytes = limit,
-                )
-                return true
+                return try {
+                    activeArchive.extractEntryToFile(
+                        path = asset.key,
+                        destination = destination,
+                        expectedSize = asset.sizeBytes,
+                        expectedSha256 = asset.sha256,
+                        maxBytes = limit,
+                    )
+                    true
+                } catch (err: Throwable) {
+                    if (recoverArchive != null && (err is NuxError.IoError || err is NuxError.InvalidArchive || err is NuxError.IntegrityMismatch)) {
+                        val repaired = recoverArchive.invoke(verified.manifestSha256)
+                        activeArchive = repaired
+                        repaired.extractEntryToFile(
+                            path = asset.key,
+                            destination = destination,
+                            expectedSize = asset.sizeBytes,
+                            expectedSha256 = asset.sha256,
+                            maxBytes = limit,
+                        )
+                        true
+                    } else {
+                        throw err
+                    }
+                }
+            }
+
+            override suspend fun evictAsset(asset: NuxManifestAsset) {
+                if (recoverArchive != null) {
+                    val repaired = runCatching { recoverArchive.invoke(verified.manifestSha256) }.getOrNull()
+                    if (repaired != null) {
+                        activeArchive = repaired
+                    }
+                }
             }
         }
         val byteSource = NuxVerifiedByteSource(
-            manifest = manifest,
+            manifest = verified.manifest,
             trust = trust,
             reader = reader,
             tempVideoDir = streamDir,
             ioDispatcher = ioDispatcher,
         )
         return NuxLoadedBundle(
-            manifest = manifest,
-            verifiedPlanBytes = planBytes,
-            verifiedSignature = verifiedSig,
+            manifest = verified.manifest,
+            verifiedPlanBytes = verified.planBytes,
+            verifiedSignature = verified.verifiedSignature,
             trust = trust,
             byteSource = byteSource,
+        )
+    }
+
+    private suspend fun verifyAndBuildArchiveBundle(
+        archiveFile: File,
+        trust: NuxTrustPolicy,
+        watermarkDir: File?,
+        streamDir: File,
+        commitWatermark: Boolean,
+        recoverArchive: (suspend (expectedManifestSha256: String) -> NuxArchiveReader)? = null,
+    ): NuxLoadedBundle {
+        val verified = verifyArchiveContents(
+            archiveFile = archiveFile,
+            trust = trust,
+            watermarkDir = watermarkDir,
+            recordWatermark = commitWatermark,
+        )
+        return buildArchiveLoadedBundle(
+            verified = verified,
+            trust = trust,
+            streamDir = streamDir,
+            recoverArchive = recoverArchive,
         )
     }
 
@@ -590,12 +678,58 @@ class NuxLoader internal constructor(
         cacheKey: String,
         entryDir: File,
         archivesDir: File,
-        watermarkDir: File,
+        watermarkDir: File?,
         isBackgroundRefresh: Boolean,
     ): NuxLoadedBundle {
         val snapshotFile = File(entryDir, ARCHIVE_SNAPSHOT_FILE)
         val entryLock = cacheLockFor(entryDir.absolutePath)
         val streamDir = File(entryDir, "stream")
+        val remoteRoot = entryDir.parentFile
+
+        val recoverArchive: (suspend (String) -> NuxArchiveReader)? =
+            if (source.cachePolicy == NuxCachePolicy.CACHE_ONLY) {
+                null
+            } else {
+                { expectedManifestSha256 ->
+                    if (!archivesDir.exists()) archivesDir.mkdirs()
+                    val temp = File(archivesDir, ".recover-${UUID.randomUUID()}.tmp")
+                    try {
+                        val fetched = fetchToFileWithContainment(
+                            requestUri = archiveUri,
+                            containmentBaseUri = archiveUri,
+                            isArchiveContainment = true,
+                            trust = source.trust,
+                            maxBytes = NuxArchiveLimits.DEFAULT_MAX_ARCHIVE_FILE_BYTES.toLong(),
+                            etag = null,
+                            destination = temp,
+                        )
+                        if (fetched.statusCode !in 200..299) {
+                            throw NuxError.NetworkError("HTTP ${fetched.statusCode} recovering remote archive")
+                        }
+                        val recovered = verifyArchiveContents(
+                            archiveFile = temp,
+                            trust = source.trust,
+                            watermarkDir = watermarkDir,
+                            recordWatermark = false,
+                        )
+                        if (recovered.manifestSha256 != expectedManifestSha256) {
+                            throw NuxError.IntegrityMismatch("manifest.json")
+                        }
+                        val immutableFile = promoteImmutableArchiveFile(
+                            tempFile = temp,
+                            archivesDir = archivesDir,
+                            expectedSize = fetched.sizeBytes,
+                            expectedSha256 = fetched.sha256,
+                        )
+                        synchronized(entryLock) {
+                            writeArchiveSnapshot(snapshotFile, ArchiveSnapshot(archiveSha256 = fetched.sha256, etag = fetched.etag))
+                        }
+                        NuxArchiveReader(immutableFile)
+                    } finally {
+                        if (temp.exists()) runCatching { temp.delete() }
+                    }
+                }
+            }
 
         suspend fun tryLoadCached(rethrowPolicyFailures: Boolean = false): Pair<NuxLoadedBundle, String?>? {
             val snap = synchronized(entryLock) { readArchiveSnapshot(snapshotFile) } ?: return null
@@ -608,16 +742,18 @@ class NuxLoader internal constructor(
                     watermarkDir = watermarkDir,
                     streamDir = streamDir,
                     commitWatermark = true,
+                    recoverArchive = recoverArchive,
                 )
                 bundle to snap.etag
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (err: Throwable) {
-                if (err is NuxError.IntegrityMismatch ||
-                    err is NuxError.InvalidArchive ||
-                    err is NuxError.SignatureInvalid ||
-                    err is NuxError.AssetNotFound
-                ) {
+                // Only delete shared content-addressed archive bytes when the file is
+                // physically corrupt (actual SHA-256 != content-addressed filename).
+                // Policy mismatches such as `SignatureInvalid` from a caller with
+                // different signing pins must NOT delete shared archives!
+                val physicallyCorrupt = isFilePhysicallyCorrupt(immutableFile, snap.archiveSha256)
+                if (physicallyCorrupt) {
                     synchronized(entryLock) {
                         val current = readArchiveSnapshot(snapshotFile)
                         if (current?.archiveSha256 == snap.archiveSha256) {
@@ -625,6 +761,13 @@ class NuxLoader internal constructor(
                         }
                     }
                     runCatching { immutableFile.delete() }
+                } else if (err is NuxError.InvalidArchive || err is NuxError.AssetNotFound) {
+                    synchronized(entryLock) {
+                        val current = readArchiveSnapshot(snapshotFile)
+                        if (current?.archiveSha256 == snap.archiveSha256) {
+                            runCatching { snapshotFile.delete() }
+                        }
+                    }
                 }
                 if (rethrowPolicyFailures && (err is NuxError.VersionRollback || err is NuxError.ManifestExpired || err is NuxError.BundleIdMismatch)) {
                     throw err
@@ -679,12 +822,15 @@ class NuxLoader internal constructor(
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (networkError: Throwable) {
-                if (!isBackgroundRefresh && source.cachePolicy == NuxCachePolicy.NETWORK_FIRST_WITH_FALLBACK) {
+            } catch (networkError: NuxError.NetworkError) {
+                // Only fall back on transient transport failures, never on BoundaryEscape, LimitExceeded, or policy errors.
+                if (!isBackgroundRefresh &&
+                    source.cachePolicy == NuxCachePolicy.NETWORK_FIRST_WITH_FALLBACK &&
+                    networkError.cause is IOException
+                ) {
                     tryLoadCached()?.first?.let { return it }
                 }
-                if (networkError is NuxError) throw networkError
-                throw NuxError.NetworkError(networkError.message ?: "Failed to fetch remote archive", networkError)
+                throw networkError
             }
 
             if (fetched.statusCode == 304) {
@@ -704,19 +850,25 @@ class NuxLoader internal constructor(
                 }
                 return promoteVerifiedRemoteArchive(
                     tempFile = tempFile,
+                    archiveSize = fresh.sizeBytes,
                     archiveSha256 = fresh.sha256,
                     etag = fresh.etag,
                     source = source,
                     archivesDir = archivesDir,
+                    remoteRoot = remoteRoot,
                     snapshotFile = snapshotFile,
                     entryLock = entryLock,
                     watermarkDir = watermarkDir,
                     streamDir = streamDir,
+                    recoverArchive = recoverArchive,
                 )
             }
 
             if (fetched.statusCode !in 200..299) {
-                if (!isBackgroundRefresh && source.cachePolicy == NuxCachePolicy.NETWORK_FIRST_WITH_FALLBACK) {
+                if (!isBackgroundRefresh &&
+                    source.cachePolicy == NuxCachePolicy.NETWORK_FIRST_WITH_FALLBACK &&
+                    isTransientHttpStatus(fetched.statusCode)
+                ) {
                     tryLoadCached()?.first?.let { return it }
                 }
                 throw NuxError.NetworkError("HTTP ${fetched.statusCode} fetching remote archive")
@@ -724,14 +876,17 @@ class NuxLoader internal constructor(
 
             return promoteVerifiedRemoteArchive(
                 tempFile = tempFile,
+                archiveSize = fetched.sizeBytes,
                 archiveSha256 = fetched.sha256,
                 etag = fetched.etag,
                 source = source,
                 archivesDir = archivesDir,
+                remoteRoot = remoteRoot,
                 snapshotFile = snapshotFile,
                 entryLock = entryLock,
                 watermarkDir = watermarkDir,
                 streamDir = streamDir,
+                recoverArchive = recoverArchive,
             )
         } finally {
             if (tempFile.exists()) runCatching { tempFile.delete() }
@@ -740,52 +895,131 @@ class NuxLoader internal constructor(
 
     private suspend fun promoteVerifiedRemoteArchive(
         tempFile: File,
+        archiveSize: Long,
         archiveSha256: String,
         etag: String?,
         source: NuxSource.Remote,
         archivesDir: File,
+        remoteRoot: File?,
         snapshotFile: File,
         entryLock: Any,
-        watermarkDir: File,
+        watermarkDir: File?,
         streamDir: File,
+        recoverArchive: (suspend (String) -> NuxArchiveReader)?,
     ): NuxLoadedBundle {
-        // Verify full archive (manifest + signature + plan + ALL assets + webDom) BEFORE
-        // advancing the watermark or promoting into the immutable archive store.
-        val immutableFile = File(archivesDir, "$archiveSha256.nux")
-        verifyAndBuildArchiveBundle(
+        // 1. Verify full archive ONCE (manifest + signature + plan + distinct assets/webDom)
+        //    and precheck anti-rollback watermark (record = false) BEFORE writing cache.
+        val verified = verifyArchiveContents(
             archiveFile = tempFile,
             trust = source.trust,
             watermarkDir = watermarkDir,
-            streamDir = streamDir,
-            commitWatermark = false,
+            recordWatermark = false,
         )
         currentCoroutineContext().ensureActive()
 
-        // Promote to content-addressed immutable file first so the returned bundle reads
-        // from a permanent path that later refreshes never overwrite.
-        if (!immutableFile.isFile) {
-            if (!tempFile.renameTo(immutableFile) && !immutableFile.isFile) {
-                tempFile.inputStream().use { input ->
-                    copyStreamBoundedToFile(
-                        input = input,
-                        destination = immutableFile,
-                        maxBytes = NuxArchiveLimits.DEFAULT_MAX_ARCHIVE_FILE_BYTES.toLong(),
-                        what = "archive '$archiveSha256.nux'",
-                    )
+        // 2. Promote verified archive to content-addressed immutable file (replacing any
+        //    corrupt existing file with the same name) and publish snapshot BEFORE committing watermark.
+        val immutableFile = promoteImmutableArchiveFile(
+            tempFile = tempFile,
+            archivesDir = archivesDir,
+            expectedSize = archiveSize,
+            expectedSha256 = archiveSha256,
+        )
+        val previousSnapshot = synchronized(entryLock) {
+            val prev = readArchiveSnapshot(snapshotFile)
+            writeArchiveSnapshot(snapshotFile, ArchiveSnapshot(archiveSha256 = archiveSha256, etag = etag))
+            prev
+        }
+
+        // 3. Commit anti-rollback watermark AFTER cache publication succeeds; restore prior
+        //    snapshot cleanly if watermark commit fails (e.g., concurrent rollback).
+        try {
+            checkOrCommitAntiRollback(
+                manifest = verified.manifest,
+                manifestSha256 = verified.manifestSha256,
+                trust = source.trust,
+                defaultWatermarkDir = watermarkDir,
+                record = true,
+            )
+        } catch (err: Throwable) {
+            synchronized(entryLock) {
+                if (previousSnapshot != null) {
+                    runCatching { writeArchiveSnapshot(snapshotFile, previousSnapshot) }
+                } else {
+                    runCatching { snapshotFile.delete() }
+                }
+            }
+            throw err
+        }
+
+        if (previousSnapshot != null && previousSnapshot.archiveSha256 != archiveSha256) {
+            reclaimSupersededArchives(archivesDir, remoteRoot, keepSha256 = archiveSha256)
+        }
+
+        // Rebind archive reader to the promoted immutable path without re-hashing every entry.
+        val promotedReader = NuxArchiveReader(immutableFile)
+        return buildArchiveLoadedBundle(
+            verified = verified.copy(archive = promotedReader),
+            trust = source.trust,
+            streamDir = streamDir,
+            recoverArchive = recoverArchive,
+        )
+    }
+
+    private fun promoteImmutableArchiveFile(
+        tempFile: File,
+        archivesDir: File,
+        expectedSize: Long,
+        expectedSha256: String,
+    ): File {
+        if (!archivesDir.exists()) archivesDir.mkdirs()
+        val target = File(archivesDir, "$expectedSha256.nux")
+        val lock = cacheLockFor(target.absolutePath)
+        synchronized(lock) {
+            if (target.isFile && NuxVerifiedByteSource.verifyFileSha256(target, expectedSize, expectedSha256)) {
+                runCatching { tempFile.delete() }
+                return target
+            }
+            if (!tempFile.renameTo(target)) {
+                // Fallback when tempFile was on another filesystem: copy into same directory then atomic rename.
+                val localTmp = File(archivesDir, ".promote-${UUID.randomUUID()}.tmp")
+                try {
+                    tempFile.inputStream().use { input ->
+                        copyStreamBoundedToFile(
+                            input = input,
+                            destination = localTmp,
+                            maxBytes = NuxArchiveLimits.DEFAULT_MAX_ARCHIVE_FILE_BYTES.toLong(),
+                            what = "archive '$expectedSha256.nux'",
+                        )
+                    }
+                    if (!localTmp.renameTo(target)) {
+                        throw NuxError.IoError("Failed to atomically promote archive '$expectedSha256.nux'")
+                    }
+                } finally {
+                    if (localTmp.exists()) runCatching { localTmp.delete() }
                 }
             }
         }
-        val finalBundle = verifyAndBuildArchiveBundle(
-            archiveFile = immutableFile,
-            trust = source.trust,
-            watermarkDir = watermarkDir,
-            streamDir = streamDir,
-            commitWatermark = true,
-        )
-        synchronized(entryLock) {
-            writeArchiveSnapshot(snapshotFile, ArchiveSnapshot(archiveSha256 = archiveSha256, etag = etag))
+        return target
+    }
+
+    private fun reclaimSupersededArchives(archivesDir: File, remoteRoot: File?, keepSha256: String) {
+        runCatching {
+            val liveShas = HashSet<String>().apply { add(keepSha256) }
+            remoteRoot?.listFiles()?.forEach { child ->
+                if (child.isDirectory) {
+                    readArchiveSnapshot(File(child, ARCHIVE_SNAPSHOT_FILE))?.archiveSha256?.let(liveShas::add)
+                }
+            }
+            val unreferenced = archivesDir.listFiles()
+                ?.filter { it.isFile && it.name.endsWith(".nux") && it.name.removeSuffix(".nux") !in liveShas }
+                ?.sortedByDescending { it.lastModified() }
+                .orEmpty()
+            // Retain up to 2 recent superseded generations as grace buffer for active bundles.
+            for (stale in unreferenced.drop(2)) {
+                runCatching { stale.delete() }
+            }
         }
-        return finalBundle
     }
 
     private suspend fun loadRemoteDirectory(
@@ -794,7 +1028,7 @@ class NuxLoader internal constructor(
         cacheKey: String,
         entryDir: File,
         blobDir: File,
-        watermarkDir: File,
+        watermarkDir: File?,
         isBackgroundRefresh: Boolean,
     ): NuxLoadedBundle {
         val normalizedBase = ensureDirectoryBaseUri(baseUri)
@@ -812,7 +1046,11 @@ class NuxLoader internal constructor(
                     if (cached != null && NuxVerifiedByteSource.verifyBytesSha256(cached, asset.sizeBytes, asset.sha256)) {
                         return cached
                     }
-                    runCatching { blobFile.delete() }
+                    // Only evict a shared content-addressed blob when its actual SHA-256 is wrong,
+                    // never when another manifest simply declared a mismatched sizeBytes.
+                    if (isFilePhysicallyCorrupt(blobFile, asset.sha256)) {
+                        runCatching { blobFile.delete() }
+                    }
                 }
                 if (source.cachePolicy == NuxCachePolicy.CACHE_ONLY) {
                     throw NuxError.Offline("Cached asset missing for '${asset.path}'")
@@ -874,16 +1112,20 @@ class NuxLoader internal constructor(
             }
 
             override suspend fun evictAsset(asset: NuxManifestAsset) {
-                runCatching { blobFileFor(blobDir, asset.sha256).delete() }
+                val blobFile = blobFileFor(blobDir, asset.sha256)
+                if (!blobFile.isFile || isFilePhysicallyCorrupt(blobFile, asset.sha256)) {
+                    runCatching { blobFile.delete() }
+                }
             }
         }
 
         fun tryLoadCachedDirectory(rethrowPolicyFailures: Boolean = false): Pair<NuxLoadedBundle, String?>? {
             val snapshot = synchronized(entryLock) { readDirectorySnapshot(snapshotFile) } ?: return null
+            val manifestSha256 = NuxBundleSignatureVerifier.sha256Hex(snapshot.manifestBytes)
             val parsed = try {
                 verifySignatureAndParseManifest(snapshot.manifestBytes, snapshot.signatureBytes, source.trust)
             } catch (err: Throwable) {
-                if (err is NuxError.SignatureInvalid || err is NuxError.InvalidManifest) {
+                if (err is NuxError.InvalidManifest) {
                     synchronized(entryLock) {
                         val current = readDirectorySnapshot(snapshotFile)
                         if (current != null && current.manifestBytes.contentEquals(snapshot.manifestBytes)) {
@@ -906,11 +1148,13 @@ class NuxLoader internal constructor(
                 readFileBounded(planBlob, manifest.program.sizeBytes, manifest.program.key)
             }.getOrNull() ?: return null
             if (runCatching { verifyPlanBytes(planBytes, manifest) }.isFailure) {
-                runCatching { planBlob.delete() }
+                if (isFilePhysicallyCorrupt(planBlob, manifest.program.sha256)) {
+                    runCatching { planBlob.delete() }
+                }
                 return null
             }
             try {
-                commitAntiRollbackIfNeeded(manifest, source.trust, watermarkDir)
+                checkOrCommitAntiRollback(manifest, manifestSha256, source.trust, watermarkDir, record = true)
             } catch (err: Throwable) {
                 if (rethrowPolicyFailures && err is NuxError.VersionRollback) throw err
                 return null
@@ -1005,8 +1249,16 @@ class NuxLoader internal constructor(
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (networkError: NuxError.NetworkError) {
+        } catch (transient: TransientFetchException) {
             if (!isBackgroundRefresh && source.cachePolicy == NuxCachePolicy.NETWORK_FIRST_WITH_FALLBACK) {
+                tryLoadCachedDirectory()?.first?.let { return it }
+            }
+            throw transient.networkError
+        } catch (networkError: NuxError.NetworkError) {
+            if (!isBackgroundRefresh &&
+                source.cachePolicy == NuxCachePolicy.NETWORK_FIRST_WITH_FALLBACK &&
+                networkError.cause is IOException
+            ) {
                 tryLoadCachedDirectory()?.first?.let { return it }
             }
             throw networkError
@@ -1019,15 +1271,16 @@ class NuxLoader internal constructor(
         source: NuxSource.Remote,
         entryDir: File,
         blobDir: File,
-        watermarkDir: File,
+        watermarkDir: File?,
         snapshotFile: File,
         entryLock: Any,
         buildReader: () -> NuxAssetReader,
     ): NuxLoadedBundle {
         if (manifestResp.statusCode !in 200..299) {
-            throw NuxError.NetworkError("HTTP ${manifestResp.statusCode} fetching manifest.json")
+            throw httpStatusError(manifestResp.statusCode, "fetching manifest.json")
         }
         val manifestBytes = manifestResp.body
+        val manifestSha256 = NuxBundleSignatureVerifier.sha256Hex(manifestBytes)
 
         val signatureBytes: ByteArray? = if (source.trust is NuxTrustPolicy.Signed) {
             val sigUri = resolveChildUri(normalizedBase, "signature.json")
@@ -1043,7 +1296,7 @@ class NuxLoader internal constructor(
                 throw NuxError.SignatureRequired("Remote signed bundle missing signature.json (HTTP 404)")
             }
             if (sigResp.statusCode !in 200..299) {
-                throw NuxError.NetworkError("HTTP ${sigResp.statusCode} fetching signature.json")
+                throw httpStatusError(sigResp.statusCode, "fetching signature.json")
             }
             sigResp.body
         } else {
@@ -1068,7 +1321,9 @@ class NuxLoader internal constructor(
         ) {
             cachedPlan
         } else {
-            runCatching { planBlob.delete() }
+            if (planBlob.isFile && isFilePhysicallyCorrupt(planBlob, manifest.program.sha256)) {
+                runCatching { planBlob.delete() }
+            }
             val planUri = resolveChildUri(normalizedBase, manifest.program.key)
             val planResp = fetchWithContainment(
                 requestUri = planUri,
@@ -1079,18 +1334,20 @@ class NuxLoader internal constructor(
                 etag = null,
             )
             if (planResp.statusCode !in 200..299) {
-                throw NuxError.NetworkError("HTTP ${planResp.statusCode} fetching ${manifest.program.key}")
+                throw httpStatusError(planResp.statusCode, "fetching ${manifest.program.key}")
             }
             planResp.body
         }
         verifyPlanBytes(planBytes, manifest)
         currentCoroutineContext().ensureActive()
-        commitAntiRollbackIfNeeded(manifest, source.trust, watermarkDir)
 
-        // Commit content-addressed plan blob first, then publish manifest + signature + ETag
-        // together as ONE atomic generation snapshot under `entryLock`.
+        // 1. Precheck watermark BEFORE mutating cache so rejected candidates cannot clobber cache.
+        checkOrCommitAntiRollback(manifest, manifestSha256, source.trust, watermarkDir, record = false)
+
+        // 2. Publish verified plan blob + single-generation snapshot BEFORE advancing watermark.
         writeBytesAtomically(planBlob, planBytes)
-        synchronized(entryLock) {
+        val previousSnapshot = synchronized(entryLock) {
+            val prev = readDirectorySnapshot(snapshotFile)
             writeDirectorySnapshot(
                 snapshotFile,
                 DirectorySnapshot(
@@ -1099,6 +1356,21 @@ class NuxLoader internal constructor(
                     etag = manifestResp.etag,
                 ),
             )
+            prev
+        }
+
+        // 3. Commit watermark AFTER cache publish succeeds; restore previous snapshot on failure.
+        try {
+            checkOrCommitAntiRollback(manifest, manifestSha256, source.trust, watermarkDir, record = true)
+        } catch (err: Throwable) {
+            synchronized(entryLock) {
+                if (previousSnapshot != null) {
+                    runCatching { writeDirectorySnapshot(snapshotFile, previousSnapshot) }
+                } else {
+                    runCatching { snapshotFile.delete() }
+                }
+            }
+            throw err
         }
 
         val byteSource = NuxVerifiedByteSource(
@@ -1201,22 +1473,40 @@ class NuxLoader internal constructor(
         NuxBundleManifest.validatePlanHeader(planBytes)
     }
 
-    private fun commitAntiRollbackIfNeeded(
+    private class TransientFetchException(
+        val networkError: NuxError.NetworkError,
+    ) : Exception(networkError.message, networkError)
+
+    private fun isTransientHttpStatus(statusCode: Int): Boolean =
+        statusCode == 429 || statusCode in 500..599
+
+    private fun httpStatusError(statusCode: Int, context: String): Throwable {
+        val err = NuxError.NetworkError("HTTP $statusCode $context")
+        return if (isTransientHttpStatus(statusCode)) TransientFetchException(err) else err
+    }
+
+    private fun checkOrCommitAntiRollback(
         manifest: NuxBundleManifest,
+        manifestSha256: String,
         trust: NuxTrustPolicy,
-        defaultWatermarkDir: File,
+        defaultWatermarkDir: File?,
+        record: Boolean,
     ) {
         if (trust !is NuxTrustPolicy.Signed || !trust.enforceMonotonicVersion) return
         val version = manifest.version
             ?: throw NuxError.VersionRollback(minimum = 1L, actual = null)
         val storeFile = trust.watermarkStoreFile
-            ?: File(defaultWatermarkDir, DEFAULT_WATERMARK_FILE_NAME)
+            ?: defaultWatermarkDir?.let { File(it, DEFAULT_WATERMARK_FILE_NAME) }
+            ?: throw NuxError.InvalidTrustPolicy(
+                "enforceMonotonicVersion requires an Android Context or an explicit watermarkStoreFile",
+            )
         val store = NuxAntiRollbackStore(storeFile)
         store.checkAndRecord(
             bundleId = trust.bundleId,
             publicKeys = trust.publicKeys,
             version = version,
-            record = true,
+            manifestSha256 = manifestSha256,
+            record = record,
         )
     }
 
@@ -1523,18 +1813,33 @@ class NuxLoader internal constructor(
             val copied = input.use { stream ->
                 copyStreamBoundedToFile(stream, temp, maxBytes, what)
             }
-            val target = File(archivesDir, "${copied.sha256}.nux")
-            if (target.isFile && target.length() == copied.sizeBytes) {
-                temp.delete()
-                return StagedFile(target, copied.sizeBytes, copied.sha256)
-            }
-            if (!temp.renameTo(target) && !target.isFile) {
-                throw NuxError.IoError("Failed to promote staged archive '$what'")
-            }
+            val target = promoteImmutableArchiveFile(
+                tempFile = temp,
+                archivesDir = archivesDir,
+                expectedSize = copied.sizeBytes,
+                expectedSha256 = copied.sha256,
+            )
             return StagedFile(target, copied.sizeBytes, copied.sha256)
         } finally {
             if (temp.exists()) runCatching { temp.delete() }
         }
+    }
+
+    private fun isFilePhysicallyCorrupt(file: File, expectedSha256: String): Boolean {
+        if (!file.isFile) return true
+        return runCatching {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(16 * 1024)
+            file.inputStream().use { input ->
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    digest.update(buf, 0, n)
+                }
+            }
+            val actual = digest.digest().joinToString("") { "%02x".format(it) }
+            actual != expectedSha256
+        }.getOrDefault(true)
     }
 
     private fun copyStreamBoundedToFile(
@@ -1726,10 +2031,7 @@ class NuxLoader internal constructor(
                     fos.fd.sync()
                 }
                 if (!temp.renameTo(target)) {
-                    if (target.exists()) target.delete()
-                    if (!temp.renameTo(target)) {
-                        NuxieLog.w("NuxLoader", "Failed to atomically persist cache file ${target.name}")
-                    }
+                    throw NuxError.IoError("Failed to atomically persist cache file ${target.name}")
                 }
             } finally {
                 if (temp.exists()) runCatching { temp.delete() }

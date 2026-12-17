@@ -124,18 +124,14 @@ class NuxVerifiedByteSource internal constructor(
 
         // Materialize verified bytes into a private content-addressed snapshot file
         // so mutable filesystem directories cannot mutate media bytes after verification.
-        val cacheDir = tempVideoDir ?: File(System.getProperty("java.io.tmpdir", "."), "nux-standalone-stream")
-        if (!cacheDir.exists()) cacheDir.mkdirs()
-        val ext = asset.path.substringAfterLast('.', missingDelimiterValue = "bin")
-            .take(12)
-            .filter { it.isLetterOrDigit() }
-            .ifEmpty { "bin" }
-        val target = File(cacheDir, "${asset.sha256}.$ext")
+        val target = materializedSnapshotFile(asset)
+        val cacheDir = target.parentFile
+        if (cacheDir != null && !cacheDir.exists()) cacheDir.mkdirs()
         if (target.isFile && verifyFileSha256(target, asset.sizeBytes, asset.sha256)) {
             return@withContext target
         }
 
-        val temp = File(cacheDir, ".${asset.sha256}.${UUID.randomUUID()}.tmp")
+        val temp = File(cacheDir ?: File("."), ".${asset.sha256}.${UUID.randomUUID()}.tmp")
         try {
             val streamed = reader.writeAssetToFile(asset, temp)
             if (streamed) {
@@ -169,10 +165,21 @@ class NuxVerifiedByteSource internal constructor(
         target
     }
 
-    /** Evicts any cached copy of the asset at [path] (if backed by a cache). */
-    suspend fun evict(path: String) {
+    /** Evicts any cached copy and materialized streaming snapshot of the asset at [path]. */
+    suspend fun evict(path: String) = withContext(ioDispatcher) {
         val asset = resolveAsset(path)
         reader.evictAsset(asset)
+        runCatching { materializedSnapshotFile(asset).delete() }
+        Unit
+    }
+
+    private fun materializedSnapshotFile(asset: NuxManifestAsset): File {
+        val cacheDir = tempVideoDir ?: File(System.getProperty("java.io.tmpdir", "."), "nux-standalone-stream")
+        val ext = asset.path.substringAfterLast('.', missingDelimiterValue = "bin")
+            .take(12)
+            .filter { it.isLetterOrDigit() }
+            .ifEmpty { "bin" }
+        return File(cacheDir, "${asset.sha256}.$ext")
     }
 
     internal fun asMachineByteSource(): NuxMachineByteSource = object : NuxMachineByteSource {

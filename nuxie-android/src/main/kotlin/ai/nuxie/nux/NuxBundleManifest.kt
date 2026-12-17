@@ -4,6 +4,7 @@ import ai.nuxie.sdk.network.StrictJsonValidator
 import ai.nuxie.sdk.sync.SyncJsonCodec
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
+import java.util.Locale
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -196,6 +197,13 @@ data class NuxBundleManifest(
                     limit = MAX_MANIFEST_BYTES.toLong(),
                     actual = bytes.size.toLong(),
                 )
+            }
+            if (bytes.size >= 3 &&
+                (bytes[0].toInt() and 0xFF) == 0xEF &&
+                (bytes[1].toInt() and 0xFF) == 0xBB &&
+                (bytes[2].toInt() and 0xFF) == 0xBF
+            ) {
+                throw NuxError.InvalidManifest("manifest.json must not start with a UTF-8 BOM")
             }
             val text = try {
                 val decoded = Charsets.UTF_8.newDecoder()
@@ -489,8 +497,14 @@ data class NuxBundleManifest(
                     mode = requireNonEmptyString(specObj["mode"], "shaderSpec.mode"),
                 )
             }
-            if (kind == "shader" && shaderSpec == null) {
-                throw NuxError.InvalidManifest("shader asset '$path' requires shaderSpec metadata")
+            if (kind == "shader") {
+                if (shaderSpec == null) {
+                    throw NuxError.InvalidManifest("shader asset '$path' requires shaderSpec metadata")
+                }
+                val normalizedMime = contentType.substringBefore(';').trim().lowercase(Locale.ROOT)
+                if (normalizedMime != "application/octet-stream") {
+                    throw NuxError.UnsupportedMediaType(path, contentType)
+                }
             }
             if (kind != "shader" && shaderSpec != null) {
                 throw NuxError.InvalidManifest("non-shader asset '$path' must not declare shaderSpec")
@@ -520,7 +534,13 @@ data class NuxBundleManifest(
             if (element == null || element is JsonNull) return null
             val obj = element as? JsonObject
                 ?: throw NuxError.InvalidManifest("capabilities must be an object")
-            val clientExterns = (obj["clientExterns"] as? JsonArray)?.map { item ->
+            fun optionalArray(field: String): JsonArray? {
+                val raw = obj[field] ?: return null
+                if (raw is JsonNull) return null
+                return raw as? JsonArray
+                    ?: throw NuxError.InvalidManifest("capabilities.$field must be an array")
+            }
+            val clientExterns = optionalArray("clientExterns")?.map { item ->
                 val e = item as? JsonObject ?: throw NuxError.InvalidManifest("clientExterns[] must be an object")
                 NuxManifestExtern(
                     kind = requireNonEmptyString(e["kind"], "clientExterns[].kind"),
@@ -528,20 +548,22 @@ data class NuxBundleManifest(
                     name = requireNonEmptyString(e["name"], "clientExterns[].name"),
                 )
             } ?: emptyList()
-            val entryEvents = (obj["entryEvents"] as? JsonArray)?.map { item ->
+            val entryEvents = optionalArray("entryEvents")?.map { item ->
                 val e = item as? JsonObject ?: throw NuxError.InvalidManifest("entryEvents[] must be an object")
-                val params = (e["params"] as? JsonArray)?.map {
+                val paramsRaw = e["params"] as? JsonArray
+                    ?: throw NuxError.InvalidManifest("entryEvents[].params must be an array")
+                val params = paramsRaw.map {
                     requireNonEmptyString(it, "entryEvents[].params[]")
-                } ?: emptyList()
+                }
                 NuxManifestEntryEvent(
                     name = requireNonEmptyString(e["name"], "entryEvents[].name"),
                     params = params,
                 )
             } ?: emptyList()
-            val libraries = (obj["libraries"] as? JsonArray)?.map {
+            val libraries = optionalArray("libraries")?.map {
                 requireNonEmptyString(it, "capabilities.libraries[]")
             } ?: emptyList()
-            val requiredClientResources = (obj["requiredClientResources"] as? JsonArray)?.map { item ->
+            val requiredClientResources = optionalArray("requiredClientResources")?.map { item ->
                 val e = item as? JsonObject ?: throw NuxError.InvalidManifest("requiredClientResources[] must be an object")
                 NuxManifestClientResource(
                     name = requireNonEmptyString(e["name"], "requiredClientResources[].name"),
