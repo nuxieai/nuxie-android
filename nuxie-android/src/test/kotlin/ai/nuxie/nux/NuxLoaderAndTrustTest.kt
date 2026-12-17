@@ -29,7 +29,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 
+@RunWith(RobolectricTestRunner::class)
 class NuxLoaderAndTrustTest {
 
     @get:Rule
@@ -927,7 +931,7 @@ class NuxLoaderAndTrustTest {
         )
         val fakeFilesDir = temp.newFolder("ctx-files")
         val fakeCacheDir = temp.newFolder("ctx-cache")
-        val fakeContext = object : ContextWrapper(null) {
+        val fakeContext = object : ContextWrapper(RuntimeEnvironment.getApplication()) {
             override fun getApplicationContext(): Context = this
             override fun getFilesDir(): File = fakeFilesDir
             override fun getCacheDir(): File = fakeCacheDir
