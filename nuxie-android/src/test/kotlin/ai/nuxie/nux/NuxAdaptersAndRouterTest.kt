@@ -533,6 +533,46 @@ class NuxAdaptersAndRouterTest {
         }
         assertEquals(0, backend.queryActiveInAppCount)
 
+        // product() also propagates failed ownership query instead of reporting owned=false
+        try {
+            adapter.product("pro_sub:annual")
+            fail("Expected NuxStoreError.Offline when product() ownership query fails")
+        } catch (_: NuxStoreError.Offline) {
+        }
+        backend.activeSubsErrorCode = null
+
+        // restore() returns FAILED when the only unacknowledged purchase fails acknowledgement
+        backend.activeSubs = listOf(
+            PlayPurchase(
+                purchaseToken = "tok-restore-fail",
+                packageName = "ai.nuxie.test",
+                products = listOf("pro_sub"),
+                state = StoredPurchaseState.PURCHASED,
+                acknowledged = false,
+                obfuscatedAccountId = null,
+                originalJson = "{}",
+                signature = "",
+            ),
+        )
+        backend.acknowledgeResponseCode = BillingClient.BillingResponseCode.ERROR
+        assertEquals(NuxStorePurchaseStatus.FAILED, adapter.restore())
+        backend.acknowledgeResponseCode = BillingClient.BillingResponseCode.OK
+        assertEquals(NuxStorePurchaseStatus.COMPLETED, adapter.restore())
+
+        // Constructor-derived Activity fallback is preserved when session supplies null Activity
+        val activityOnlyAdapter = NuxPlayBillingAdapter(context = activity)
+        val (boundActivityAdapter, ownsActivityAdapter) = activityOnlyAdapter.bindContextIfNeeded(
+            contextProvider = { RuntimeEnvironment.getApplication() },
+            activityProvider = { null },
+        )
+        assertTrue(ownsActivityAdapter)
+        val actField = NuxPlayBillingAdapter::class.java.getDeclaredField("activityProvider")
+        actField.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val boundActProvider = actField.get(boundActivityAdapter) as () -> Activity?
+        assertEquals(activity, boundActProvider())
+        boundActivityAdapter.close()
+
         // Explicit activityProvider without context is preserved when binding session defaults
         var explicitProviderCalled = false
         val explicitOnlyActivity = NuxPlayBillingAdapter(activityProvider = {
@@ -558,8 +598,11 @@ class NuxAdaptersAndRouterTest {
     fun lazyBillingBackendSettlesWaitersOnDisconnectAndSynchronousStartFailure() = runTest {
         var stateListener: BillingClientStateListener? = null
         var throwOnStart = false
+        var clientReady = false
+        var queryStarted = false
+        var ackCalls = 0
         val fakeClient = object : BillingClientAdapter {
-            override val isReady: Boolean = false
+            override val isReady: Boolean get() = clientReady
             override fun startConnection(listener: BillingClientStateListener) {
                 if (throwOnStart) throw IllegalStateException("start failed")
                 stateListener = listener
@@ -567,8 +610,13 @@ class NuxAdaptersAndRouterTest {
             override fun endConnection() {}
             override fun queryProductDetailsAsync(params: QueryProductDetailsParams, listener: ProductDetailsResponseListener) {}
             override fun launchBillingFlow(activity: Activity, params: BillingFlowParams): BillingResult = billingResult(BillingClient.BillingResponseCode.ERROR)
-            override fun queryPurchasesAsync(params: QueryPurchasesParams, listener: PurchasesResponseListener) {}
-            override fun acknowledgePurchase(params: AcknowledgePurchaseParams, listener: AcknowledgePurchaseResponseListener) {}
+            override fun queryPurchasesAsync(params: QueryPurchasesParams, listener: PurchasesResponseListener) {
+                queryStarted = true
+                // Intentionally hold callback to verify disconnect fails pendingResponses
+            }
+            override fun acknowledgePurchase(params: AcknowledgePurchaseParams, listener: AcknowledgePurchaseResponseListener) {
+                ackCalls += 1
+            }
             override fun consumeAsync(params: ConsumeParams, listener: ConsumeResponseListener) {}
         }
 
@@ -585,6 +633,20 @@ class NuxAdaptersAndRouterTest {
         val disconnectErr = pending.await().exceptionOrNull() as? BillingUnavailableException
         assertNotNull("Expected BillingUnavailableException on disconnect", disconnectErr)
         assertEquals(BillingClient.BillingResponseCode.SERVICE_DISCONNECTED, disconnectErr!!.responseCode)
+
+        // Disconnect while a post-setup query is in flight settles pendingResponses too
+        val postSetupQuery = async { runCatching { backend.queryActive(BillingClient.ProductType.SUBS) } }
+        testScheduler.runCurrent()
+        clientReady = true
+        stateListener!!.onBillingSetupFinished(billingResult(BillingClient.BillingResponseCode.OK))
+        testScheduler.runCurrent()
+        assertTrue(queryStarted)
+        assertEquals("Read-only connect must not acknowledge unmanaged purchases", 0, ackCalls)
+        clientReady = false
+        stateListener!!.onBillingServiceDisconnected()
+        val inFlightErr = postSetupQuery.await().exceptionOrNull() as? BillingUnavailableException
+        assertNotNull("Expected BillingUnavailableException on in-flight disconnect", inFlightErr)
+        assertEquals(BillingClient.BillingResponseCode.SERVICE_DISCONNECTED, inFlightErr!!.responseCode)
 
         // Synchronous exception from startConnection resets state cleanly
         throwOnStart = true
@@ -831,12 +893,18 @@ class NuxAdaptersAndRouterTest {
             assertTrue(file.isFile)
             assertArrayEquals(byteArrayOf(4, 5, 6), file.readBytes())
 
-            // Retirement deletes file; write returns false, writeIfActive returns true, neither recreates file
+            // Retirement deletes file once; subsequent retireAndRemove must NOT delete a
+            // newer checkpoint file written by a replacement session at the same path
             writer.retireAndRemove()
             assertFalse(file.exists())
             assertFalse(writer.write(byteArrayOf(7, 8, 9)))
             assertTrue(writer.writeIfActive(byteArrayOf(7, 8, 9)))
             assertFalse(file.exists())
+
+            file.writeBytes(byteArrayOf(9, 9))
+            writer.retireAndRemove()
+            assertTrue("Idempotent retireAndRemove must not delete replacement file", file.isFile)
+            assertArrayEquals(byteArrayOf(9, 9), file.readBytes())
         } finally {
             dir.deleteRecursively()
         }

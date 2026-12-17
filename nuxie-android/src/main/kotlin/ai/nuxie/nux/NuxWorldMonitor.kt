@@ -91,6 +91,7 @@ internal class NuxCheckpointWriter(
      */
     fun retireAndRemove() {
         synchronized(lock) {
+            if (retired) return
             retired = true
             lastWritten = null
             runCatching { file.delete() }

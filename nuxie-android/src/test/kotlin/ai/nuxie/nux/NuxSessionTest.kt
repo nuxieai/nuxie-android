@@ -116,6 +116,7 @@ class NuxSessionTest {
                     "theme" to NuxValue.StringValue("light"),
                     "count" to NuxValue.Number(1.0),
                 ),
+                colorScheme = NuxColorSchemeMode.DARK,
                 onOutcome = { outcomes.add(it) },
             ),
             dispatcher = dispatcher,
@@ -131,6 +132,9 @@ class NuxSessionTest {
         testScheduler.advanceUntilIdle()
 
         assertTrue(session.isOpen)
+        assertEquals("android", api.lastEnvironmentPlatform)
+        assertEquals(true, api.lastEnvironmentDark)
+        assertEquals(0, api.diskCallCount)
         assertEquals(false, api.lastOnline)
         assertEquals(true, api.lastClear)
         assertTrue(api.clockSetCount > 0)
@@ -357,6 +361,12 @@ class NuxSessionTest {
             assertEquals(listOf<NuxOutcome>(NuxOutcome.Dismissed("host_dismissed")), s2Outcomes)
             assertTrue(api2.closedCalled)
             assertTrue(api2.sessionFreed)
+
+            // Repeated dismiss() on an already-dismissed session must NOT delete a newer checkpoint
+            checkpointFile.writeBytes(byteArrayOf(0x77, 0x88.toByte()))
+            s2.dismiss(reason = "duplicate")
+            assertTrue(checkpointFile.isFile)
+            assertArrayEquals(byteArrayOf(0x77, 0x88.toByte()), checkpointFile.readBytes())
         } finally {
             dir.deleteRecursively()
         }
@@ -836,6 +846,9 @@ class NuxSessionTest {
 
         var sessionFreed = false
         var clockSetCount = 0
+        var lastEnvironmentPlatform: String? = null
+        var lastEnvironmentDark: Boolean? = null
+        var diskCallCount = 0
         var lastOnline: Boolean? = null
         var lastClear: Boolean? = null
         var startedEvent: String? = null
@@ -945,7 +958,12 @@ class NuxSessionTest {
             localeUtf8: ByteArray,
             platformUtf8: ByteArray,
             nowMillis: Long,
-        ): Int = NUX_MACHINE_OK
+        ): Int {
+            lastEnvironmentDark = dark
+            lastEnvironmentPlatform = platformUtf8.decodeToString()
+            pendingEffects = emptyArray()
+            return NUX_MACHINE_OK
+        }
 
         override fun setPlace(
             handle: Long,
@@ -1035,6 +1053,7 @@ class NuxSessionTest {
         }
 
         override fun disk(handle: Long, statusOut: IntArray): ByteArray {
+            diskCallCount++
             statusOut[0] = NUX_MACHINE_OK
             return diskBytes
         }
