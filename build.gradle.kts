@@ -50,6 +50,15 @@ apiValidation {
 subprojects {
   group = rootProject.group
   version = rootProject.version
+  tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    val override = providers.systemProperty("robolectric.dependency.repo.url").orNull
+    if (!systemProperties.containsKey("robolectric.dependency.repo.url") && override.isNullOrBlank()) {
+      systemProperty(
+        "robolectric.dependency.repo.url",
+        "https://maven-central.storage-download.googleapis.com/maven2",
+      )
+    }
+  }
 }
 
 val verifyProviderBoundary = tasks.register("verifyProviderBoundary") {
