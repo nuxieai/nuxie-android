@@ -275,6 +275,7 @@ class NuxSdkWiringTest {
             registerLifecycle = false,
             nuxExperiences = runner,
             billingClientFactory = InertBillingClientAdapter.factory,
+            debugBuild = true,
         )
         Nuxie.setup(context, config)
         val core = requireNotNull(Nuxie.core)

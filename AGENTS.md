@@ -19,7 +19,8 @@
   No `java.time` anywhere in SDK
   sources — it would force host apps below minSdk 26 into core-library
   desugaring. Timestamps are epoch millis (`Long`).
-- Kotlin sources use the `ai.nuxie.sdk` package root.
+- Kotlin sources use the `ai.nuxie.sdk` package root (and `ai.nuxie.nux` for the
+  standalone zero-cloud Nux API).
 - The public surface is guarded by `./gradlew apiCheck`. Regenerate its
   baseline for an intentional API change with `./gradlew apiDump`.
 - Sync fixtures with `scripts/sync-fixtures.sh <path-to-nuxie-ios-checkout>`.

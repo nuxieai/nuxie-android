@@ -70,9 +70,18 @@ internal class NuxAntiRollbackStore(
     }
 
     private fun readStoreMap(): MutableMap<String, Long> {
-        if (!storeFile.isFile) return LinkedHashMap()
-        val raw = runCatching { storeFile.readBytes() }.getOrNull() ?: return LinkedHashMap()
-        if (raw.isEmpty()) return LinkedHashMap()
+        if (!storeFile.exists()) return LinkedHashMap()
+        if (!storeFile.isFile) {
+            throw NuxError.IoError("Anti-rollback watermark store path is not a regular file: ${storeFile.name}")
+        }
+        val raw = try {
+            storeFile.readBytes()
+        } catch (error: Throwable) {
+            throw NuxError.IoError("Failed to read anti-rollback watermark store ${storeFile.name}: ${error.message}")
+        }
+        if (raw.isEmpty()) {
+            throw NuxError.IoError("Empty anti-rollback watermark store at ${storeFile.name}")
+        }
         val obj = runCatching {
             SyncJsonCodec.parseObject(raw.decodeToString())
         }.getOrNull() ?: throw NuxError.IoError("Corrupt anti-rollback watermark store at ${storeFile.name}")
