@@ -13,16 +13,22 @@ import kotlinx.serialization.json.longOrNull
 
 /**
  * Opt-in persistent monotonic version watermark store defending signed OTA
- * bundles against version rollback attacks (`NuxTrustPolicy.Signed(enforceMonotonicVersion = true)`).
+ * bundles against version rollback and same-version digest substitution attacks
+ * (`NuxTrustPolicy.Signed(enforceMonotonicVersion = true)`).
  *
- * Keys are scoped by `(bundleId, sortedKeyFingerprints)` so rotating keys or
- * switching signing roots stays isolated without cross-bundle interference.
- * Uses canonical-path in-process locking plus cross-process `FileChannel.lock()`
- * and atomic temp-fsync-rename writes.
+ * Keys are scoped by `(bundleId, sortedKeyFingerprints)` and each entry binds
+ * the highest observed `version` to its verified `manifestSha256`. Uses
+ * canonical-path in-process locking plus cross-process `FileChannel.lock()`
+ * and atomic temp-fsync-rename writes without deleting the prior committed file.
  */
 internal class NuxAntiRollbackStore(
     file: File,
 ) {
+    internal data class WatermarkEntry(
+        val version: Long,
+        val manifestSha256: String,
+    )
+
     private val storeFile: File = canonicalizeOrAbsolute(file)
     private val lockFile: File = File("${storeFile.path}.lock")
 
@@ -30,26 +36,40 @@ internal class NuxAntiRollbackStore(
         bundleId: String,
         publicKeys: List<NuxPublicKey>,
         version: Long,
+        manifestSha256: String,
         record: Boolean,
     ) {
         if (version < 1L) {
             throw NuxError.VersionRollback(minimum = 1L, actual = version)
         }
+        if (manifestSha256.length != 64 || manifestSha256.any { it !in '0'..'9' && it !in 'a'..'f' }) {
+            throw NuxError.InvalidManifest("manifestSha256 must be 64 lowercase hex characters")
+        }
         val key = scopeKey(bundleId, publicKeys)
         withLockedStore {
             val map = readStoreMap()
             val recorded = map[key]
-            if (recorded != null && version < recorded) {
-                throw NuxError.VersionRollback(minimum = recorded, actual = version)
+            if (recorded != null) {
+                if (version < recorded.version) {
+                    throw NuxError.VersionRollback(minimum = recorded.version, actual = version)
+                }
+                if (version == recorded.version && recorded.manifestSha256 != manifestSha256) {
+                    throw NuxError.VersionRollback(minimum = recorded.version + 1L, actual = version)
+                }
             }
-            if (record && (recorded == null || version > recorded)) {
-                map[key] = version
+            if (record && (recorded == null || version > recorded.version)) {
+                map[key] = WatermarkEntry(version = version, manifestSha256 = manifestSha256)
                 writeStoreMapAtomically(map)
             }
         }
     }
 
     fun recordedVersion(bundleId: String, publicKeys: List<NuxPublicKey>): Long? {
+        val key = scopeKey(bundleId, publicKeys)
+        return withLockedStore { readStoreMap()[key]?.version }
+    }
+
+    fun recordedEntry(bundleId: String, publicKeys: List<NuxPublicKey>): WatermarkEntry? {
         val key = scopeKey(bundleId, publicKeys)
         return withLockedStore { readStoreMap()[key] }
     }
@@ -69,7 +89,7 @@ internal class NuxAntiRollbackStore(
         }
     }
 
-    private fun readStoreMap(): MutableMap<String, Long> {
+    private fun readStoreMap(): MutableMap<String, WatermarkEntry> {
         if (!storeFile.exists()) return LinkedHashMap()
         if (!storeFile.isFile) {
             throw NuxError.IoError("Anti-rollback watermark store path is not a regular file: ${storeFile.name}")
@@ -85,20 +105,26 @@ internal class NuxAntiRollbackStore(
         val obj = runCatching {
             SyncJsonCodec.parseObject(raw.decodeToString())
         }.getOrNull() ?: throw NuxError.IoError("Corrupt anti-rollback watermark store at ${storeFile.name}")
-        val out = LinkedHashMap<String, Long>(obj.size)
+        val out = LinkedHashMap<String, WatermarkEntry>(obj.size)
         for ((k, v) in obj) {
-            val prim = v as? JsonPrimitive
-            val parsed = prim?.takeUnless { it.isString }?.longOrNull
-                ?: throw NuxError.IoError("Malformed version entry in anti-rollback store")
-            if (parsed < 1L) {
+            val entryObj = v as? JsonObject
+                ?: throw NuxError.IoError("Malformed watermark entry in anti-rollback store")
+            val versionPrim = entryObj["version"] as? JsonPrimitive
+            val parsedVersion = versionPrim?.takeUnless { it.isString }?.longOrNull
+                ?: throw NuxError.IoError("Malformed version in anti-rollback store")
+            if (parsedVersion < 1L) {
                 throw NuxError.IoError("Invalid non-positive watermark in anti-rollback store")
             }
-            out[k] = parsed
+            val shaPrim = entryObj["manifestSha256"] as? JsonPrimitive
+            val sha = shaPrim?.takeIf { it.isString }?.content
+                ?.takeIf { it.length == 64 && it.all { ch -> ch in '0'..'9' || ch in 'a'..'f' } }
+                ?: throw NuxError.IoError("Malformed manifestSha256 in anti-rollback store")
+            out[k] = WatermarkEntry(version = parsedVersion, manifestSha256 = sha)
         }
         return out
     }
 
-    private fun writeStoreMapAtomically(map: Map<String, Long>) {
+    private fun writeStoreMapAtomically(map: Map<String, WatermarkEntry>) {
         val parent = storeFile.parentFile
         if (parent != null && !parent.exists()) {
             parent.mkdirs()
@@ -106,7 +132,14 @@ internal class NuxAntiRollbackStore(
         val json = JsonObject(
             map.entries
                 .sortedWith { a, b -> NuxValue.compareUtf8(a.key, b.key) }
-                .associate { (k, v) -> k to JsonPrimitive(v) },
+                .associate { (k, entry) ->
+                    k to JsonObject(
+                        linkedMapOf(
+                            "manifestSha256" to JsonPrimitive(entry.manifestSha256),
+                            "version" to JsonPrimitive(entry.version),
+                        ),
+                    )
+                },
         ).toString().encodeToByteArray()
 
         val temp = File(parent ?: File("."), ".${storeFile.name}.${UUID.randomUUID()}.tmp")
@@ -115,11 +148,10 @@ internal class NuxAntiRollbackStore(
                 fos.write(json)
                 fos.fd.sync()
             }
+            // POSIX atomic rename replaces an existing file without deleting it first,
+            // preserving the last committed watermark if replacement fails.
             if (!temp.renameTo(storeFile)) {
-                if (storeFile.exists()) storeFile.delete()
-                if (!temp.renameTo(storeFile)) {
-                    throw NuxError.IoError("Failed to atomically replace watermark store ${storeFile.name}")
-                }
+                throw NuxError.IoError("Failed to atomically replace watermark store ${storeFile.name}")
             }
         } finally {
             if (temp.exists()) {

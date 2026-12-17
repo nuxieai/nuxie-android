@@ -97,7 +97,7 @@ class NuxManifestAndValueTest {
                   "key": "sha256/$shaderSha",
                   "sha256": "$shaderSha",
                   "sizeBytes": ${shaderBytes.size},
-                  "contentType": "application/vnd.nux.shader+wgsl",
+                  "contentType": "application/octet-stream",
                   "shaderSpec": {"geometry": "quad", "hookKind": "fill", "mode": "fragment"}
                 }
               ],
@@ -157,7 +157,7 @@ class NuxManifestAndValueTest {
         val nonCanonicalExpiry = """{"schema":"nux.bundle.v2","expiresAt":"2026-12-31T23:59:59.000Z","program":{"key":"plan.bin","sha256":"$planSha","sizeBytes":${planBytes.size}},"assets":[]}"""
         assertTrue(runCatching { NuxBundleManifest.parse(nonCanonicalExpiry.encodeToByteArray()) }.exceptionOrNull() is NuxError.InvalidManifest)
 
-        val missingShaderSpec = """{"schema":"nux.bundle.v2","program":{"key":"plan.bin","sha256":"$planSha","sizeBytes":${planBytes.size}},"assets":[{"path":"s.wgsl","kind":"shader","key":"sha256/$shaderSha","sha256":"$shaderSha","sizeBytes":${shaderBytes.size},"contentType":"application/vnd.nux.shader+wgsl"}]}"""
+        val missingShaderSpec = """{"schema":"nux.bundle.v2","program":{"key":"plan.bin","sha256":"$planSha","sizeBytes":${planBytes.size}},"assets":[{"path":"s.wgsl","kind":"shader","key":"sha256/$shaderSha","sha256":"$shaderSha","sizeBytes":${shaderBytes.size},"contentType":"application/octet-stream"}]}"""
         assertTrue(runCatching { NuxBundleManifest.parse(missingShaderSpec.encodeToByteArray()) }.exceptionOrNull() is NuxError.InvalidManifest)
 
         // Calendar validation: 2026-02-29 is NOT a leap year; 2028-02-29 IS.

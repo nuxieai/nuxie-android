@@ -28,26 +28,31 @@ sealed class NuxValue {
      * Rejects non-finite floating-point numbers (`NaN`, `±Infinity`).
      */
     fun toResourceJson(): String = buildString {
-        appendJsonValue(this@NuxValue, this)
+        appendJsonValue(this@NuxValue, this, depth = 0)
     }
 
     /** Encodes a scalar value into the internal [NuxMachineValue] wire shape. */
-    internal fun toMachineValue(): NuxMachineValue = when (this) {
-        Null -> NuxMachineValue.NothingValue
-        is Bool -> NuxMachineValue.BoolValue(value)
-        is Number -> {
-            if (!value.isFinite()) throw NuxError.InvalidValue("NuxValue.Number must be finite")
-            NuxMachineValue.NumberValue(value)
+    internal fun toMachineValue(depth: Int = 0): NuxMachineValue {
+        if (depth > MAX_NESTING_DEPTH) {
+            throw NuxError.InvalidValue("NuxValue exceeds maximum nesting depth of $MAX_NESTING_DEPTH")
         }
-        is StringValue -> NuxMachineValue.TextValue(value)
-        is DurationMillis -> NuxMachineValue.DurationValue(milliseconds)
-        is MomentMillis -> NuxMachineValue.MomentValue(milliseconds)
-        is ListValue -> NuxMachineValue.ListValue(items.map(NuxValue::toMachineValue))
-        is Record -> NuxMachineValue.ShapeValue(
-            fields.entries
-                .sortedWith { a, b -> compareUtf8(a.key, b.key) }
-                .map { (k, v) -> NuxMachineValue.NamedField(k, v.toMachineValue()) },
-        )
+        return when (this) {
+            Null -> NuxMachineValue.NothingValue
+            is Bool -> NuxMachineValue.BoolValue(value)
+            is Number -> {
+                if (!value.isFinite()) throw NuxError.InvalidValue("NuxValue.Number must be finite")
+                NuxMachineValue.NumberValue(value)
+            }
+            is StringValue -> NuxMachineValue.TextValue(value)
+            is DurationMillis -> NuxMachineValue.DurationValue(milliseconds)
+            is MomentMillis -> NuxMachineValue.MomentValue(milliseconds)
+            is ListValue -> NuxMachineValue.ListValue(items.map { it.toMachineValue(depth + 1) })
+            is Record -> NuxMachineValue.ShapeValue(
+                fields.entries
+                    .sortedWith { a, b -> compareUtf8(a.key, b.key) }
+                    .map { (k, v) -> NuxMachineValue.NamedField(k, v.toMachineValue(depth + 1)) },
+            )
+        }
     }
 
     companion object {
@@ -86,29 +91,36 @@ sealed class NuxValue {
 
         /** Converts common Kotlin primitives, lists, and maps into a [NuxValue]. */
         @JvmStatic
-        fun of(raw: Any?): NuxValue = when (raw) {
-            null -> Null
-            is NuxValue -> raw
-            is Boolean -> Bool(raw)
-            is Byte -> Number(raw.toDouble())
-            is Short -> Number(raw.toDouble())
-            is Int -> Number(raw.toDouble())
-            is Long -> Number(raw.toDouble())
-            is Float -> Number(raw.toDouble())
-            is Double -> Number(raw)
-            is String -> StringValue(raw)
-            is List<*> -> ListValue(raw.map(::of))
-            is Map<*, *> -> {
-                val mapped = LinkedHashMap<String, NuxValue>(raw.size)
-                for ((k, v) in raw) {
-                    if (k !is String) {
-                        throw NuxError.InvalidValue("Record keys must be strings, got ${k?.javaClass?.simpleName}")
-                    }
-                    mapped[k] = of(v)
-                }
-                Record(mapped)
+        fun of(raw: Any?): NuxValue = ofBounded(raw, depth = 0)
+
+        private fun ofBounded(raw: Any?, depth: Int): NuxValue {
+            if (depth > MAX_NESTING_DEPTH) {
+                throw NuxError.InvalidValue("NuxValue exceeds maximum nesting depth of $MAX_NESTING_DEPTH")
             }
-            else -> throw NuxError.InvalidValue("Unsupported value type for NuxValue: ${raw.javaClass.name}")
+            return when (raw) {
+                null -> Null
+                is NuxValue -> raw
+                is Boolean -> Bool(raw)
+                is Byte -> Number(raw.toDouble())
+                is Short -> Number(raw.toDouble())
+                is Int -> Number(raw.toDouble())
+                is Long -> Number(raw.toDouble())
+                is Float -> Number(raw.toDouble())
+                is Double -> Number(raw)
+                is String -> StringValue(raw)
+                is List<*> -> ListValue(raw.map { ofBounded(it, depth + 1) })
+                is Map<*, *> -> {
+                    val mapped = LinkedHashMap<String, NuxValue>(raw.size)
+                    for ((k, v) in raw) {
+                        if (k !is String) {
+                            throw NuxError.InvalidValue("Record keys must be strings, got ${k?.javaClass?.simpleName}")
+                        }
+                        mapped[k] = ofBounded(v, depth + 1)
+                    }
+                    Record(mapped)
+                }
+                else -> throw NuxError.InvalidValue("Unsupported value type for NuxValue: ${raw.javaClass.name}")
+            }
         }
 
         internal fun fromMachineValue(value: NuxMachineValue): NuxValue = when (value) {
@@ -152,7 +164,12 @@ sealed class NuxValue {
             )
         }
 
-        private fun appendJsonValue(value: NuxValue, out: StringBuilder) {
+        internal const val MAX_NESTING_DEPTH = 64
+
+        private fun appendJsonValue(value: NuxValue, out: StringBuilder, depth: Int) {
+            if (depth > MAX_NESTING_DEPTH) {
+                throw NuxError.InvalidValue("NuxValue exceeds maximum nesting depth of $MAX_NESTING_DEPTH")
+            }
             when (value) {
                 Null -> out.append("null")
                 is Bool -> out.append(if (value.value) "true" else "false")
@@ -176,7 +193,7 @@ sealed class NuxValue {
                     out.append('[')
                     for (i in value.items.indices) {
                         if (i > 0) out.append(',')
-                        appendJsonValue(value.items[i], out)
+                        appendJsonValue(value.items[i], out, depth + 1)
                     }
                     out.append(']')
                 }
@@ -188,7 +205,7 @@ sealed class NuxValue {
                         val key = sortedKeys[i]
                         appendEscapedJsonString(key, out)
                         out.append(':')
-                        appendJsonValue(value.fields.getValue(key), out)
+                        appendJsonValue(value.fields.getValue(key), out, depth + 1)
                     }
                     out.append('}')
                 }
