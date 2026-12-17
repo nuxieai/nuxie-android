@@ -1,9 +1,12 @@
 [versions]
+activity = "1.9.3"
 agp = "8.10.1"
 binary-compatibility-validator = "0.18.1"
 billing = "9.1.0"
 browser = "1.8.0"
+compose = "1.7.8"
 fragment = "1.3.6"
+lifecycle-compose = "2.8.7"
 material = "1.12.0"
 coroutines = "1.9.0"
 junit = "4.13.2"
@@ -16,7 +19,13 @@ test-runner = "1.6.2"
 [libraries]
 google-material = { module = "com.google.android.material:material", version.ref = "material" }
 androidx-browser = { module = "androidx.browser:browser", version.ref = "browser" }
+androidx-activity = { module = "androidx.activity:activity", version.ref = "activity" }
+androidx-compose-runtime = { module = "androidx.compose.runtime:runtime", version.ref = "compose" }
+androidx-compose-ui = { module = "androidx.compose.ui:ui", version.ref = "compose" }
+androidx-compose-ui-test-junit4 = { module = "androidx.compose.ui:ui-test-junit4", version.ref = "compose" }
+androidx-compose-ui-test-manifest = { module = "androidx.compose.ui:ui-test-manifest", version.ref = "compose" }
 androidx-fragment = { module = "androidx.fragment:fragment", version.ref = "fragment" }
+androidx-lifecycle-runtime-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version.ref = "lifecycle-compose" }
 google-play-billing = { module = "com.android.billingclient:billing", version.ref = "billing" }
 kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }
@@ -31,3 +40,4 @@ android-application = { id = "com.android.application", version.ref = "agp" }
 android-library = { id = "com.android.library", version.ref = "agp" }
 binary-compatibility-validator = { id = "org.jetbrains.kotlinx.binary-compatibility-validator", version.ref = "binary-compatibility-validator" }
 kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }

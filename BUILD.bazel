@@ -3,6 +3,7 @@ load("@rules_java//java:java_library.bzl", "java_library")
 load("@rules_java//java:java_test.bzl", "java_test")
 load("@rules_java//java:java_binary.bzl", "java_binary")
 load("@rules_kotlin//kotlin:android.bzl", "kt_android_library", "kt_android_local_test")
+load("@rules_kotlin//kotlin:core.bzl", "kt_compiler_plugin")
 load("@rules_android//android:rules.bzl", "aar_import", "android_binary", "android_library")
 load("//scripts/bazel:sdk_rules.bzl", "sdk_lint", "sdk_library", "sdk_aar", "sdk_docs", "sdk_jvm_test", "sdk_assets", "sdk_host_harness", "sdk_host_test")
 
@@ -264,7 +265,7 @@ sdk_jvm_test(
     android_jar = "@androidsdk//:platforms/android-36/android.jar",
 )
 
-test_suite(name = "tests", tests = [":sdk_test", ":lint_test", ":lint_store_test"])
+test_suite(name = "tests", tests = [":sdk_test", ":lint_test", ":lint_store_test", ":nuxie_compose_test"])
 
 aar_import(name = "sdk_release", aar = ":sdk_aar", deps = SDK_DEPS)
 
@@ -365,3 +366,79 @@ android_binary(
     manifest_values = {"applicationId": "ai.nuxie.sdk.test", "minSdkVersion": "23", "targetSdkVersion": "36"},
     deps = [":instrumentation", ":sdk_native"],
 )
+
+# Optional Jetpack Compose companion artifact (:nuxie-compose) built with an
+# isolated Maven graph (@compose_maven) so core :sdk / :sdk_aar stays Compose-free.
+kt_compiler_plugin(
+    name = "compose_compiler_plugin",
+    id = "androidx.compose.compiler.plugins.kotlin",
+    deps = ["@compose_maven//:org_jetbrains_kotlin_kotlin_compose_compiler_plugin"],
+)
+
+genrule(
+    name = "nuxie_compose_manifest",
+    srcs = ["nuxie-compose/src/main/AndroidManifest.xml"],
+    outs = ["NuxieComposeAndroidManifest.xml"],
+    tools = ["//scripts/bazel:package_aar"],
+    cmd = "$(location //scripts/bazel:package_aar) manifest --package ai.nuxie.nux.compose --input $(SRCS) --output $@",
+)
+
+COMPOSE_SDK_DEPS = [
+    "@compose_maven//:androidx_browser_browser",
+    "@compose_maven//:androidx_fragment_fragment",
+    "@compose_maven//:androidx_sqlite_sqlite_framework",
+    "@compose_maven//:com_android_billingclient_billing",
+    "@compose_maven//:com_google_android_material_material",
+    "@compose_maven//:org_jetbrains_annotations",
+    "@sdk_maven//:org_jetbrains_kotlin_kotlin_stdlib",
+    "@compose_maven//:org_jetbrains_kotlinx_kotlinx_coroutines_android",
+    "@compose_maven//:org_jetbrains_kotlinx_kotlinx_coroutines_core_jvm",
+    "@compose_maven//:org_jetbrains_kotlinx_kotlinx_serialization_json_jvm",
+    "@compose_maven//:org_jetbrains_kotlinx_kotlinx_serialization_core_jvm",
+]
+
+aar_import(name = "sdk_for_compose", aar = ":sdk_aar", deps = COMPOSE_SDK_DEPS)
+
+COMPOSE_DEPS = [
+    ":sdk_for_compose",
+    "@compose_maven//:androidx_compose_runtime_runtime",
+    "@compose_maven//:androidx_compose_ui_ui",
+    "@compose_maven//:androidx_lifecycle_lifecycle_common",
+    "@compose_maven//:androidx_lifecycle_lifecycle_runtime_compose",
+]
+
+kt_android_library(
+    name = "nuxie_compose",
+    srcs = glob(["nuxie-compose/src/main/**/*.kt"]),
+    manifest = ":nuxie_compose_manifest",
+    custom_package = "ai.nuxie.nux.compose",
+    exports_manifest = 1,
+    plugins = [":compose_compiler_plugin"],
+    deps = COMPOSE_DEPS,
+)
+
+kt_android_local_test(
+    name = "nuxie_compose_test_java",
+    srcs = glob(["nuxie-compose/src/test/**/*.kt"]),
+    associates = [":nuxie_compose"],
+    custom_package = "ai.nuxie.nux.compose",
+    manifest = ":nuxie_compose_manifest",
+    manifest_values = {"minSdkVersion": "23", "targetSdkVersion": "36"},
+    test_class = "ai.nuxie.nux.compose.NuxViewTest",
+    plugins = [":compose_compiler_plugin"],
+    deps = COMPOSE_DEPS + COMPOSE_SDK_DEPS + [
+        "@compose_maven//:androidx_activity_activity",
+        "@compose_maven//:androidx_compose_ui_ui_test_junit4",
+        "@compose_maven//:androidx_compose_ui_ui_test_manifest",
+        "@test_maven//:junit_junit",
+        "@test_maven//:org_jetbrains_kotlinx_kotlinx_coroutines_test_jvm",
+        "@test_maven//:org_robolectric_robolectric",
+        "@robolectric//bazel:android-all",
+    ],
+    jvm_flags = ["-Xmx1g", "-XX:ReservedCodeCacheSize=256m", "-Djava.security.manager=allow"],
+    size = "medium",
+    timeout = "moderate",
+    tags = ["manual"],
+)
+
+sdk_jvm_test(name = "nuxie_compose_test", binary = ":nuxie_compose_test_java", size = "medium", timeout = "moderate")

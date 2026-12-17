@@ -17,6 +17,7 @@ dependencyResolutionManagement {
 rootProject.name = "nuxie-android-sdk"
 
 include(":nuxie-android")
+include(":nuxie-compose")
 include(":example-app")
 include(":example-revenuecat")
 include(":example-superwall")

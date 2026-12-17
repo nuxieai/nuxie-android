@@ -1,0 +1,18 @@
+public final class ai/nuxie/nux/compose/NuxViewKt {
+	public static final fun NuxView (Lai/nuxie/nux/NuxLoadedBundle;Landroidx/compose/ui/Modifier;Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Ljava/util/Map;Ljava/util/Map;Lai/nuxie/nux/compose/NuxViewState;Lkotlin/jvm/functions/Function1;Landroidx/compose/runtime/Composer;III)V
+	public static final fun NuxView (Lai/nuxie/nux/NuxSource;Landroidx/compose/ui/Modifier;Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Ljava/util/Map;Ljava/util/Map;Lai/nuxie/nux/compose/NuxViewState;Lkotlin/jvm/functions/Function1;Landroidx/compose/runtime/Composer;III)V
+	public static final fun rememberNuxViewState (Landroidx/compose/runtime/Composer;I)Lai/nuxie/nux/compose/NuxViewState;
+}
+
+public final class ai/nuxie/nux/compose/NuxViewState {
+	public static final field $stable I
+	public fun <init> ()V
+	public final fun dismiss (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun dismiss$default (Lai/nuxie/nux/compose/NuxViewState;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun getOutcome ()Lai/nuxie/nux/NuxOutcome;
+	public final fun handleBackPress ()Z
+	public final fun setResource (Ljava/lang/String;Lai/nuxie/nux/NuxValue;)V
+	public final fun teardown ()V
+	public final fun updateResources (Ljava/util/Map;)V
+}
+
