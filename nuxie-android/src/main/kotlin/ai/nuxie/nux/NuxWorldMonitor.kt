@@ -20,6 +20,7 @@ import java.util.Collections
 import java.util.TimeZone
 import java.util.UUID
 import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,8 +38,9 @@ internal class NuxCheckpointWriter(
     private val file: File,
     initialBytes: ByteArray? = null,
 ) {
+    private val gate: FileGate = gateFor(file)
+    private val ownerGeneration: Long = gate.claimNextGeneration()
     private val lock = Any()
-    private val ioLock = Any()
     private var lastWritten: ByteArray? = initialBytes?.copyOf()
     private var lastQueued: ByteArray? = initialBytes?.copyOf()
     private var pendingAsyncBytes: ByteArray? = null
@@ -48,21 +50,21 @@ internal class NuxCheckpointWriter(
 
     /**
      * Atomically writes [bytes] to [file] when active and changed.
-     * Returns `false` if this writer has been retired or if disk I/O fails.
+     * Returns `false` if this writer has been retired/superseded or if disk I/O fails.
      */
-    fun write(bytes: ByteArray): Boolean = synchronized(ioLock) {
-        val active = synchronized(lock) { !retired }
+    fun write(bytes: ByteArray): Boolean = synchronized(gate.ioLock) {
+        val active = synchronized(lock) { !retired } && gate.isCurrent(ownerGeneration)
         if (!active) return false
         writeLocked(bytes)
     }
 
     /**
      * Variant used by [ai.nuxie.sdk.nux.NuxMachineEdge.keepDisk]: returns `true`
-     * without touching disk once retired (so teardown after explicit dismissal
-     * does not trigger a spurious `edge.disk-write` fault).
+     * without touching disk once retired/superseded (so teardown after explicit
+     * dismissal does not trigger a spurious `edge.disk-write` fault).
      */
-    fun writeIfActive(bytes: ByteArray): Boolean = synchronized(ioLock) {
-        val active = synchronized(lock) { !retired }
+    fun writeIfActive(bytes: ByteArray): Boolean = synchronized(gate.ioLock) {
+        val active = synchronized(lock) { !retired } && gate.isCurrent(ownerGeneration)
         if (!active) return true
         writeLocked(bytes)
     }
@@ -70,14 +72,16 @@ internal class NuxCheckpointWriter(
     /**
      * Non-blocking variant for UI-thread edges: coalesces changed checkpoint
      * snapshots in memory and serializes atomic file writes + `fd.sync()` onto
-     * [ioDispatcher], strictly synchronized against [retireAndRemove] via [ioLock].
+     * [ioDispatcher], strictly synchronized against [retireAndRemove], [removeFile],
+     * and replacement writers for the same path via [gate].
      */
     fun enqueueWriteIfActive(
         bytes: ByteArray,
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        onWriteFailure: (() -> Unit)? = null,
     ): Boolean {
         val shouldStartDrain = synchronized(lock) {
-            if (retired) return true
+            if (retired || !gate.isCurrent(ownerGeneration)) return true
             val previousQueued = lastQueued
             if (previousQueued != null && previousQueued.contentEquals(bytes)) {
                 return true
@@ -94,16 +98,16 @@ internal class NuxCheckpointWriter(
         }
         if (shouldStartDrain) {
             CoroutineScope(SupervisorJob() + ioDispatcher).launch {
-                drainPendingAsyncWrites()
+                drainPendingAsyncWrites(onWriteFailure)
             }
         }
         return true
     }
 
-    private fun drainPendingAsyncWrites() {
+    private fun drainPendingAsyncWrites(onWriteFailure: (() -> Unit)?) {
         while (true) {
             val next = synchronized(lock) {
-                if (retired) {
+                if (retired || !gate.isCurrent(ownerGeneration)) {
                     pendingAsyncBytes = null
                     asyncDraining = false
                     return
@@ -115,8 +119,8 @@ internal class NuxCheckpointWriter(
                 }
                 queued
             }
-            val ok = synchronized(ioLock) {
-                if (synchronized(lock) { retired }) {
+            val ok = synchronized(gate.ioLock) {
+                if (synchronized(lock) { retired } || !gate.isCurrent(ownerGeneration)) {
                     true
                 } else {
                     writeLocked(next)
@@ -129,6 +133,7 @@ internal class NuxCheckpointWriter(
                         lastQueued = lastWritten?.copyOf()
                     }
                 }
+                onWriteFailure?.invoke()
             }
         }
     }
@@ -155,7 +160,7 @@ internal class NuxCheckpointWriter(
                 return false
             }
             synchronized(lock) {
-                if (!retired) {
+                if (!retired && gate.isCurrent(ownerGeneration)) {
                     lastWritten = bytes.copyOf()
                 }
             }
@@ -178,22 +183,74 @@ internal class NuxCheckpointWriter(
             lastQueued = null
             lastWritten = null
         }
-        synchronized(ioLock) {
+        synchronized(gate.ioLock) {
             if (fileRemoved) return
             fileRemoved = true
+            // Only supersede and delete if this writer is still the latest owner
+            // for `file` (a replacement mount must not have its file deleted).
+            if (!gate.supersedeIfCurrent(ownerGeneration)) return
             if (file.exists() && !runCatching { file.delete() }.getOrDefault(false) && file.exists()) {
                 NuxieLog.w(LOG_TAG, "Unable to delete standalone checkpoint file during retirement")
             }
         }
     }
 
+    private class FileGate {
+        val ioLock = Any()
+        private var generation: Long = 0L
+
+        fun claimNextGeneration(): Long = synchronized(this) {
+            generation += 1L
+            generation
+        }
+
+        fun isCurrent(expected: Long): Boolean = synchronized(this) {
+            generation == expected
+        }
+
+        fun supersedeIfCurrent(expected: Long): Boolean = synchronized(this) {
+            if (generation != expected) {
+                false
+            } else {
+                generation += 1L
+                true
+            }
+        }
+    }
+
     companion object {
         private const val LOG_TAG = "NuxWorld"
+        private val fileGates = ConcurrentHashMap<String, FileGate>()
 
-        /** Removes a checkpoint file directly when dismissal occurs before a writer exists. */
+        private fun canonicalKey(file: File): String =
+            runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+
+        private fun gateFor(file: File): FileGate =
+            fileGates.computeIfAbsent(canonicalKey(file)) { FileGate() }
+
+        /**
+         * Reads existing checkpoint bytes serialized behind any in-flight writer
+         * targeting [file] so remounts immediately observe queued flushes.
+         */
+        fun readBytesSynchronized(file: File?): ByteArray? {
+            if (file == null) return null
+            val gate = gateFor(file)
+            return synchronized(gate.ioLock) {
+                if (file.isFile) runCatching { file.readBytes() }.getOrNull() else null
+            }
+        }
+
+        /**
+         * Supersedes any prior detached writers for [file] and removes the
+         * checkpoint file atomically under the shared file gate.
+         */
         fun removeFile(file: File?) {
             if (file == null) return
-            runCatching { file.delete() }
+            val gate = gateFor(file)
+            gate.claimNextGeneration()
+            synchronized(gate.ioLock) {
+                runCatching { file.delete() }
+            }
         }
     }
 }

@@ -1027,9 +1027,16 @@ class NuxStandaloneUiTest {
                 source = source,
                 configuration = NuxConfiguration(
                     startEvent = "launch",
+                    startArguments = mapOf(
+                        "plan" to NuxValue.StringValue("pro"),
+                        "seats" to NuxValue.Number(3.0),
+                        "trial" to NuxValue.Bool(true),
+                    ),
                     presentationMode = NuxPresentationMode.INLINE_ONLY,
                     colorScheme = NuxColorSchemeMode.DARK,
                     persistenceFile = checkpointFile,
+                    app = null,
+                    store = null,
                 ),
             )
             val savedState = Bundle()
@@ -1072,15 +1079,197 @@ class NuxStandaloneUiTest {
             val restoredSpec = capturedSpecs.single() as NuxStandaloneSourceSpec.Source
             assertEquals(source, restoredSpec.source)
             assertEquals("launch", capturedConfigs.single().startEvent)
+            assertEquals(
+                mapOf(
+                    "plan" to NuxValue.StringValue("pro"),
+                    "seats" to NuxValue.Number(3.0),
+                    "trial" to NuxValue.Bool(true),
+                ),
+                capturedConfigs.single().startArguments,
+            )
             assertEquals(NuxPresentationMode.INLINE_ONLY, capturedConfigs.single().presentationMode)
             assertEquals(NuxColorSchemeMode.DARK, capturedConfigs.single().colorScheme)
             assertEquals(checkpointFile, capturedConfigs.single().persistenceFile)
+            assertNull("disabled app adapter must stay null across recreation", capturedConfigs.single().app)
+            assertNull("disabled store adapter must stay null across recreation", capturedConfigs.single().store)
 
             activity.supportFragmentManager.beginTransaction().remove(recreated).commitNow()
             shadowOf(Looper.getMainLooper()).idle()
         } finally {
             archiveFile.delete()
             checkpointFile.delete()
+        }
+    }
+
+    @Test
+    fun detachedAsyncCheckpointWriterIsSupersededByRemoveFileAndRemount() = runTest {
+        val ioScheduler = TestCoroutineScheduler()
+        val ioDispatcher = StandardTestDispatcher(ioScheduler)
+        val checkpointFile = File(Files.createTempDirectory("nux-gate-").toFile(), "state.bin")
+        try {
+            val writer = NuxCheckpointWriter(checkpointFile)
+            assertTrue(writer.enqueueWriteIfActive("queued-stale".toByteArray(), ioDispatcher))
+            // Simulate detached dismiss removing the file directly before ioDispatcher runs.
+            NuxCheckpointWriter.removeFile(checkpointFile)
+            ioScheduler.advanceUntilIdle()
+            assertFalse("superseded async write must not recreate deleted checkpoint", checkpointFile.exists())
+
+            // New mount writer supersedes any older writer for the same path.
+            val writerA = NuxCheckpointWriter(checkpointFile)
+            assertTrue(writerA.enqueueWriteIfActive("from-old-mount".toByteArray(), ioDispatcher))
+            val writerB = NuxCheckpointWriter(checkpointFile)
+            assertTrue(writerB.enqueueWriteIfActive("from-new-mount".toByteArray(), ioDispatcher))
+            ioScheduler.advanceUntilIdle()
+            assertEquals("from-new-mount", checkpointFile.readText())
+        } finally {
+            checkpointFile.delete()
+        }
+    }
+
+    @Test
+    fun modalPresentationAbortsCleanlyWhenActivityDestroyedDuringAsyncLoad() = runTest {
+        val mainScheduler = TestCoroutineScheduler()
+        val ioScheduler = TestCoroutineScheduler()
+        val mainDispatcher = StandardTestDispatcher(mainScheduler)
+        val ioDispatcher = StandardTestDispatcher(ioScheduler)
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val bundle = loadSignedTestBundle()
+        val api = FakeNativeSessionApi()
+        val outcomes = mutableListOf<NuxOutcome>()
+        val baseline = NuxPresenter.activePresentationCountForTesting
+
+        val handle = NuxPresenter.presentInternal(
+            activity = activity,
+            spec = NuxStandaloneSourceSpec.Loaded(bundle),
+            configuration = NuxConfiguration(onOutcome = { outcomes.add(it) }),
+        ) { hostActivity, spec, config, onFinished ->
+            NuxStandalonePresentationController(
+                context = hostActivity,
+                inlineContainer = null,
+                presentationModeOverride = NuxMachinePresentationMode.NATIVE_MODALS,
+                sourceSpec = spec,
+                configuration = config,
+                sessionOpener = { api.createSession() },
+                customEdgeBuilder = { _, _, _, _, onReport ->
+                    ScriptedPresenterEdge(onReport = onReport, resumeSucceeds = false)
+                },
+                frameScheduler = {},
+                mainDispatcher = mainDispatcher,
+                ioDispatcher = ioDispatcher,
+                workDispatcher = ioDispatcher,
+                worldMonitorFactory = { _, _, _ -> null },
+                onFinishedShowing = onFinished,
+            )
+        }
+
+        mainScheduler.runCurrent()
+        ioScheduler.runCurrent()
+        // Destroy the Activity before mount resumes on main!
+        controller.destroy()
+        mainScheduler.advanceUntilIdle()
+        ioScheduler.advanceUntilIdle()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue("native session must close when modal Activity destroyed mid-load", api.closed)
+        assertEquals(baseline, NuxPresenter.activePresentationCountForTesting)
+        assertEquals(1, outcomes.size)
+        assertTrue(outcomes.single() is NuxOutcome.Failed)
+        assertEquals(outcomes.single(), handle.outcome)
+        assertFalse(handle.retainsControllerForTesting)
+    }
+
+    @Test
+    fun concurrentHandleDismissCallsPreserveFirstReasonAndRejectedResourcesExcludedFromRemount() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val bundle = loadSignedTestBundle()
+
+        // 1. Concurrent handle.dismiss() preserves first reason in both onOutcome and handle.outcome.
+        run {
+            val outcomes = mutableListOf<NuxOutcome>()
+            val handle = NuxPresenter.presentInternal(
+                activity = activity,
+                spec = NuxStandaloneSourceSpec.Loaded(bundle),
+                configuration = NuxConfiguration(onOutcome = { outcomes.add(it) }),
+            ) { hostActivity, spec, config, onFinished ->
+                NuxStandalonePresentationController(
+                    context = hostActivity,
+                    inlineContainer = null,
+                    presentationModeOverride = NuxMachinePresentationMode.NATIVE_MODALS,
+                    sourceSpec = spec,
+                    configuration = config,
+                    sessionOpener = { FakeNativeSessionApi().createSession() },
+                    customEdgeBuilder = { _, _, _, _, onReport ->
+                        ScriptedPresenterEdge(onReport = onReport, resumeSucceeds = false)
+                    },
+                    frameScheduler = {},
+                    mainDispatcher = dispatcher,
+                    ioDispatcher = dispatcher,
+                    workDispatcher = dispatcher,
+                    worldMonitorFactory = { _, _, _ -> null },
+                    onFinishedShowing = onFinished,
+                )
+            }
+            advanceUntilIdle()
+            val first = launch(start = CoroutineStart.UNDISPATCHED) { handle.dismiss("first") }
+            val second = launch(start = CoroutineStart.UNDISPATCHED) { handle.dismiss("second") }
+            advanceUntilIdle()
+            first.join()
+            second.join()
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertEquals(listOf(NuxOutcome.Dismissed("first")), outcomes)
+            assertEquals(NuxOutcome.Dismissed("first"), handle.outcome)
+        }
+
+        // 2. Rejected reactive NaN resource does not poison subsequent detach+reattach remount.
+        run {
+            val root = FrameLayout(activity)
+            activity.setContentView(root)
+            val outcomes = mutableListOf<NuxOutcome>()
+            val view = NuxSurfaceView(activity)
+            view.controllerFactory = { ctx, container, spec, config ->
+                NuxStandalonePresentationController(
+                    context = ctx,
+                    inlineContainer = container,
+                    presentationModeOverride = null,
+                    sourceSpec = spec,
+                    configuration = config,
+                    sessionOpener = { FakeNativeSessionApi().createSession() },
+                    customEdgeBuilder = { _, _, _, _, onReport ->
+                        ScriptedPresenterEdge(onReport = onReport, resumeSucceeds = false)
+                    },
+                    frameScheduler = {},
+                    mainDispatcher = dispatcher,
+                    ioDispatcher = dispatcher,
+                    workDispatcher = dispatcher,
+                    worldMonitorFactory = { _, _, _ -> null },
+                    onResourceRejected = { key, rejected -> view.handleRejectedResource(key, rejected) },
+                )
+            }
+            view.attach(
+                bundle,
+                NuxConfiguration(
+                    resources = mapOf("count" to NuxValue.Number(1.0)),
+                    onOutcome = { outcomes.add(it) },
+                ),
+            )
+            root.addView(view)
+            advanceUntilIdle()
+
+            view.setResource("count", NuxValue.Number(Double.NaN))
+            advanceUntilIdle()
+            assertTrue("rejected reactive update must be non-fatal", outcomes.isEmpty())
+
+            // Detach and reattach -> must remount cleanly with prior accepted count=1.0, no failure!
+            root.removeView(view)
+            root.addView(view)
+            advanceUntilIdle()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue("remount after rejected reactive resource must not fail", outcomes.isEmpty())
+            view.teardown()
+            advanceUntilIdle()
         }
     }
 

@@ -26,6 +26,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowInsetsAnimation
@@ -1773,13 +1774,34 @@ internal class AndroidNuxSegmentHost(
     private var currentAssets: NuxMachineAssets = NuxMachineAssets.Ready
     private var released = false
 
-    private val inlineLayoutChangeListener = View.OnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+    private var lastInlineWindowX: Int = Int.MIN_VALUE
+    private var lastInlineWindowY: Int = Int.MIN_VALUE
+    private var scrollListenerRegistered: Boolean = false
+
+    private val inlineScrollChangedListener = ViewTreeObserver.OnScrollChangedListener {
+        if (released) return@OnScrollChangedListener
+        val container = inlineContainerRef ?: return@OnScrollChangedListener
+        val loc = IntArray(2)
+        container.getLocationInWindow(loc)
+        if (loc[0] != lastInlineWindowX || loc[1] != lastInlineWindowY) {
+            lastInlineWindowX = loc[0]
+            lastInlineWindowY = loc[1]
+            onRequestFrame()
+        }
+    }
+
+    private val inlineLayoutChangeListener = View.OnLayoutChangeListener { view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
         if (released) return@OnLayoutChangeListener
         val newW = right - left
         val newH = bottom - top
         val oldW = oldRight - oldLeft
         val oldH = oldBottom - oldTop
-        val boundsChanged = left != oldLeft || top != oldTop || right != oldRight || bottom != oldBottom
+        val loc = IntArray(2)
+        view.getLocationInWindow(loc)
+        val windowMoved = loc[0] != lastInlineWindowX || loc[1] != lastInlineWindowY
+        lastInlineWindowX = loc[0]
+        lastInlineWindowY = loc[1]
+        val boundsChanged = windowMoved || left != oldLeft || top != oldTop || right != oldRight || bottom != oldBottom
         if (newW != oldW || newH != oldH) {
             for (slot in segments.values) {
                 slot.updateContainerHeightPx(newH)
@@ -1808,7 +1830,7 @@ internal class AndroidNuxSegmentHost(
         override fun onActivitySaveInstanceState(a: Activity, outState: Bundle) = Unit
         override fun onActivityDestroyed(a: Activity) {
             if (a === activityRef) {
-                handleHostActivityDestroyed()
+                handleHostActivityDestroyed(isChangingConfigurations = a.isChangingConfigurations)
             }
         }
     }
@@ -1823,7 +1845,14 @@ internal class AndroidNuxSegmentHost(
 
     init {
         registerObservers()
-        inlineContainerRef?.addOnLayoutChangeListener(inlineLayoutChangeListener)
+        inlineContainerRef?.let { container ->
+            container.addOnLayoutChangeListener(inlineLayoutChangeListener)
+            val vto = container.viewTreeObserver
+            if (vto.isAlive) {
+                vto.addOnScrollChangedListener(inlineScrollChangedListener)
+                scrollListenerRegistered = true
+            }
+        }
     }
 
     /** Updates the active color scheme override and requests an environment sync if changed. */
@@ -2122,10 +2151,11 @@ internal class AndroidNuxSegmentHost(
         onRequestFrame()
     }
 
-    private fun handleHostActivityDestroyed() {
+    private fun handleHostActivityDestroyed(isChangingConfigurations: Boolean = false) {
         val wasReleased = released
+        val isEmbeddedRecreation = isChangingConfigurations && inlineContainerRef != null
         onReleased()
-        if (!wasReleased) {
+        if (!wasReleased && !isEmbeddedRecreation) {
             callbacks.onHostDestroyed()
         }
     }
@@ -2133,7 +2163,16 @@ internal class AndroidNuxSegmentHost(
     override fun onReleased() {
         if (released) return
         released = true
-        inlineContainerRef?.removeOnLayoutChangeListener(inlineLayoutChangeListener)
+        inlineContainerRef?.let { container ->
+            container.removeOnLayoutChangeListener(inlineLayoutChangeListener)
+            if (scrollListenerRegistered) {
+                scrollListenerRegistered = false
+                val vto = container.viewTreeObserver
+                if (vto.isAlive) {
+                    vto.removeOnScrollChangedListener(inlineScrollChangedListener)
+                }
+            }
+        }
         inlineContainerRef = null
         unregisterObservers()
         dismissAllSegments()

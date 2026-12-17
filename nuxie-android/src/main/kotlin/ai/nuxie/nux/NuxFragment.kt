@@ -35,6 +35,7 @@ class NuxFragment : Fragment() {
     private var surfaceView: NuxSurfaceView? = null
     private var lastOutcome: NuxOutcome? = null
     private var restoredTerminalFinished: Boolean = false
+    private var explicitlyBoundAdapters: Boolean = false
     private var mountGeneration: Long = 0L
     private var dismissedGeneration: Long? = null
 
@@ -86,6 +87,18 @@ class NuxFragment : Fragment() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
+            onResourceRejectedListener = { key, rejected ->
+                if (pendingConfiguration.resources[key] == rejected) {
+                    val updated = LinkedHashMap(pendingConfiguration.resources)
+                    val fallback = surfaceView?.activeControllerForTesting?.acceptedResourcesSnapshot()?.get(key)
+                    if (fallback != null) {
+                        updated[key] = fallback
+                    } else {
+                        updated.remove(key)
+                    }
+                    pendingConfiguration = pendingConfiguration.copy(resources = updated)
+                }
+            }
         }
         surfaceViewConfigurator?.invoke(view)
         surfaceView = view
@@ -102,8 +115,12 @@ class NuxFragment : Fragment() {
     override fun onDestroyView() {
         val view = surfaceView
         if (view != null) {
+            val accepted = view.activeControllerForTesting?.acceptedResourcesSnapshot()
             lastOutcome = view.outcome ?: lastOutcome
             view.teardown()
+            if (accepted != null && lastOutcome == null) {
+                pendingConfiguration = pendingConfiguration.copy(resources = LinkedHashMap(accepted))
+            }
         }
         surfaceView = null
         super.onDestroyView()
@@ -176,6 +193,7 @@ class NuxFragment : Fragment() {
         app: NuxAppAdapter?,
         store: NuxStoreDelegate?,
     ) {
+        explicitlyBoundAdapters = true
         pendingConfiguration = pendingConfiguration.copy(
             sendHandlers = sendHandlers,
             sourceHandlers = sourceHandlers,
@@ -243,9 +261,12 @@ class NuxFragment : Fragment() {
 
     private data class RestoredConfigFields(
         val startEvent: String?,
+        val startArguments: Map<String, NuxValue>,
         val presentationMode: NuxPresentationMode,
         val colorScheme: NuxColorSchemeMode,
         val persistenceFile: File?,
+        val appDisabled: Boolean,
+        val storeDisabled: Boolean,
     )
 
     private fun mergeRestoredConfiguration(
@@ -253,6 +274,7 @@ class NuxFragment : Fragment() {
         restored: RestoredConfigFields,
     ): NuxConfiguration = current.copy(
         startEvent = current.startEvent ?: restored.startEvent,
+        startArguments = if (current.startArguments.isEmpty()) restored.startArguments else current.startArguments,
         presentationMode = if (current.presentationMode == NuxPresentationMode.AUTOMATIC) {
             restored.presentationMode
         } else {
@@ -264,6 +286,8 @@ class NuxFragment : Fragment() {
             current.colorScheme
         },
         persistenceFile = current.persistenceFile ?: restored.persistenceFile,
+        app = if (!explicitlyBoundAdapters && restored.appDisabled) null else current.app,
+        store = if (!explicitlyBoundAdapters && restored.storeDisabled) null else current.store,
     )
 
     companion object {
@@ -283,9 +307,18 @@ class NuxFragment : Fragment() {
         private const val ARG_TRUST_SIGNED_KEY_IDS = "nux.trust.signed.key_ids"
         private const val ARG_TRUST_SIGNED_KEY_NUXPUBS = "nux.trust.signed.key_nuxpubs"
         private const val ARG_CONFIG_START_EVENT = "nux.config.start_event"
+        private const val ARG_CONFIG_START_ARGS = "nux.config.start_args"
         private const val ARG_CONFIG_PRESENTATION_MODE = "nux.config.presentation_mode"
         private const val ARG_CONFIG_COLOR_SCHEME = "nux.config.color_scheme"
         private const val ARG_CONFIG_PERSISTENCE_PATH = "nux.config.persistence_path"
+        private const val ARG_CONFIG_APP_DISABLED = "nux.config.app_disabled"
+        private const val ARG_CONFIG_STORE_DISABLED = "nux.config.store_disabled"
+        private const val ARG_SCALAR_KEYS = "keys"
+        private const val ARG_SCALAR_TYPES = "types"
+        private const val SCALAR_NULL = "null"
+        private const val SCALAR_BOOL = "bool"
+        private const val SCALAR_NUMBER = "number"
+        private const val SCALAR_STRING = "string"
 
         private const val KIND_ASSET = "asset"
         private const val KIND_DIRECTORY = "directory"
@@ -373,9 +406,74 @@ class NuxFragment : Fragment() {
                 }
             }
             bundle.putString(ARG_CONFIG_START_EVENT, configuration.startEvent)
+            writeScalarMapToBundle(bundle, ARG_CONFIG_START_ARGS, configuration.startArguments)
             bundle.putString(ARG_CONFIG_PRESENTATION_MODE, configuration.presentationMode.name)
             bundle.putString(ARG_CONFIG_COLOR_SCHEME, configuration.colorScheme.name)
             bundle.putString(ARG_CONFIG_PERSISTENCE_PATH, configuration.persistenceFile?.path)
+            bundle.putBoolean(ARG_CONFIG_APP_DISABLED, configuration.app == null)
+            bundle.putBoolean(ARG_CONFIG_STORE_DISABLED, configuration.store == null)
+        }
+
+        private fun writeScalarMapToBundle(target: Bundle, bundleKey: String, values: Map<String, NuxValue>) {
+            if (values.isEmpty()) {
+                target.remove(bundleKey)
+                return
+            }
+            val mapBundle = Bundle()
+            val keys = ArrayList<String>(values.size)
+            val types = ArrayList<String>(values.size)
+            for ((key, value) in values) {
+                val entryKey = "v.${keys.size}"
+                when (value) {
+                    NuxValue.Null -> {
+                        keys.add(key)
+                        types.add(SCALAR_NULL)
+                    }
+                    is NuxValue.Bool -> {
+                        keys.add(key)
+                        types.add(SCALAR_BOOL)
+                        mapBundle.putBoolean(entryKey, value.value)
+                    }
+                    is NuxValue.Number -> {
+                        keys.add(key)
+                        types.add(SCALAR_NUMBER)
+                        mapBundle.putDouble(entryKey, value.value)
+                    }
+                    is NuxValue.StringValue -> {
+                        keys.add(key)
+                        types.add(SCALAR_STRING)
+                        mapBundle.putString(entryKey, value.value)
+                    }
+                    is NuxValue.DurationMillis,
+                    is NuxValue.MomentMillis,
+                    is NuxValue.ListValue,
+                    is NuxValue.Record,
+                    -> Unit
+                }
+            }
+            mapBundle.putStringArrayList(ARG_SCALAR_KEYS, keys)
+            mapBundle.putStringArrayList(ARG_SCALAR_TYPES, types)
+            target.putBundle(bundleKey, mapBundle)
+        }
+
+        private fun restoreScalarMapFromBundle(source: Bundle, bundleKey: String): Map<String, NuxValue> {
+            val mapBundle = source.getBundle(bundleKey) ?: return emptyMap()
+            val keys = mapBundle.getStringArrayList(ARG_SCALAR_KEYS) ?: return emptyMap()
+            val types = mapBundle.getStringArrayList(ARG_SCALAR_TYPES) ?: return emptyMap()
+            if (keys.size != types.size) return emptyMap()
+            val out = LinkedHashMap<String, NuxValue>(keys.size)
+            for (i in keys.indices) {
+                val entryKey = "v.$i"
+                val parsed: NuxValue = when (types[i]) {
+                    SCALAR_NULL -> NuxValue.Null
+                    SCALAR_BOOL -> NuxValue.Bool(mapBundle.getBoolean(entryKey))
+                    SCALAR_NUMBER -> NuxValue.Number(mapBundle.getDouble(entryKey))
+                    SCALAR_STRING -> NuxValue.StringValue(mapBundle.getString(entryKey).orEmpty())
+                    else -> continue
+                }
+                out[keys[i]] = parsed
+            }
+            return out
         }
 
         private fun restoreStateFromBundle(bundle: Bundle): Pair<NuxSource, RestoredConfigFields>? {
@@ -395,6 +493,7 @@ class NuxFragment : Fragment() {
                 else -> return null
             }
             val startEvent = bundle.getString(ARG_CONFIG_START_EVENT)
+            val startArguments = restoreScalarMapFromBundle(bundle, ARG_CONFIG_START_ARGS)
             val presentationMode = bundle.getString(ARG_CONFIG_PRESENTATION_MODE)
                 ?.let { name -> runCatching { NuxPresentationMode.valueOf(name) }.getOrNull() }
                 ?: NuxPresentationMode.AUTOMATIC
@@ -402,11 +501,16 @@ class NuxFragment : Fragment() {
                 ?.let { name -> runCatching { NuxColorSchemeMode.valueOf(name) }.getOrNull() }
                 ?: NuxColorSchemeMode.SYSTEM
             val persistenceFile = bundle.getString(ARG_CONFIG_PERSISTENCE_PATH)?.let(::File)
+            val appDisabled = bundle.getBoolean(ARG_CONFIG_APP_DISABLED, false)
+            val storeDisabled = bundle.getBoolean(ARG_CONFIG_STORE_DISABLED, false)
             return source to RestoredConfigFields(
                 startEvent = startEvent,
+                startArguments = startArguments,
                 presentationMode = presentationMode,
                 colorScheme = colorScheme,
                 persistenceFile = persistenceFile,
+                appDisabled = appDisabled,
+                storeDisabled = storeDisabled,
             )
         }
 
