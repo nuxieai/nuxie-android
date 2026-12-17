@@ -434,11 +434,12 @@ class NuxStoreTest {
                 return NuxPurchaseStatus.COMPLETED
             }
             override suspend fun purchaseViaWebBreakout(
+                nativeProductId: String,
                 webProductId: String,
                 person: Long,
                 publication: NuxPublication,
             ): NuxPurchaseStatus {
-                askedA.add("breakout $webProductId")
+                askedA.add("breakout $nativeProductId->$webProductId")
                 return NuxPurchaseStatus.CANCELLED
             }
             override suspend fun restore(person: Long): NuxPurchaseStatus = NuxPurchaseStatus.FAILED
@@ -473,7 +474,7 @@ class NuxStoreTest {
         ).await()
         assertEquals(NuxMachineReply.Purchase(NuxPurchaseStatus.CANCELLED), explicitBreakoutReply)
         assertEquals(
-            listOf("product pro_sub:yearly", "purchase pro_sub:yearly", "breakout price_web_yearly"),
+            listOf("product pro_sub:yearly", "purchase pro_sub:yearly", "breakout pro_sub:yearly->price_web_yearly"),
             askedA,
         )
 
@@ -490,11 +491,12 @@ class NuxStoreTest {
                 return NuxPurchaseStatus.COMPLETED
             }
             override suspend fun purchaseViaWebBreakout(
+                nativeProductId: String,
                 webProductId: String,
                 person: Long,
                 publication: NuxPublication,
             ): NuxPurchaseStatus {
-                askedB.add("breakout $webProductId")
+                askedB.add("breakout $nativeProductId->$webProductId")
                 return NuxPurchaseStatus.COMPLETED
             }
             override suspend fun restore(person: Long): NuxPurchaseStatus = NuxPurchaseStatus.FAILED
@@ -525,8 +527,29 @@ class NuxStoreTest {
                 ),
             ),
         ).await()
+        // 3. Re-declaring the same Android product without a `web` ID clears any prior web mapping.
+        storeB.perform(
+            NuxMachineCall(
+                externName = "product",
+                arguments = listOf(
+                    NuxMachineValue.NamedField("android", NuxMachineValue.TextValue("pro_sub:yearly")),
+                ),
+            ),
+        ).await()
+        storeB.perform(
+            NuxMachineCall(
+                externName = "purchase",
+                arguments = listOf(NuxMachineValue.NamedField("product", productShape)),
+            ),
+        ).await()
         assertEquals(
-            listOf("product pro_sub:yearly", "breakout price_web_yearly", "purchase pro_sub:yearly"),
+            listOf(
+                "product pro_sub:yearly",
+                "breakout pro_sub:yearly->price_web_yearly",
+                "purchase pro_sub:yearly",
+                "product pro_sub:yearly",
+                "purchase pro_sub:yearly",
+            ),
             askedB,
         )
     }

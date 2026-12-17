@@ -34,6 +34,8 @@ internal class NuxieLifecycleCoordinator(
     private val afterBackground: (suspend () -> Unit)? = null,
     /** Recovery work when the app returns to the foreground (e.g. `startForeground()` + purchase recovery). */
     private val onForeground: (suspend () -> Unit)? = null,
+    /** Synchronous hook when an Activity resumes after being paused (e.g. multi-window browser return). */
+    private val onActivityResumedAfterPause: (() -> Unit)? = null,
 ) : Application.ActivityLifecycleCallbacks {
     private enum class Transition { INITIAL_FOREGROUND, FOREGROUND, BACKGROUND }
 
@@ -42,6 +44,7 @@ internal class NuxieLifecycleCoordinator(
     private var sawInitialForeground = false
     private var lastResumed = WeakReference<Activity>(null)
     private val resumedActivities = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
+    private val pausedActivities = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
     private val closed = AtomicBoolean(false)
 
     private val worker = scope.launch {
@@ -113,6 +116,10 @@ internal class NuxieLifecycleCoordinator(
         if (!closed.get()) {
             lastResumed = WeakReference(activity)
             resumedActivities.add(activity)
+            val resumedAfterPause = pausedActivities.remove(activity)
+            if (resumedAfterPause && startedActivities.isNotEmpty()) {
+                onActivityResumedAfterPause?.invoke()
+            }
         }
     }
 
@@ -137,12 +144,16 @@ internal class NuxieLifecycleCoordinator(
 
     override fun onActivityPaused(activity: Activity) {
         resumedActivities.remove(activity)
+        if (!closed.get()) {
+            pausedActivities.add(activity)
+        }
     }
 
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
 
     override fun onActivityDestroyed(activity: Activity) {
         resumedActivities.remove(activity)
+        pausedActivities.remove(activity)
     }
 
     private suspend fun runBestEffort(

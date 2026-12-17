@@ -1858,6 +1858,7 @@ internal class NuxMachineEdge(
                 val outcome = try {
                     Result.success(deferred.await())
                 } catch (cancelled: CancellationException) {
+                    deferred.cancel(cancelled)
                     return@launch
                 } catch (error: Throwable) {
                     Result.failure(error)

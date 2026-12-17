@@ -58,6 +58,7 @@ internal interface NuxStoreService {
 
     /** Buy [webProductId] via App2Web Breakout checkout in place for [person], attributed to [publication]. */
     suspend fun purchaseViaWebBreakout(
+        nativeProductId: String,
         webProductId: String,
         person: Long,
         publication: NuxPublication,

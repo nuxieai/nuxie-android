@@ -27,6 +27,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.coroutineContext
 
 /** Outcome of an in-place App2Web Breakout purchase triggered by a native Experience `purchase()` action. */
@@ -52,6 +53,7 @@ internal class WebFunnelService(
     private val sleepMillis: suspend (Long) -> Unit = ::delay,
     private val foregroundBreakoutGraceMillis: Long = DEFAULT_FOREGROUND_BREAKOUT_GRACE_MILLIS,
     private val foregroundBreakoutRetryMillis: Long = DEFAULT_FOREGROUND_BREAKOUT_RETRY_MILLIS,
+    private val breakoutWaiterTimeoutMillisOverride: Long? = null,
     private val openBreakoutUrl: (Activity, String) -> Boolean = ::defaultOpenBreakoutUrl,
     private val onClaimRedeemed: suspend (WebClaimRedemptionResult, Long) -> Unit = { _, _ -> },
 ) {
@@ -203,12 +205,28 @@ internal class WebFunnelService(
                 !postCommitInstall.isTombstoned
 
             if (stillSameCustomer) {
+                var refreshedAfterClaim: Map<String, FeatureAccess>? = null
                 try {
-                    features.refreshFeatures(forceFullSync = true)
+                    refreshedAfterClaim = features.refreshFeatures(forceFullSync = true)
                 } catch (_: CancellationException) {
                     // Keep post-commit refresh cancellation non-fatal for the already-redeemed result.
                 } catch (error: Throwable) {
                     Log.w(LOG_TAG, "Post-claim feature refresh failed; background sync will reconcile", error)
+                }
+
+                // If a different claim redeemed while another Breakout purchase is awaiting manual
+                // foreground confirmation, fold its updated features into that Breakout's baseline
+                // so unrelated grants cannot falsely mark the waiting Breakout completed.
+                if (matchedBreakoutWaiter == null && refreshedAfterClaim != null) {
+                    synchronized(stateLock) {
+                        val currentPending = pendingBreakout
+                        if (currentPending != null &&
+                            currentPending.personGeneration == startIdentity.personGeneration &&
+                            currentPending.installId == startInstallId
+                        ) {
+                            pendingBreakout = currentPending.copy(baselineFeatures = refreshedAfterClaim)
+                        }
+                    }
                 }
 
                 matchedBreakoutWaiter?.outcome?.complete(WebBreakoutPurchaseOutcome.COMPLETED)
@@ -432,6 +450,16 @@ internal class WebFunnelService(
         activity: Activity,
         request: WebBreakoutRequest,
         expectedPersonGeneration: Long,
+    ): WebBreakoutPurchaseOutcome = purchaseViaBreakout(
+        activityProvider = { activity },
+        request = request,
+        expectedPersonGeneration = expectedPersonGeneration,
+    )
+
+    suspend fun purchaseViaBreakout(
+        activityProvider: () -> Activity?,
+        request: WebBreakoutRequest,
+        expectedPersonGeneration: Long,
     ): WebBreakoutPurchaseOutcome {
         if (stopped.get()) return WebBreakoutPurchaseOutcome.FAILED
         if (identity.snapshot().personGeneration != expectedPersonGeneration) {
@@ -449,6 +477,13 @@ internal class WebFunnelService(
             return WebBreakoutPurchaseOutcome.FAILED
         } catch (error: Throwable) {
             Log.w(LOG_TAG, "Nux Web Breakout prepare failed", error)
+            return WebBreakoutPurchaseOutcome.FAILED
+        }
+
+        coroutineContext.ensureActive()
+        val activity = withContext(mainDispatcher) { activityProvider() }
+        if (activity == null) {
+            Log.w(LOG_TAG, "Nux Web Breakout purchase failed because no foreground Activity is available")
             return WebBreakoutPurchaseOutcome.FAILED
         }
 
@@ -470,13 +505,34 @@ internal class WebFunnelService(
             return WebBreakoutPurchaseOutcome.FAILED
         }
 
+        val adjustedNowMillis = syncCoordinator.currentState().adjustedNowMillis(nowMillis())
+        val timeoutMillis = breakoutWaiterTimeoutMillisOverride
+            ?: (session.expiresAtMillis - adjustedNowMillis + WAITER_EXPIRY_GRACE_MILLIS)
+                .coerceIn(MIN_WAITER_TIMEOUT_MILLIS, MAX_WAITER_TIMEOUT_MILLIS)
+
         return try {
-            waiter.outcome.await()
+            val settled = withTimeoutOrNull(timeoutMillis) {
+                waiter.outcome.await()
+            }
+            if (settled != null) {
+                settled
+            } else {
+                detachAndResolveWaiter(
+                    waiterId = waiter.id,
+                    breakoutId = session.breakoutId,
+                    outcome = WebBreakoutPurchaseOutcome.CANCELED,
+                )
+                waiter.outcome.await()
+            }
         } catch (cancelled: CancellationException) {
             detachBreakoutWaiter(waiter.id, session.breakoutId)
             waiter.outcome.complete(WebBreakoutPurchaseOutcome.CANCELED)
             throw cancelled
         }
+    }
+
+    fun hasActivePurchaseWaiter(): Boolean = synchronized(stateLock) {
+        pendingBreakout?.purchaseWaiter != null
     }
 
     suspend fun startBreakout(
@@ -580,13 +636,44 @@ internal class WebFunnelService(
         coroutineContext.ensureActive()
         if (stopped.get()) return
 
-        // Unblock the waiting native paywall in place while retaining passive `pendingBreakout`
-        // reconciliation until `reconcileUntilMillis` so delayed payment settlements still unlock later.
-        detachAndResolveWaiter(
-            waiterId = activeWaiter.id,
-            breakoutId = pending.breakoutId,
-            outcome = WebBreakoutPurchaseOutcome.CANCELED,
-        )
+        // Atomically recheck active redemptions before detaching the waiter as CANCELED so a
+        // matching return claim that started during the second feature refresh can finish first.
+        var redemptionRewaits = 0
+        while (true) {
+            val outcome = synchronized(stateLock) {
+                val current = pendingBreakout
+                if (current == null || current.breakoutId != pending.breakoutId || current.purchaseWaiter?.id != activeWaiter.id) {
+                    "already_settled"
+                } else if (activeRedemptionCount > 0 && redemptionRewaits < MAX_REDEMPTION_REWAITS) {
+                    "wait_redemption"
+                } else {
+                    pendingBreakout = current.copy(purchaseWaiter = null)
+                    "detached"
+                }
+            }
+            when (outcome) {
+                "already_settled" -> return
+                "detached" -> {
+                    activeWaiter.outcome.complete(WebBreakoutPurchaseOutcome.CANCELED)
+                    return
+                }
+                else -> {
+                    redemptionRewaits += 1
+                    waitForActiveRedemptions()
+                    coroutineContext.ensureActive()
+                    if (stopped.get()) return
+                    val afterRedemption = synchronized(stateLock) {
+                        val current = pendingBreakout
+                        if (current != null && current.breakoutId == pending.breakoutId) current else null
+                    } ?: return
+                    if (refreshAndConfirmBreakoutAccess(afterRedemption)) {
+                        return
+                    }
+                    coroutineContext.ensureActive()
+                    if (stopped.get()) return
+                }
+            }
+        }
     }
 
     fun handleIdentityChanged() {
@@ -863,6 +950,10 @@ internal class WebFunnelService(
         const val CHECKOUT_RECONCILIATION_LIFETIME_MILLIS = 45L * 60L * 1_000L
         const val DEFAULT_FOREGROUND_BREAKOUT_GRACE_MILLIS = 500L
         const val DEFAULT_FOREGROUND_BREAKOUT_RETRY_MILLIS = 1_500L
+        const val WAITER_EXPIRY_GRACE_MILLIS = 30_000L
+        const val MIN_WAITER_TIMEOUT_MILLIS = 60_000L
+        const val MAX_WAITER_TIMEOUT_MILLIS = 15L * 60L * 1_000L
+        const val MAX_REDEMPTION_REWAITS = 3
 
         fun mapSyncApiError(error: NuxieSyncApiError): WebFunnelException = when (error) {
             is NuxieSyncApiError.Gone -> WebFunnelException(

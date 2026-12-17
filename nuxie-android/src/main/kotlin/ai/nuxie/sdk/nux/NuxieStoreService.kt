@@ -231,6 +231,7 @@ internal class NuxieStoreService(
     }
 
     override suspend fun purchaseViaWebBreakout(
+        nativeProductId: String,
         webProductId: String,
         person: Long,
         publication: NuxPublication,
@@ -255,23 +256,23 @@ internal class NuxieStoreService(
             )
             return NuxPurchaseStatus.FAILED
         }
-        val activity = activityProvider()
-        if (activity == null) {
-            NuxieLog.w(
-                LOG_TAG,
-                "Nux Web Breakout purchase failed because no foreground Activity is available",
-                null,
-                NuxieLog.sensitive("productId", webProductId),
-            )
-            return NuxPurchaseStatus.FAILED
-        }
+        val ownershipEpoch = productCache?.currentOwnershipEpoch()
         val request = WebBreakoutRequest(
             experienceId = publication.experienceId,
             productId = webProductId,
             locale = localeProvider().toLanguageTag(),
         )
-        return when (activeWebFunnel.purchaseViaBreakout(activity, request, expectedPersonGeneration = person)) {
-            WebBreakoutPurchaseOutcome.COMPLETED -> NuxPurchaseStatus.COMPLETED
+        return when (
+            activeWebFunnel.purchaseViaBreakout(
+                activityProvider = activityProvider,
+                request = request,
+                expectedPersonGeneration = person,
+            )
+        ) {
+            WebBreakoutPurchaseOutcome.COMPLETED -> {
+                productCache?.recordOwned(nativeProductId, true, expectedEpoch = ownershipEpoch)
+                NuxPurchaseStatus.COMPLETED
+            }
             WebBreakoutPurchaseOutcome.CANCELED -> NuxPurchaseStatus.CANCELLED
             WebBreakoutPurchaseOutcome.FAILED -> NuxPurchaseStatus.FAILED
         }
