@@ -35,6 +35,7 @@ import android.widget.FrameLayout
 import java.io.File
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -65,7 +66,7 @@ internal sealed class NuxStandaloneSourceSpec {
  */
 internal class NuxStandalonePresentationController(
     context: Context,
-    private val inlineContainer: FrameLayout?,
+    inlineContainer: FrameLayout?,
     private val presentationModeOverride: NuxMachinePresentationMode?,
     private val sourceSpec: NuxStandaloneSourceSpec,
     private val configuration: NuxConfiguration,
@@ -101,7 +102,14 @@ internal class NuxStandalonePresentationController(
     ),
     private val onFinishedShowing: (() -> Unit)? = null,
 ) {
-    private val viewContext: Context = context
+    private sealed class PendingWorldEvent {
+        data class Clock(val clock: NuxClock) : PendingWorldEvent()
+        data class Online(val online: Boolean) : PendingWorldEvent()
+        data class Presence(val here: Boolean, val atMillis: Long) : PendingWorldEvent()
+    }
+
+    private val viewContextRef: WeakReference<Context?> = WeakReference(context)
+    private var inlineContainerRef: FrameLayout? = inlineContainer
     private val appContext: Context = context.applicationContext ?: context
     private val initialActivityRef: WeakReference<Activity?> =
         WeakReference(NuxStandaloneWorldMonitor.unwrapActivity(context))
@@ -116,6 +124,7 @@ internal class NuxStandalonePresentationController(
     private val appliedResources = LinkedHashMap<String, NuxValue>()
     private val pendingResources = LinkedHashMap<String, NuxValue>(configuration.resources)
     private val inFlightResourceKeys = HashSet<String>()
+    private val pendingWorldEvents = ArrayDeque<PendingWorldEvent>()
 
     private var didStart = false
     private var isTornDown = false
@@ -127,6 +136,7 @@ internal class NuxStandalonePresentationController(
     private var receivedDismissRow = false
     private var machineDismissReason: String? = null
     private var lastFault: NuxMachineEdgeFault? = null
+    private var startValidationError: Throwable? = null
 
     private var loadJob: Job? = null
     private var machineSession: NuxMachineNativeSession? = null
@@ -176,8 +186,9 @@ internal class NuxStandalonePresentationController(
                     is NuxStandaloneSourceSpec.Loaded -> sourceSpec.bundle
                     is NuxStandaloneSourceSpec.Source -> {
                         val loader = configuration.loader ?: NuxLoader(appContext)
+                        val loadContext = viewContextRef.get() ?: appContext
                         withContext(ioDispatcher) {
-                            loader.load(sourceSpec.source, viewContext)
+                            loader.load(sourceSpec.source, loadContext)
                         }
                     }
                 }
@@ -277,14 +288,19 @@ internal class NuxStandalonePresentationController(
     }
 
     suspend fun dismiss(reason: String? = null) {
-        val (writer, activePresenter, currentLoadJob) = synchronized(stateLock) {
-            dismissedExplicitly = true
-            if (reason != null || explicitDismissReason == null) {
-                explicitDismissReason = reason
+        val (skipDismiss, writer, activePresenter, currentLoadJob) = synchronized(stateLock) {
+            if (emittedOutcome || dismissedExplicitly) {
+                Quadruple(true, null, null, null)
+            } else {
+                dismissedExplicitly = true
+                if (reason != null || explicitDismissReason == null) {
+                    explicitDismissReason = reason
+                }
+                receivedDismissRow = true
+                Quadruple(false, checkpointWriter, presenter, loadJob)
             }
-            receivedDismissRow = true
-            Triple(checkpointWriter, presenter, loadJob)
         }
+        if (skipDismiss) return
         withContext(NonCancellable) {
             withContext(ioDispatcher) {
                 if (writer != null) {
@@ -320,9 +336,11 @@ internal class NuxStandalonePresentationController(
             isTornDown = true
             presenterStarted = false
             inFlightResourceKeys.clear()
+            pendingWorldEvents.clear()
             jobToCancel = loadJob.also { loadJob = null }
             activePresenter = presenter.also { presenter = null }
             segmentHost = null
+            inlineContainerRef = null
             closeSessionNow = !edgeOwnedByPresenter
         }
         jobToCancel?.cancel()
@@ -341,17 +359,49 @@ internal class NuxStandalonePresentationController(
 
         val monitor = worldMonitorFactory(
             { clock ->
-                synchronized(stateLock) { presenter }?.world(NuxMachineWorldWord.Clock(clock))
+                val target = synchronized(stateLock) {
+                    if (isTornDown || dismissedExplicitly) {
+                        null
+                    } else {
+                        val active = presenter
+                        if (active == null) {
+                            pendingWorldEvents.addLast(PendingWorldEvent.Clock(clock))
+                        }
+                        active
+                    }
+                }
+                target?.world(NuxMachineWorldWord.Clock(clock))
             },
             { online ->
-                synchronized(stateLock) { presenter }?.world(NuxMachineWorldWord.Online(online))
+                val target = synchronized(stateLock) {
+                    if (isTornDown || dismissedExplicitly) {
+                        null
+                    } else {
+                        val active = presenter
+                        if (active == null) {
+                            pendingWorldEvents.addLast(PendingWorldEvent.Online(online))
+                        }
+                        active
+                    }
+                }
+                target?.world(NuxMachineWorldWord.Online(online))
             },
             { here ->
-                val activePresenter = synchronized(stateLock) { presenter }
                 val at = clockMillis()
-                val token = activePresenter?.receivePresence(here, at)
-                if (activePresenter != null && token != null) {
-                    mainScope.launch { activePresenter.tellPresences(token) }
+                val target = synchronized(stateLock) {
+                    if (isTornDown || dismissedExplicitly) {
+                        null
+                    } else {
+                        val active = presenter
+                        if (active == null) {
+                            pendingWorldEvents.addLast(PendingWorldEvent.Presence(here, at))
+                        }
+                        active
+                    }
+                }
+                val token = target?.receivePresence(here, at)
+                if (target != null && token != null) {
+                    mainScope.launch { target.tellPresences(token) }
                 }
             },
         )
@@ -369,17 +419,19 @@ internal class NuxStandalonePresentationController(
         }
 
         // Open standalone session, read optional checkpoint, and apply initial state off-main.
-        // Keep `session` strictly thread-local to this block until preparation completes so
-        // synchronous teardown on main can never close it concurrently with native prep calls.
-        val prepared = withContext(ioDispatcher) {
-            val session = try {
-                sessionOpener(loadedBundle.planBytes())
-            } catch (machineError: NuxMachineError) {
-                throw NuxSession.mapMachineError("session.open", machineError)
-            }
-            try {
+        // Track the unadopted session in a thread-safe cleanup slot so prompt cancellation
+        // across the `ioDispatcher -> mainDispatcher` handoff never leaks the native handle.
+        val unadoptedSession = AtomicReference<NuxMachineNativeSession?>(null)
+        val prepared = try {
+            withContext(ioDispatcher) {
+                val session = try {
+                    sessionOpener(loadedBundle.planBytes())
+                } catch (machineError: NuxMachineError) {
+                    throw NuxSession.mapMachineError("session.open", machineError)
+                }
+                unadoptedSession.set(session)
+
                 if (isStopped()) {
-                    runCatching { session.close() }
                     return@withContext null
                 }
 
@@ -404,7 +456,7 @@ internal class NuxStandalonePresentationController(
 
                 val colorMode = synchronized(stateLock) { currentColorScheme.toMachineMode() }
                 val initialEnv = NuxMachineEnvironment.fromContext(
-                    context = liveInitialActivity() ?: viewContext,
+                    context = liveInitialActivity() ?: viewContextRef.get() ?: appContext,
                     colorSchemeMode = colorMode,
                 )
                 runCatching { session.setEnvironment(initialEnv, nowMs) }
@@ -422,32 +474,45 @@ internal class NuxStandalonePresentationController(
                 val starts = runCatching { session.startEvents() }.getOrDefault(emptySet())
                 val clientEvents = NuxSession.uniqueClientStartEvents(starts)
                 val beginning: NuxRecordStart = if (persistenceFile != null) {
-                    val fresh = runCatching {
+                    var validationFailure: Throwable? = null
+                    val fresh = try {
                         NuxSession.resolveStartEvent(configuration.startEvent, clientEvents) to
                             NuxSession.encodeEventValues(configuration.startArguments)
-                    }.getOrNull()
+                    } catch (error: Throwable) {
+                        validationFailure = error
+                        null
+                    }
+                    synchronized(stateLock) { startValidationError = validationFailure }
                     NuxRecordStart.ResumeOrEvent(
                         name = fresh?.first,
                         values = fresh?.second ?: emptyMap(),
+                        fallbackError = validationFailure,
                     )
                 } else {
                     val resolved = NuxSession.resolveStartEvent(configuration.startEvent, clientEvents)
                     val encoded = NuxSession.encodeEventValues(configuration.startArguments)
+                    synchronized(stateLock) { startValidationError = null }
                     NuxRecordStart.Event(resolved, encoded)
                 }
 
                 if (isStopped()) {
-                    runCatching { session.close() }
                     return@withContext null
                 }
 
                 val writer = persistenceFile?.let { NuxCheckpointWriter(it, initialBytes = restoredDiskBytes) }
                 Triple(session, beginning, writer)
-            } catch (error: Throwable) {
-                runCatching { session.close() }
-                throw error
             }
-        } ?: return
+        } catch (error: Throwable) {
+            unadoptedSession.getAndSet(null)?.let { runCatching { it.close() } }
+            throw error
+        }
+
+        if (prepared == null) {
+            unadoptedSession.getAndSet(null)?.let { runCatching { it.close() } }
+            stopWorldMonitor()
+            closeOwnedStore()
+            return
+        }
 
         val (session, beginning, writer) = prepared
         val adopted = synchronized(stateLock) {
@@ -459,13 +524,16 @@ internal class NuxStandalonePresentationController(
                 true
             }
         }
+        unadoptedSession.set(null)
         if (!adopted) {
             stopWorldMonitor()
             runCatching { session.close() }
             closeOwnedStore()
             return
         }
-        val keepDisk: ((ByteArray) -> Boolean)? = writer?.let { w -> { bytes -> w.writeIfActive(bytes) } }
+        val keepDisk: ((ByteArray) -> Boolean)? = writer?.let { w ->
+            { bytes -> w.enqueueWriteIfActive(bytes, ioDispatcher) }
+        }
 
         var activeNativeEdge: NuxMachineEdge? = null
         lateinit var createdPresenter: NuxMachineSheetPresenter
@@ -491,6 +559,7 @@ internal class NuxStandalonePresentationController(
 
         val effectiveMode = presentationModeOverride ?: configuration.presentationMode.toMachineMode()
         val colorMode = synchronized(stateLock) { currentColorScheme.toMachineMode() }
+        val hostContext = liveInitialActivity() ?: viewContextRef.get() ?: appContext
         val host = AndroidNuxSegmentHost(
             activity = liveInitialActivity(),
             colorSchemeMode = colorMode,
@@ -519,9 +588,9 @@ internal class NuxStandalonePresentationController(
                 )
             },
             onRequestFrame = { frameLoop.requestFrame() },
-            inlineContainer = inlineContainer,
+            inlineContainer = synchronized(stateLock) { inlineContainerRef },
             presentationMode = effectiveMode,
-            hostContext = viewContext,
+            hostContext = hostContext,
         )
 
         val managedHost = object : NuxMachineSegmentHost by host {
@@ -599,12 +668,16 @@ internal class NuxStandalonePresentationController(
             notifyFinishedIfNotShowing()
         }
 
+        val bufferedWorld = ArrayList<PendingWorldEvent>()
         val installed = synchronized(stateLock) {
             if (isTornDown || dismissedExplicitly) {
                 false
             } else {
                 segmentHost = host
                 presenter = createdPresenter
+                while (pendingWorldEvents.isNotEmpty()) {
+                    bufferedWorld.add(pendingWorldEvents.removeFirst())
+                }
                 true
             }
         }
@@ -613,6 +686,20 @@ internal class NuxStandalonePresentationController(
             closeSessionOnce()
             closeOwnedStore()
             return
+        }
+
+        // Queue buffered presence notices before start() so presenter.start() delivers them
+        // in chronological order prior to starting/resuming the machine.
+        val deferredWorldWords = ArrayList<NuxMachineWorldWord>()
+        for (buffered in bufferedWorld) {
+            when (buffered) {
+                is PendingWorldEvent.Presence ->
+                    createdPresenter.receivePresence(buffered.here, buffered.atMillis)
+                is PendingWorldEvent.Clock ->
+                    deferredWorldWords.add(NuxMachineWorldWord.Clock(buffered.clock))
+                is PendingWorldEvent.Online ->
+                    deferredWorldWords.add(NuxMachineWorldWord.Online(buffered.online))
+            }
         }
 
         createdPresenter.start(beginning) { makeEdge -> makeEdge(session) }
@@ -630,6 +717,9 @@ internal class NuxStandalonePresentationController(
                 closeOwnedStore()
             }
             return
+        }
+        for (word in deferredWorldWords) {
+            createdPresenter.world(word)
         }
         flushPendingResources()
         notifyFinishedIfNotShowing()
@@ -753,8 +843,10 @@ internal class NuxStandalonePresentationController(
                 )
             }
             NuxMachineSheetStatus.Record.DidNotStart -> {
+                val preservedError = synchronized(stateLock) { startValidationError }
                 NuxOutcome.Failed(
-                    NuxError.StartFailed("Experience did not start for the configured event"),
+                    preservedError?.let(::mapError)
+                        ?: NuxError.StartFailed("Experience did not start for the configured event"),
                 )
             }
         }
@@ -831,6 +923,8 @@ internal class NuxStandalonePresentationController(
         return Triple(effectiveApp, effectiveStore, ownedStore)
     }
 
+    private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
     companion object {
         private const val LOG_TAG = "NuxSurface"
 
@@ -875,6 +969,8 @@ class NuxSurfaceView @JvmOverloads constructor(
     private var pendingConfiguration: NuxConfiguration = NuxConfiguration()
     private var controller: NuxStandalonePresentationController? = null
     private var lastOutcome: NuxOutcome? = null
+    private var mountGeneration: Long = 0L
+    private var dismissedGeneration: Long? = null
 
     /**
      * Test seam allowing unit/Robolectric tests to inject deterministic
@@ -1023,19 +1119,27 @@ class NuxSurfaceView @JvmOverloads constructor(
      */
     @JvmOverloads
     suspend fun dismiss(reason: String? = null) {
+        val gen = mountGeneration
+        if (outcome != null || dismissedGeneration == gen) return
+        dismissedGeneration = gen
         val active = controller
         if (active != null) {
             active.dismiss(reason)
-            lastOutcome = active.outcome ?: NuxOutcome.Dismissed(reason)
-            controller = null
+            if (mountGeneration == gen && controller === active) {
+                lastOutcome = active.outcome ?: NuxOutcome.Dismissed(reason)
+                controller = null
+            }
         } else {
+            val dismissed = NuxOutcome.Dismissed(reason)
             val persistenceFile = pendingConfiguration.persistenceFile
+            val callback = pendingConfiguration.onOutcome
+            // Record terminal outcome synchronously BEFORE suspending on I/O so an
+            // intervening `onAttachedToWindow()` cannot mount a zombie controller.
+            lastOutcome = dismissed
             withContext(NonCancellable + Dispatchers.IO) {
                 NuxCheckpointWriter.removeFile(persistenceFile)
             }
-            val dismissed = NuxOutcome.Dismissed(reason)
-            lastOutcome = dismissed
-            pendingConfiguration.onOutcome?.let { cb ->
+            callback?.let { cb ->
                 val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
                 if (mainLooper != null && Looper.myLooper() !== mainLooper) {
                     Handler(mainLooper).post { cb.invoke(dismissed) }
@@ -1077,6 +1181,8 @@ class NuxSurfaceView @JvmOverloads constructor(
         configuration: NuxConfiguration,
     ) {
         teardown()
+        mountGeneration += 1L
+        dismissedGeneration = null
         lastOutcome = null
         pendingSpec = spec
         pendingConfiguration = configuration
@@ -1086,7 +1192,7 @@ class NuxSurfaceView @JvmOverloads constructor(
     }
 
     private fun mountIfReady() {
-        if (controller != null || lastOutcome != null) return
+        if (controller != null || lastOutcome != null || dismissedGeneration == mountGeneration) return
         val spec = pendingSpec ?: return
         val created = controllerFactory(context, this, spec, pendingConfiguration)
         controller = created

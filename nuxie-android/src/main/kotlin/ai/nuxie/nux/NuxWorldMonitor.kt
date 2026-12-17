@@ -20,6 +20,11 @@ import java.util.Collections
 import java.util.TimeZone
 import java.util.UUID
 import java.util.WeakHashMap
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /**
  * Deduplicating, retirable atomic checkpoint writer for standalone `persist` state.
@@ -33,15 +38,21 @@ internal class NuxCheckpointWriter(
     initialBytes: ByteArray? = null,
 ) {
     private val lock = Any()
+    private val ioLock = Any()
     private var lastWritten: ByteArray? = initialBytes?.copyOf()
+    private var lastQueued: ByteArray? = initialBytes?.copyOf()
+    private var pendingAsyncBytes: ByteArray? = null
+    private var asyncDraining = false
     private var retired = false
+    private var fileRemoved = false
 
     /**
      * Atomically writes [bytes] to [file] when active and changed.
      * Returns `false` if this writer has been retired or if disk I/O fails.
      */
-    fun write(bytes: ByteArray): Boolean = synchronized(lock) {
-        if (retired) return false
+    fun write(bytes: ByteArray): Boolean = synchronized(ioLock) {
+        val active = synchronized(lock) { !retired }
+        if (!active) return false
         writeLocked(bytes)
     }
 
@@ -50,13 +61,80 @@ internal class NuxCheckpointWriter(
      * without touching disk once retired (so teardown after explicit dismissal
      * does not trigger a spurious `edge.disk-write` fault).
      */
-    fun writeIfActive(bytes: ByteArray): Boolean = synchronized(lock) {
-        if (retired) return true
+    fun writeIfActive(bytes: ByteArray): Boolean = synchronized(ioLock) {
+        val active = synchronized(lock) { !retired }
+        if (!active) return true
         writeLocked(bytes)
     }
 
+    /**
+     * Non-blocking variant for UI-thread edges: coalesces changed checkpoint
+     * snapshots in memory and serializes atomic file writes + `fd.sync()` onto
+     * [ioDispatcher], strictly synchronized against [retireAndRemove] via [ioLock].
+     */
+    fun enqueueWriteIfActive(
+        bytes: ByteArray,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    ): Boolean {
+        val shouldStartDrain = synchronized(lock) {
+            if (retired) return true
+            val previousQueued = lastQueued
+            if (previousQueued != null && previousQueued.contentEquals(bytes)) {
+                return true
+            }
+            val copy = bytes.copyOf()
+            lastQueued = copy
+            pendingAsyncBytes = copy
+            if (asyncDraining) {
+                false
+            } else {
+                asyncDraining = true
+                true
+            }
+        }
+        if (shouldStartDrain) {
+            CoroutineScope(SupervisorJob() + ioDispatcher).launch {
+                drainPendingAsyncWrites()
+            }
+        }
+        return true
+    }
+
+    private fun drainPendingAsyncWrites() {
+        while (true) {
+            val next = synchronized(lock) {
+                if (retired) {
+                    pendingAsyncBytes = null
+                    asyncDraining = false
+                    return
+                }
+                val queued = pendingAsyncBytes.also { pendingAsyncBytes = null }
+                if (queued == null) {
+                    asyncDraining = false
+                    return
+                }
+                queued
+            }
+            val ok = synchronized(ioLock) {
+                if (synchronized(lock) { retired }) {
+                    true
+                } else {
+                    writeLocked(next)
+                }
+            }
+            if (!ok) {
+                synchronized(lock) {
+                    if (!retired && lastQueued?.contentEquals(next) == true) {
+                        // Allow the next mutation to retry writing if disk I/O recovers.
+                        lastQueued = lastWritten?.copyOf()
+                    }
+                }
+            }
+        }
+    }
+
     private fun writeLocked(bytes: ByteArray): Boolean {
-        val previous = lastWritten
+        val previous = synchronized(lock) { lastWritten }
         if (previous != null && previous.contentEquals(bytes)) {
             return true
         }
@@ -76,7 +154,11 @@ internal class NuxCheckpointWriter(
                 NuxieLog.e(LOG_TAG, "Failed atomically replacing standalone checkpoint file")
                 return false
             }
-            lastWritten = bytes.copyOf()
+            synchronized(lock) {
+                if (!retired) {
+                    lastWritten = bytes.copyOf()
+                }
+            }
             true
         } catch (error: Throwable) {
             runCatching { temp.delete() }
@@ -87,13 +169,18 @@ internal class NuxCheckpointWriter(
 
     /**
      * Atomically retires this writer (rejecting all future writes) and removes
-     * the checkpoint file from disk.
+     * the checkpoint file from disk after any in-flight write completes.
      */
     fun retireAndRemove() {
         synchronized(lock) {
-            if (retired) return
             retired = true
+            pendingAsyncBytes = null
+            lastQueued = null
             lastWritten = null
+        }
+        synchronized(ioLock) {
+            if (fileRemoved) return
+            fileRemoved = true
             if (file.exists() && !runCatching { file.delete() }.getOrDefault(false) && file.exists()) {
                 NuxieLog.w(LOG_TAG, "Unable to delete standalone checkpoint file during retirement")
             }

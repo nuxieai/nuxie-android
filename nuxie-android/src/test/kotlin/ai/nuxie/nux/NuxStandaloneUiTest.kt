@@ -44,6 +44,7 @@ import ai.nuxie.sdk.runtime.NativeMachineTrack
 import ai.nuxie.sdk.runtime.NuxMachineNativeApi
 import ai.nuxie.sdk.runtime.NuxMachineNativeSession
 import android.app.Activity
+import android.os.Bundle
 import android.os.Looper
 import android.view.View
 import android.widget.FrameLayout
@@ -53,9 +54,12 @@ import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -709,8 +713,373 @@ class NuxStandaloneUiTest {
             assertEquals(baselineCount, NuxPresenter.activePresentationCountForTesting)
             assertEquals(listOf(NuxOutcome.Dismissed("host_dismissed")), outcomes)
             assertEquals(NuxOutcome.Dismissed("host_dismissed"), handle.outcome)
+            assertFalse(handle.retainsControllerForTesting)
             assertTrue(api.closed)
         } finally {
+            checkpointFile.delete()
+        }
+    }
+
+    @Test
+    fun segmentHostNativeModalsModeKeepsEmbeddedRootInlineAndPresentsChildDialog() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val container = FrameLayout(activity)
+        activity.setContentView(container)
+
+        val host = AndroidNuxSegmentHost(
+            activity = activity,
+            inlineContainer = container,
+            presentationMode = NuxMachinePresentationMode.NATIVE_MODALS,
+        )
+        val root = presented(1, 1, "root", NuxMachinePresentation.COVER)
+        val childSheet = presented(1, 2, "sheet", NuxMachinePresentation.SHEET)
+
+        var res: NuxMachineSegmentPresentResult? = null
+        host.present(listOf(root), over = null) { res = it }
+        assertEquals(NuxMachineSegmentPresentResult.Presented, res)
+        assertTrue(host.isSegmentInline(root.shown))
+        assertNull(host.segmentDialog(root.shown))
+
+        host.present(listOf(childSheet), over = root.shown) { res = it }
+        assertEquals(NuxMachineSegmentPresentResult.Presented, res)
+        assertFalse(host.isSegmentInline(childSheet.shown))
+        assertNotNull(host.segmentDialog(childSheet.shown))
+
+        host.onReleased()
+        assertFalse(host.retainsHostActivity)
+    }
+
+    @Test
+    fun surfaceViewClosesNativeSessionWhenCancelledAcrossIoToMainHandoff() = runTest {
+        val mainScheduler = TestCoroutineScheduler()
+        val ioScheduler = TestCoroutineScheduler()
+        val mainDispatcher = StandardTestDispatcher(mainScheduler)
+        val ioDispatcher = StandardTestDispatcher(ioScheduler)
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val bundle = loadSignedTestBundle()
+        val api = FakeNativeSessionApi()
+
+        val surfaceView = NuxSurfaceView(activity)
+        surfaceView.controllerFactory = { ctx, container, spec, config ->
+            NuxStandalonePresentationController(
+                context = ctx,
+                inlineContainer = container,
+                presentationModeOverride = null,
+                sourceSpec = spec,
+                configuration = config,
+                sessionOpener = { api.createSession() },
+                customEdgeBuilder = { _, _, _, _, onReport ->
+                    ScriptedPresenterEdge(onReport = onReport, resumeSucceeds = false)
+                },
+                frameScheduler = {},
+                mainDispatcher = mainDispatcher,
+                ioDispatcher = ioDispatcher,
+                workDispatcher = ioDispatcher,
+                clockMillis = { 50_000L },
+                worldMonitorFactory = { _, _, _ -> null },
+            )
+        }
+        surfaceView.attach(bundle)
+        activity.setContentView(surfaceView)
+
+        // Start mount on main -> dispatches session prep to ioDispatcher.
+        mainScheduler.runCurrent()
+        // Complete ioDispatcher block so session is opened and returned, waiting to resume on main.
+        ioScheduler.runCurrent()
+        assertFalse(api.closed)
+
+        // Cancel via teardown BEFORE mainScheduler resumes withContext(ioDispatcher).
+        surfaceView.teardown()
+        mainScheduler.advanceUntilIdle()
+        ioScheduler.advanceUntilIdle()
+
+        assertTrue("native session must close on IO->main cancellation", api.closed)
+    }
+
+    @Test
+    fun surfaceViewDismissIsIdempotentPreservesReplacementMountAndBlocksPreAttachMount() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val bundle = loadSignedTestBundle()
+        val checkpointFile = Files.createTempFile("nux-idem-", ".bin").toFile()
+        checkpointFile.writeBytes("first".toByteArray())
+        try {
+            val outcomes = mutableListOf<NuxOutcome>()
+            val root = FrameLayout(activity)
+            activity.setContentView(root)
+
+            val surfaceView = NuxSurfaceView(activity)
+            surfaceView.controllerFactory = { ctx, container, spec, config ->
+                NuxStandalonePresentationController(
+                    context = ctx,
+                    inlineContainer = container,
+                    presentationModeOverride = null,
+                    sourceSpec = spec,
+                    configuration = config,
+                    sessionOpener = { FakeNativeSessionApi().createSession() },
+                    customEdgeBuilder = { _, _, _, _, onReport ->
+                        ScriptedPresenterEdge(onReport = onReport, resumeSucceeds = false)
+                    },
+                    frameScheduler = {},
+                    mainDispatcher = dispatcher,
+                    ioDispatcher = dispatcher,
+                    workDispatcher = dispatcher,
+                    clockMillis = { 50_000L },
+                    worldMonitorFactory = { _, _, _ -> null },
+                )
+            }
+            surfaceView.attach(
+                bundle,
+                NuxConfiguration(
+                    persistenceFile = checkpointFile,
+                    onOutcome = { outcomes.add(it) },
+                ),
+            )
+            root.addView(surfaceView)
+            advanceUntilIdle()
+
+            // First dismiss deletes checkpoint and emits once.
+            surfaceView.dismiss("first_dismiss")
+            advanceUntilIdle()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf(NuxOutcome.Dismissed("first_dismiss")), outcomes)
+            assertFalse(checkpointFile.exists())
+
+            // Recreate checkpoint externally and call dismiss() a second time -> must be no-op!
+            checkpointFile.writeBytes("second".toByteArray())
+            surfaceView.dismiss("second_dismiss")
+            advanceUntilIdle()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, outcomes.size)
+            assertTrue("second dismiss must not delete a new checkpoint", checkpointFile.exists())
+
+            // Replacement mount inside onOutcome during dismiss() must survive intact.
+            val replacementOutcomes = mutableListOf<NuxOutcome>()
+            surfaceView.attach(
+                bundle,
+                NuxConfiguration(
+                    onOutcome = { outcome ->
+                        replacementOutcomes.add(outcome)
+                        if (replacementOutcomes.size == 1) {
+                            surfaceView.attach(bundle, NuxConfiguration(onOutcome = { replacementOutcomes.add(it) }))
+                        }
+                    },
+                ),
+            )
+            advanceUntilIdle()
+            surfaceView.dismiss("swap")
+            advanceUntilIdle()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNotNull("replacement controller must remain installed", surfaceView.activeControllerForTesting)
+            assertNull("replacement mount outcome must not be overwritten", surfaceView.outcome)
+            surfaceView.teardown()
+
+            // Pre-attach dismiss marks terminal before suspension so attaching never mounts a zombie.
+            val detachedView = NuxSurfaceView(activity)
+            var zombieCreations = 0
+            detachedView.controllerFactory = { ctx, container, spec, config ->
+                zombieCreations += 1
+                NuxStandalonePresentationController(
+                    context = ctx,
+                    inlineContainer = container,
+                    presentationModeOverride = null,
+                    sourceSpec = spec,
+                    configuration = config,
+                    sessionOpener = { FakeNativeSessionApi().createSession() },
+                    customEdgeBuilder = { _, _, _, _, onReport ->
+                        ScriptedPresenterEdge(onReport = onReport, resumeSucceeds = false)
+                    },
+                    frameScheduler = {},
+                    mainDispatcher = dispatcher,
+                    ioDispatcher = dispatcher,
+                    workDispatcher = dispatcher,
+                )
+            }
+            val preAttachOutcomes = mutableListOf<NuxOutcome>()
+            detachedView.attach(bundle, NuxConfiguration(onOutcome = { preAttachOutcomes.add(it) }))
+            val dismissJob = launch(start = CoroutineStart.UNDISPATCHED) { detachedView.dismiss("early") }
+            root.addView(detachedView)
+            dismissJob.join()
+            advanceUntilIdle()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(0, zombieCreations)
+            assertEquals(listOf(NuxOutcome.Dismissed("early")), preAttachOutcomes)
+        } finally {
+            checkpointFile.delete()
+        }
+    }
+
+    @Test
+    fun surfaceViewBuffersWorldEventsDuringPrepAndPreservesStartValidationErrorWithPersistence() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val bundle = loadSignedTestBundle()
+        val missingCheckpoint = File(Files.createTempDirectory("nux-valid-err-").toFile(), "missing.bin")
+
+        // 1. World monitor transition fired during sessionOpener is buffered and replayed.
+        run {
+            var firePresence: ((Boolean) -> Unit)? = null
+            var fireOnline: ((Boolean) -> Unit)? = null
+            var createdController: NuxStandalonePresentationController? = null
+            val surfaceView = NuxSurfaceView(activity)
+            surfaceView.controllerFactory = { ctx, container, spec, config ->
+                NuxStandalonePresentationController(
+                    context = ctx,
+                    inlineContainer = container,
+                    presentationModeOverride = null,
+                    sourceSpec = spec,
+                    configuration = config,
+                    sessionOpener = {
+                        firePresence?.invoke(false)
+                        fireOnline?.invoke(false)
+                        FakeNativeSessionApi().createSession()
+                    },
+                    customEdgeBuilder = { _, _, _, _, onReport ->
+                        ScriptedPresenterEdge(onReport = onReport, resumeSucceeds = false)
+                    },
+                    frameScheduler = {},
+                    mainDispatcher = dispatcher,
+                    ioDispatcher = dispatcher,
+                    workDispatcher = dispatcher,
+                    clockMillis = { 60_000L },
+                    worldMonitorFactory = { _, onOnline, onPresence ->
+                        fireOnline = onOnline
+                        firePresence = onPresence
+                        object : NuxWorldMonitorHandle {
+                            override fun startAndReadInitialOnline(): Boolean = true
+                            override fun stop() = Unit
+                        }
+                    },
+                ).also { createdController = it }
+            }
+            surfaceView.attach(bundle)
+            activity.setContentView(surfaceView)
+            advanceUntilIdle()
+
+            val presenter = createdController!!.activePresenterForTesting!!
+            assertFalse("buffered background presence must be replayed", presenter.here)
+            surfaceView.teardown()
+            advanceUntilIdle()
+        }
+
+        // 2. Persistence enabled with non-scalar start argument preserves NuxError.InvalidValue.
+        run {
+            val outcomes = mutableListOf<NuxOutcome>()
+            val surfaceView = NuxSurfaceView(activity)
+            surfaceView.controllerFactory = { ctx, container, spec, config ->
+                NuxStandalonePresentationController(
+                    context = ctx,
+                    inlineContainer = container,
+                    presentationModeOverride = null,
+                    sourceSpec = spec,
+                    configuration = config,
+                    sessionOpener = { FakeNativeSessionApi().createSession() },
+                    customEdgeBuilder = { _, _, _, _, onReport ->
+                        ScriptedPresenterEdge(onReport = onReport, resumeSucceeds = false)
+                    },
+                    frameScheduler = {},
+                    mainDispatcher = dispatcher,
+                    ioDispatcher = dispatcher,
+                    workDispatcher = dispatcher,
+                    clockMillis = { 60_000L },
+                    worldMonitorFactory = { _, _, _ -> null },
+                )
+            }
+            surfaceView.attach(
+                bundle,
+                NuxConfiguration(
+                    startArguments = mapOf("bad" to NuxValue.list(1, 2)),
+                    persistenceFile = missingCheckpoint,
+                    onOutcome = { outcomes.add(it) },
+                ),
+            )
+            activity.setContentView(surfaceView)
+            advanceUntilIdle()
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertEquals(1, outcomes.size)
+            val failed = outcomes.single() as NuxOutcome.Failed
+            assertTrue("expected InvalidValue, got ${failed.error}", failed.error is NuxError.InvalidValue)
+        }
+    }
+
+    @Test
+    fun fragmentRestoresSourceAndScalarConfigAcrossActivityRecreation() {
+        val archiveBytes = requireNotNull(
+            javaClass.classLoader?.getResourceAsStream("nux/producer-signed-bundle.nux"),
+        ).use { it.readBytes() }
+        val publicKeyText = requireNotNull(
+            javaClass.classLoader?.getResourceAsStream("nux/producer-public-key.txt"),
+        ).bufferedReader().use { it.readText().trim() }
+        val archiveFile = Files.createTempFile("nux-frag-recreate-", ".nux").toFile()
+        val checkpointFile = File(archiveFile.parentFile, "frag-recreate.ckpt")
+        archiveFile.writeBytes(archiveBytes)
+        try {
+            val source = NuxSource.archive(
+                file = archiveFile,
+                trust = NuxTrustPolicy.Signed(
+                    publicKeys = listOf(NuxPublicKey.parse(publicKeyText, id = "test-k1")),
+                    bundleId = "com.nuxie.test.signed",
+                    minimumVersion = 1L,
+                ),
+            )
+            val original = NuxFragment.newInstance(
+                source = source,
+                configuration = NuxConfiguration(
+                    startEvent = "launch",
+                    presentationMode = NuxPresentationMode.INLINE_ONLY,
+                    colorScheme = NuxColorSchemeMode.DARK,
+                    persistenceFile = checkpointFile,
+                ),
+            )
+            val savedState = Bundle()
+            original.onSaveInstanceState(savedState)
+
+            // Simulate AndroidX recreating the Fragment via its no-arg constructor with saved state.
+            val recreated = NuxFragment::class.java.getDeclaredConstructor().newInstance()
+            recreated.arguments = original.arguments
+            val capturedSpecs = mutableListOf<NuxStandaloneSourceSpec>()
+            val capturedConfigs = mutableListOf<NuxConfiguration>()
+            recreated.surfaceViewConfigurator = { view ->
+                view.controllerFactory = { ctx, container, spec, config ->
+                    capturedSpecs.add(spec)
+                    capturedConfigs.add(config)
+                    NuxStandalonePresentationController(
+                        context = ctx,
+                        inlineContainer = container,
+                        presentationModeOverride = null,
+                        sourceSpec = spec,
+                        configuration = config,
+                        sessionOpener = { FakeNativeSessionApi().createSession() },
+                        customEdgeBuilder = { _, _, _, _, onReport ->
+                            ScriptedPresenterEdge(onReport = onReport, resumeSucceeds = false)
+                        },
+                        frameScheduler = {},
+                        worldMonitorFactory = { _, _, _ -> null },
+                    )
+                }
+            }
+
+            val activityController = Robolectric.buildActivity(FragmentActivity::class.java).setup()
+            val activity = activityController.get()
+            activity.setContentView(FrameLayout(activity).apply { id = android.R.id.content })
+            activity.supportFragmentManager.beginTransaction()
+                .add(android.R.id.content, recreated, "nux-recreated")
+                .commitNow()
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertEquals(1, capturedSpecs.size)
+            val restoredSpec = capturedSpecs.single() as NuxStandaloneSourceSpec.Source
+            assertEquals(source, restoredSpec.source)
+            assertEquals("launch", capturedConfigs.single().startEvent)
+            assertEquals(NuxPresentationMode.INLINE_ONLY, capturedConfigs.single().presentationMode)
+            assertEquals(NuxColorSchemeMode.DARK, capturedConfigs.single().colorScheme)
+            assertEquals(checkpointFile, capturedConfigs.single().persistenceFile)
+
+            activity.supportFragmentManager.beginTransaction().remove(recreated).commitNow()
+            shadowOf(Looper.getMainLooper()).idle()
+        } finally {
+            archiveFile.delete()
             checkpointFile.delete()
         }
     }

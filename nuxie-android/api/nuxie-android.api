@@ -400,9 +400,11 @@ public final class ai/nuxie/nux/NuxFragment : androidx/fragment/app/Fragment {
 	public static final fun newInstance (Lai/nuxie/nux/NuxLoadedBundle;Lai/nuxie/nux/NuxConfiguration;)Lai/nuxie/nux/NuxFragment;
 	public static final fun newInstance (Lai/nuxie/nux/NuxSource;)Lai/nuxie/nux/NuxFragment;
 	public static final fun newInstance (Lai/nuxie/nux/NuxSource;Lai/nuxie/nux/NuxConfiguration;)Lai/nuxie/nux/NuxFragment;
+	public fun onCreate (Landroid/os/Bundle;)V
 	public fun onCreateView (Landroid/view/LayoutInflater;Landroid/view/ViewGroup;Landroid/os/Bundle;)Landroid/view/View;
 	public fun onDestroyView ()V
 	public final fun onOutcome (Lkotlin/jvm/functions/Function1;)V
+	public fun onSaveInstanceState (Landroid/os/Bundle;)V
 	public final fun setColorScheme (Lai/nuxie/nux/NuxColorSchemeMode;)V
 	public final fun setResource (Ljava/lang/String;Lai/nuxie/nux/NuxValue;)V
 	public final fun updateAdapters (Ljava/util/Map;Ljava/util/Map;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;)V
