@@ -38,7 +38,7 @@ class GradleBudgetTests(unittest.TestCase):
                 self.assertEqual(actual[1][-1], 'verifyAndroidReleaseArtifacts')
 
     def test_v2_nested_wrapper_receives_one_worker_and_single_bounded_heap_value(self):
-        original = ROOT / ('gradlew' if ROOT.name == 'nuxie-android' else 'examples/bare/android/gradlew')
+        original = ROOT / ('gradlew' if (ROOT / 'gradlew').is_file() else 'examples/bare/android/gradlew')
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             wrapper = root / 'gradlew'
