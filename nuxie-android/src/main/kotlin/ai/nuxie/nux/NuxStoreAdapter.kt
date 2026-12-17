@@ -46,6 +46,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** Introductory offer kind matching `nux/store`'s `Product.offer` enum. */
@@ -196,9 +197,14 @@ class NuxPlayBillingAdapter internal constructor(
         if ((hasExplicitContext && hasExplicitActivityProvider) || prebuiltBackend != null) {
             return this to false
         }
+        val fallbackActivityProvider = this.activityProvider
         val bound = NuxPlayBillingAdapter(
             contextProvider = if (hasExplicitContext) this.contextProvider else contextProvider,
-            activityProvider = if (hasExplicitActivityProvider) this.activityProvider else activityProvider,
+            activityProvider = if (hasExplicitActivityProvider) {
+                fallbackActivityProvider
+            } else {
+                { activityProvider() ?: fallbackActivityProvider() }
+            },
             localeProvider = localeProvider,
             backendFactory = backendFactory,
             prebuiltBackend = null,
@@ -337,7 +343,7 @@ class NuxPlayBillingAdapter internal constructor(
             NuxieLog.w(LOG_TAG, "Standalone restore could not initialize Play Billing", error)
             return NuxStorePurchaseStatus.FAILED
         }
-        var foundPurchased = false
+        var restoredCount = 0
         for (type in listOf(BillingClient.ProductType.SUBS, BillingClient.ProductType.INAPP)) {
             val active = try {
                 backend.queryActive(type)
@@ -349,16 +355,26 @@ class NuxPlayBillingAdapter internal constructor(
             }
             if (active is ActivePurchasesResult.Success) {
                 for (purchase in active.purchases) {
-                    if (purchase.state == StoredPurchaseState.PURCHASED) {
-                        foundPurchased = true
-                        if (!purchase.acknowledged) {
-                            runCatching { backend.acknowledge(purchase.purchaseToken) }
+                    if (purchase.state != StoredPurchaseState.PURCHASED) continue
+                    if (purchase.acknowledged) {
+                        restoredCount += 1
+                    } else {
+                        val ackOk = try {
+                            backend.acknowledge(purchase.purchaseToken).responseCode == BillingClient.BillingResponseCode.OK
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Throwable) {
+                            NuxieLog.w(LOG_TAG, "Failed acknowledging restored standalone purchase", error)
+                            false
+                        }
+                        if (ackOk) {
+                            restoredCount += 1
                         }
                     }
                 }
             }
         }
-        return if (foundPurchased) NuxStorePurchaseStatus.COMPLETED else NuxStorePurchaseStatus.FAILED
+        return if (restoredCount > 0) NuxStorePurchaseStatus.COMPLETED else NuxStorePurchaseStatus.FAILED
     }
 
     override fun close() {
@@ -449,14 +465,15 @@ class NuxPlayBillingAdapter internal constructor(
             backend.queryActive(productType)
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Throwable) {
-            return false
+        } catch (error: Throwable) {
+            throw classifyError(error)
         }
         return when (active) {
             is ActivePurchasesResult.Success -> active.purchases.any { purchase ->
                 purchase.state == StoredPurchaseState.PURCHASED && storeProductId in purchase.products
             }
-            is ActivePurchasesResult.Failed -> false
+            is ActivePurchasesResult.Failed ->
+                throw classifyBillingCode(active.responseCode, active.debugMessage)
         }
     }
 
@@ -542,6 +559,7 @@ class NuxPlayBillingAdapter internal constructor(
 internal class LazyGooglePlayBillingBackend(
     private val factory: BillingClientAdapterFactory,
     private val recoveryScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val requestTimeoutMillis: Long = DEFAULT_REQUEST_TIMEOUT_MILLIS,
 ) : StandalonePlayBillingBackend {
 
     private data class PendingPurchaseWaiter(
@@ -555,6 +573,7 @@ internal class LazyGooglePlayBillingBackend(
     private var connecting = false
     private var closed = false
     private var pendingPurchase: PendingPurchaseWaiter? = null
+    private val managedProductIds = HashSet<String>()
     private val pendingResponses = HashSet<CompletableDeferred<*>>()
 
     private val purchasesListener = PurchasesUpdatedListener { billingResult, purchases ->
@@ -570,23 +589,28 @@ internal class LazyGooglePlayBillingBackend(
                 if (matched) {
                     pendingPurchase = null
                     target = waiter
-                    backgroundToAck = projected.orEmpty().filter {
-                        it.state == StoredPurchaseState.PURCHASED &&
-                            !it.acknowledged &&
-                            waiter.storeProductId !in it.products
+                    backgroundToAck = projected.orEmpty().filter { purchase ->
+                        purchase.state == StoredPurchaseState.PURCHASED &&
+                            !purchase.acknowledged &&
+                            waiter.storeProductId !in purchase.products &&
+                            purchase.products.any { it in managedProductIds }
                     }
                 } else {
-                    // Unrelated purchase update (e.g. a previously pending purchase settling):
-                    // keep the active checkout waiter intact and acknowledge the unrelated item.
+                    // Unrelated purchase update: keep the active checkout waiter intact and
+                    // only acknowledge items whose SKU was initiated by this adapter.
                     target = null
-                    backgroundToAck = projected.orEmpty().filter {
-                        it.state == StoredPurchaseState.PURCHASED && !it.acknowledged
+                    backgroundToAck = projected.orEmpty().filter { purchase ->
+                        purchase.state == StoredPurchaseState.PURCHASED &&
+                            !purchase.acknowledged &&
+                            purchase.products.any { it in managedProductIds }
                     }
                 }
             } else if (isOk) {
                 target = null
-                backgroundToAck = projected.orEmpty().filter {
-                    it.state == StoredPurchaseState.PURCHASED && !it.acknowledged
+                backgroundToAck = projected.orEmpty().filter { purchase ->
+                    purchase.state == StoredPurchaseState.PURCHASED &&
+                        !purchase.acknowledged &&
+                        purchase.products.any { it in managedProductIds }
                 }
             } else {
                 pendingPurchase = null
@@ -602,14 +626,17 @@ internal class LazyGooglePlayBillingBackend(
 
     private val stateListener = object : BillingClientStateListener {
         override fun onBillingSetupFinished(result: BillingResult) {
-            val waiter = synchronized(lock) {
+            val (waiter, hasManaged) = synchronized(lock) {
                 connecting = false
                 if (closed) return
-                ready
-            } ?: return
+                ready to managedProductIds.isNotEmpty()
+            }
+            if (waiter == null) return
             if (result.responseCode == BillingClient.BillingResponseCode.OK) {
                 waiter.complete(Unit)
-                recoveryScope.launch { reconcileUnacknowledgedPurchases() }
+                if (hasManaged) {
+                    recoveryScope.launch { reconcileManagedUnacknowledgedPurchases() }
+                }
             } else {
                 synchronized(lock) {
                     if (ready === waiter) ready = null
@@ -621,16 +648,19 @@ internal class LazyGooglePlayBillingBackend(
         }
 
         override fun onBillingServiceDisconnected() {
-            val stranded = synchronized(lock) {
+            val (strandedReady, strandedResponses) = synchronized(lock) {
                 connecting = false
-                ready.also { ready = null }
+                val r = ready.also { ready = null }
+                val res = pendingResponses.toList()
+                pendingResponses.clear()
+                r to res
             }
-            stranded?.completeExceptionally(
-                BillingUnavailableException(
-                    BillingClient.BillingResponseCode.SERVICE_DISCONNECTED,
-                    "Play Billing service disconnected",
-                ),
+            val disconnectErr = BillingUnavailableException(
+                BillingClient.BillingResponseCode.SERVICE_DISCONNECTED,
+                "Play Billing service disconnected",
             )
+            strandedReady?.completeExceptionally(disconnectErr)
+            strandedResponses.forEach { it.completeExceptionally(disconnectErr) }
         }
     }
 
@@ -700,6 +730,7 @@ internal class LazyGooglePlayBillingBackend(
         val waiter = PendingPurchaseWaiter(storeProductId = details.productId, deferred = purchaseDeferred)
         synchronized(lock) {
             if (closed) throw IllegalStateException("Play Billing backend closed")
+            managedProductIds.add(details.productId)
             pendingPurchase = waiter
         }
         try {
@@ -748,13 +779,20 @@ internal class LazyGooglePlayBillingBackend(
         }
     }
 
-    private suspend fun reconcileUnacknowledgedPurchases() {
+    private suspend fun reconcileManagedUnacknowledgedPurchases() {
+        val managedSnapshot = synchronized(lock) {
+            if (closed || managedProductIds.isEmpty()) return
+            managedProductIds.toSet()
+        }
         for (type in listOf(BillingClient.ProductType.SUBS, BillingClient.ProductType.INAPP)) {
             if (synchronized(lock) { closed }) return
             val active = runCatching { queryActive(type) }.getOrNull() as? ActivePurchasesResult.Success ?: continue
             for (purchase in active.purchases) {
                 if (synchronized(lock) { closed }) return
-                if (purchase.state == StoredPurchaseState.PURCHASED && !purchase.acknowledged) {
+                if (purchase.state == StoredPurchaseState.PURCHASED &&
+                    !purchase.acknowledged &&
+                    purchase.products.any { it in managedSnapshot }
+                ) {
                     runCatching { acknowledge(purchase.purchaseToken) }
                 }
             }
@@ -845,10 +883,20 @@ internal class LazyGooglePlayBillingBackend(
                     }
                 }
             }
-            return deferred.await()
+            return try {
+                withTimeout(requestTimeoutMillis) {
+                    deferred.await()
+                }
+            } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
+                throw NuxStoreError.Timeout("Play Billing request timed out", cause = timeout)
+            }
         } finally {
             synchronized(lock) { pendingResponses.remove(deferred) }
         }
+    }
+
+    private companion object {
+        const val DEFAULT_REQUEST_TIMEOUT_MILLIS = 15_000L
     }
 
     private fun projectProductDetails(details: ProductDetails): PlayProductDetails = PlayProductDetails(

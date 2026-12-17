@@ -5,12 +5,15 @@ import ai.nuxie.sdk.nux.NuxClock
 import ai.nuxie.sdk.nux.NuxEventValue
 import ai.nuxie.sdk.nux.NuxMachineEdge
 import ai.nuxie.sdk.nux.NuxMachineEdgeReport
+import ai.nuxie.sdk.nux.NuxMachineEnvironment
 import ai.nuxie.sdk.nux.NuxMachineError
 import ai.nuxie.sdk.nux.NuxMachineHostRow
 import ai.nuxie.sdk.nux.NuxMachineWorldWord
 import ai.nuxie.sdk.runtime.NuxMachineNativeSession
 import android.app.Activity
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import java.io.File
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
@@ -260,11 +263,17 @@ class NuxSession internal constructor(
                     return
                 }
 
-                // 2. Restore persisted checkpoint if configured and compatible with this plan.
+                // 2. Restore persisted checkpoint on the I/O lane if configured and compatible.
                 val persistenceFile = configuration.persistenceFile
                 var restoredDiskBytes: ByteArray? = null
-                if (persistenceFile != null && persistenceFile.isFile) {
-                    val kept = runCatching { persistenceFile.readBytes() }.getOrNull()
+                if (persistenceFile != null) {
+                    val kept = withContext(presenterDispatcher) {
+                        if (persistenceFile.isFile) {
+                            runCatching { persistenceFile.readBytes() }.getOrNull()
+                        } else {
+                            null
+                        }
+                    }
                     if (kept != null && kept.isNotEmpty()) {
                         try {
                             machineSession.restore(kept)
@@ -280,7 +289,11 @@ class NuxSession internal constructor(
                     }
                 }
 
-                // 3. Supply required runtime world state (clock, actual online, clear) before start/resume.
+                // 3. Supply required runtime world state & Android environment before start/resume.
+                val initialEnvironment = appContext?.let { ctx ->
+                    NuxMachineEnvironment.fromContext(ctx, configuration.colorScheme.toMachineMode())
+                } ?: NuxMachineEnvironment.default(dark = configuration.colorScheme == NuxColorSchemeMode.DARK)
+                runCatching { machineSession.setEnvironment(initialEnvironment, nowMs) }
                 runCatching { machineSession.setClock(NuxClock(), nowMs) }
                 runCatching { machineSession.setOnline(initialOnline, nowMs) }
                 runCatching { machineSession.setClear(true, nowMs) }
@@ -309,7 +322,7 @@ class NuxSession internal constructor(
                     session = machineSession,
                     store = NuxStandaloneFallbackStore,
                     byteSource = bundle.asMachineByteSource(),
-                    keepDisk = { bytes -> writer?.writeIfActive(bytes) ?: true },
+                    keepDisk = writer?.let { w -> { bytes: ByteArray -> w.writeIfActive(bytes) } },
                     tracked = {},
                     serverCall = {},
                     onReport = { report -> handleEdgeReport(report) },
@@ -495,32 +508,42 @@ class NuxSession internal constructor(
     @JvmOverloads
     suspend fun dismiss(reason: String? = null) {
         lifecycleMutex.withLock {
-            val writer = synchronized(stateLock) {
-                dismissedExplicitly = true
-                explicitDismissReason = reason
-                checkpointWriter
-            }
-            if (writer != null) {
-                writer.retireAndRemove()
-            } else {
-                NuxCheckpointWriter.removeFile(configuration.persistenceFile)
-            }
-            val edge = synchronized(stateLock) { activeEdgeLocked() }
-            if (edge != null) {
-                val nowMs = effectiveNow(null)
-                val root = edge.shownRoot()
-                if (root != null) {
-                    edge.closed(root, nowMs)
+            val (alreadyDismissed, writer) = synchronized(stateLock) {
+                if (dismissedExplicitly) {
+                    true to null
+                } else {
+                    dismissedExplicitly = true
+                    explicitDismissReason = reason
+                    false to checkpointWriter
                 }
             }
-            closeLocked()
-            val afterWriter = synchronized(stateLock) { checkpointWriter }
-            if (afterWriter != null) {
-                afterWriter.retireAndRemove()
-            } else {
-                NuxCheckpointWriter.removeFile(configuration.persistenceFile)
+            if (alreadyDismissed) {
+                withContext(NonCancellable) {
+                    closeLocked()
+                }
+                return
             }
-            emitOutcomeOnce(NuxOutcome.Dismissed(reason))
+            // Once dismissal commits, finish checkpoint retirement, native edge close,
+            // and terminal outcome delivery non-cancellably so partial dismissal never leaks.
+            withContext(NonCancellable) {
+                withContext(presenterDispatcher) {
+                    if (writer != null) {
+                        writer.retireAndRemove()
+                    } else {
+                        NuxCheckpointWriter.removeFile(configuration.persistenceFile)
+                    }
+                }
+                val edge = synchronized(stateLock) { activeEdgeLocked() }
+                if (edge != null) {
+                    val nowMs = effectiveNow(null)
+                    val root = edge.shownRoot()
+                    if (root != null) {
+                        edge.closed(root, nowMs)
+                    }
+                }
+                closeLocked()
+                emitOutcomeOnce(NuxOutcome.Dismissed(reason))
+            }
         }
     }
 
@@ -862,8 +885,13 @@ class NuxSession internal constructor(
             if (outcome != null) return
             outcome = terminal
             outcomeHandler
+        } ?: return
+        val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+        if (mainLooper != null && Looper.myLooper() !== mainLooper) {
+            Handler(mainLooper).post { callback.invoke(terminal) }
+        } else {
+            callback.invoke(terminal)
         }
-        callback?.invoke(terminal)
     }
 
     companion object {

@@ -121,7 +121,7 @@ internal class NuxMachineEdge(
     private val session: NuxMachineNativeSession,
     private val store: NuxMachineStore,
     private val byteSource: NuxMachineByteSource,
-    private val keepDisk: (ByteArray) -> Boolean,
+    private val keepDisk: ((ByteArray) -> Boolean)?,
     private val tracked: (List<NuxMachineTrack>) -> Unit,
     private val serverCall: suspend (NuxMachineCallID) -> Unit,
     private val onReport: (NuxMachineEdgeReport) -> Unit,
@@ -2874,10 +2874,13 @@ internal class NuxMachineEdge(
     }
 
     private fun persistAndReportTracks(): Boolean {
-        val diskBytes = session.disk()
-        if (!keepDisk(diskBytes)) {
-            stopWithFault(NuxMachineEdgeFault("edge.disk-write", "Could not persist Nux machine disk bytes"))
-            return false
+        val writer = keepDisk
+        if (writer != null) {
+            val diskBytes = session.disk()
+            if (!writer(diskBytes)) {
+                stopWithFault(NuxMachineEdgeFault("edge.disk-write", "Could not persist Nux machine disk bytes"))
+                return false
+            }
         }
         tracked(session.tracks())
         return true
@@ -2885,9 +2888,14 @@ internal class NuxMachineEdge(
 
     private fun persistAndReportTracksBestEffort() {
         runCatching {
-            val diskBytes = session.disk()
-            if (keepDisk(diskBytes)) {
+            val writer = keepDisk
+            if (writer == null) {
                 tracked(session.tracks())
+            } else {
+                val diskBytes = session.disk()
+                if (writer(diskBytes)) {
+                    tracked(session.tracks())
+                }
             }
         }
     }
