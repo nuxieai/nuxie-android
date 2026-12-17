@@ -151,9 +151,9 @@ internal object NuxTrustRoots {
     const val STAGING_PUBLIC_KEY_BASE64 =
         "vI27ZxKfAvvqhjRgU5U51sMVlXcIOBURtZTFRFPsFTU="
 
-    const val PRODUCTION_KEY_ID = "nuxie-experience-2026-07"
+    const val PRODUCTION_KEY_ID = "nuxie-experience-2026-12"
     const val PRODUCTION_PUBLIC_KEY_BASE64 =
-        "tcoCFOAFJLj7A5LJ+T/jWfnvpgvmP7vhDoaHZitBpiY="
+        "swhST8Ev2+u8nrxWSQSGloRjneZD3FTOmj0JzHHCqe0="
 
     fun keys(
         environment: NuxieEnvironment,
