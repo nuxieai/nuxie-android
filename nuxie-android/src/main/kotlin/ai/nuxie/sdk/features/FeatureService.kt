@@ -225,11 +225,11 @@ internal class FeatureService(
     }
 
     /** Forces a fresh sync and returns the evaluated feature map. */
-    suspend fun refreshFeatures(): Map<String, FeatureAccess> {
+    suspend fun refreshFeatures(forceFullSync: Boolean = false): Map<String, FeatureAccess> {
         val (startGeneration, startDistinctId) = mutex.withLock {
             identityGeneration to activeDistinctId
         }
-        syncCoordinator.sync()
+        syncCoordinator.sync(forceFullSync = forceFullSync)
         val refreshed = syncCoordinator.currentState()
         return mutex.withLock {
             if (identityGeneration != startGeneration ||

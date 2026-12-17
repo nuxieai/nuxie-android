@@ -50,6 +50,10 @@ import ai.nuxie.sdk.sync.SyncPublished
 import ai.nuxie.sdk.sync.SyncStateSnapshot
 import ai.nuxie.sdk.sync.SyncStore
 import ai.nuxie.sdk.sync.SyncUuid
+import ai.nuxie.sdk.webfunnel.WebClaimRedemptionResult
+import ai.nuxie.sdk.webfunnel.WebFunnelApi
+import ai.nuxie.sdk.webfunnel.WebFunnelApiClient
+import ai.nuxie.sdk.webfunnel.WebFunnelService
 import android.app.Activity
 import android.app.Application
 import android.content.Context
@@ -88,11 +92,14 @@ internal class NuxieCore(
     val testStoreEnabled: Boolean = false,
     val experiencesEnabled: Boolean = true,
     apiEndpointOverride: URL? = null,
+    webApiEndpointOverride: URL? = null,
     customStoragePath: File? = null,
     val suppressBackgroundWork: Boolean = false,
     httpTransportOverride: HttpTransport? = null,
     overrides: Overrides = Overrides(),
     construction: CoreConstruction? = null,
+    val instanceId: UUID = UUID.randomUUID(),
+    onWebClaimRedeemed: suspend (WebClaimRedemptionResult, Long) -> Unit = { _, _ -> },
 ) {
     init {
         if (testStoreEnabled) {
@@ -107,6 +114,9 @@ internal class NuxieCore(
 
     internal class Overrides(
         val syncApi: NuxieSyncApiClient? = null,
+        val webFunnelApi: WebFunnelApiClient? = null,
+        val openBreakoutUrl: ((Activity, String) -> Boolean)? = null,
+        val webFunnelSleepMillis: (suspend (Long) -> Unit)? = null,
         val syncCoordinatorConfiguration: SyncCoordinatorConfiguration? = null,
         val nowMillis: (() -> Long)? = null,
         val appVersion: (() -> String)? = null,
@@ -129,6 +139,7 @@ internal class NuxieCore(
     internal val effectiveSuppressBackgroundWork: Boolean =
         overrides.suppressBackgroundWork ?: suppressBackgroundWork
     internal val apiEndpoint: URL = apiEndpointOverride ?: environment.defaultEndpoint
+    internal val webApiEndpoint: URL = webApiEndpointOverride ?: apiEndpointOverride ?: environment.defaultWebApiEndpoint
     internal val nowMillis: () -> Long = overrides.nowMillis ?: System::currentTimeMillis
 
     private val storageBase: File = overrides.customStoragePath ?: customStoragePath ?: appContext.filesDir
@@ -179,6 +190,13 @@ internal class NuxieCore(
     val syncApi: NuxieSyncApiClient = overrides.syncApi ?: NuxieSyncApi(
         apiKey = apiKey,
         baseUrl = apiEndpoint,
+        transport = transport,
+        nowMillis = nowMillis,
+    )
+
+    val webFunnelApi: WebFunnelApiClient = overrides.webFunnelApi ?: WebFunnelApi(
+        apiKey = apiKey,
+        baseUrl = webApiEndpoint,
         transport = transport,
         nowMillis = nowMillis,
     )
@@ -269,6 +287,19 @@ internal class NuxieCore(
         readCachedSnapshotSync = syncStore::snapshotSync,
     ).also { featureService = it }
 
+    val webFunnel: WebFunnelService = WebFunnelService(
+        coreInstanceId = instanceId,
+        api = webFunnelApi,
+        syncCoordinator = syncCoordinator,
+        features = features,
+        identity = identity,
+        scope = producerScope,
+        nowMillis = nowMillis,
+        sleepMillis = overrides.webFunnelSleepMillis ?: ::delay,
+        openBreakoutUrl = overrides.openBreakoutUrl ?: WebFunnelService::defaultOpenBreakoutUrl,
+        onClaimRedeemed = onWebClaimRedeemed,
+    )
+
     val purchases: PurchaseService = PurchaseService(
         billing = billing,
         evidenceStore = purchaseEvidenceStore,
@@ -332,6 +363,7 @@ internal class NuxieCore(
                         runCatching { purchases.recover() }
                     }
                 }
+                webFunnel.scheduleForegroundReconciliation()
             }
         },
     )
@@ -595,6 +627,7 @@ internal class NuxieCore(
                             }
                         },
                         { purchaseService.stopCheckoutIntake() },
+                        { webFunnel.stop() },
                         { billing.close() },
                         { lifecycleCoordinator.close() },
                         {

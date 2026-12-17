@@ -1157,12 +1157,22 @@ public final class ai/nuxie/sdk/LogLevel : java/lang/Enum {
 
 public final class ai/nuxie/sdk/Nuxie {
 	public static final field INSTANCE Lai/nuxie/sdk/Nuxie;
+	public final fun canHandleWebClaimUri (Landroid/net/Uri;Ljava/lang/String;)Z
+	public static synthetic fun canHandleWebClaimUri$default (Lai/nuxie/sdk/Nuxie;Landroid/net/Uri;Ljava/lang/String;ILjava/lang/Object;)Z
+	public final fun canHandleWebClaimUrl (Ljava/lang/String;Ljava/lang/String;)Z
+	public static synthetic fun canHandleWebClaimUrl$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Z
 	public final fun dismiss (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun getAnonymousId ()Ljava/lang/String;
 	public final fun getDistinctId ()Ljava/lang/String;
 	public final fun getFeatures ()Lai/nuxie/sdk/features/FeatureInfo;
 	public final fun getListener ()Lai/nuxie/sdk/NuxieListener;
 	public final fun getVersion ()Ljava/lang/String;
+	public final fun handleDeepLink (Landroid/net/Uri;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun handleDeepLink (Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun handleDeepLink$default (Lai/nuxie/sdk/Nuxie;Landroid/net/Uri;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public static synthetic fun handleDeepLink$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun handleIntent (Landroid/content/Intent;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun handleIntent$default (Lai/nuxie/sdk/Nuxie;Landroid/content/Intent;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 	public final fun hasFeature (Ljava/lang/String;IZLkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static synthetic fun hasFeature$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;IZLkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 	public final fun identify (Ljava/lang/String;Ljava/util/Map;Ljava/util/Map;)V
@@ -1171,8 +1181,11 @@ public final class ai/nuxie/sdk/Nuxie {
 	public final fun isSetup ()Z
 	public final fun navigate (Landroid/net/Uri;)Z
 	public final fun navigate (Ljava/lang/String;)Z
+	public final fun openWebBreakout (Landroid/app/Activity;Lai/nuxie/sdk/webfunnel/WebBreakoutSession;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun prepareWebBreakout (Lai/nuxie/sdk/webfunnel/WebBreakoutRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun purchase (Landroid/app/Activity;Lai/nuxie/sdk/billing/StoreProduct;Lai/nuxie/sdk/billing/SubscriptionReplacement;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static synthetic fun purchase$default (Lai/nuxie/sdk/Nuxie;Landroid/app/Activity;Lai/nuxie/sdk/billing/StoreProduct;Lai/nuxie/sdk/billing/SubscriptionReplacement;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun redeemWebClaim (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun refreshFeatures (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun reset (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun restorePurchases (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
@@ -1184,6 +1197,7 @@ public final class ai/nuxie/sdk/Nuxie {
 	public final fun shutdownAndAwait (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun spendFeature (Ljava/lang/String;ILjava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static synthetic fun spendFeature$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;ILjava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun startWebBreakout (Landroid/app/Activity;Lai/nuxie/sdk/webfunnel/WebBreakoutRequest;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun trigger (Ljava/lang/String;Ljava/util/Map;)V
 	public static synthetic fun trigger$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;Ljava/util/Map;ILjava/lang/Object;)V
 }
@@ -1219,6 +1233,7 @@ public final class ai/nuxie/sdk/NuxieEnvironment : java/lang/Enum {
 public abstract interface class ai/nuxie/sdk/NuxieListener {
 	public fun featureAccessDidChange (Ljava/lang/String;Lai/nuxie/sdk/features/FeatureAccess;Lai/nuxie/sdk/features/FeatureAccess;)V
 	public abstract fun onAppActionRequested (Lai/nuxie/sdk/Nuxie;Lai/nuxie/sdk/AppAction;)V
+	public fun onWebClaimRedeemed (Lai/nuxie/sdk/Nuxie;Lai/nuxie/sdk/webfunnel/WebClaimRedemptionResult;)V
 }
 
 public final class ai/nuxie/sdk/NuxieTestingOverrides {
@@ -1226,9 +1241,11 @@ public final class ai/nuxie/sdk/NuxieTestingOverrides {
 	public final fun getApiEndpoint ()Ljava/net/URL;
 	public final fun getCustomStoragePath ()Ljava/io/File;
 	public final fun getSuppressBackgroundWork ()Z
+	public final fun getWebApiEndpoint ()Ljava/net/URL;
 	public final fun setApiEndpoint (Ljava/net/URL;)V
 	public final fun setCustomStoragePath (Ljava/io/File;)V
 	public final fun setSuppressBackgroundWork (Z)V
+	public final fun setWebApiEndpoint (Ljava/net/URL;)V
 }
 
 public abstract interface class ai/nuxie/sdk/billing/NuxiePurchaseDelegate {
@@ -1454,5 +1471,120 @@ public final class ai/nuxie/sdk/features/SpendResult {
 	public final fun getUnlimited ()Z
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/webfunnel/WebBreakoutRequest {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()Ljava/util/Map;
+	public final fun component6 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Ljava/lang/String;)Lai/nuxie/sdk/webfunnel/WebBreakoutRequest;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/webfunnel/WebBreakoutRequest;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/webfunnel/WebBreakoutRequest;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCustomerEmail ()Ljava/lang/String;
+	public final fun getExperienceId ()Ljava/lang/String;
+	public final fun getLocale ()Ljava/lang/String;
+	public final fun getProductId ()Ljava/lang/String;
+	public final fun getScreenState ()Ljava/util/Map;
+	public final fun getVariantId ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/webfunnel/WebBreakoutSession {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;J)V
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBreakoutId ()Ljava/lang/String;
+	public final fun getEntryUrl ()Ljava/lang/String;
+	public final fun getExpiresAtMillis ()J
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/webfunnel/WebClaimContext {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Ljava/util/Map;Ljava/util/Map;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Ljava/util/Map;Ljava/util/Map;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/util/Map;
+	public final fun component5 ()Ljava/util/Map;
+	public final fun component6 ()Ljava/util/Map;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Ljava/util/Map;Ljava/util/Map;)Lai/nuxie/sdk/webfunnel/WebClaimContext;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/webfunnel/WebClaimContext;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Ljava/util/Map;Ljava/util/Map;ILjava/lang/Object;)Lai/nuxie/sdk/webfunnel/WebClaimContext;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAttribution ()Ljava/util/Map;
+	public final fun getExperienceId ()Ljava/lang/String;
+	public final fun getProductId ()Ljava/lang/String;
+	public final fun getQuizAnswers ()Ljava/util/Map;
+	public final fun getReturnScreen ()Ljava/lang/String;
+	public final fun getValues ()Ljava/util/Map;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/webfunnel/WebClaimFeatureAccess {
+	public fun <init> (ZZLjava/lang/Integer;Ljava/lang/Long;)V
+	public synthetic fun <init> (ZZLjava/lang/Integer;Ljava/lang/Long;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Z
+	public final fun component2 ()Z
+	public final fun component3 ()Ljava/lang/Integer;
+	public final fun component4 ()Ljava/lang/Long;
+	public final fun copy (ZZLjava/lang/Integer;Ljava/lang/Long;)Lai/nuxie/sdk/webfunnel/WebClaimFeatureAccess;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/webfunnel/WebClaimFeatureAccess;ZZLjava/lang/Integer;Ljava/lang/Long;ILjava/lang/Object;)Lai/nuxie/sdk/webfunnel/WebClaimFeatureAccess;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getActive ()Z
+	public final fun getBalance ()Ljava/lang/Integer;
+	public final fun getEndsAtMillis ()Ljava/lang/Long;
+	public final fun getUnlimited ()Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/webfunnel/WebClaimRedemptionResult {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Ljava/util/Map;Lai/nuxie/sdk/webfunnel/WebClaimContext;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Ljava/util/Map;Lai/nuxie/sdk/webfunnel/WebClaimContext;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component10 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()Ljava/lang/String;
+	public final fun component6 ()Ljava/lang/String;
+	public final fun component7 ()Ljava/util/Map;
+	public final fun component8 ()Ljava/util/Map;
+	public final fun component9 ()Lai/nuxie/sdk/webfunnel/WebClaimContext;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Ljava/util/Map;Lai/nuxie/sdk/webfunnel/WebClaimContext;Ljava/lang/String;)Lai/nuxie/sdk/webfunnel/WebClaimRedemptionResult;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/webfunnel/WebClaimRedemptionResult;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Ljava/util/Map;Lai/nuxie/sdk/webfunnel/WebClaimContext;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/webfunnel/WebClaimRedemptionResult;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBreakoutId ()Ljava/lang/String;
+	public final fun getEntitlements ()Ljava/util/Map;
+	public final fun getFeatures ()Ljava/util/Map;
+	public final fun getKind ()Ljava/lang/String;
+	public final fun getOutcome ()Ljava/lang/String;
+	public final fun getPersonId ()Ljava/lang/String;
+	public final fun getStatus ()Ljava/lang/String;
+	public final fun getStripeCustomerId ()Ljava/lang/String;
+	public final fun getVerifiedEmail ()Ljava/lang/String;
+	public final fun getWebContext ()Lai/nuxie/sdk/webfunnel/WebClaimContext;
+	public fun hashCode ()I
+	public final fun isBreakoutReturn ()Z
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/webfunnel/WebFunnelException : java/lang/Exception {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/String;Ljava/lang/Long;ZLjava/lang/Throwable;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/String;Ljava/lang/Long;ZLjava/lang/Throwable;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun getCode ()Ljava/lang/String;
+	public final fun getManageUrl ()Ljava/lang/String;
+	public fun getMessage ()Ljava/lang/String;
+	public final fun getRetryAfterMillis ()Ljava/lang/Long;
+	public final fun getStatusCode ()Ljava/lang/Integer;
+	public final fun isRetryable ()Z
 }
 

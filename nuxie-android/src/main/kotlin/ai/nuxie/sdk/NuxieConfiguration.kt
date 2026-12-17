@@ -4,6 +4,7 @@ import ai.nuxie.sdk.billing.NuxiePurchaseDelegate
 import ai.nuxie.sdk.billing.PurchaseHandlingMode
 import ai.nuxie.sdk.network.HttpTransport
 import ai.nuxie.sdk.sync.SyncEndpoints
+import ai.nuxie.sdk.webfunnel.WebFunnelEndpoints
 import java.io.File
 import java.net.URL
 
@@ -42,6 +43,12 @@ class NuxieTestingOverrides {
     /** Overrides the environment's Sync API origin for an attended local test host. */
     var apiEndpoint: URL? = null
 
+    /**
+     * Overrides the environment's Web Funnel API origin for an attended local test host.
+     * When `null`, falls back to [apiEndpoint] if set, otherwise the environment's default web API origin.
+     */
+    var webApiEndpoint: URL? = null
+
     /** Overrides the root directory used by SDK persistence (`sync-*.db`, purchase stores, Nux files). */
     var customStoragePath: File? = null
 
@@ -61,6 +68,12 @@ enum class NuxieEnvironment {
         get() = when (this) {
             PRODUCTION -> SyncEndpoints.PRODUCTION
             DEVELOPMENT -> SyncEndpoints.STAGING
+        }
+
+    internal val defaultWebApiEndpoint: URL
+        get() = when (this) {
+            PRODUCTION -> WebFunnelEndpoints.PRODUCTION
+            DEVELOPMENT -> WebFunnelEndpoints.STAGING
         }
 }
 
