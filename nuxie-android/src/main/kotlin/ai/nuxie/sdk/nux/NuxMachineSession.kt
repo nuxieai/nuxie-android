@@ -246,6 +246,7 @@ internal sealed class NuxRecordStart {
     data class ResumeOrEvent(
         val name: String?,
         val values: Map<String, NuxEventValue> = emptyMap(),
+        val fallbackError: Throwable? = null,
     ) : NuxRecordStart()
 }
 

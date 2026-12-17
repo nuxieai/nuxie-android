@@ -7,6 +7,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import androidx.fragment.app.Fragment
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
@@ -17,6 +18,15 @@ import kotlinx.coroutines.withContext
  *
  * Construct programmatically via [newInstance] (or instantiate via no-arg
  * constructor and call [load] / [attach] before or after `onCreateView`).
+ *
+ * For [NuxSource] launches, the source descriptor, trust policy, and scalar
+ * configuration (`startEvent`, `presentationMode`, `colorScheme`,
+ * `persistenceFile`) are stored in Fragment arguments / saved instance state so
+ * Activity recreation (e.g. rotation) restores the Experience automatically.
+ * Non-serializable runtime hooks (`onOutcome`, `sendHandlers`, `sourceHandlers`,
+ * `app`, `store`, or preloaded [NuxLoadedBundle] instances) can be rebound in
+ * `onCreate` / `onAttach` via [onOutcome], [updateHandlers], [updateAdapters],
+ * [updateResources], or [attach].
  */
 class NuxFragment : Fragment() {
 
@@ -24,6 +34,9 @@ class NuxFragment : Fragment() {
     private var pendingConfiguration: NuxConfiguration = NuxConfiguration()
     private var surfaceView: NuxSurfaceView? = null
     private var lastOutcome: NuxOutcome? = null
+    private var restoredTerminalFinished: Boolean = false
+    private var mountGeneration: Long = 0L
+    private var dismissedGeneration: Long? = null
 
     /** Optional test hook forwarded to the created [NuxSurfaceView]. */
     internal var surfaceViewConfigurator: ((NuxSurfaceView) -> Unit)? = null
@@ -35,6 +48,33 @@ class NuxFragment : Fragment() {
     /** Exposes the active [NuxSurfaceView] while the Fragment view exists. */
     val nuxSurfaceView: NuxSurfaceView?
         get() = surfaceView
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (savedInstanceState != null) {
+            restoredTerminalFinished = savedInstanceState.getBoolean(STATE_TERMINAL_FINISHED, false)
+        }
+        if (pendingSpec == null) {
+            val stateSource = savedInstanceState ?: arguments
+            if (stateSource != null) {
+                val restored = restoreStateFromBundle(stateSource)
+                if (restored != null) {
+                    pendingSpec = NuxStandaloneSourceSpec.Source(restored.first)
+                    pendingConfiguration = mergeRestoredConfiguration(pendingConfiguration, restored.second)
+                }
+            }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        val finished = restoredTerminalFinished || outcome != null || dismissedGeneration == mountGeneration
+        outState.putBoolean(STATE_TERMINAL_FINISHED, finished)
+        val spec = pendingSpec
+        if (spec is NuxStandaloneSourceSpec.Source) {
+            writeStateToBundle(outState, spec.source, pendingConfiguration)
+        }
+    }
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -50,7 +90,7 @@ class NuxFragment : Fragment() {
         surfaceViewConfigurator?.invoke(view)
         surfaceView = view
         val spec = pendingSpec
-        if (spec != null && lastOutcome == null) {
+        if (spec != null && lastOutcome == null && !restoredTerminalFinished && dismissedGeneration != mountGeneration) {
             when (spec) {
                 is NuxStandaloneSourceSpec.Source -> view.load(spec.source, pendingConfiguration)
                 is NuxStandaloneSourceSpec.Loaded -> view.attach(spec.bundle, pendingConfiguration)
@@ -75,9 +115,16 @@ class NuxFragment : Fragment() {
         source: NuxSource,
         configuration: NuxConfiguration = NuxConfiguration(),
     ) {
+        mountGeneration += 1L
+        dismissedGeneration = null
         lastOutcome = null
+        restoredTerminalFinished = false
         pendingSpec = NuxStandaloneSourceSpec.Source(source)
         pendingConfiguration = configuration
+        if (!isStateSaved) {
+            val targetArgs = arguments ?: Bundle().also { arguments = it }
+            writeStateToBundle(targetArgs, source, configuration)
+        }
         surfaceView?.load(source, configuration)
     }
 
@@ -87,7 +134,10 @@ class NuxFragment : Fragment() {
         loadedBundle: NuxLoadedBundle,
         configuration: NuxConfiguration = NuxConfiguration(),
     ) {
+        mountGeneration += 1L
+        dismissedGeneration = null
         lastOutcome = null
+        restoredTerminalFinished = false
         pendingSpec = NuxStandaloneSourceSpec.Loaded(loadedBundle)
         pendingConfiguration = configuration
         surfaceView?.attach(loadedBundle, configuration)
@@ -161,29 +211,92 @@ class NuxFragment : Fragment() {
      */
     @JvmOverloads
     suspend fun dismiss(reason: String? = null) {
+        val gen = mountGeneration
+        if (outcome != null || restoredTerminalFinished || dismissedGeneration == gen) return
+        dismissedGeneration = gen
         val view = surfaceView
         if (view != null) {
             view.dismiss(reason)
-            lastOutcome = view.outcome ?: NuxOutcome.Dismissed(reason)
+            if (mountGeneration == gen) {
+                lastOutcome = view.outcome ?: NuxOutcome.Dismissed(reason)
+            }
         } else {
+            val dismissed = NuxOutcome.Dismissed(reason)
             val persistenceFile = pendingConfiguration.persistenceFile
+            val callback = pendingConfiguration.onOutcome
+            // Record terminal outcome synchronously BEFORE suspending on I/O so an
+            // intervening `onCreateView()` cannot mount a zombie surface.
+            lastOutcome = dismissed
             withContext(NonCancellable + Dispatchers.IO) {
                 NuxCheckpointWriter.removeFile(persistenceFile)
             }
-            val dismissed = NuxOutcome.Dismissed(reason)
-            lastOutcome = dismissed
-            pendingConfiguration.onOutcome?.let { callback ->
+            callback?.let { cb ->
                 val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
                 if (mainLooper != null && Looper.myLooper() !== mainLooper) {
-                    Handler(mainLooper).post { callback.invoke(dismissed) }
+                    Handler(mainLooper).post { cb.invoke(dismissed) }
                 } else {
-                    callback.invoke(dismissed)
+                    cb.invoke(dismissed)
                 }
             }
         }
     }
 
+    private data class RestoredConfigFields(
+        val startEvent: String?,
+        val presentationMode: NuxPresentationMode,
+        val colorScheme: NuxColorSchemeMode,
+        val persistenceFile: File?,
+    )
+
+    private fun mergeRestoredConfiguration(
+        current: NuxConfiguration,
+        restored: RestoredConfigFields,
+    ): NuxConfiguration = current.copy(
+        startEvent = current.startEvent ?: restored.startEvent,
+        presentationMode = if (current.presentationMode == NuxPresentationMode.AUTOMATIC) {
+            restored.presentationMode
+        } else {
+            current.presentationMode
+        },
+        colorScheme = if (current.colorScheme == NuxColorSchemeMode.SYSTEM) {
+            restored.colorScheme
+        } else {
+            current.colorScheme
+        },
+        persistenceFile = current.persistenceFile ?: restored.persistenceFile,
+    )
+
     companion object {
+        private const val STATE_TERMINAL_FINISHED = "nux.terminal_finished"
+        private const val ARG_SOURCE_KIND = "nux.source.kind"
+        private const val ARG_SOURCE_VALUE = "nux.source.value"
+        private const val ARG_SOURCE_CACHE_POLICY = "nux.source.cache_policy"
+        private const val ARG_TRUST_KIND = "nux.trust.kind"
+        private const val ARG_TRUST_DEV_LOOPBACK = "nux.trust.dev_loopback"
+        private const val ARG_TRUST_SIGNED_BUNDLE_ID = "nux.trust.signed.bundle_id"
+        private const val ARG_TRUST_SIGNED_HAS_MIN_VERSION = "nux.trust.signed.has_min_version"
+        private const val ARG_TRUST_SIGNED_MIN_VERSION = "nux.trust.signed.min_version"
+        private const val ARG_TRUST_SIGNED_ENFORCE_EXP = "nux.trust.signed.enforce_exp"
+        private const val ARG_TRUST_SIGNED_SKEW_MS = "nux.trust.signed.skew_ms"
+        private const val ARG_TRUST_SIGNED_MONOTONIC = "nux.trust.signed.monotonic"
+        private const val ARG_TRUST_SIGNED_WATERMARK_PATH = "nux.trust.signed.watermark_path"
+        private const val ARG_TRUST_SIGNED_KEY_IDS = "nux.trust.signed.key_ids"
+        private const val ARG_TRUST_SIGNED_KEY_NUXPUBS = "nux.trust.signed.key_nuxpubs"
+        private const val ARG_CONFIG_START_EVENT = "nux.config.start_event"
+        private const val ARG_CONFIG_PRESENTATION_MODE = "nux.config.presentation_mode"
+        private const val ARG_CONFIG_COLOR_SCHEME = "nux.config.color_scheme"
+        private const val ARG_CONFIG_PERSISTENCE_PATH = "nux.config.persistence_path"
+
+        private const val KIND_ASSET = "asset"
+        private const val KIND_DIRECTORY = "directory"
+        private const val KIND_ARCHIVE = "archive"
+        private const val KIND_REMOTE = "remote"
+
+        private const val TRUST_APP_BUNDLE = "app_bundle"
+        private const val TRUST_DEVELOPMENT = "development"
+        private const val TRUST_UNSIGNED_REMOTE = "unsigned_remote"
+        private const val TRUST_SIGNED = "signed"
+
         /** Creates a [NuxFragment] configured to load and render [source]. */
         @JvmStatic
         @JvmOverloads
@@ -191,6 +304,7 @@ class NuxFragment : Fragment() {
             source: NuxSource,
             configuration: NuxConfiguration = NuxConfiguration(),
         ): NuxFragment = NuxFragment().apply {
+            arguments = Bundle().also { writeStateToBundle(it, source, configuration) }
             load(source, configuration)
         }
 
@@ -202,6 +316,142 @@ class NuxFragment : Fragment() {
             configuration: NuxConfiguration = NuxConfiguration(),
         ): NuxFragment = NuxFragment().apply {
             attach(loadedBundle, configuration)
+        }
+
+        private fun writeStateToBundle(
+            bundle: Bundle,
+            source: NuxSource,
+            configuration: NuxConfiguration,
+        ) {
+            when (source) {
+                is NuxSource.Asset -> {
+                    bundle.putString(ARG_SOURCE_KIND, KIND_ASSET)
+                    bundle.putString(ARG_SOURCE_VALUE, source.assetPath)
+                }
+                is NuxSource.Directory -> {
+                    bundle.putString(ARG_SOURCE_KIND, KIND_DIRECTORY)
+                    bundle.putString(ARG_SOURCE_VALUE, source.directory.path)
+                }
+                is NuxSource.Archive -> {
+                    bundle.putString(ARG_SOURCE_KIND, KIND_ARCHIVE)
+                    bundle.putString(ARG_SOURCE_VALUE, source.file.path)
+                }
+                is NuxSource.Remote -> {
+                    bundle.putString(ARG_SOURCE_KIND, KIND_REMOTE)
+                    bundle.putString(ARG_SOURCE_VALUE, source.url)
+                    bundle.putString(ARG_SOURCE_CACHE_POLICY, source.cachePolicy.name)
+                }
+            }
+            when (val trust = source.trust) {
+                NuxTrustPolicy.AppBundle -> {
+                    bundle.putString(ARG_TRUST_KIND, TRUST_APP_BUNDLE)
+                }
+                is NuxTrustPolicy.Development -> {
+                    bundle.putString(ARG_TRUST_KIND, TRUST_DEVELOPMENT)
+                    bundle.putBoolean(ARG_TRUST_DEV_LOOPBACK, trust.allowLoopbackHttp)
+                }
+                NuxTrustPolicy.UnsignedRemoteUnsafe -> {
+                    bundle.putString(ARG_TRUST_KIND, TRUST_UNSIGNED_REMOTE)
+                }
+                is NuxTrustPolicy.Signed -> {
+                    bundle.putString(ARG_TRUST_KIND, TRUST_SIGNED)
+                    bundle.putString(ARG_TRUST_SIGNED_BUNDLE_ID, trust.bundleId)
+                    bundle.putBoolean(ARG_TRUST_SIGNED_HAS_MIN_VERSION, trust.minimumVersion != null)
+                    trust.minimumVersion?.let { bundle.putLong(ARG_TRUST_SIGNED_MIN_VERSION, it) }
+                    bundle.putBoolean(ARG_TRUST_SIGNED_ENFORCE_EXP, trust.enforceExpiration)
+                    bundle.putLong(ARG_TRUST_SIGNED_SKEW_MS, trust.clockSkewToleranceMillis)
+                    bundle.putBoolean(ARG_TRUST_SIGNED_MONOTONIC, trust.enforceMonotonicVersion)
+                    bundle.putString(ARG_TRUST_SIGNED_WATERMARK_PATH, trust.watermarkStoreFile?.path)
+                    bundle.putStringArrayList(
+                        ARG_TRUST_SIGNED_KEY_IDS,
+                        ArrayList(trust.publicKeys.map { it.id.orEmpty() }),
+                    )
+                    bundle.putStringArrayList(
+                        ARG_TRUST_SIGNED_KEY_NUXPUBS,
+                        ArrayList(trust.publicKeys.map { it.nuxpub }),
+                    )
+                }
+            }
+            bundle.putString(ARG_CONFIG_START_EVENT, configuration.startEvent)
+            bundle.putString(ARG_CONFIG_PRESENTATION_MODE, configuration.presentationMode.name)
+            bundle.putString(ARG_CONFIG_COLOR_SCHEME, configuration.colorScheme.name)
+            bundle.putString(ARG_CONFIG_PERSISTENCE_PATH, configuration.persistenceFile?.path)
+        }
+
+        private fun restoreStateFromBundle(bundle: Bundle): Pair<NuxSource, RestoredConfigFields>? {
+            val kind = bundle.getString(ARG_SOURCE_KIND) ?: return null
+            val value = bundle.getString(ARG_SOURCE_VALUE) ?: return null
+            val trust = restoreTrustFromBundle(bundle) ?: return null
+            val source = when (kind) {
+                KIND_ASSET -> NuxSource.Asset(assetPath = value, trust = trust)
+                KIND_DIRECTORY -> NuxSource.Directory(directory = File(value), trust = trust)
+                KIND_ARCHIVE -> NuxSource.Archive(file = File(value), trust = trust)
+                KIND_REMOTE -> {
+                    val policy = bundle.getString(ARG_SOURCE_CACHE_POLICY)
+                        ?.let { name -> runCatching { NuxCachePolicy.valueOf(name) }.getOrNull() }
+                        ?: NuxCachePolicy.CACHE_FIRST_THEN_REFRESH
+                    NuxSource.Remote(url = value, trust = trust, cachePolicy = policy)
+                }
+                else -> return null
+            }
+            val startEvent = bundle.getString(ARG_CONFIG_START_EVENT)
+            val presentationMode = bundle.getString(ARG_CONFIG_PRESENTATION_MODE)
+                ?.let { name -> runCatching { NuxPresentationMode.valueOf(name) }.getOrNull() }
+                ?: NuxPresentationMode.AUTOMATIC
+            val colorScheme = bundle.getString(ARG_CONFIG_COLOR_SCHEME)
+                ?.let { name -> runCatching { NuxColorSchemeMode.valueOf(name) }.getOrNull() }
+                ?: NuxColorSchemeMode.SYSTEM
+            val persistenceFile = bundle.getString(ARG_CONFIG_PERSISTENCE_PATH)?.let(::File)
+            return source to RestoredConfigFields(
+                startEvent = startEvent,
+                presentationMode = presentationMode,
+                colorScheme = colorScheme,
+                persistenceFile = persistenceFile,
+            )
+        }
+
+        private fun restoreTrustFromBundle(bundle: Bundle): NuxTrustPolicy? {
+            return when (bundle.getString(ARG_TRUST_KIND)) {
+                TRUST_APP_BUNDLE -> NuxTrustPolicy.AppBundle
+                TRUST_DEVELOPMENT -> NuxTrustPolicy.Development(
+                    allowLoopbackHttp = bundle.getBoolean(ARG_TRUST_DEV_LOOPBACK, true),
+                )
+                TRUST_UNSIGNED_REMOTE -> NuxTrustPolicy.UnsignedRemoteUnsafe
+                TRUST_SIGNED -> {
+                    val bundleId = bundle.getString(ARG_TRUST_SIGNED_BUNDLE_ID) ?: return null
+                    val keyIds = bundle.getStringArrayList(ARG_TRUST_SIGNED_KEY_IDS) ?: return null
+                    val keyNuxpubs = bundle.getStringArrayList(ARG_TRUST_SIGNED_KEY_NUXPUBS) ?: return null
+                    if (keyIds.size != keyNuxpubs.size || keyNuxpubs.isEmpty()) return null
+                    val keys = runCatching {
+                        keyNuxpubs.indices.map { i ->
+                            NuxPublicKey.parse(
+                                text = keyNuxpubs[i],
+                                id = keyIds[i].ifEmpty { null },
+                            )
+                        }
+                    }.getOrNull() ?: return null
+                    val minVersion = if (bundle.getBoolean(ARG_TRUST_SIGNED_HAS_MIN_VERSION, false)) {
+                        bundle.getLong(ARG_TRUST_SIGNED_MIN_VERSION)
+                    } else {
+                        null
+                    }
+                    runCatching {
+                        NuxTrustPolicy.Signed(
+                            publicKeys = keys,
+                            bundleId = bundleId,
+                            minimumVersion = minVersion,
+                            enforceExpiration = bundle.getBoolean(ARG_TRUST_SIGNED_ENFORCE_EXP, true),
+                            clockSkewToleranceMillis = bundle.getLong(
+                                ARG_TRUST_SIGNED_SKEW_MS,
+                                NuxTrustPolicy.Signed.DEFAULT_CLOCK_SKEW_MILLIS,
+                            ),
+                            enforceMonotonicVersion = bundle.getBoolean(ARG_TRUST_SIGNED_MONOTONIC, false),
+                            watermarkStoreFile = bundle.getString(ARG_TRUST_SIGNED_WATERMARK_PATH)?.let(::File),
+                        )
+                    }.getOrNull()
+                }
+                else -> null
+            }
         }
     }
 }

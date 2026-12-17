@@ -584,13 +584,28 @@ internal class AndroidNuxPageView(
             return
         }
         val density = resources.displayMetrics.density.takeIf { it.isFinite() && it > 0f } ?: 1f
-        val keyboardTopPx = (height - imeBottomInsetPx).toFloat()
+        val keyboardTopPx = computeKeyboardTopLocalPx()
         val risePx = computeKeyboardRisePx(
             focusedBoxBottomPx = box.bottom,
             keyboardTopPx = keyboardTopPx,
             density = density,
         )
         contentContainer.translationY = if (risePx > 0f) -risePx else 0f
+    }
+
+    private fun computeKeyboardTopLocalPx(): Float {
+        if (!isInlineEmbedded) {
+            return (height - imeBottomInsetPx).toFloat()
+        }
+        val rootH = rootView?.height ?: 0
+        if (rootH <= 0) {
+            return (height - imeBottomInsetPx).toFloat()
+        }
+        val loc = IntArray(2)
+        getLocationInWindow(loc)
+        val viewTop = loc[1]
+        val windowKeyboardTop = rootH - imeBottomInsetPx
+        return (windowKeyboardTop - viewTop).toFloat()
     }
 
     private fun readImeBottomInsetPx(insets: WindowInsets): Int =
@@ -732,8 +747,8 @@ internal class AndroidNuxPageView(
             )
         }
         if (!isInlineEmbedded) return raw
-        // For an embedded inline view, report only the portion of system bars/cutouts
-        // that actually overlaps this view's bounds within its window.
+        // For an embedded inline view, intersect this view's window bounds with each
+        // actual system-bar / cutout region so scrolling off-screen never inflates insets.
         val root = rootView ?: return raw
         val winW = root.width
         val winH = root.height
@@ -744,10 +759,10 @@ internal class AndroidNuxPageView(
         val viewTop = loc[1]
         val viewRight = viewLeft + width
         val viewBottom = viewTop + height
-        val overlapTop = (raw[0] - viewTop).coerceAtLeast(0)
-        val overlapRight = (raw[1] - (winW - viewRight)).coerceAtLeast(0)
-        val overlapBottom = (raw[2] - (winH - viewBottom)).coerceAtLeast(0)
-        val overlapLeft = (raw[3] - viewLeft).coerceAtLeast(0)
+        val overlapTop = (minOf(viewBottom, raw[0]) - maxOf(viewTop, 0)).coerceAtLeast(0)
+        val overlapRight = (minOf(viewRight, winW) - maxOf(viewLeft, winW - raw[1])).coerceAtLeast(0)
+        val overlapBottom = (minOf(viewBottom, winH) - maxOf(viewTop, winH - raw[2])).coerceAtLeast(0)
+        val overlapLeft = (minOf(viewRight, raw[3]) - maxOf(viewLeft, 0)).coerceAtLeast(0)
         return intArrayOf(overlapTop, overlapRight, overlapBottom, overlapLeft)
     }
 
@@ -1510,7 +1525,7 @@ internal class AndroidNuxSegmentHost(
     private val recoveryAffordanceDelayMillis: Long = AndroidNuxPageView.DEFAULT_RECOVERY_DELAY_MILLIS,
     private val pageContentFactory: (Context, NuxMachinePresented) -> View? = { _, _ -> null },
     private val onRequestFrame: () -> Unit = {},
-    private val inlineContainer: FrameLayout? = null,
+    inlineContainer: FrameLayout? = null,
     private val presentationMode: NuxMachinePresentationMode = NuxMachinePresentationMode.NATIVE_MODALS,
     hostContext: Context = activity ?: inlineContainer?.context
         ?: error("AndroidNuxSegmentHost requires an Activity, inlineContainer, or hostContext"),
@@ -1748,7 +1763,8 @@ internal class AndroidNuxSegmentHost(
     private var activityRef: Activity? = activity
     private val app: Application? = (activity?.application ?: hostContext.applicationContext as? Application)
     private val appContext: Context = hostContext.applicationContext ?: hostContext
-    private val pageContext: Context = activity ?: inlineContainer?.context ?: hostContext
+    private var pageContextRef: Context? = activity ?: inlineContainer?.context ?: hostContext
+    private var inlineContainerRef: FrameLayout? = inlineContainer
     @Volatile
     private var currentColorSchemeMode: NuxMachineColorSchemeMode = colorSchemeMode
     private var callbacks: AndroidNuxSegmentCallbacks = NoOpCallbacks
@@ -1763,10 +1779,13 @@ internal class AndroidNuxSegmentHost(
         val newH = bottom - top
         val oldW = oldRight - oldLeft
         val oldH = oldBottom - oldTop
+        val boundsChanged = left != oldLeft || top != oldTop || right != oldRight || bottom != oldBottom
         if (newW != oldW || newH != oldH) {
             for (slot in segments.values) {
                 slot.updateContainerHeightPx(newH)
             }
+        }
+        if (boundsChanged) {
             onRequestFrame()
         }
     }
@@ -1804,7 +1823,7 @@ internal class AndroidNuxSegmentHost(
 
     init {
         registerObservers()
-        inlineContainer?.addOnLayoutChangeListener(inlineLayoutChangeListener)
+        inlineContainerRef?.addOnLayoutChangeListener(inlineLayoutChangeListener)
     }
 
     /** Updates the active color scheme override and requests an environment sync if changed. */
@@ -1928,16 +1947,20 @@ internal class AndroidNuxSegmentHost(
             return
         }
 
-        val mountInline = when (presentationMode) {
-            NuxMachinePresentationMode.NATIVE_MODALS -> false
-            NuxMachinePresentationMode.INLINE_ONLY -> true
-            NuxMachinePresentationMode.AUTOMATIC -> inlineContainer != null && (over == null || hostActivity == null)
+        val container = inlineContainerRef
+        val mountInline = when {
+            container == null -> false
+            presentationMode == NuxMachinePresentationMode.INLINE_ONLY -> true
+            over == null -> true
+            presentationMode == NuxMachinePresentationMode.AUTOMATIC -> hostActivity == null
+            else -> false
         }
 
         val segmentId = first.shown
         if (mountInline) {
-            val container = inlineContainer
-            if (container == null) {
+            val activeContainer = container
+            val targetContext = pageContextRef ?: appContext
+            if (activeContainer == null) {
                 onResult(
                     NuxMachineSegmentPresentResult.Failed(
                         NuxMachineEdgeFault(
@@ -1948,10 +1971,10 @@ internal class AndroidNuxSegmentHost(
                 )
                 return
             }
-            val pageViews = pages.map { obtainPage(pageContext, it, isInline = true) }
+            val pageViews = pages.map { obtainPage(targetContext, it, isInline = true) }
             val slot = InlineSegmentSlot(
-                parentContainer = container,
-                pageContext = pageContext,
+                parentContainer = activeContainer,
+                pageContext = targetContext,
                 segmentId = segmentId,
                 isChildOverlay = over != null,
                 initialPages = pageViews,
@@ -2012,10 +2035,14 @@ internal class AndroidNuxSegmentHost(
             onComplete()
             return
         }
-        val targetContext = if (slot.isInline) pageContext else (activityRef ?: run {
-            onComplete()
-            return
-        })
+        val targetContext = if (slot.isInline) {
+            pageContextRef ?: appContext
+        } else {
+            activityRef ?: run {
+                onComplete()
+                return
+            }
+        }
         val nextViews = pages.map { obtainPage(targetContext, it, isInline = slot.isInline) }
         slot.setPages(nextViews)
         pruneUnreferencedPages()
@@ -2070,14 +2097,14 @@ internal class AndroidNuxSegmentHost(
 
     override fun currentEnvironment(): NuxMachineEnvironment =
         NuxMachineEnvironment.fromContext(
-            context = activityRef ?: pageContext,
+            context = activityRef ?: pageContextRef ?: appContext,
             colorSchemeMode = currentColorSchemeMode,
             reducesMotion = reducesMotion,
         )
 
     override fun updateContentHeight(shown: NuxMachineShown, contentHeightDp: Float?) {
         if (contentHeightDp == null || !contentHeightDp.isFinite() || contentHeightDp <= 0f) return
-        val context = activityRef ?: pageContext
+        val context = activityRef ?: pageContextRef ?: appContext
         val density = context.resources.displayMetrics.density.takeIf { it.isFinite() && it > 0f } ?: 1f
         val heightPx = (contentHeightDp * density).roundToInt().coerceAtLeast(1)
         for (slot in segments.values) {
@@ -2106,7 +2133,8 @@ internal class AndroidNuxSegmentHost(
     override fun onReleased() {
         if (released) return
         released = true
-        inlineContainer?.removeOnLayoutChangeListener(inlineLayoutChangeListener)
+        inlineContainerRef?.removeOnLayoutChangeListener(inlineLayoutChangeListener)
+        inlineContainerRef = null
         unregisterObservers()
         dismissAllSegments()
         for (page in pages.values) {
@@ -2114,6 +2142,7 @@ internal class AndroidNuxSegmentHost(
         }
         pages.clear()
         activityRef = null
+        pageContextRef = null
     }
 
     private fun obtainPage(

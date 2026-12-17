@@ -9,17 +9,26 @@ import java.util.Collections
 /**
  * Handle controlling a modally presented standalone Nux Experience opened via
  * [NuxPresenter.present].
+ *
+ * Once the presentation finishes or is dismissed, this handle releases its
+ * reference to the underlying controller (and host [Activity]) while retaining
+ * only the final [outcome].
  */
 class NuxPresentationHandle internal constructor(
-    private val dismissAction: suspend (String?) -> Unit,
-    private val updateResourcesAction: (Map<String, NuxValue>) -> Unit,
-    private val updateHandlersAction: (Map<NuxExternKey, NuxExternHandler>, Map<NuxExternKey, NuxExternHandler>) -> Unit,
-    private val setColorSchemeAction: (NuxColorSchemeMode) -> Unit,
-    private val outcomeProvider: () -> NuxOutcome?,
+    controller: NuxStandalonePresentationController?,
+    initialOutcome: NuxOutcome?,
+    private val onAfterDismiss: ((NuxStandalonePresentationController) -> Unit)?,
 ) {
+    private val lock = Any()
+    private var controllerRef: NuxStandalonePresentationController? = controller
+    private var terminalOutcome: NuxOutcome? = initialOutcome
+
+    internal val retainsControllerForTesting: Boolean
+        get() = synchronized(lock) { controllerRef != null }
+
     /** Terminal outcome emitted by this presentation, or `null` while still active. */
     val outcome: NuxOutcome?
-        get() = outcomeProvider()
+        get() = synchronized(lock) { controllerRef?.outcome ?: terminalOutcome }
 
     /**
      * Programmatically dismisses the presented Experience, retires and deletes
@@ -27,12 +36,18 @@ class NuxPresentationHandle internal constructor(
      */
     @JvmOverloads
     suspend fun dismiss(reason: String? = null) {
-        dismissAction(reason)
+        val active = synchronized(lock) { controllerRef } ?: return
+        try {
+            active.dismiss(reason)
+        } finally {
+            release(active.outcome ?: NuxOutcome.Dismissed(reason))
+            onAfterDismiss?.invoke(active)
+        }
     }
 
     /** Reactively updates host-supplied `resource client` values while presented. */
     fun updateResources(resources: Map<String, NuxValue>) {
-        updateResourcesAction(resources)
+        synchronized(lock) { controllerRef }?.updateResources(resources)
     }
 
     /** Convenience overload updating a single host-supplied `resource client` value. */
@@ -45,12 +60,21 @@ class NuxPresentationHandle internal constructor(
         sendHandlers: Map<NuxExternKey, NuxExternHandler>,
         sourceHandlers: Map<NuxExternKey, NuxExternHandler>,
     ) {
-        updateHandlersAction(sendHandlers, sourceHandlers)
+        synchronized(lock) { controllerRef }?.updateHandlers(sendHandlers, sourceHandlers)
     }
 
     /** Updates the color scheme override on the active presentation. */
     fun setColorScheme(mode: NuxColorSchemeMode) {
-        setColorSchemeAction(mode)
+        synchronized(lock) { controllerRef }?.setColorScheme(mode)
+    }
+
+    internal fun release(finalOutcome: NuxOutcome?) {
+        synchronized(lock) {
+            if (terminalOutcome == null) {
+                terminalOutcome = finalOutcome ?: controllerRef?.outcome
+            }
+            controllerRef = null
+        }
     }
 }
 
@@ -138,33 +162,26 @@ object NuxPresenter {
                 }
             }
             return NuxPresentationHandle(
-                dismissAction = { _ -> },
-                updateResourcesAction = { _ -> },
-                updateHandlersAction = { _, _ -> },
-                setColorSchemeAction = { _ -> },
-                outcomeProvider = { failed },
+                controller = null,
+                initialOutcome = failed,
+                onAfterDismiss = null,
             )
         }
 
+        var handle: NuxPresentationHandle? = null
         lateinit var controller: NuxStandalonePresentationController
         controller = controllerBuilder(activity, spec, configuration) {
             activeControllers.remove(controller)
+            handle?.release(controller.outcome)
         }
+        val createdHandle = NuxPresentationHandle(
+            controller = controller,
+            initialOutcome = null,
+            onAfterDismiss = { finished -> activeControllers.remove(finished) },
+        )
+        handle = createdHandle
         activeControllers.add(controller)
         controller.startIfNeeded()
-
-        return NuxPresentationHandle(
-            dismissAction = { reason ->
-                try {
-                    controller.dismiss(reason)
-                } finally {
-                    activeControllers.remove(controller)
-                }
-            },
-            updateResourcesAction = { resources -> controller.updateResources(resources) },
-            updateHandlersAction = { send, source -> controller.updateHandlers(send, source) },
-            setColorSchemeAction = { mode -> controller.setColorScheme(mode) },
-            outcomeProvider = { controller.outcome },
-        )
+        return createdHandle
     }
 }

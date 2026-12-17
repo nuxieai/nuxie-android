@@ -521,7 +521,8 @@ internal class NuxMachineSheetPresenter(
                         } else {
                             reports.post(
                                 NuxMachineEdgeReport.NotStarted(
-                                    "No checkpoint to resume and no start event resolved",
+                                    beginning.fallbackError?.message
+                                        ?: "No checkpoint to resume and no start event resolved",
                                 ),
                             )
                         }
@@ -535,7 +536,11 @@ internal class NuxMachineSheetPresenter(
 
     override suspend fun dismissPresented() {
         val root = withContext(mainDispatcher) {
-            if (isEnded() || activeEdge() == null || isLaneStopped()) null else state.wanted.firstOrNull()?.shown
+            if (isEnded() || activeEdge() == null || isLaneStopped()) {
+                null
+            } else {
+                state.wanted.firstOrNull { it.isPage }?.shown ?: state.wanted.firstOrNull()?.shown
+            }
         } ?: return
         // Deliver the machine's close event directly (`nux_machine_closed`) rather than a
         // downward swipe gesture so host-initiated `Nuxie.dismiss()` never triggers an
