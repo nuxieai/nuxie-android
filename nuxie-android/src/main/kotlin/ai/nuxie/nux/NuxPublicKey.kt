@@ -108,6 +108,7 @@ sealed class NuxTrustPolicy {
         val clockSkewToleranceMillis: Long = DEFAULT_CLOCK_SKEW_MILLIS,
         val enforceMonotonicVersion: Boolean = false,
         val watermarkStoreFile: File? = null,
+        val antiRollbackTrustDomain: String? = null,
     ) : NuxTrustPolicy() {
         /** Immutable snapshot of pinned Ed25519 verification keys captured at construction. */
         val publicKeys: List<NuxPublicKey> = publicKeys.toList()
@@ -127,6 +128,9 @@ sealed class NuxTrustPolicy {
             if (clockSkewToleranceMillis < 0L) {
                 throw NuxError.InvalidTrustPolicy("clockSkewToleranceMillis must be >= 0")
             }
+            if (antiRollbackTrustDomain != null && antiRollbackTrustDomain.trim().isEmpty()) {
+                throw NuxError.InvalidTrustPolicy("antiRollbackTrustDomain must not be blank when provided")
+            }
         }
 
         override val trustsNativeShaders: Boolean = true
@@ -141,7 +145,8 @@ sealed class NuxTrustPolicy {
                 enforceExpiration == other.enforceExpiration &&
                 clockSkewToleranceMillis == other.clockSkewToleranceMillis &&
                 enforceMonotonicVersion == other.enforceMonotonicVersion &&
-                watermarkStoreFile == other.watermarkStoreFile)
+                watermarkStoreFile == other.watermarkStoreFile &&
+                antiRollbackTrustDomain == other.antiRollbackTrustDomain)
 
         override fun hashCode(): Int {
             var result = publicKeys.hashCode()
@@ -151,6 +156,7 @@ sealed class NuxTrustPolicy {
             result = 31 * result + clockSkewToleranceMillis.hashCode()
             result = 31 * result + enforceMonotonicVersion.hashCode()
             result = 31 * result + (watermarkStoreFile?.hashCode() ?: 0)
+            result = 31 * result + (antiRollbackTrustDomain?.hashCode() ?: 0)
             return result
         }
 

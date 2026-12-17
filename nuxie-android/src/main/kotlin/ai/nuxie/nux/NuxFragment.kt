@@ -306,6 +306,7 @@ class NuxFragment : Fragment() {
         private const val ARG_TRUST_SIGNED_SKEW_MS = "nux.trust.signed.skew_ms"
         private const val ARG_TRUST_SIGNED_MONOTONIC = "nux.trust.signed.monotonic"
         private const val ARG_TRUST_SIGNED_WATERMARK_PATH = "nux.trust.signed.watermark_path"
+        private const val ARG_TRUST_SIGNED_TRUST_DOMAIN = "nux.trust.signed.trust_domain"
         private const val ARG_TRUST_SIGNED_KEY_IDS = "nux.trust.signed.key_ids"
         private const val ARG_TRUST_SIGNED_KEY_NUXPUBS = "nux.trust.signed.key_nuxpubs"
         private const val ARG_CONFIG_START_EVENT = "nux.config.start_event"
@@ -397,6 +398,7 @@ class NuxFragment : Fragment() {
                     bundle.putLong(ARG_TRUST_SIGNED_SKEW_MS, trust.clockSkewToleranceMillis)
                     bundle.putBoolean(ARG_TRUST_SIGNED_MONOTONIC, trust.enforceMonotonicVersion)
                     bundle.putString(ARG_TRUST_SIGNED_WATERMARK_PATH, trust.watermarkStoreFile?.path)
+                    bundle.putString(ARG_TRUST_SIGNED_TRUST_DOMAIN, trust.antiRollbackTrustDomain)
                     bundle.putStringArrayList(
                         ARG_TRUST_SIGNED_KEY_IDS,
                         ArrayList(trust.publicKeys.map { it.id.orEmpty() }),
@@ -553,6 +555,7 @@ class NuxFragment : Fragment() {
                             ),
                             enforceMonotonicVersion = bundle.getBoolean(ARG_TRUST_SIGNED_MONOTONIC, false),
                             watermarkStoreFile = bundle.getString(ARG_TRUST_SIGNED_WATERMARK_PATH)?.let(::File),
+                            antiRollbackTrustDomain = bundle.getString(ARG_TRUST_SIGNED_TRUST_DOMAIN),
                         )
                     }.getOrNull()
                 }

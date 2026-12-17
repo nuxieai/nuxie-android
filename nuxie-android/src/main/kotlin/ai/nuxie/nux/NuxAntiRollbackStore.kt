@@ -38,6 +38,7 @@ internal class NuxAntiRollbackStore(
         version: Long,
         manifestSha256: String,
         record: Boolean,
+        trustDomain: String? = null,
     ) {
         if (version < 1L) {
             throw NuxError.VersionRollback(minimum = 1L, actual = version)
@@ -45,7 +46,7 @@ internal class NuxAntiRollbackStore(
         if (manifestSha256.length != 64 || manifestSha256.any { it !in '0'..'9' && it !in 'a'..'f' }) {
             throw NuxError.InvalidManifest("manifestSha256 must be 64 lowercase hex characters")
         }
-        val key = scopeKey(bundleId, publicKeys)
+        val key = scopeKey(bundleId, publicKeys, trustDomain)
         withLockedStore {
             val map = readStoreMap()
             val recorded = map[key]
@@ -64,13 +65,21 @@ internal class NuxAntiRollbackStore(
         }
     }
 
-    fun recordedVersion(bundleId: String, publicKeys: List<NuxPublicKey>): Long? {
-        val key = scopeKey(bundleId, publicKeys)
+    fun recordedVersion(
+        bundleId: String,
+        publicKeys: List<NuxPublicKey>,
+        trustDomain: String? = null,
+    ): Long? {
+        val key = scopeKey(bundleId, publicKeys, trustDomain)
         return withLockedStore { readStoreMap()[key]?.version }
     }
 
-    fun recordedEntry(bundleId: String, publicKeys: List<NuxPublicKey>): WatermarkEntry? {
-        val key = scopeKey(bundleId, publicKeys)
+    fun recordedEntry(
+        bundleId: String,
+        publicKeys: List<NuxPublicKey>,
+        trustDomain: String? = null,
+    ): WatermarkEntry? {
+        val key = scopeKey(bundleId, publicKeys, trustDomain)
         return withLockedStore { readStoreMap()[key] }
     }
 
@@ -169,7 +178,19 @@ internal class NuxAntiRollbackStore(
             return IN_PROCESS_LOCKS.putIfAbsent(path, created) ?: created
         }
 
-        internal fun scopeKey(bundleId: String, publicKeys: List<NuxPublicKey>): String {
+        internal fun scopeKey(
+            bundleId: String,
+            publicKeys: List<NuxPublicKey>,
+            trustDomain: String? = null,
+        ): String {
+            val validDomain = trustDomain?.takeIf { it.trim().isNotEmpty() }
+            if (validDomain != null) {
+                val domainBytes = validDomain.encodeToByteArray()
+                val material = "${domainBytes.size}:$validDomain\u0000$bundleId".encodeToByteArray()
+                // Prefix outside the hex digest so domain keys are strictly disjoint from
+                // legacy 64-char hex key-set watermark keys.
+                return "domain:${NuxBundleSignatureVerifier.sha256Hex(material)}"
+            }
             val keySummary = publicKeys
                 .map { it.fingerprintSha256 }
                 .distinct()

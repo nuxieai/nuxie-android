@@ -1074,6 +1074,95 @@ class NuxLoaderAndTrustTest {
         assertEquals(fetchesBeforeRecover + 1, archiveFetches.get())
     }
 
+    @Test
+    fun antiRollbackTrustDomainPreservesWatermarkAcrossKeyRotationAndIsolatesDomains() = runBlocking {
+        val k1 = generateEd25519Key("k1")
+        val k2 = generateEd25519Key("k2")
+        val watermarkFile = File(temp.newFolder("td-wm"), "watermarks.json")
+
+        // Blank non-null antiRollbackTrustDomain fails closed on construction.
+        assertTrue(
+            runCatching {
+                NuxTrustPolicy.Signed(
+                    publicKeys = listOf(k1.publicKey),
+                    bundleId = "com.acme.paywall",
+                    enforceMonotonicVersion = true,
+                    watermarkStoreFile = watermarkFile,
+                    antiRollbackTrustDomain = "   ",
+                )
+            }.exceptionOrNull() is NuxError.InvalidTrustPolicy,
+        )
+
+        val planV5 = samplePlanBytes(51)
+        val manifestV5 = sampleManifest(planBytes = planV5, version = 5L)
+        val archiveV5 = temp.newFile("td-v5.nux").apply {
+            writeBytes(buildZip(listOf("manifest.json" to manifestV5, "signature.json" to signManifest(manifestV5, k1), "plan.bin" to planV5)))
+        }
+        val planV4 = samplePlanBytes(41)
+        val manifestV4 = sampleManifest(planBytes = planV4, version = 4L)
+        val archiveV4K2 = temp.newFile("td-v4-k2.nux").apply {
+            writeBytes(buildZip(listOf("manifest.json" to manifestV4, "signature.json" to signManifest(manifestV4, k2), "plan.bin" to planV4)))
+        }
+        val planV6 = samplePlanBytes(61)
+        val manifestV6 = sampleManifest(planBytes = planV6, version = 6L)
+        val archiveV6K2 = temp.newFile("td-v6-k2.nux").apply {
+            writeBytes(buildZip(listOf("manifest.json" to manifestV6, "signature.json" to signManifest(manifestV6, k2), "plan.bin" to planV6)))
+        }
+
+        val loader = createLoader(cacheDir = temp.newFolder("td-cache"))
+
+        // 1. Load v5 signed by k1 under trustDomain "acme-prod".
+        val policyK1 = NuxTrustPolicy.Signed(
+            publicKeys = listOf(k1.publicKey),
+            bundleId = "com.acme.paywall",
+            enforceMonotonicVersion = true,
+            watermarkStoreFile = watermarkFile,
+            antiRollbackTrustDomain = "acme-prod",
+        )
+        assertEquals(5L, loader.load(NuxSource.archive(archiveV5, policyK1)).manifest.version)
+
+        // 2. After rotating completely to [k2] in the same trustDomain, v4 MUST be rejected as rollback!
+        val policyK2 = NuxTrustPolicy.Signed(
+            publicKeys = listOf(k2.publicKey),
+            bundleId = "com.acme.paywall",
+            enforceMonotonicVersion = true,
+            watermarkStoreFile = watermarkFile,
+            antiRollbackTrustDomain = "acme-prod",
+        )
+        assertTrue(
+            runCatching { loader.load(NuxSource.archive(archiveV4K2, policyK2)) }
+                .exceptionOrNull() is NuxError.VersionRollback,
+        )
+
+        // 3. Advancing to v6 signed by k2 succeeds and updates the shared domain watermark.
+        assertEquals(6L, loader.load(NuxSource.archive(archiveV6K2, policyK2)).manifest.version)
+
+        // 4. A different trustDomain ("acme-staging") maintains an independent watermark.
+        val policyStaging = NuxTrustPolicy.Signed(
+            publicKeys = listOf(k2.publicKey),
+            bundleId = "com.acme.paywall",
+            enforceMonotonicVersion = true,
+            watermarkStoreFile = watermarkFile,
+            antiRollbackTrustDomain = "acme-staging",
+        )
+        assertEquals(4L, loader.load(NuxSource.archive(archiveV4K2, policyStaging)).manifest.version)
+
+        // 5. Domain watermark keys occupy a strictly disjoint namespace from legacy key-set keys.
+        val domainKey = NuxAntiRollbackStore.scopeKey(
+            bundleId = k1.publicKey.fingerprintSha256,
+            publicKeys = listOf(k1.publicKey),
+            trustDomain = "prod",
+        )
+        val legacyKey = NuxAntiRollbackStore.scopeKey(
+            bundleId = "domain:prod",
+            publicKeys = listOf(k1.publicKey),
+            trustDomain = null,
+        )
+        assertTrue(domainKey.startsWith("domain:"))
+        assertFalse(legacyKey.startsWith("domain:"))
+        assertFalse(domainKey == legacyKey)
+    }
+
     private fun buildZip(entries: List<Pair<String, ByteArray>>): ByteArray =
         NuxManifestAndValueTest.buildZip(entries.map { NuxManifestAndValueTest.ZipSpec(it.first, it.second) })
 

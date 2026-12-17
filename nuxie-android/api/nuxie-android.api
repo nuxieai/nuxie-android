@@ -636,6 +636,7 @@ public final class ai/nuxie/nux/NuxPresentationHandle {
 	public final fun getOutcome ()Lai/nuxie/nux/NuxOutcome;
 	public final fun setColorScheme (Lai/nuxie/nux/NuxColorSchemeMode;)V
 	public final fun setResource (Ljava/lang/String;Lai/nuxie/nux/NuxValue;)V
+	public final fun teardown ()V
 	public final fun updateHandlers (Ljava/util/Map;Ljava/util/Map;)V
 	public final fun updateResources (Ljava/util/Map;)V
 }
@@ -987,9 +988,10 @@ public final class ai/nuxie/nux/NuxTrustPolicy$Development : ai/nuxie/nux/NuxTru
 public final class ai/nuxie/nux/NuxTrustPolicy$Signed : ai/nuxie/nux/NuxTrustPolicy {
 	public static final field Companion Lai/nuxie/nux/NuxTrustPolicy$Signed$Companion;
 	public static final field DEFAULT_CLOCK_SKEW_MILLIS J
-	public fun <init> (Ljava/util/List;Ljava/lang/String;Ljava/lang/Long;ZJZLjava/io/File;)V
-	public synthetic fun <init> (Ljava/util/List;Ljava/lang/String;Ljava/lang/Long;ZJZLjava/io/File;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (Ljava/util/List;Ljava/lang/String;Ljava/lang/Long;ZJZLjava/io/File;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/util/List;Ljava/lang/String;Ljava/lang/Long;ZJZLjava/io/File;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAntiRollbackTrustDomain ()Ljava/lang/String;
 	public final fun getBundleId ()Ljava/lang/String;
 	public final fun getClockSkewToleranceMillis ()J
 	public final fun getEnforceExpiration ()Z

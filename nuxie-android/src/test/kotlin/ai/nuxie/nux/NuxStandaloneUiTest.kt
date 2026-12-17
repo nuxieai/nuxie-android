@@ -654,6 +654,58 @@ class NuxStandaloneUiTest {
         // Verify public no-arg constructor works for AndroidX Fragment restoration.
         val restored = NuxFragment::class.java.getDeclaredConstructor().newInstance()
         assertNull(restored.outcome)
+
+        // Verify signed policy antiRollbackTrustDomain survives Fragment arguments recreation.
+        val signedPolicy = NuxTrustPolicy.Signed(
+            publicKeys = listOf(NuxPublicKey.parse(bundle.manifest.bundleId?.let { "nuxpub1:IVL40Zt5HSRFMkLhXy6rbLfP+ntqXtMAl5YOBpiB2xI=" } ?: "nuxpub1:IVL40Zt5HSRFMkLhXy6rbLfP+ntqXtMAl5YOBpiB2xI=", id = "k1")),
+            bundleId = "com.acme.paywall",
+            minimumVersion = 2L,
+            enforceMonotonicVersion = true,
+            antiRollbackTrustDomain = "acme-prod-domain",
+        )
+        val sourceFragment = NuxFragment.newInstance(
+            source = NuxSource.remote("https://cdn.acme.com/paywall.nux", signedPolicy),
+        )
+        val recreatedFragment = NuxFragment().apply {
+            arguments = android.os.Bundle(sourceFragment.requireArguments())
+        }
+        var capturedSource: NuxSource? = null
+        recreatedFragment.surfaceViewConfigurator = { view ->
+            view.controllerFactory = { ctx, container, spec, config ->
+                if (spec is NuxStandaloneSourceSpec.Source) {
+                    capturedSource = spec.source
+                }
+                NuxStandalonePresentationController(
+                    context = ctx,
+                    inlineContainer = container,
+                    presentationModeOverride = null,
+                    sourceSpec = NuxStandaloneSourceSpec.Loaded(bundle),
+                    configuration = config,
+                    sessionOpener = { FakeNativeSessionApi().createSession() },
+                    customEdgeBuilder = { _, _, _, _, onReport ->
+                        ScriptedPresenterEdge(onReport = onReport, resumeSucceeds = false)
+                    },
+                    frameScheduler = {},
+                    mainDispatcher = dispatcher,
+                    ioDispatcher = dispatcher,
+                    workDispatcher = dispatcher,
+                    clockMillis = { 31_000L },
+                    worldMonitorFactory = { _, _, _ -> null },
+                )
+            }
+        }
+        activity.supportFragmentManager.beginTransaction()
+            .add(android.R.id.content, recreatedFragment, "nux-recreated")
+            .commitNow()
+        advanceUntilIdle()
+        val restoredPolicy = (capturedSource as? NuxSource.Remote)?.trust as? NuxTrustPolicy.Signed
+        assertNotNull(restoredPolicy)
+        assertEquals("acme-prod-domain", restoredPolicy!!.antiRollbackTrustDomain)
+        assertTrue(restoredPolicy.enforceMonotonicVersion)
+        activity.supportFragmentManager.beginTransaction()
+            .remove(recreatedFragment)
+            .commitNow()
+        advanceUntilIdle()
     }
 
     // MARK: - NuxPresenter & NuxPresentationHandle
@@ -727,6 +779,75 @@ class NuxStandaloneUiTest {
             assertEquals(NuxOutcome.Dismissed("host_dismissed"), handle.outcome)
             assertFalse(handle.retainsControllerForTesting)
             assertTrue(api.closed)
+        } finally {
+            checkpointFile.delete()
+        }
+    }
+
+    @Test
+    fun presenterHandleTeardownStopsModalWithoutDeletingCheckpointOrEmittingDismissed() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val bundle = loadSignedTestBundle()
+        val checkpointFile = Files.createTempFile("nux-presenter-td-", ".bin").toFile()
+        checkpointFile.writeBytes("keep-on-teardown".toByteArray())
+        try {
+            val api = FakeNativeSessionApi()
+            lateinit var createdController: NuxStandalonePresentationController
+            val outcomes = mutableListOf<NuxOutcome>()
+            val baselineCount = NuxPresenter.activePresentationCountForTesting
+
+            val handle = NuxPresenter.presentInternal(
+                activity = activity,
+                spec = NuxStandaloneSourceSpec.Loaded(bundle),
+                configuration = NuxConfiguration(
+                    persistenceFile = checkpointFile,
+                    onOutcome = { outcomes.add(it) },
+                ),
+            ) { hostActivity, spec, config, onFinished ->
+                NuxStandalonePresentationController(
+                    context = hostActivity,
+                    inlineContainer = null,
+                    presentationModeOverride = NuxMachinePresentationMode.NATIVE_MODALS,
+                    sourceSpec = spec,
+                    configuration = config,
+                    sessionOpener = { api.createSession() },
+                    customEdgeBuilder = { _, _, _, _, onReport ->
+                        ScriptedPresenterEdge(onReport = onReport, resumeSucceeds = true)
+                    },
+                    frameScheduler = {},
+                    mainDispatcher = dispatcher,
+                    ioDispatcher = dispatcher,
+                    workDispatcher = dispatcher,
+                    clockMillis = { 41_000L },
+                    worldMonitorFactory = { _, _, _ -> null },
+                    onFinishedShowing = onFinished,
+                ).also { createdController = it }
+            }
+
+            advanceUntilIdle()
+            val dialog = createdController.activeSegmentHostForTesting!!.segmentDialog(NuxMachineShown(1L, 1L))
+            assertNotNull(dialog)
+            assertTrue(dialog!!.isShowing)
+
+            handle.teardown()
+            advanceUntilIdle()
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertFalse(dialog.isShowing)
+            assertTrue("teardown must leave persisted checkpoint intact", checkpointFile.exists())
+            assertEquals("keep-on-teardown", checkpointFile.readText())
+            assertTrue("teardown must not emit terminal dismissal outcome", outcomes.isEmpty())
+            assertNull(handle.outcome)
+            assertEquals(baselineCount, NuxPresenter.activePresentationCountForTesting)
+            assertFalse(handle.retainsControllerForTesting)
+            assertTrue(api.closed)
+
+            // Idempotent post-teardown calls remain safe no-ops.
+            handle.teardown()
+            handle.dismiss("ignored")
+            assertTrue(checkpointFile.exists())
+            assertTrue(outcomes.isEmpty())
         } finally {
             checkpointFile.delete()
         }
