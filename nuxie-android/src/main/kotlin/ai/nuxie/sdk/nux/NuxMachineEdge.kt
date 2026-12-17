@@ -355,7 +355,12 @@ internal class NuxMachineEdge(
      * [NuxMachineError.ResourceDoesNotFit]) are rethrown directly without
      * faulting the running session.
      */
-    suspend fun setResourceJson(name: String, json: String, nowMillis: Long) {
+    suspend fun setResourceJson(
+        name: String,
+        json: String,
+        nowMillis: Long,
+        onApplied: (() -> Unit)? = null,
+    ) {
         withContext(presenterDispatcher) {
             synchronized(sessionLock) {
                 if (closed) {
@@ -367,6 +372,7 @@ internal class NuxMachineEdge(
                 }
                 try {
                     val rows = session.setResourceJson(name, json, nowMillis)
+                    onApplied?.invoke()
                     finishDelivery(rows, nowMillis)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -389,9 +395,12 @@ internal class NuxMachineEdge(
         runCatching { session.takeRoundRefusal() }.getOrNull()
     }
 
-    /** Returns the root currently presented entry, if any. */
+    /** Returns the topmost currently presented native page entry, if any. */
     suspend fun shownRoot(): NuxMachineShown? = inTurnResult(null) {
-        runCatching { session.readPresented().firstOrNull()?.shown }.getOrNull()
+        runCatching {
+            val presented = session.readPresented()
+            presented.lastOrNull { it.isPage }?.shown ?: presented.lastOrNull()?.shown
+        }.getOrNull()
     }
 
     override suspend fun copy(bytes: ByteArray, nowMillis: Long) = inTurn {
