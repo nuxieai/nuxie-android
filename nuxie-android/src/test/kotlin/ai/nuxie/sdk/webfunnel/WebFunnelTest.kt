@@ -946,4 +946,85 @@ class WebFunnelTest {
         Nuxie.identify("user_bob")
         assertEquals(WebBreakoutPurchaseOutcome.CANCELED, switchedDeferred.await())
     }
+
+    @Test
+    fun unrelatedClaimGrantDoesNotFalselyCompleteWaitingBreakoutOnForegroundReturn() = runBlocking {
+        val nowMillis = AtomicLong(1_760_000_000_000L)
+        val grantUnrelated = AtomicBoolean(false)
+        val syncApi = MockSyncApi(nowProvider = nowMillis::get) { request, index, resolvedId ->
+            val access = if (grantUnrelated.get()) {
+                mapOf(
+                    "unrelated_addon" to SyncFactAccess(
+                        endsMillis = nowMillis.get() + 3_600_000L,
+                        changedMillis = nowMillis.get(),
+                    ),
+                )
+            } else {
+                emptyMap()
+            }
+            SyncResponse(
+                taken = request.items.lastOrNull()?.n ?: 0L,
+                nowMillis = nowMillis.get(),
+                id = resolvedId,
+                heardMillis = nowMillis.get(),
+                revision = (index + 1).toLong(),
+                facts = SyncFacts(revision = (index + 1).toLong(), access = access),
+            )
+        }
+        val webApi = MockWebFunnelApi(
+            prepareHandler = { _, _, _, _ ->
+                WebBreakoutSession(
+                    breakoutId = "brk_waiting_for_pro",
+                    entryUrl = "https://calm.nuxie.app/b/brk_waiting_for_pro",
+                    expiresAtMillis = nowMillis.get() + 600_000L,
+                )
+            },
+            redeemHandler = { _, _, _, _ ->
+                grantUnrelated.set(true)
+                WebClaimRedemptionResult(
+                    status = "redeemed",
+                    outcome = "same_person",
+                    kind = "breakout_return",
+                    entitlements = mapOf("unrelated_addon" to true),
+                    breakoutId = "brk_different_session",
+                )
+            },
+        )
+        val activity = Robolectric.buildActivity(Activity::class.java).create().resume().get()
+        val openedSignal = CompletableDeferred<String>()
+
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            syncApi = syncApi,
+            webFunnelApi = webApi,
+            openBreakoutUrl = { _, url ->
+                openedSignal.complete(url)
+                true
+            },
+            webFunnelSleepMillis = {},
+            nowMillis = nowMillis::get,
+            registerLifecycle = false,
+            disableDefaultNuxRunner = true,
+            billingClientFactory = InertBillingClientAdapter.factory,
+        )
+        Nuxie.setup(RuntimeEnvironment.getApplication(), makeConfig())
+        Nuxie.identify("user_alice")
+        Nuxie.syncForTesting()
+
+        val waitingPurchase = async {
+            Nuxie.purchaseViaBreakoutForTesting(
+                activity = activity,
+                request = WebBreakoutRequest(experienceId = "exp_paywall", productId = "price_pro_yearly"),
+            )
+        }
+        openedSignal.await()
+
+        // Redeem a DIFFERENT breakout session that grants an unrelated feature.
+        Nuxie.redeemWebClaim("OtherBreakout_0123456789abcdef")
+        assertTrue(Nuxie.hasFeature("unrelated_addon").allowed)
+        assertFalse(waitingPurchase.isCompleted)
+
+        // Manual foreground return must NOT mistake the unrelated claim's grant for the waiting Breakout.
+        Nuxie.reconcilePendingBreakoutForTesting()
+        assertEquals(WebBreakoutPurchaseOutcome.CANCELED, waitingPurchase.await())
+    }
 }

@@ -368,6 +368,11 @@ internal class NuxieCore(
                 webFunnel.scheduleForegroundReconciliation()
             }
         },
+        onActivityResumedAfterPause = {
+            if (!effectiveSuppressBackgroundWork && webFunnel.hasActivePurchaseWaiter()) {
+                webFunnel.scheduleForegroundReconciliation()
+            }
+        },
     )
 
     init {

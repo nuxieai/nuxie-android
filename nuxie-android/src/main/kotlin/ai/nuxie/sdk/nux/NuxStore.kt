@@ -141,6 +141,8 @@ internal class NuxStore(
                     ?.trim()
                 if (!webId.isNullOrEmpty()) {
                     webProductIds[id] = webId
+                } else {
+                    webProductIds.remove(id)
                 }
                 scope.async { fetchProductWithTimeout(id) }
             }
@@ -159,7 +161,7 @@ internal class NuxStore(
                     else -> if (service.prefersWebBreakout) mappedWebId else null
                 }
                 if (breakoutProductId != null) {
-                    scope.async { purchaseViaWebBreakout(breakoutProductId) }
+                    scope.async { purchaseViaWebBreakout(nativeProductId = id, webProductId = breakoutProductId) }
                 } else {
                     scope.async { purchaseWithTimeout(id) }
                 }
@@ -183,9 +185,13 @@ internal class NuxStore(
         return raw.ifEmpty { null }
     }
 
-    private suspend fun purchaseViaWebBreakout(webProductId: String): NuxMachineReply {
+    private suspend fun purchaseViaWebBreakout(
+        nativeProductId: String,
+        webProductId: String,
+    ): NuxMachineReply {
         return try {
             val status = service.purchaseViaWebBreakout(
+                nativeProductId = nativeProductId,
                 webProductId = webProductId,
                 person = person,
                 publication = publication,
