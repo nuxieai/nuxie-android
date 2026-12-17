@@ -89,6 +89,7 @@ internal class NuxCheckpointWriter(
             val copy = bytes.copyOf()
             lastQueued = copy
             pendingAsyncBytes = copy
+            gate.recordQueuedBytesIfCurrent(ownerGeneration, copy)
             if (asyncDraining) {
                 false
             } else {
@@ -164,6 +165,7 @@ internal class NuxCheckpointWriter(
                     lastWritten = bytes.copyOf()
                 }
             }
+            gate.clearQueuedIfMatches(ownerGeneration, bytes)
             true
         } catch (error: Throwable) {
             runCatching { temp.delete() }
@@ -198,9 +200,16 @@ internal class NuxCheckpointWriter(
     private class FileGate {
         val ioLock = Any()
         private var generation: Long = 0L
+        private var latestQueued: ByteArray? = null
 
         fun claimNextGeneration(): Long = synchronized(this) {
             generation += 1L
+            generation
+        }
+
+        fun claimRemovalGeneration(): Long = synchronized(this) {
+            generation += 1L
+            latestQueued = null
             generation
         }
 
@@ -213,8 +222,25 @@ internal class NuxCheckpointWriter(
                 false
             } else {
                 generation += 1L
+                latestQueued = null
                 true
             }
+        }
+
+        fun recordQueuedBytesIfCurrent(expected: Long, bytes: ByteArray) = synchronized(this) {
+            if (generation == expected) {
+                latestQueued = bytes.copyOf()
+            }
+        }
+
+        fun clearQueuedIfMatches(expected: Long, written: ByteArray) = synchronized(this) {
+            if (generation == expected && latestQueued?.contentEquals(written) == true) {
+                latestQueued = null
+            }
+        }
+
+        fun snapshotQueuedBytes(): ByteArray? = synchronized(this) {
+            latestQueued?.copyOf()
         }
     }
 
@@ -225,31 +251,55 @@ internal class NuxCheckpointWriter(
         private fun canonicalKey(file: File): String =
             runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
 
-        private fun gateFor(file: File): FileGate =
-            fileGates.computeIfAbsent(canonicalKey(file)) { FileGate() }
+        // API 23-compatible atomic lookup (`ConcurrentHashMap.computeIfAbsent` requires API 24).
+        private fun gateFor(file: File): FileGate {
+            val key = canonicalKey(file)
+            fileGates[key]?.let { return it }
+            val created = FileGate()
+            return fileGates.putIfAbsent(key, created) ?: created
+        }
 
         /**
-         * Reads existing checkpoint bytes serialized behind any in-flight writer
-         * targeting [file] so remounts immediately observe queued flushes.
+         * Reads existing checkpoint bytes serialized behind any in-flight or
+         * queued writer targeting [file] so remounts immediately observe queued flushes.
          */
         fun readBytesSynchronized(file: File?): ByteArray? {
             if (file == null) return null
             val gate = gateFor(file)
             return synchronized(gate.ioLock) {
-                if (file.isFile) runCatching { file.readBytes() }.getOrNull() else null
+                gate.snapshotQueuedBytes()
+                    ?: if (file.isFile) runCatching { file.readBytes() }.getOrNull() else null
             }
         }
 
         /**
-         * Supersedes any prior detached writers for [file] and removes the
-         * checkpoint file atomically under the shared file gate.
+         * Supersedes any prior detached writers for [file], removes the checkpoint
+         * file atomically under the shared file gate, and returns the claimed
+         * removal generation token for guarded follow-up cleanup.
          */
-        fun removeFile(file: File?) {
-            if (file == null) return
+        fun removeFile(file: File?): Long {
+            if (file == null) return 0L
             val gate = gateFor(file)
-            gate.claimNextGeneration()
+            val removalGen = gate.claimRemovalGeneration()
             synchronized(gate.ioLock) {
-                runCatching { file.delete() }
+                if (gate.isCurrent(removalGen)) {
+                    runCatching { file.delete() }
+                }
+            }
+            return removalGen
+        }
+
+        /**
+         * Removes [file] only if [removalGeneration] is still the latest gate
+         * owner, ensuring a replacement mount created concurrently is never wiped.
+         */
+        fun removeFileIfCurrent(file: File?, removalGeneration: Long) {
+            if (file == null || removalGeneration <= 0L) return
+            val gate = gateFor(file)
+            synchronized(gate.ioLock) {
+                if (gate.isCurrent(removalGeneration)) {
+                    runCatching { file.delete() }
+                }
             }
         }
     }

@@ -245,15 +245,17 @@ class NuxFragment : Fragment() {
             // Record terminal outcome synchronously BEFORE suspending on I/O so an
             // intervening `onCreateView()` cannot mount a zombie surface.
             lastOutcome = dismissed
-            withContext(NonCancellable + Dispatchers.IO) {
-                NuxCheckpointWriter.removeFile(persistenceFile)
-            }
-            callback?.let { cb ->
-                val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
-                if (mainLooper != null && Looper.myLooper() !== mainLooper) {
-                    Handler(mainLooper).post { cb.invoke(dismissed) }
-                } else {
-                    cb.invoke(dismissed)
+            withContext(NonCancellable) {
+                withContext(Dispatchers.IO) {
+                    NuxCheckpointWriter.removeFile(persistenceFile)
+                }
+                callback?.let { cb ->
+                    val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+                    if (mainLooper != null && Looper.myLooper() !== mainLooper) {
+                        Handler(mainLooper).post { cb.invoke(dismissed) }
+                    } else {
+                        cb.invoke(dismissed)
+                    }
                 }
             }
         }

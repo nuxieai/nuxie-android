@@ -2012,6 +2012,7 @@ internal class AndroidNuxSegmentHost(
                 onUserPopped = { pruneUnreferencedPages() },
             )
             segments[segmentId] = slot
+            syncInlineAccessibility()
             onResult(NuxMachineSegmentPresentResult.Presented)
             return
         }
@@ -2095,6 +2096,7 @@ internal class AndroidNuxSegmentHost(
             for (key in toDismiss) {
                 segments.remove(key)?.dismissProgrammatically()
             }
+            syncInlineAccessibility()
             pruneUnreferencedPages()
         }
     }
@@ -2240,6 +2242,20 @@ internal class AndroidNuxSegmentHost(
             slot.dismissProgrammatically()
         }
         segments.clear()
+    }
+
+    /** Hides covered inline segments from TalkBack while a stacked inline overlay is active. */
+    private fun syncInlineAccessibility() {
+        val inlineSlots = segments.values.filterIsInstance<InlineSegmentSlot>()
+        if (inlineSlots.isEmpty()) return
+        val topIndex = inlineSlots.lastIndex
+        for (i in inlineSlots.indices) {
+            inlineSlots[i].rootView.importantForAccessibility = if (i == topIndex) {
+                View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+            } else {
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            }
+        }
     }
 
     private fun registerObservers() {
