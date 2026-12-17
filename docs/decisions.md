@@ -23,3 +23,11 @@ References: [Material bottom sheets](https://github.com/material-components/mate
 Standalone `NuxFragment` (`ai.nuxie.nux.NuxFragment`) extends `androidx.fragment.app.Fragment` rather than the deprecated platform `android.app.Fragment` (deprecated in API 28). Because `androidx.fragment:fragment:1.3.6` is already in the runtime closure of `com.google.android.material:material:1.12.0`, declaring `api(libs.androidx.fragment)` adds no new runtime dependency while placing `Fragment` cleanly on consumers' compile classpath.
 
 References: [AndroidX Fragment releases](https://developer.android.com/jetpack/androidx/releases/fragment).
+
+## 2026-12-17: optional `:nuxie-compose` companion artifact isolates Jetpack Compose dependencies
+
+Tracked in `[UNIV-8721](https://universe.basis.dev/issue/UNIV-8721)`: core `:nuxie-android` remains 100% Jetpack Compose-free (enforced by `:verifyProviderBoundary` and `test_core_sdk_remains_free_of_jetpack_compose_dependencies`) so View/XML, React Native, Flutter, Unity, Unreal, and Godot hosts never inherit Compose dependencies.
+
+Apps adopting Jetpack Compose opt into the separate `:nuxie-compose` companion module (`ai.nuxie.nux.compose.NuxView` over `NuxSurfaceView`). Its published runtime closure introduces `androidx.compose.runtime:runtime:1.7.8` (`api`), `androidx.compose.ui:ui:1.7.8` (`api`), and `androidx.lifecycle:lifecycle-runtime-compose:2.8.7` (`implementation`), compatible with the repository's Kotlin 2.0.21 compiler and `minSdk = 23`. In Bazel these dependencies live in an isolated `@compose_maven` lockfile (`scripts/bazel/locks/compose_maven_install.json`) completely separate from `@sdk_maven`.
+
+References: [Jetpack Compose releases](https://developer.android.com/jetpack/androidx/releases/compose), [AndroidX Lifecycle releases](https://developer.android.com/jetpack/androidx/releases/lifecycle).

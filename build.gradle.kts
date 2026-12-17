@@ -17,6 +17,7 @@ plugins {
   alias(libs.plugins.android.application) apply false
   alias(libs.plugins.android.library) apply false
   alias(libs.plugins.kotlin.android) apply false
+  alias(libs.plugins.kotlin.compose) apply false
   alias(libs.plugins.binary.compatibility.validator)
 }
 
@@ -54,16 +55,21 @@ subprojects {
 
 val verifyProviderBoundary = tasks.register("verifyProviderBoundary") {
   group = "verification"
-  description = "Rejects example purchase-provider dependencies in SDK runtime configurations."
+  description = "Rejects example purchase-provider and Jetpack Compose dependencies in core SDK runtime configurations."
   doLast {
     val sdk = project(":nuxie-android")
     for (variant in listOf("debug", "release")) {
-      val leaked = sdk.configurations.getByName("${variant}RuntimeClasspath")
-        .resolvedConfiguration.resolvedArtifacts.filter {
-          val group = it.moduleVersion.id.group
-          group.startsWith("com.revenuecat") || group.startsWith("com.superwall")
-        }
+      val resolved = sdk.configurations.getByName("${variant}RuntimeClasspath")
+        .resolvedConfiguration.resolvedArtifacts
+      val leaked = resolved.filter {
+        val group = it.moduleVersion.id.group
+        group.startsWith("com.revenuecat") || group.startsWith("com.superwall")
+      }
       check(leaked.isEmpty()) { "Purchase providers belong only in examples: ${leaked.map { it.moduleVersion.id }}" }
+      val leakedCompose = resolved.filter {
+        it.moduleVersion.id.group.startsWith("androidx.compose")
+      }
+      check(leakedCompose.isEmpty()) { "Jetpack Compose belongs only in :nuxie-compose: ${leakedCompose.map { it.moduleVersion.id }}" }
     }
   }
 }

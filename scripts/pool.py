@@ -249,6 +249,7 @@ def _dispatch(mode, arguments, *, output=None, command=None, input_files=None, e
             names['runtime/machine-prebuilt'] = ROOT / 'runtime/machine-prebuilt'
         if any(a.rsplit(':', 1)[-1] == 'apiDump' for a in args):
             names['nuxie-android/api/nuxie-android.api'] = ROOT / 'nuxie-android/api/nuxie-android.api'
+            names['nuxie-compose/api/nuxie-compose.api'] = ROOT / 'nuxie-compose/api/nuxie-compose.api'
         if any(host_native_task(a) for a in gradle_tasks(arguments)):
             names['nuxie-android/build/host-render/native'] = ROOT / 'nuxie-android/build/host-render/native'
             names['nuxie-android/build/executor-contract/native'] = ROOT / 'nuxie-android/build/executor-contract/native'

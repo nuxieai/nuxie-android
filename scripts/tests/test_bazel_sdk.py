@@ -634,6 +634,35 @@ class HelperAfter { }
                 self.assertEqual(run.call_args.args[0], ["adb", "-s", "emulator-5554", "shell", "am", "instrument", "-w", "-r",
                     "-e", "class", "ai.nuxie.sdk.NativeTest", "ai.nuxie.sdk.test/androidx.test.runner.AndroidJUnitRunner"])
 
+    def test_core_sdk_remains_free_of_jetpack_compose_dependencies(self):
+        sdk_lock = json.loads((ROOT / "scripts/bazel/locks/sdk_maven_install.json").read_text())
+        self.assertFalse(
+            any(key.startswith("androidx.compose") for key in sdk_lock["artifacts"]),
+            "Core sdk_maven lockfile must not pull Jetpack Compose artifacts",
+        )
+        self.assertFalse(
+            any(group.startswith("androidx.compose") for group, _, _, _ in sdk.dependencies()),
+            "Core nuxie-android POM dependencies must remain Compose-free",
+        )
+        compose_lock = json.loads((ROOT / "scripts/bazel/locks/compose_maven_install.json").read_text())
+        self.assertIn("androidx.compose.ui:ui:aar", compose_lock["artifacts"])
+        lifecycle_versions = {
+            name: info["version"]
+            for name, info in compose_lock["artifacts"].items()
+            if name.startswith("androidx.lifecycle:")
+        }
+        self.assertTrue(lifecycle_versions, "Expected AndroidX Lifecycle artifacts in compose_maven_install.json")
+        self.assertEqual(
+            set(lifecycle_versions.values()),
+            {"2.8.7"},
+            f"Compose Bazel graph must resolve all Lifecycle artifacts to one version: {lifecycle_versions}",
+        )
+        module_text = (ROOT / "MODULE.bazel").read_text()
+        self.assertIn('coordinates = "org.jetbrains.kotlin:kotlin-stdlib"', module_text)
+        self.assertIn('target = "@sdk_maven//:org_jetbrains_kotlin_kotlin_stdlib"', module_text)
+        build_text = (ROOT / "BUILD.bazel").read_text()
+        self.assertIn('aar_import(name = "sdk_for_compose", aar = ":sdk_aar"', build_text)
+
     def test_instrumentation_transport_failure_keeps_adb_diagnostics(self):
         result = subprocess.CompletedProcess(["adb"], 1, stdout="error: device offline\n")
         with patch.object(sdk.subprocess, "run", return_value=result), patch("builtins.print") as output:

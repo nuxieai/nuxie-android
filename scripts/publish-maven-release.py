@@ -63,7 +63,8 @@ def prepare(version, public_key, fingerprint, directory):
     commands = [
         [str(ROOT / 'scripts/bazel/sdk.sh'), 'test'],
         [str(ROOT / 'gradlew'), '--no-daemon', '--max-workers=2', ':nuxie-android:test', ':nuxie-android:apiCheck',
-         ':nuxie-android:lint', ':example-app:assembleDebug'],
+         ':nuxie-android:lint', ':nuxie-compose:test', ':nuxie-compose:apiCheck', ':nuxie-compose:lint',
+         ':example-app:assembleDebug'],
         [str(ROOT / 'scripts/bazel/sdk.sh'), 'prepare', '--output', str(ROOT / 'build/maven-repository'),
          '--maven-version', version, '--sign'],
         [sys.executable, str(ROOT / 'scripts/test-maven-consumer.py'), '--version', version],

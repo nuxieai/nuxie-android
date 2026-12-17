@@ -636,13 +636,13 @@ def main():
             verify_native(sdk_aar_path, ndk, include_machine=machine_provenance.get("mode") != "none")
             # These are independent compatibility oracles for the reviewed
             # public API dump, Android lint policy and AGP packaging contract.
-            gradle(":nuxie-android:test", ":nuxie-android:apiCheck", ":nuxie-android:lint", ":example-app:assembleDebug", "verifyAndroidReleaseArtifacts")
+            gradle(":nuxie-android:test", ":nuxie-android:apiCheck", ":nuxie-android:lint", ":nuxie-compose:test", ":nuxie-compose:apiCheck", ":nuxie-compose:lint", ":example-app:assembleDebug", "verifyAndroidReleaseArtifacts")
         elif args.command == "api-check":
             bazel("build", "//:sdk_aar")
             verify_api(artifact("//:sdk_aar"))
-            gradle(":nuxie-android:apiCheck")
+            gradle(":nuxie-android:apiCheck", ":nuxie-compose:apiCheck")
         elif args.command == "lint":
-            gradle(":nuxie-android:lint")
+            gradle(":nuxie-android:lint", ":nuxie-compose:lint")
         elif args.command in ("host-render", "host-render-smoke"):
             arguments = []
             if args.command == "host-render":
