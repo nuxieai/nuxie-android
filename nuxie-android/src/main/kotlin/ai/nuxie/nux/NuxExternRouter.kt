@@ -10,6 +10,9 @@ import java.net.UnknownHostException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 
 /**
  * Thread-safe `(library, name)` extern call router enforcing strict dispatch priority:
@@ -92,8 +95,21 @@ internal class NuxExternRouter(
         if (customHandler != null) {
             return try {
                 customHandler.handle(call.arguments)
+            } catch (timeout: TimeoutCancellationException) {
+                NuxExternResult.Failure(
+                    code = NuxFailureCode.TIMEOUT,
+                    reason = "timeout",
+                    message = timeout.message ?: "Extern handler timed out",
+                )
             } catch (cancelled: CancellationException) {
-                throw cancelled
+                if (!currentCoroutineContext().isActive) {
+                    throw cancelled
+                }
+                NuxExternResult.Failure(
+                    code = NuxFailureCode.ERROR,
+                    reason = "handler_cancelled",
+                    message = cancelled.message ?: "Extern handler was cancelled",
+                )
             } catch (error: Throwable) {
                 mapErrorToFailure(error)
             }

@@ -9,8 +9,10 @@ import ai.nuxie.sdk.nux.NuxMachineError
 import ai.nuxie.sdk.nux.NuxMachineHostRow
 import ai.nuxie.sdk.nux.NuxMachineWorldWord
 import ai.nuxie.sdk.runtime.NuxMachineNativeSession
+import android.app.Activity
 import android.content.Context
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -36,7 +38,7 @@ import kotlinx.coroutines.withContext
 class NuxSession internal constructor(
     val bundle: NuxLoadedBundle,
     private val configuration: NuxConfiguration,
-    private val context: Context?,
+    context: Context?,
     sessionOpener: (ByteArray) -> NuxMachineNativeSession,
     private val clockMillis: () -> Long,
     private val presenterDispatcher: CoroutineDispatcher,
@@ -46,6 +48,7 @@ class NuxSession internal constructor(
         onOnlineChange: (Boolean) -> Unit,
         onPresenceChange: (Boolean) -> Unit,
     ) -> NuxWorldMonitorHandle?,
+    initialActivityRef: WeakReference<Activity?> = WeakReference(NuxStandaloneWorldMonitor.unwrapActivity(context)),
 ) : AutoCloseable {
 
     private sealed class LifecycleState {
@@ -56,6 +59,8 @@ class NuxSession internal constructor(
         data object Closed : LifecycleState()
     }
 
+    private val appContext: Context? = context?.applicationContext ?: context
+    private val initialActivityRef: WeakReference<Activity?> = initialActivityRef
     private val stateLock = Any()
     private val lifecycleMutex = Mutex()
     private val sessionScope = CoroutineScope(SupervisorJob() + presenterDispatcher)
@@ -87,6 +92,7 @@ class NuxSession internal constructor(
         private set
 
     private var lifecycle: LifecycleState = LifecycleState.Idle
+    private var closeRequested = false
     private val appliedResources = LinkedHashMap<String, NuxValue>()
     private val preStartResources = LinkedHashMap<String, NuxValue>()
     private var dismissedExplicitly = false
@@ -108,21 +114,16 @@ class NuxSession internal constructor(
     ) : this(
         bundle = bundle,
         configuration = configuration,
-        context = context,
+        context = context?.applicationContext ?: context,
         sessionOpener = { planBytes -> NuxMachineNativeSession.openStandalone(planBytes) },
         clockMillis = System::currentTimeMillis,
         presenterDispatcher = defaultPresenterDispatcher(),
         workDispatcher = Dispatchers.Default,
-        worldMonitorFactory = { onClock, onOnline, onPresence ->
-            context?.let { ctx ->
-                NuxStandaloneWorldMonitor(
-                    context = ctx,
-                    onClockChange = onClock,
-                    onOnlineChange = onOnline,
-                    onPresenceChange = onPresence,
-                )
-            }
-        },
+        worldMonitorFactory = defaultWorldMonitorFactory(
+            appContext = context?.applicationContext ?: context,
+            initialActivityRef = WeakReference(NuxStandaloneWorldMonitor.unwrapActivity(context)),
+        ),
+        initialActivityRef = WeakReference(NuxStandaloneWorldMonitor.unwrapActivity(context)),
     )
 
     init {
@@ -145,16 +146,18 @@ class NuxSession internal constructor(
 
         val effectiveApp = when (val configured = configuration.app) {
             is NuxDefaultAppAdapter -> configured.withContextProvider {
-                synchronized(stateLock) { worldMonitor?.currentActivity() } ?: context
+                synchronized(stateLock) { worldMonitor?.currentActivity() }
+                    ?: liveInitialActivity()
+                    ?: appContext
             }
             else -> configured
         }
         val (effectiveStore, ownsStore) = when (val configured = configuration.store) {
             is NuxPlayBillingAdapter -> configured.bindContextIfNeeded(
-                contextProvider = { context?.applicationContext ?: context },
+                contextProvider = { appContext },
                 activityProvider = {
                     synchronized(stateLock) { worldMonitor?.currentActivity() }
-                        ?: NuxStandaloneWorldMonitor.unwrapActivity(context)
+                        ?: liveInitialActivity()
                 },
             )
             else -> configured to false
@@ -217,7 +220,7 @@ class NuxSession internal constructor(
     ) {
         lifecycleMutex.withLock {
             val canStart = synchronized(stateLock) {
-                if (lifecycle !is LifecycleState.Idle) {
+                if (closeRequested || lifecycle !is LifecycleState.Idle) {
                     false
                 } else {
                     lifecycle = LifecycleState.Starting
@@ -243,11 +246,19 @@ class NuxSession internal constructor(
                         sessionScope.launch { deliverPresence(here) }
                     },
                 )
-                synchronized(stateLock) { worldMonitor = monitor }
                 val initialOnline = monitor?.startAndReadInitialOnline() ?: true
-
-                val stillStarting = synchronized(stateLock) { lifecycle is LifecycleState.Starting }
-                if (!stillStarting) return
+                val stillStarting = synchronized(stateLock) {
+                    if (closeRequested || lifecycle !is LifecycleState.Starting) {
+                        false
+                    } else {
+                        worldMonitor = monitor
+                        true
+                    }
+                }
+                if (!stillStarting) {
+                    monitor?.stop()
+                    return
+                }
 
                 // 2. Restore persisted checkpoint if configured and compatible with this plan.
                 val persistenceFile = configuration.persistenceFile
@@ -306,13 +317,24 @@ class NuxSession internal constructor(
                     dispatcher = presenterDispatcher,
                     presenterDispatcher = presenterDispatcher,
                     workDispatcher = workDispatcher,
+                    scheduleOnPresenter = { work ->
+                        sessionScope.launch {
+                            lifecycleMutex.withLock {
+                                val active = synchronized(stateLock) { activeEdgeLocked() }
+                                if (active != null) {
+                                    catchUpDueWakesLocked(active, upToMillis = effectiveNow(null))
+                                }
+                                work()
+                            }
+                        }
+                    },
                     trustsNativeShaders = bundle.trustsNativeShaders,
                     callHandler = router.makeMachineCallHandler(allowsHostExterns = bundle.allowsHostExterns),
                     renderPages = false,
                 )
 
                 val transitioned = synchronized(stateLock) {
-                    if (lifecycle !is LifecycleState.Starting) {
+                    if (closeRequested || lifecycle !is LifecycleState.Starting) {
                         false
                     } else {
                         lifecycle = LifecycleState.Running(createdEdge)
@@ -381,7 +403,9 @@ class NuxSession internal constructor(
         val json = value.toResourceJson()
         lifecycleMutex.withLock {
             val nowMs = effectiveNow(explicitNowMillis)
-            val currentState = synchronized(stateLock) { lifecycle }
+            val currentState = synchronized(stateLock) {
+                if (closeRequested) LifecycleState.Closed else lifecycle
+            }
             when (currentState) {
                 is LifecycleState.Idle -> {
                     try {
@@ -515,63 +539,31 @@ class NuxSession internal constructor(
      * Prefer [closeAsync] inside coroutines when you want to await native edge shutdown.
      */
     override fun close() {
-        val edgeToClose: NuxMachineEdge?
-        val completionToComplete: CompletableDeferred<Unit>?
         val monitorToStop: NuxWorldMonitorHandle?
         val wakeToCancel: Job?
+        val alreadyClosed: Boolean
         synchronized(stateLock) {
+            closeRequested = true
             isOpen = false
             nextWakeAtMillis = null
             monitorToStop = worldMonitor.also { worldMonitor = null }
             wakeToCancel = wakeJob.also { wakeJob = null }
-            when (val current = lifecycle) {
-                is LifecycleState.Running -> {
-                    val completion = CompletableDeferred<Unit>()
-                    edgeCloseCompletion = completion
-                    lifecycle = LifecycleState.Closing(current.edge)
-                    edgeToClose = current.edge
-                    completionToComplete = completion
-                }
-                is LifecycleState.Closing -> {
-                    edgeToClose = null
-                    completionToComplete = null
-                }
-                is LifecycleState.Idle,
-                is LifecycleState.Starting,
-                -> {
-                    lifecycle = LifecycleState.Closed
-                    edgeToClose = null
-                    completionToComplete = null
-                }
-                is LifecycleState.Closed -> {
-                    edgeToClose = null
-                    completionToComplete = null
-                }
-            }
+            alreadyClosed = lifecycle is LifecycleState.Closed
         }
         wakeToCancel?.cancel()
         monitorToStop?.stop()
         sessionScope.cancel()
-        if (edgeToClose == null) {
-            if (synchronized(stateLock) { lifecycle is LifecycleState.Closed }) {
-                closeOwnedResources()
-                teardownScope.cancel()
-            }
-        } else {
-            teardownScope.launch {
-                try {
-                    runCatching { edgeToClose.close() }
-                    synchronized(stateLock) {
-                        val current = lifecycle
-                        if (current is LifecycleState.Closing && current.edge === edgeToClose) {
-                            lifecycle = LifecycleState.Closed
-                        }
-                    }
-                    closeOwnedResources()
-                } finally {
-                    completionToComplete?.complete(Unit)
-                    teardownScope.cancel()
-                }
+        if (alreadyClosed) {
+            closeOwnedResources()
+            teardownScope.cancel()
+            return
+        }
+        // Always serialize native session release behind `lifecycleMutex` so a
+        // synchronous `close()` never frees the handle mid-flight during `start()`
+        // or pre-start `setResource()`.
+        teardownScope.launch {
+            lifecycleMutex.withLock {
+                closeLocked()
             }
         }
     }
@@ -583,6 +575,7 @@ class NuxSession internal constructor(
         val monitorToStop: NuxWorldMonitorHandle?
         val wakeToCancel: Job?
         synchronized(stateLock) {
+            closeRequested = true
             isOpen = false
             nextWakeAtMillis = null
             monitorToStop = worldMonitor.also { worldMonitor = null }
@@ -639,6 +632,9 @@ class NuxSession internal constructor(
         }
         teardownScope.cancel()
     }
+
+    private fun liveInitialActivity(): Activity? =
+        initialActivityRef.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
 
     private fun closeOwnedResources() {
         if (sessionClosed.compareAndSet(false, true)) {
@@ -972,14 +968,27 @@ class NuxSession internal constructor(
             return NuxError.MachineFault(code = code, detail = "$operation: ${error.message ?: error.toString()}")
         }
 
-        @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-        private fun defaultPresenterDispatcher(): CoroutineDispatcher {
-            val hasMainLooper = runCatching { android.os.Looper.getMainLooper() != null }.getOrDefault(false)
-            return if (hasMainLooper) {
-                Dispatchers.Main.immediate
-            } else {
-                Dispatchers.Default.limitedParallelism(1)
+        private fun defaultWorldMonitorFactory(
+            appContext: Context?,
+            initialActivityRef: WeakReference<Activity?>,
+        ): (
+            onClockChange: (NuxClock) -> Unit,
+            onOnlineChange: (Boolean) -> Unit,
+            onPresenceChange: (Boolean) -> Unit,
+        ) -> NuxWorldMonitorHandle? = { onClock, onOnline, onPresence ->
+            appContext?.let { ctx ->
+                NuxStandaloneWorldMonitor(
+                    context = ctx,
+                    onClockChange = onClock,
+                    onOnlineChange = onOnline,
+                    onPresenceChange = onPresence,
+                    initialActivityRef = initialActivityRef,
+                )
             }
         }
+
+        @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+        private fun defaultPresenterDispatcher(): CoroutineDispatcher =
+            Dispatchers.IO.limitedParallelism(1)
     }
 }

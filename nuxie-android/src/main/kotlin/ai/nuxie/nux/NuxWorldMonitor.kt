@@ -129,12 +129,12 @@ internal class NuxStandaloneWorldMonitor(
     private val connectionWatcher: NuxConnectionWatcher = AndroidNuxConnectionWatcher(context),
     private val timeZoneWatcher: NuxTimeZoneWatcher = AndroidNuxTimeZoneWatcher(context),
     private val timeZoneIdProvider: () -> String = { TimeZone.getDefault().id },
+    private val initialActivityRef: WeakReference<Activity?> = WeakReference(unwrapActivity(context)),
 ) : NuxWorldMonitorHandle {
 
     private val lock = Any()
     private val appContext: Context = context.applicationContext ?: context
     private val application: Application? = appContext as? Application
-    private val initialActivityRef = WeakReference(unwrapActivity(context))
     private val startedActivities = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
 
     private var started = false
@@ -257,7 +257,9 @@ internal class NuxStandaloneWorldMonitor(
             } else {
                 connectionHandle = conn
                 timeZoneHandle = tz
-                lastOnline = initialOnline
+                if (lastOnline == null) {
+                    lastOnline = initialOnline
+                }
                 false
             }
         }

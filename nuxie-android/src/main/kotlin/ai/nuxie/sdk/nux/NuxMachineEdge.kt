@@ -48,7 +48,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -229,6 +232,9 @@ internal class NuxMachineEdge(
     private val pointerLock = Any()
     private val presenterScope = CoroutineScope(SupervisorJob() + presenterDispatcher)
     private val workScope = CoroutineScope(SupervisorJob() + workDispatcher)
+    // Unawaited fire-and-forget client sends survive normal terminal edge teardown
+    // so an `open_link` or analytics send immediately preceding `End` still runs.
+    private val unawaitedScope = CoroutineScope(SupervisorJob() + workDispatcher)
     private val pages = LinkedHashMap<NuxMachineShown, PageRuntime>()
     private val surfaces = LinkedHashMap<NuxMachineShown, SurfaceAttachment>()
     private val detachedSurfaces = HashSet<NuxMachineShown>()
@@ -367,6 +373,8 @@ internal class NuxMachineEdge(
                 } catch (refused: NuxMachineError.UnknownResource) {
                     throw refused
                 } catch (refused: NuxMachineError.ResourceDoesNotFit) {
+                    throw refused
+                } catch (refused: NuxMachineError.ServerUnavailable) {
                     throw refused
                 } catch (error: Throwable) {
                     handleDeliveryError(error, "setResourceJson($name)", nowMillis)
@@ -1753,7 +1761,7 @@ internal class NuxMachineEdge(
             if (!call.awaited) {
                 unansweredCalls.remove(call.id)
                 pendingAsyncDispatches.add {
-                    workScope.launch {
+                    unawaitedScope.launch {
                         try {
                             customCallHandler(machineCall)
                         } catch (cancelled: CancellationException) {
@@ -1776,8 +1784,29 @@ internal class NuxMachineEdge(
                                     ),
                                 )
                             Result.success(reply)
+                        } catch (timeout: TimeoutCancellationException) {
+                            Result.success(
+                                NuxMachineReply.Failure(
+                                    NuxMachineFailure(
+                                        code = NuxMachineFailure.Code.TIMEOUT,
+                                        reason = "timeout",
+                                        message = timeout.message ?: "Extern call timed out",
+                                    ),
+                                ),
+                            )
                         } catch (cancelled: CancellationException) {
-                            return@launch
+                            if (!currentCoroutineContext().isActive) {
+                                return@launch
+                            }
+                            Result.success(
+                                NuxMachineReply.Failure(
+                                    NuxMachineFailure(
+                                        code = NuxMachineFailure.Code.ERROR,
+                                        reason = "handler_cancelled",
+                                        message = cancelled.message ?: "Extern handler was cancelled",
+                                    ),
+                                ),
+                            )
                         } catch (error: Throwable) {
                             Result.failure(error)
                         }
