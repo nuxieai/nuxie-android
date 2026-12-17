@@ -3048,6 +3048,8 @@ internal object NuxDefaultRunnerFactory {
                         )
                         if (keepGoing) {
                             frameLoop.requestFrame()
+                        } else {
+                            frameLoop.markIdle()
                         }
                     }
                 },

@@ -130,17 +130,54 @@ internal class AndroidNuxPageSurfaceView(
                 appendPointer(event, event.actionIndex, NuxiePlayerPointerKind.DOWN, density, pointerEvents)
             }
             MotionEvent.ACTION_MOVE -> {
-                if (gestureStartMillis == null) gestureStartMillis = event.eventTime
+                if (gestureStartMillis == null) {
+                    gestureStartMillis = if (event.historySize > 0) {
+                        event.getHistoricalEventTime(0)
+                    } else {
+                        event.eventTime
+                    }
+                }
                 val candidate = tapCandidate
                 if (candidate != null && !candidate.invalidated) {
                     val idx = event.findPointerIndex(candidate.androidPointerId)
-                    if (idx < 0 ||
-                        hypot(
-                            (event.getX(idx) - candidate.downXPx).toDouble(),
-                            (event.getY(idx) - candidate.downYPx).toDouble(),
-                        ) > touchSlopPx
-                    ) {
+                    if (idx < 0) {
                         candidate.invalidated = true
+                    } else {
+                        for (h in 0 until event.historySize) {
+                            if (hypot(
+                                    (event.getHistoricalX(idx, h) - candidate.downXPx).toDouble(),
+                                    (event.getHistoricalY(idx, h) - candidate.downYPx).toDouble(),
+                                ) > touchSlopPx
+                            ) {
+                                candidate.invalidated = true
+                                break
+                            }
+                        }
+                        if (!candidate.invalidated &&
+                            hypot(
+                                (event.getX(idx) - candidate.downXPx).toDouble(),
+                                (event.getY(idx) - candidate.downYPx).toDouble(),
+                            ) > touchSlopPx
+                        ) {
+                            candidate.invalidated = true
+                        }
+                    }
+                }
+                // Unpack batched hardware touch samples in chronological order so the
+                // engine's Android ImpulseVelocityTracker sees the same stream as
+                // Android's native VelocityTracker.addMovement(MotionEvent).
+                for (h in 0 until event.historySize) {
+                    val historicalTime = event.getHistoricalEventTime(h)
+                    for (i in 0 until event.pointerCount) {
+                        appendPointerCoords(
+                            androidId = event.getPointerId(i),
+                            rawX = event.getHistoricalX(i, h),
+                            rawY = event.getHistoricalY(i, h),
+                            eventTimeMillis = historicalTime,
+                            kind = NuxiePlayerPointerKind.MOVE,
+                            density = density,
+                            out = pointerEvents,
+                        )
                     }
                 }
                 for (i in 0 until event.pointerCount) {
@@ -247,10 +284,27 @@ internal class AndroidNuxPageSurfaceView(
         kind: NuxiePlayerPointerKind,
         density: Float,
         out: MutableList<NuxiePlayerPointerEvent>,
+    ): Int? = appendPointerCoords(
+        androidId = event.getPointerId(index),
+        rawX = event.getX(index),
+        rawY = event.getY(index),
+        eventTimeMillis = event.eventTime,
+        kind = kind,
+        density = density,
+        out = out,
+    )
+
+    private fun appendPointerCoords(
+        androidId: Int,
+        rawX: Float,
+        rawY: Float,
+        eventTimeMillis: Long,
+        kind: NuxiePlayerPointerKind,
+        density: Float,
+        out: MutableList<NuxiePlayerPointerEvent>,
     ): Int? {
-        val x = event.getX(index) / density
-        val y = event.getY(index) / density
-        val androidId = event.getPointerId(index)
+        val x = rawX / density
+        val y = rawY / density
         if (!x.isFinite() || !y.isFinite()) {
             if (kind == NuxiePlayerPointerKind.UP || kind == NuxiePlayerPointerKind.EXIT) {
                 activePointerIds.remove(androidId)
@@ -258,8 +312,8 @@ internal class AndroidNuxPageSurfaceView(
             return null
         }
         val engineId = resolveEnginePointerId(androidId, kind) ?: return null
-        val start = gestureStartMillis ?: event.eventTime
-        val timestampSeconds = ((event.eventTime - start).coerceAtLeast(0L)) / 1000f
+        val start = gestureStartMillis ?: eventTimeMillis
+        val timestampSeconds = ((eventTimeMillis - start).coerceAtLeast(0L)) / 1000f
         out.add(
             NuxiePlayerPointerEvent(
                 kind = kind,
@@ -315,6 +369,19 @@ internal class AndroidNuxFrameLoop(
                 }
             } ?: return@scheduleFrame
             onFrame(frameTimeNanos, elapsed)
+        }
+    }
+
+    /**
+     * Clear the frame-delta clock when the loop goes idle between animations so
+     * waking up after a pause does not inject a clamped 100 ms jump into the
+     * first frame of a new scroll or fling.
+     */
+    fun markIdle() {
+        synchronized(lock) {
+            if (!scheduled) {
+                lastFrameTimeNanos = null
+            }
         }
     }
 
