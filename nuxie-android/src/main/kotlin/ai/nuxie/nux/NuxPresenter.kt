@@ -47,6 +47,22 @@ class NuxPresentationHandle internal constructor(
         }
     }
 
+    /**
+     * Stops the active modal presentation and releases native UI resources
+     * without deleting any persisted checkpoint, matching [NuxSurfaceView.teardown].
+     */
+    fun teardown() {
+        val active = synchronized(lock) {
+            controllerRef.also { controllerRef = null }
+        } ?: return
+        try {
+            active.teardown()
+        } finally {
+            release(active.outcome)
+            onAfterDismiss?.invoke(active)
+        }
+    }
+
     /** Reactively updates host-supplied `resource client` values while presented. */
     fun updateResources(resources: Map<String, NuxValue>) {
         synchronized(lock) { controllerRef }?.updateResources(resources)

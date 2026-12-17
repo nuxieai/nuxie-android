@@ -1507,6 +1507,7 @@ class NuxLoader internal constructor(
             version = version,
             manifestSha256 = manifestSha256,
             record = record,
+            trustDomain = trust.antiRollbackTrustDomain,
         )
     }
 

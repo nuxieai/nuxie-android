@@ -309,7 +309,7 @@ internal class NuxStandalonePresentationController(
     suspend fun dismiss(reason: String? = null) {
         var ownsDismissal = false
         val (inFlightCompletion, writer, activePresenter, currentLoadJob) = synchronized(stateLock) {
-            if (emittedOutcome) {
+            if (emittedOutcome || isTornDown) {
                 Quadruple(null, null, null, null)
             } else if (dismissedExplicitly) {
                 Quadruple(dismissCompletion, null, null, null)
