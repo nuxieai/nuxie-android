@@ -49,9 +49,11 @@ def pipeline(environment=None):
                            'NUX_RUNTIME_USE_LOCAL': '0', 'NUX_MACHINE_USE_LOCAL': '0',
                            'NUXIE_BAZEL_REMOTE_CACHE_MODE': 'off', 'NUXIE_BAZEL_REMOTE_CACHE_WRITER_JSON': '',
                            'NUXIE_BAZEL_REMOTE_CACHE_CREDENTIAL_FILE': '', 'NUXIE_BAZEL_REMOTE_CACHE_ELIGIBLE': '0',
-                           'CMAKE_BUILD_PARALLEL_LEVEL': '2', 'GRADLE_OPTS': '-Dorg.gradle.daemon=false -Dorg.gradle.parallel=false -Dorg.gradle.workers.max=1 '
-                                          '-Dorg.gradle.jvmargs="-Xmx2048m -XX:MaxMetaspaceSize=512m" '
+                           'CMAKE_BUILD_PARALLEL_LEVEL': '1', 'GRADLE_OPTS': '-Dorg.gradle.daemon=false -Dorg.gradle.parallel=false -Dorg.gradle.workers.max=1 '
+                                          '-Dorg.gradle.jvmargs="-Xmx1536m -XX:MaxMetaspaceSize=512m -XX:+UseParallelGC" '
                                           '-Dorg.gradle.project.kotlin.compiler.execution.strategy=in-process'}
+            if not apple:
+                lane['env']['MALLOC_ARENA_MAX'] = '2'
             for suffix in ('URL', 'DOMAIN', 'CA_FILE', 'TLS_PIN_FILE'):
                 lane['env']['NUXIE_BAZEL_REMOTE_CACHE_' + suffix] = ''
             lane['env'].update(cache_environment(environment, lane['env']['NUXIE_CI_RUNNER_PROFILE']))

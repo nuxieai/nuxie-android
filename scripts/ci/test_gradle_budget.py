@@ -54,7 +54,7 @@ class GradleBudgetTests(unittest.TestCase):
                                     text=True, capture_output=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
             arguments = json.loads(calls.read_text())
-            self.assertIn('-Dorg.gradle.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=512m', arguments)
+            self.assertIn('-Dorg.gradle.jvmargs=-Xmx1536m -XX:MaxMetaspaceSize=512m -XX:+UseParallelGC', arguments)
             self.assertEqual(sum(argument.startswith('-Dorg.gradle.jvmargs=') for argument in arguments), 1)
             self.assertIn('-Dorg.gradle.workers.max=1', arguments)
             self.assertIn('-Dorg.gradle.parallel=false', arguments)

@@ -53,7 +53,13 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual(lane['env']['NUXIE_BAZEL_REMOTE_CACHE_CREDENTIAL_FILE'], '')
                 self.assertNotIn('secrets', lane)
                 self.assertIn('-Dorg.gradle.workers.max=1', lane['env']['GRADLE_OPTS'])
-                self.assertIn('-Xmx2048m', lane['env']['GRADLE_OPTS'])
+                self.assertIn('-Xmx1536m', lane['env']['GRADLE_OPTS'])
+                self.assertIn('-XX:+UseParallelGC', lane['env']['GRADLE_OPTS'])
+                self.assertEqual(lane['env']['CMAKE_BUILD_PARALLEL_LEVEL'], '1')
+                if apple:
+                    self.assertNotIn('MALLOC_ARENA_MAX', lane['env'])
+                else:
+                    self.assertEqual(lane['env']['MALLOC_ARENA_MAX'], '2')
                 self.assertIn('kotlin.compiler.execution.strategy=in-process', lane['env']['GRADLE_OPTS'])
                 self.assertEqual(lane['concurrency'], 1)
                 self.assertEqual(lane['concurrency_method'], 'eager')

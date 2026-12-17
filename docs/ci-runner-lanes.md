@@ -33,7 +33,11 @@ one local test and bootstrap jobs 2. CI setup applies the installed Node heap
 budget through `NODE_OPTIONS` (4096 MiB Linux, 8192 MiB Mac). Its installed
 Gradle budget is one worker.
 V2 jobs disable Gradle daemons and project parallelism, set the daemon heap to
-2048 MiB and metaspace to 512 MiB, and run Kotlin compilation in process.
+1536 MiB and metaspace to 512 MiB with ParallelGC, cap native CMake parallelism
+to 1, limit glibc malloc arenas to 2 on Linux, and run Kotlin compilation in
+process. Bazel server and exec/worker JVMs are similarly bounded in `.bazelrc`
+and `scripts/bazel/rules-android-jvm-heap.patch` to keep the build process tree
+within the 7168 MiB budget.
 The worker ceiling is explicit for consumer commands and inherited by child
 producer/fixture commands through `GRADLE_OPTS`. These controls are based on
 [Gradle environment semantics](https://docs.gradle.org/current/userguide/build_environment.html)

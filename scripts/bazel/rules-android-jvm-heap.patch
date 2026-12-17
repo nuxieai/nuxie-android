@@ -1,0 +1,72 @@
+diff --git a/rules/android_binary/r8.bzl b/rules/android_binary/r8.bzl
+--- a/rules/android_binary/r8.bzl
++++ b/rules/android_binary/r8.bzl
+@@ -150,7 +150,7 @@ def _r8_dex(
+         ],
+         mnemonic = "AndroidR8",
+         jvm_flags = [
+-            "-Xmx8G",
++            "-Xmx1536m",
+             "-Dcom.android.tools.r8.dumpkeepradiustofile=" + keep_radius.path,
+         ],
+         progress_message = "R8 Optimizing, Desugaring, and Dexing %{label}",
+diff --git a/rules/android_sdk_repository/helper.bzl b/rules/android_sdk_repository/helper.bzl
+--- a/rules/android_sdk_repository/helper.bzl
++++ b/rules/android_sdk_repository/helper.bzl
+@@ -433,9 +433,6 @@ def create_android_sdk_rules(
+         jvm_flags = [
+             "-XX:+TieredCompilation",
+             "-XX:TieredStopAtLevel=1",
+-            # Consistent with what we use for desugar.
+-            "-Xms8g",
+-            "-Xmx8g",
+         ],
+         main_class = "com.android.tools.r8.GenerateMainDexList",
+         runtime_deps = ["@rules_android//src/tools/java/com/google/devtools/build/android/r8"],
+diff --git a/rules/java.bzl b/rules/java.bzl
+--- a/rules/java.bzl
++++ b/rules/java.bzl
+@@ -464,7 +464,7 @@ def _run(
+ 
+     # Set reasonable max heap default. Required to prevent runaway memory usage.
+     # Can still be overridden by callers of this method.
+-    jvm_flags = ["-Xms3G", "-Xmx3G", "-XX:+ExitOnOutOfMemoryError"] + jvm_flags
++    jvm_flags = ["-Xms64m", "-Xmx1024m", "-XX:+UseParallelGC", "-XX:+ExitOnOutOfMemoryError"] + jvm_flags
+ 
+     # executable should be a File or a FilesToRunProvider
+     jar = args.get("executable")
+diff --git a/src/tools/java/com/google/devtools/build/android/r8/BUILD b/src/tools/java/com/google/devtools/build/android/r8/BUILD
+--- a/src/tools/java/com/google/devtools/build/android/r8/BUILD
++++ b/src/tools/java/com/google/devtools/build/android/r8/BUILD
+@@ -83,8 +83,6 @@ java_binary(
+         # b/71513487
+         "-XX:+TieredCompilation",
+         "-XX:TieredStopAtLevel=1",
+-        "-Xms8g",
+-        "-Xmx8g",
+     ],
+     main_class = "com.android.tools.r8.Desugar",
+     visibility = [
+diff --git a/tools/android/BUILD b/tools/android/BUILD
+--- a/tools/android/BUILD
++++ b/tools/android/BUILD
+@@ -259,9 +259,6 @@ java_import(
+ _JVM_FLAGS = [
+     "-XX:+TieredCompilation",
+     "-XX:TieredStopAtLevel=1",
+-    # Consistent with what we use for desugar.
+-    "-Xms8g",
+-    "-Xmx8g",
+ ]
+ 
+ java_binary(
+@@ -370,9 +367,6 @@ java_binary(
+     jvm_flags = [
+         "-XX:+TieredCompilation",
+         "-XX:TieredStopAtLevel=1",
+-        # Consistent with what we use for desugar.
+-        "-Xms8g",
+-        "-Xmx8g",
+     ],
+     main_class = "com.android.tools.r8.GlobalSyntheticsGenerator",
+     runtime_deps = ["@rules_android_maven//:com_android_tools_r8"],
