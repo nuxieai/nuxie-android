@@ -1,0 +1,779 @@
+package ai.nuxie.nux
+
+import ai.nuxie.sdk.billing.ActivePurchasesResult
+import ai.nuxie.sdk.billing.BillingClientAdapter
+import ai.nuxie.sdk.billing.BillingClientAdapterFactory
+import ai.nuxie.sdk.billing.BillingUnavailableException
+import ai.nuxie.sdk.billing.GooglePlayBillingClientAdapter
+import ai.nuxie.sdk.billing.PlayOneTimePurchaseOffer
+import ai.nuxie.sdk.billing.PlayPricingPhase
+import ai.nuxie.sdk.billing.PlayProductDetails
+import ai.nuxie.sdk.billing.PlayPurchase
+import ai.nuxie.sdk.billing.PlayRecurrenceMode
+import ai.nuxie.sdk.billing.PlaySubscriptionOffer
+import ai.nuxie.sdk.billing.ProductDetailsQueryResult
+import ai.nuxie.sdk.billing.ProductQuery
+import ai.nuxie.sdk.billing.PurchaseUpdate
+import ai.nuxie.sdk.billing.StoredPurchaseState
+import ai.nuxie.sdk.logging.NuxieLog
+import ai.nuxie.sdk.nux.NuxStoreFailure
+import ai.nuxie.sdk.nux.NuxStoreOffer as InternalStoreOffer
+import ai.nuxie.sdk.nux.NuxStoreProduct as InternalStoreProduct
+import ai.nuxie.sdk.nux.NuxieStoreService
+import android.app.Activity
+import android.content.Context
+import com.android.billingclient.api.AcknowledgePurchaseParams
+import com.android.billingclient.api.BillingClient
+import com.android.billingclient.api.BillingClientStateListener
+import com.android.billingclient.api.BillingFlowParams
+import com.android.billingclient.api.BillingResult
+import com.android.billingclient.api.ProductDetails
+import com.android.billingclient.api.Purchase
+import com.android.billingclient.api.PurchasesUpdatedListener
+import com.android.billingclient.api.QueryProductDetailsParams
+import com.android.billingclient.api.QueryPurchasesParams
+import java.util.Locale
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+/** Introductory offer kind matching `nux/store`'s `Product.offer` enum. */
+enum class NuxStoreOfferKind(val wireValue: String) {
+    FREE_TRIAL("free_trial"),
+    PAY_AS_YOU_GO("pay_as_you_go"),
+    PAY_UP_FRONT("pay_up_front"),
+}
+
+/** Introductory offer metadata for a standalone [NuxStoreProduct]. */
+data class NuxStoreOffer @JvmOverloads constructor(
+    val kind: NuxStoreOfferKind,
+    val price: String? = null,
+    val period: String? = null,
+    val units: Double? = null,
+    val periods: Double? = null,
+    val eligible: Boolean = true,
+)
+
+/**
+ * Standalone store product model matching all twelve fields of `nux/store`'s
+ * `Product` shape in `library/nux/store.pr` declaration order.
+ */
+data class NuxStoreProduct @JvmOverloads constructor(
+    val id: String,
+    val title: String,
+    val price: String,
+    val period: String = "",
+    val perMonth: String? = null,
+    val owned: Boolean = false,
+    val offer: NuxStoreOffer? = null,
+) {
+    /** Encodes this product as the ordered twelve-field payload required by `library/nux/store.pr`. */
+    internal fun orderedPrimerFields(): List<NuxValue> = listOf(
+        NuxValue.StringValue(id),
+        NuxValue.StringValue(title),
+        NuxValue.StringValue(price),
+        NuxValue.StringValue(period),
+        perMonth?.let(NuxValue::StringValue) ?: NuxValue.Null,
+        NuxValue.Bool(owned),
+        offer?.let { NuxValue.StringValue(it.kind.wireValue) } ?: NuxValue.Null,
+        offer?.price?.let(NuxValue::StringValue) ?: NuxValue.Null,
+        offer?.period?.let(NuxValue::StringValue) ?: NuxValue.Null,
+        offer?.units?.let(NuxValue::Number) ?: NuxValue.Null,
+        offer?.periods?.let(NuxValue::Number) ?: NuxValue.Null,
+        offer?.let { NuxValue.Bool(it.eligible) } ?: NuxValue.Null,
+    )
+}
+
+/**
+ * Outcome of a standalone `nux/store` `purchase` or `restore` call.
+ * Wire values match `library/nux/store.pr`'s `Purchase.status` enum (`canceled` with one `l`).
+ */
+enum class NuxStorePurchaseStatus(val wireValue: String) {
+    COMPLETED("completed"),
+    CANCELED("canceled"),
+    FAILED("failed"),
+    PENDING("pending"),
+}
+
+/** Store error classification mapped to Primer's structured `Failure.code`. */
+sealed class NuxStoreError(
+    message: String,
+    cause: Throwable? = null,
+) : Exception(message, cause) {
+    class Offline(message: String = "You're offline.", cause: Throwable? = null) : NuxStoreError(message, cause)
+    class Timeout(message: String = "The store did not answer in time.", cause: Throwable? = null) : NuxStoreError(message, cause)
+    class Other(val detail: String, cause: Throwable? = null) : NuxStoreError(detail, cause)
+}
+
+/**
+ * Minimal delegate answering `nux/store` client externs (`product`, `purchase`,
+ * `restore`, and optional `has`) with zero Nuxie Cloud dependency.
+ */
+interface NuxStoreDelegate {
+    suspend fun product(id: String): NuxStoreProduct?
+
+    suspend fun purchase(productId: String): NuxStorePurchaseStatus
+
+    suspend fun restore(): NuxStorePurchaseStatus
+
+    suspend fun has(id: String): Boolean = product(id)?.owned ?: false
+}
+
+/**
+ * Internal Play Billing seam allowing deterministic JVM unit tests for
+ * [NuxPlayBillingAdapter] without requiring Google Play Services.
+ */
+internal interface StandalonePlayBillingBackend : AutoCloseable {
+    suspend fun queryProducts(queries: List<ProductQuery>): ProductDetailsQueryResult
+    suspend fun queryActive(@BillingClient.ProductType productType: String): ActivePurchasesResult
+    suspend fun launchPurchase(
+        activity: Activity,
+        details: PlayProductDetails,
+        offerToken: String?,
+        purchaseTimeoutMillis: Long,
+    ): PurchaseUpdate
+    suspend fun acknowledge(purchaseToken: String): BillingResult
+}
+
+/**
+ * Standalone Google Play Billing v8+/9.1 adapter answering `nux/store` calls
+ * (`product`, `has`, `purchase`, `restore`) with zero Nuxie Cloud dependency.
+ *
+ * Connects to Google Play lazily only when a `nux/store` call is actually made,
+ * supports both plain Play SKUs (`"pro_monthly"`) and composite subscription
+ * base-plan IDs (`"pro_sub:monthly"`), and acknowledges completed purchases on
+ * device.
+ */
+class NuxPlayBillingAdapter internal constructor(
+    private val contextProvider: () -> Context?,
+    private val activityProvider: () -> Activity?,
+    private val localeProvider: () -> Locale,
+    private val backendFactory: ((Context) -> StandalonePlayBillingBackend)?,
+    private val prebuiltBackend: StandalonePlayBillingBackend?,
+    private val purchaseTimeoutMillis: Long,
+    private val hasExplicitBinding: Boolean,
+) : NuxStoreDelegate, AutoCloseable {
+
+    private val backendLock = Any()
+    private val purchaseMutex = Mutex()
+    private var activeBackend: StandalonePlayBillingBackend? = prebuiltBackend
+    private var closed = false
+
+    @JvmOverloads
+    constructor(
+        context: Context? = null,
+        activityProvider: () -> Activity? = { context as? Activity },
+        localeProvider: () -> Locale = Locale::getDefault,
+    ) : this(
+        contextProvider = { context?.applicationContext ?: context },
+        activityProvider = activityProvider,
+        localeProvider = localeProvider,
+        backendFactory = { appContext ->
+            LazyGooglePlayBillingBackend(GooglePlayBillingClientAdapter.factory(appContext))
+        },
+        prebuiltBackend = null,
+        purchaseTimeoutMillis = DEFAULT_PURCHASE_TIMEOUT_MILLIS,
+        hasExplicitBinding = context != null,
+    )
+
+    internal fun bindContextIfNeeded(
+        contextProvider: () -> Context?,
+        activityProvider: () -> Activity?,
+    ): Pair<NuxPlayBillingAdapter, Boolean> {
+        if (hasExplicitBinding || prebuiltBackend != null) {
+            return this to false
+        }
+        val bound = NuxPlayBillingAdapter(
+            contextProvider = contextProvider,
+            activityProvider = activityProvider,
+            localeProvider = localeProvider,
+            backendFactory = backendFactory,
+            prebuiltBackend = null,
+            purchaseTimeoutMillis = purchaseTimeoutMillis,
+            hasExplicitBinding = true,
+        )
+        return bound to true
+    }
+
+    override suspend fun product(id: String): NuxStoreProduct? {
+        val parsed = NuxieStoreService.parseProductId(id) ?: return null
+        val backend = requireBackend()
+        val matched = querySingleProduct(backend, parsed) ?: return null
+        val owned = isOwned(backend, matched.productId, matched.productType)
+        val projected = NuxieStoreService.projectProduct(
+            id = id,
+            parsed = parsed,
+            details = matched,
+            owned = owned,
+            locale = localeProvider(),
+        ) ?: return null
+        return toPublicProduct(projected)
+    }
+
+    override suspend fun has(id: String): Boolean {
+        val parsed = NuxieStoreService.parseProductId(id) ?: return false
+        val backend = requireBackend()
+        var lastError: NuxStoreError? = null
+        var anySucceeded = false
+        for (type in listOf(BillingClient.ProductType.SUBS, BillingClient.ProductType.INAPP)) {
+            val active = try {
+                backend.queryActive(type)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                lastError = classifyError(error)
+                continue
+            }
+            when (active) {
+                is ActivePurchasesResult.Success -> {
+                    anySucceeded = true
+                    val owned = active.purchases.any { purchase ->
+                        purchase.state == StoredPurchaseState.PURCHASED &&
+                            parsed.storeProductId in purchase.products
+                    }
+                    if (owned) return true
+                }
+                is ActivePurchasesResult.Failed -> {
+                    lastError = classifyBillingCode(active.responseCode, active.debugMessage)
+                }
+            }
+        }
+        if (!anySucceeded && lastError != null) {
+            throw lastError
+        }
+        return false
+    }
+
+    override suspend fun purchase(productId: String): NuxStorePurchaseStatus = purchaseMutex.withLock {
+        val parsed = NuxieStoreService.parseProductId(productId) ?: return NuxStorePurchaseStatus.FAILED
+        val activity = activityProvider()
+        if (activity == null || activity.isFinishing || activity.isDestroyed) {
+            NuxieLog.w(LOG_TAG, "Standalone purchase failed because no live Activity is available")
+            return NuxStorePurchaseStatus.FAILED
+        }
+        val backend = try {
+            requireBackend()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            NuxieLog.w(LOG_TAG, "Standalone purchase could not initialize Play Billing", error)
+            return NuxStorePurchaseStatus.FAILED
+        }
+        val matched = try {
+            querySingleProduct(backend, parsed)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            NuxieLog.w(LOG_TAG, "Standalone purchase product lookup failed", error)
+            return NuxStorePurchaseStatus.FAILED
+        } ?: return NuxStorePurchaseStatus.FAILED
+
+        val offerToken = if (matched.productType == BillingClient.ProductType.SUBS) {
+            NuxieStoreService.selectSubscriptionOffer(matched, parsed.basePlanId)?.offerToken
+        } else {
+            NuxieStoreService.selectOneTimeOffer(matched)?.offerToken ?: matched.oneTimePurchaseOfferToken
+        }
+
+        val update = try {
+            backend.launchPurchase(activity, matched, offerToken, purchaseTimeoutMillis)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            NuxieLog.w(LOG_TAG, "Standalone Play Billing purchase flow failed", error)
+            return NuxStorePurchaseStatus.FAILED
+        }
+
+        return when (update.billingResult.responseCode) {
+            BillingClient.BillingResponseCode.USER_CANCELED -> NuxStorePurchaseStatus.CANCELED
+            BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED -> NuxStorePurchaseStatus.COMPLETED
+            BillingClient.BillingResponseCode.OK -> settlePurchaseUpdate(backend, parsed.storeProductId, update.purchases.orEmpty())
+            else -> NuxStorePurchaseStatus.FAILED
+        }
+    }
+
+    override suspend fun restore(): NuxStorePurchaseStatus {
+        val backend = try {
+            requireBackend()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            NuxieLog.w(LOG_TAG, "Standalone restore could not initialize Play Billing", error)
+            return NuxStorePurchaseStatus.FAILED
+        }
+        var foundPurchased = false
+        for (type in listOf(BillingClient.ProductType.SUBS, BillingClient.ProductType.INAPP)) {
+            val active = try {
+                backend.queryActive(type)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                NuxieLog.w(LOG_TAG, "Standalone restore query failed", error)
+                continue
+            }
+            if (active is ActivePurchasesResult.Success) {
+                for (purchase in active.purchases) {
+                    if (purchase.state == StoredPurchaseState.PURCHASED) {
+                        foundPurchased = true
+                        if (!purchase.acknowledged) {
+                            runCatching { backend.acknowledge(purchase.purchaseToken) }
+                        }
+                    }
+                }
+            }
+        }
+        return if (foundPurchased) NuxStorePurchaseStatus.COMPLETED else NuxStorePurchaseStatus.FAILED
+    }
+
+    override fun close() {
+        val toClose = synchronized(backendLock) {
+            if (closed) return
+            closed = true
+            activeBackend.also { activeBackend = null }
+        }
+        runCatching { toClose?.close() }
+    }
+
+    private suspend fun settlePurchaseUpdate(
+        backend: StandalonePlayBillingBackend,
+        storeProductId: String,
+        purchases: List<PlayPurchase>,
+    ): NuxStorePurchaseStatus {
+        val matching = purchases.filter { storeProductId in it.products }.ifEmpty { purchases }
+        if (matching.isEmpty()) return NuxStorePurchaseStatus.FAILED
+        val purchased = matching.firstOrNull { it.state == StoredPurchaseState.PURCHASED }
+        if (purchased != null) {
+            if (!purchased.acknowledged) {
+                val ackResult = try {
+                    backend.acknowledge(purchased.purchaseToken)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    NuxieLog.w(LOG_TAG, "Failed to acknowledge standalone purchase", error)
+                    return NuxStorePurchaseStatus.FAILED
+                }
+                if (ackResult.responseCode != BillingClient.BillingResponseCode.OK) {
+                    NuxieLog.w(
+                        LOG_TAG,
+                        "Play Billing refused standalone purchase acknowledgement",
+                        null,
+                        NuxieLog.status("responseCode", ackResult.responseCode),
+                    )
+                    return NuxStorePurchaseStatus.FAILED
+                }
+            }
+            return NuxStorePurchaseStatus.COMPLETED
+        }
+        if (matching.any { it.state == StoredPurchaseState.PENDING }) {
+            return NuxStorePurchaseStatus.PENDING
+        }
+        return NuxStorePurchaseStatus.FAILED
+    }
+
+    private suspend fun querySingleProduct(
+        backend: StandalonePlayBillingBackend,
+        parsed: NuxieStoreService.ParsedProductId,
+    ): PlayProductDetails? {
+        val types = if (parsed.basePlanId != null) {
+            listOf(BillingClient.ProductType.SUBS)
+        } else {
+            listOf(BillingClient.ProductType.SUBS, BillingClient.ProductType.INAPP)
+        }
+        var lastError: NuxStoreError? = null
+        for (type in types) {
+            val result = try {
+                backend.queryProducts(listOf(ProductQuery(parsed.storeProductId, type)))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                throw classifyError(error)
+            }
+            when (result) {
+                is ProductDetailsQueryResult.Success -> {
+                    val found = result.products.firstOrNull {
+                        it.productId == parsed.storeProductId && it.productType == type
+                    }
+                    if (found != null) return found
+                }
+                is ProductDetailsQueryResult.Failed -> {
+                    lastError = classifyBillingCode(result.responseCode, result.debugMessage)
+                }
+            }
+        }
+        if (lastError != null) throw lastError
+        return null
+    }
+
+    private suspend fun isOwned(
+        backend: StandalonePlayBillingBackend,
+        storeProductId: String,
+        productType: String,
+    ): Boolean {
+        val active = try {
+            backend.queryActive(productType)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            return false
+        }
+        return when (active) {
+            is ActivePurchasesResult.Success -> active.purchases.any { purchase ->
+                purchase.state == StoredPurchaseState.PURCHASED && storeProductId in purchase.products
+            }
+            is ActivePurchasesResult.Failed -> false
+        }
+    }
+
+    private fun requireBackend(): StandalonePlayBillingBackend {
+        synchronized(backendLock) {
+            if (closed) {
+                throw NuxStoreError.Other("NuxPlayBillingAdapter has been closed")
+            }
+            activeBackend?.let { return it }
+            val ctx = contextProvider()
+                ?: throw NuxStoreError.Other("NuxPlayBillingAdapter requires an Android Context")
+            val factory = backendFactory
+                ?: throw NuxStoreError.Other("No Play Billing backend configured")
+            return factory(ctx).also { activeBackend = it }
+        }
+    }
+
+    companion object {
+        private const val LOG_TAG = "NuxStore"
+        internal const val DEFAULT_PURCHASE_TIMEOUT_MILLIS = 120_000L
+
+        internal fun toPublicProduct(internal: InternalStoreProduct): NuxStoreProduct = NuxStoreProduct(
+            id = internal.id,
+            title = internal.title,
+            price = internal.price,
+            period = internal.period,
+            perMonth = internal.perMonth,
+            owned = internal.owned,
+            offer = internal.offer?.let { offer ->
+                NuxStoreOffer(
+                    kind = when (offer.kind) {
+                        InternalStoreOffer.Kind.FREE_TRIAL -> NuxStoreOfferKind.FREE_TRIAL
+                        InternalStoreOffer.Kind.PAY_AS_YOU_GO -> NuxStoreOfferKind.PAY_AS_YOU_GO
+                        InternalStoreOffer.Kind.PAY_UP_FRONT -> NuxStoreOfferKind.PAY_UP_FRONT
+                    },
+                    price = offer.price,
+                    period = offer.period,
+                    units = offer.units,
+                    periods = offer.periods,
+                    eligible = offer.eligible,
+                )
+            },
+        )
+
+        internal fun classifyBillingCode(responseCode: Int, debugMessage: String): NuxStoreError =
+            when (val failure = NuxieStoreService.classifyBillingCode(responseCode, debugMessage)) {
+                NuxStoreFailure.Offline -> NuxStoreError.Offline()
+                NuxStoreFailure.Timeout -> NuxStoreError.Timeout()
+                is NuxStoreFailure.Other -> NuxStoreError.Other(failure.described)
+            }
+
+        internal fun classifyError(error: Throwable): NuxStoreError = when (error) {
+            is NuxStoreError -> error
+            is BillingUnavailableException -> classifyBillingCode(error.responseCode, error.debugMessage)
+            else -> when (val failure = NuxieStoreService.classifyStoreError(error)) {
+                NuxStoreFailure.Offline -> NuxStoreError.Offline(cause = error)
+                NuxStoreFailure.Timeout -> NuxStoreError.Timeout(cause = error)
+                is NuxStoreFailure.Other -> NuxStoreError.Other(failure.described, cause = error)
+            }
+        }
+    }
+}
+
+/**
+ * Lazy standalone wrapper over [BillingClientAdapter] (Play Billing v8+/9.1)
+ * requiring zero Nuxie Cloud state or user identity.
+ */
+internal class LazyGooglePlayBillingBackend(
+    private val factory: BillingClientAdapterFactory,
+) : StandalonePlayBillingBackend {
+
+    private val lock = Any()
+    private var client: BillingClientAdapter? = null
+    private var ready: CompletableDeferred<Unit>? = null
+    private var connecting = false
+    private var closed = false
+    private var pendingPurchase: CompletableDeferred<PurchaseUpdate>? = null
+    private val pendingResponses = HashSet<CompletableDeferred<*>>()
+
+    private val purchasesListener = PurchasesUpdatedListener { billingResult, purchases ->
+        val update = PurchaseUpdate(billingResult, purchases?.map(::projectPurchase))
+        val target = synchronized(lock) {
+            pendingPurchase.also { pendingPurchase = null }
+        }
+        target?.complete(update)
+    }
+
+    private val stateListener = object : BillingClientStateListener {
+        override fun onBillingSetupFinished(result: BillingResult) {
+            val waiter = synchronized(lock) {
+                connecting = false
+                if (closed) return
+                ready
+            } ?: return
+            if (result.responseCode == BillingClient.BillingResponseCode.OK) {
+                waiter.complete(Unit)
+            } else {
+                synchronized(lock) {
+                    if (ready === waiter) ready = null
+                }
+                waiter.completeExceptionally(
+                    BillingUnavailableException(result.responseCode, result.debugMessage),
+                )
+            }
+        }
+
+        override fun onBillingServiceDisconnected() {
+            synchronized(lock) {
+                connecting = false
+                ready = null
+            }
+        }
+    }
+
+    override suspend fun queryProducts(queries: List<ProductQuery>): ProductDetailsQueryResult {
+        if (queries.isEmpty()) return ProductDetailsQueryResult.Success(emptyList())
+        val billingClient = awaitConnectedClient()
+        val params = QueryProductDetailsParams.newBuilder()
+            .setProductList(
+                queries.map {
+                    QueryProductDetailsParams.Product.newBuilder()
+                        .setProductId(it.productId)
+                        .setProductType(it.productType)
+                        .build()
+                },
+            )
+            .build()
+        return awaitCallback { complete ->
+            billingClient.queryProductDetailsAsync(params) { result, queryResult ->
+                if (result.responseCode != BillingClient.BillingResponseCode.OK) {
+                    complete(ProductDetailsQueryResult.Failed(result.responseCode, result.debugMessage))
+                } else {
+                    complete(
+                        ProductDetailsQueryResult.Success(
+                            queryResult.productDetailsList.map(::projectProductDetails),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    override suspend fun queryActive(productType: String): ActivePurchasesResult {
+        val billingClient = awaitConnectedClient()
+        val params = QueryPurchasesParams.newBuilder().setProductType(productType).build()
+        return awaitCallback { complete ->
+            billingClient.queryPurchasesAsync(params) { result, purchases ->
+                if (result.responseCode == BillingClient.BillingResponseCode.OK) {
+                    complete(ActivePurchasesResult.Success(purchases.map(::projectPurchase)))
+                } else {
+                    complete(ActivePurchasesResult.Failed(result.responseCode, result.debugMessage))
+                }
+            }
+        }
+    }
+
+    override suspend fun launchPurchase(
+        activity: Activity,
+        details: PlayProductDetails,
+        offerToken: String?,
+        purchaseTimeoutMillis: Long,
+    ): PurchaseUpdate {
+        val rawProduct = details.rawProduct
+            ?: return PurchaseUpdate(
+                billingResult(BillingClient.BillingResponseCode.DEVELOPER_ERROR, "Missing live Play ProductDetails"),
+                null,
+            )
+        val billingClient = awaitConnectedClient()
+        val productParams = BillingFlowParams.ProductDetailsParams.newBuilder()
+            .setProductDetails(rawProduct)
+            .apply { offerToken?.let(::setOfferToken) }
+            .build()
+        val flowParams = BillingFlowParams.newBuilder()
+            .setProductDetailsParamsList(listOf(productParams))
+            .build()
+
+        val purchaseDeferred = CompletableDeferred<PurchaseUpdate>()
+        synchronized(lock) {
+            if (closed) throw IllegalStateException("Play Billing backend closed")
+            pendingPurchase = purchaseDeferred
+        }
+        try {
+            val launchResult = if (hasMainLooper()) {
+                withContext(Dispatchers.Main.immediate) {
+                    billingClient.launchBillingFlow(activity, flowParams)
+                }
+            } else {
+                billingClient.launchBillingFlow(activity, flowParams)
+            }
+            if (launchResult.responseCode != BillingClient.BillingResponseCode.OK) {
+                synchronized(lock) {
+                    if (pendingPurchase === purchaseDeferred) pendingPurchase = null
+                }
+                return PurchaseUpdate(launchResult, null)
+            }
+            @Suppress("DEPRECATION")
+            val timeoutCode = BillingClient.BillingResponseCode.SERVICE_TIMEOUT
+            return withTimeoutOrNull(purchaseTimeoutMillis) {
+                purchaseDeferred.await()
+            } ?: PurchaseUpdate(
+                billingResult(timeoutCode, "Play Billing checkout timed out"),
+                null,
+            )
+        } finally {
+            synchronized(lock) {
+                if (pendingPurchase === purchaseDeferred) pendingPurchase = null
+            }
+        }
+    }
+
+    override suspend fun acknowledge(purchaseToken: String): BillingResult {
+        val billingClient = awaitConnectedClient()
+        val params = AcknowledgePurchaseParams.newBuilder().setPurchaseToken(purchaseToken).build()
+        return awaitCallback { complete ->
+            billingClient.acknowledgePurchase(params) { result -> complete(result) }
+        }
+    }
+
+    override fun close() {
+        val (closingClient, closingReady, closingPurchase, closingResponses) = synchronized(lock) {
+            if (closed) return
+            closed = true
+            connecting = false
+            val c = client.also { client = null }
+            val r = ready.also { ready = null }
+            val p = pendingPurchase.also { pendingPurchase = null }
+            val res = pendingResponses.toList()
+            pendingResponses.clear()
+            CloseSnapshot(c, r, p, res)
+        }
+        val err = IllegalStateException("Standalone Play Billing backend closed")
+        closingReady?.completeExceptionally(err)
+        closingPurchase?.completeExceptionally(err)
+        closingResponses.forEach { it.completeExceptionally(err) }
+        runCatching { closingClient?.endConnection() }
+    }
+
+    private data class CloseSnapshot(
+        val client: BillingClientAdapter?,
+        val ready: CompletableDeferred<Unit>?,
+        val pendingPurchase: CompletableDeferred<PurchaseUpdate>?,
+        val responses: List<CompletableDeferred<*>>,
+    )
+
+    private suspend fun awaitConnectedClient(): BillingClientAdapter {
+        val signal: CompletableDeferred<Unit>
+        val startClient: BillingClientAdapter?
+        synchronized(lock) {
+            if (closed) throw IllegalStateException("Standalone Play Billing backend closed")
+            val active = client ?: factory.create(purchasesListener).also { client = it }
+            if (active.isReady) return active
+            val existingReady = ready
+            if (existingReady != null && !existingReady.isCompleted) {
+                signal = existingReady
+                startClient = null
+            } else {
+                signal = CompletableDeferred()
+                ready = signal
+                if (!connecting) {
+                    connecting = true
+                    startClient = active
+                } else {
+                    startClient = null
+                }
+            }
+        }
+        startClient?.startConnection(stateListener)
+        signal.await()
+        return synchronized(lock) {
+            if (closed) throw IllegalStateException("Standalone Play Billing backend closed")
+            checkNotNull(client)
+        }
+    }
+
+    private suspend fun <T> awaitCallback(register: ((T) -> Unit) -> Unit): T {
+        val deferred = CompletableDeferred<T>()
+        val caller = currentCoroutineContext()
+        try {
+            synchronized(lock) {
+                caller.ensureActive()
+                if (closed) throw IllegalStateException("Standalone Play Billing backend closed")
+                pendingResponses += deferred
+                register { value ->
+                    synchronized(lock) {
+                        if (pendingResponses.remove(deferred)) {
+                            deferred.complete(value)
+                        }
+                    }
+                }
+            }
+            return deferred.await()
+        } finally {
+            synchronized(lock) { pendingResponses.remove(deferred) }
+        }
+    }
+
+    private fun projectProductDetails(details: ProductDetails): PlayProductDetails = PlayProductDetails(
+        productId = details.productId,
+        productType = details.productType,
+        rawProduct = details,
+        oneTimePurchaseOfferToken = details.oneTimePurchaseOfferDetails?.offerToken,
+        oneTimePurchaseOffers = details.oneTimePurchaseOfferDetailsList.orEmpty().map { offer ->
+            PlayOneTimePurchaseOffer(
+                purchaseOptionId = offer.purchaseOptionId,
+                offerId = offer.offerId,
+                offerToken = offer.offerToken,
+            )
+        },
+        subscriptionOffers = details.subscriptionOfferDetails.orEmpty().map { offer ->
+            PlaySubscriptionOffer(
+                basePlanId = offer.basePlanId,
+                offerId = offer.offerId,
+                offerToken = offer.offerToken,
+                offerTags = offer.offerTags,
+                pricingPhases = offer.pricingPhases.pricingPhaseList.map { phase ->
+                    PlayPricingPhase(
+                        priceAmountMicros = phase.priceAmountMicros,
+                        billingPeriod = phase.billingPeriod,
+                        billingCycleCount = phase.billingCycleCount,
+                        recurrenceMode = when (phase.recurrenceMode) {
+                            ProductDetails.RecurrenceMode.FINITE_RECURRING -> PlayRecurrenceMode.FINITE
+                            ProductDetails.RecurrenceMode.INFINITE_RECURRING -> PlayRecurrenceMode.INFINITE
+                            else -> PlayRecurrenceMode.NON_RECURRING
+                        },
+                    )
+                },
+            )
+        },
+    )
+
+    private fun projectPurchase(purchase: Purchase): PlayPurchase = PlayPurchase(
+        purchaseToken = purchase.purchaseToken,
+        packageName = purchase.packageName,
+        products = purchase.products,
+        state = if (purchase.purchaseState == Purchase.PurchaseState.PURCHASED) {
+            StoredPurchaseState.PURCHASED
+        } else {
+            StoredPurchaseState.PENDING
+        },
+        acknowledged = purchase.isAcknowledged,
+        obfuscatedAccountId = purchase.accountIdentifiers?.obfuscatedAccountId,
+        originalJson = purchase.originalJson,
+        signature = purchase.signature,
+    )
+
+    private fun billingResult(responseCode: Int, debugMessage: String): BillingResult =
+        BillingResult.newBuilder().setResponseCode(responseCode).setDebugMessage(debugMessage).build()
+
+    private fun hasMainLooper(): Boolean =
+        runCatching { android.os.Looper.getMainLooper() != null }.getOrDefault(false)
+}

@@ -1,0 +1,729 @@
+package ai.nuxie.nux
+
+import ai.nuxie.sdk.billing.ActivePurchasesResult
+import ai.nuxie.sdk.billing.PlayOneTimePurchaseOffer
+import ai.nuxie.sdk.billing.PlayPricingPhase
+import ai.nuxie.sdk.billing.PlayProductDetails
+import ai.nuxie.sdk.billing.PlayPurchase
+import ai.nuxie.sdk.billing.PlayRecurrenceMode
+import ai.nuxie.sdk.billing.PlaySubscriptionOffer
+import ai.nuxie.sdk.billing.ProductDetailsQueryResult
+import ai.nuxie.sdk.billing.ProductQuery
+import ai.nuxie.sdk.billing.PurchaseUpdate
+import ai.nuxie.sdk.billing.StoredPurchaseState
+import ai.nuxie.sdk.nux.NuxClock
+import ai.nuxie.sdk.nux.NuxConnectionHandle
+import ai.nuxie.sdk.nux.NuxConnectionWatcher
+import ai.nuxie.sdk.nux.NuxMachineCall
+import ai.nuxie.sdk.nux.NuxMachineFailure
+import ai.nuxie.sdk.nux.NuxMachineReply
+import ai.nuxie.sdk.nux.NuxMachineValue
+import ai.nuxie.sdk.nux.NuxTimeZoneHandle
+import ai.nuxie.sdk.nux.NuxTimeZoneWatcher
+import android.app.Activity
+import android.app.Application
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import com.android.billingclient.api.BillingClient
+import com.android.billingclient.api.BillingResult
+import java.io.File
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.nio.file.Files
+import java.util.Locale
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class NuxAdaptersAndRouterTest {
+
+    // MARK: - NuxDefaultAppAdapter
+
+    @Test
+    fun validatedLinkUrlAcceptsSafeUrlsAndRejectsDangerousSchemes() {
+        assertEquals("https://nuxie.io/pricing?plan=pro", NuxDefaultAppAdapter.validatedLinkUrl(" https://nuxie.io/pricing?plan=pro "))
+        assertEquals("http://example.com:8080/a", NuxDefaultAppAdapter.validatedLinkUrl("http://example.com:8080/a"))
+        assertEquals("myapp://settings/billing", NuxDefaultAppAdapter.validatedLinkUrl("myapp://settings/billing"))
+        assertEquals("mailto:support@nuxie.io", NuxDefaultAppAdapter.validatedLinkUrl("mailto:support@nuxie.io"))
+
+        val rejected = listOf(
+            null,
+            "",
+            "   ",
+            "https://",
+            "http://example.com/has space",
+            "https://example.com/\u0007bell",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "vbscript:msgbox(1)",
+            "file:///etc/passwd",
+            "content://com.example/secret",
+            "blob:https://example.com/1",
+            "about:blank",
+            "intent://scan/#Intent;end",
+            "android-app://com.example",
+            "package:com.example",
+        )
+        for (raw in rejected) {
+            assertNull("Expected rejection for $raw", NuxDefaultAppAdapter.validatedLinkUrl(raw))
+        }
+    }
+
+    @Test
+    fun defaultAppAdapterUsesCustomTabsWithActionViewFallbackAndDirectCustomSchemes() = runTest {
+        val context = RuntimeEnvironment.getApplication()
+        val customTabsOpened = mutableListOf<Uri>()
+        val viewIntents = mutableListOf<Intent>()
+        var failCustomTabs = false
+
+        val adapter = NuxDefaultAppAdapter(
+            contextProvider = { context },
+            openLinkOverride = null,
+            notificationStatusOverride = null,
+            requestNotificationPermissionOverride = null,
+            trackingStatusOverride = null,
+            requestTrackingPermissionOverride = null,
+            customTabsLauncher = { _, uri ->
+                if (failCustomTabs) throw ActivityNotFoundException("no browser")
+                customTabsOpened.add(uri)
+            },
+            viewIntentLauncher = { _, intent -> viewIntents.add(intent) },
+            uriParser = { Uri.parse(it) },
+            sdkIntProvider = { 34 },
+            notificationsEnabledProvider = { true },
+            postNotificationsGrantedProvider = { true },
+            hasExplicitContext = true,
+        )
+
+        assertTrue(adapter.openLink("https://nuxie.io/docs"))
+        assertEquals(1, customTabsOpened.size)
+        assertEquals("https://nuxie.io/docs", customTabsOpened.first().toString())
+        assertTrue(viewIntents.isEmpty())
+
+        // Fallback to ACTION_VIEW when Custom Tabs cannot launch
+        failCustomTabs = true
+        assertTrue(adapter.openLink("https://nuxie.io/terms"))
+        assertEquals(1, viewIntents.size)
+        assertEquals(Intent.ACTION_VIEW, viewIntents.first().action)
+        assertTrue(viewIntents.first().hasCategory(Intent.CATEGORY_BROWSABLE))
+        assertTrue((viewIntents.first().flags and Intent.FLAG_ACTIVITY_NEW_TASK) != 0)
+
+        // Custom scheme bypasses Custom Tabs directly to ACTION_VIEW
+        failCustomTabs = false
+        assertTrue(adapter.openLink("myapp://account"))
+        assertEquals(1, customTabsOpened.size)
+        assertEquals(2, viewIntents.size)
+        assertEquals("myapp://account", viewIntents[1].data.toString())
+
+        // Blocked scheme returns false without launching anything
+        assertFalse(adapter.openLink("javascript:alert(1)"))
+        assertEquals(2, viewIntents.size)
+    }
+
+    @Test
+    fun defaultAppAdapterReportsNotificationAndTrackingPermissionsAcrossApiLevels() = runTest {
+        val context = RuntimeEnvironment.getApplication()
+
+        fun makeAdapter(
+            sdkInt: Int,
+            postGranted: Boolean,
+            enabled: Boolean?,
+            requestOverride: (suspend () -> NuxPermissionState)? = null,
+        ) = NuxDefaultAppAdapter(
+            contextProvider = { context },
+            openLinkOverride = null,
+            notificationStatusOverride = null,
+            requestNotificationPermissionOverride = requestOverride,
+            trackingStatusOverride = null,
+            requestTrackingPermissionOverride = null,
+            customTabsLauncher = { _, _ -> },
+            viewIntentLauncher = { _, _ -> },
+            uriParser = { Uri.parse(it) },
+            sdkIntProvider = { sdkInt },
+            notificationsEnabledProvider = { enabled },
+            postNotificationsGrantedProvider = { postGranted },
+            hasExplicitContext = true,
+        )
+
+        assertEquals(NuxPermissionState.GRANTED, makeAdapter(34, postGranted = true, enabled = true).notificationStatus())
+        assertEquals(NuxPermissionState.DENIED, makeAdapter(34, postGranted = true, enabled = false).notificationStatus())
+        assertEquals(NuxPermissionState.PROMPT, makeAdapter(34, postGranted = false, enabled = false).notificationStatus())
+        assertEquals(NuxPermissionState.GRANTED, makeAdapter(32, postGranted = false, enabled = true).notificationStatus())
+        assertEquals(NuxPermissionState.DENIED, makeAdapter(32, postGranted = false, enabled = false).notificationStatus())
+        assertEquals(NuxPermissionState.UNKNOWN, makeAdapter(23, postGranted = false, enabled = null).notificationStatus())
+        assertEquals(NuxPermissionState.UNKNOWN, makeAdapter(34, postGranted = true, enabled = true).trackingStatus())
+        assertEquals(
+            NuxPermissionState.GRANTED,
+            makeAdapter(34, postGranted = false, enabled = false, requestOverride = { NuxPermissionState.GRANTED })
+                .requestNotificationPermission(),
+        )
+    }
+
+    // MARK: - NuxStoreProduct & NuxPlayBillingAdapter
+
+    @Test
+    fun storeProductOrderedPrimerFieldsMatchLibraryNuxStoreOrder() {
+        val withOffer = NuxStoreProduct(
+            id = "pro_sub:annual",
+            title = "Pro Annual",
+            price = "$59.99",
+            period = "year",
+            perMonth = "$5.00",
+            owned = true,
+            offer = NuxStoreOffer(
+                kind = NuxStoreOfferKind.FREE_TRIAL,
+                price = "$0.00",
+                period = "day",
+                units = 7.0,
+                periods = 1.0,
+                eligible = true,
+            ),
+        )
+        assertEquals(
+            listOf(
+                NuxValue.StringValue("pro_sub:annual"),
+                NuxValue.StringValue("Pro Annual"),
+                NuxValue.StringValue("$59.99"),
+                NuxValue.StringValue("year"),
+                NuxValue.StringValue("$5.00"),
+                NuxValue.Bool(true),
+                NuxValue.StringValue("free_trial"),
+                NuxValue.StringValue("$0.00"),
+                NuxValue.StringValue("day"),
+                NuxValue.Number(7.0),
+                NuxValue.Number(1.0),
+                NuxValue.Bool(true),
+            ),
+            withOffer.orderedPrimerFields(),
+        )
+
+        val plain = NuxStoreProduct(id = "lifetime", title = "Lifetime", price = "$99.00")
+        assertEquals(12, plain.orderedPrimerFields().size)
+        assertEquals(NuxValue.Null, plain.orderedPrimerFields()[4])
+        assertEquals(NuxValue.Bool(false), plain.orderedPrimerFields()[5])
+        for (i in 6..11) {
+            assertEquals("Field $i should be Null when offer is absent", NuxValue.Null, plain.orderedPrimerFields()[i])
+        }
+    }
+
+    @Test
+    fun playBillingAdapterProjectsProductsChecksOwnershipAcknowledgesPurchasesAndRestores() = runTest {
+        val activity = Robolectric.buildActivity(Activity::class.java).create().start().resume().get()
+        val backend = FakeStandalonePlayBillingBackend()
+        val subOffer = PlaySubscriptionOffer(
+            basePlanId = "annual",
+            offerId = "trial7",
+            offerToken = "tok-trial7",
+            offerTags = emptyList(),
+            pricingPhases = listOf(
+                PlayPricingPhase(
+                    priceAmountMicros = 0L,
+                    billingPeriod = "P7D",
+                    billingCycleCount = 1,
+                    recurrenceMode = PlayRecurrenceMode.FINITE,
+                ),
+                PlayPricingPhase(
+                    priceAmountMicros = 59_990_000L,
+                    billingPeriod = "P1Y",
+                    billingCycleCount = 0,
+                    recurrenceMode = PlayRecurrenceMode.INFINITE,
+                ),
+            ),
+        )
+        backend.productsByKey["pro_sub" to BillingClient.ProductType.SUBS] = PlayProductDetails(
+            productId = "pro_sub",
+            productType = BillingClient.ProductType.SUBS,
+            rawProduct = null,
+            oneTimePurchaseOfferToken = null,
+            oneTimePurchaseOffers = emptyList(),
+            subscriptionOffers = listOf(subOffer),
+        )
+        backend.productsByKey["credits_100" to BillingClient.ProductType.INAPP] = PlayProductDetails(
+            productId = "credits_100",
+            productType = BillingClient.ProductType.INAPP,
+            rawProduct = null,
+            oneTimePurchaseOfferToken = "tok-inapp",
+            oneTimePurchaseOffers = listOf(PlayOneTimePurchaseOffer("opt1", null, "tok-inapp")),
+            subscriptionOffers = emptyList(),
+        )
+
+        val adapter = NuxPlayBillingAdapter(
+            contextProvider = { RuntimeEnvironment.getApplication() },
+            activityProvider = { activity },
+            localeProvider = { Locale.US },
+            backendFactory = null,
+            prebuiltBackend = backend,
+            purchaseTimeoutMillis = 5_000L,
+            hasExplicitBinding = true,
+        )
+
+        // Subscription with composite base plan + free trial intro offer
+        val projected = adapter.product("pro_sub:annual")
+        assertNotNull(projected)
+        assertEquals("pro_sub:annual", projected!!.id)
+        assertEquals("year", projected.period)
+        assertFalse(projected.owned)
+        assertEquals(NuxStoreOfferKind.FREE_TRIAL, projected.offer?.kind)
+        assertEquals("day", projected.offer?.period)
+        assertEquals(7.0, projected.offer?.units)
+        assertEquals(1.0, projected.offer?.periods)
+
+        // Ownership reflection via has() and product().owned
+        assertFalse(adapter.has("pro_sub:annual"))
+        backend.activeSubs = listOf(
+            PlayPurchase(
+                purchaseToken = "tok-unack",
+                packageName = "ai.nuxie.test",
+                products = listOf("pro_sub"),
+                state = StoredPurchaseState.PURCHASED,
+                acknowledged = false,
+                obfuscatedAccountId = null,
+                originalJson = "{}",
+                signature = "",
+            ),
+        )
+        assertTrue(adapter.has("pro_sub:annual"))
+        assertTrue(adapter.product("pro_sub:annual")!!.owned)
+
+        // Purchase completed with automatic acknowledgement
+        backend.nextPurchaseUpdate = PurchaseUpdate(
+            billingResult(BillingClient.BillingResponseCode.OK),
+            listOf(
+                PlayPurchase(
+                    purchaseToken = "tok-new-purchase",
+                    packageName = "ai.nuxie.test",
+                    products = listOf("pro_sub"),
+                    state = StoredPurchaseState.PURCHASED,
+                    acknowledged = false,
+                    obfuscatedAccountId = null,
+                    originalJson = "{}",
+                    signature = "",
+                ),
+            ),
+        )
+        assertEquals(NuxStorePurchaseStatus.COMPLETED, adapter.purchase("pro_sub:annual"))
+        assertEquals(listOf("tok-new-purchase"), backend.acknowledgedTokens)
+        assertEquals("tok-trial7", backend.lastLaunchedOfferToken)
+
+        // User canceled maps to CANCELED (wire value "canceled")
+        backend.nextPurchaseUpdate = PurchaseUpdate(
+            billingResult(BillingClient.BillingResponseCode.USER_CANCELED),
+            null,
+        )
+        assertEquals(NuxStorePurchaseStatus.CANCELED, adapter.purchase("pro_sub:annual"))
+        assertEquals("canceled", NuxStorePurchaseStatus.CANCELED.wireValue)
+
+        // Pending purchase maps to PENDING
+        backend.nextPurchaseUpdate = PurchaseUpdate(
+            billingResult(BillingClient.BillingResponseCode.OK),
+            listOf(
+                PlayPurchase(
+                    purchaseToken = "tok-pending",
+                    packageName = "ai.nuxie.test",
+                    products = listOf("credits_100"),
+                    state = StoredPurchaseState.PENDING,
+                    acknowledged = false,
+                    obfuscatedAccountId = null,
+                    originalJson = "{}",
+                    signature = "",
+                ),
+            ),
+        )
+        assertEquals(NuxStorePurchaseStatus.PENDING, adapter.purchase("credits_100"))
+
+        // Acknowledgement refusal fails checkout
+        backend.acknowledgeResponseCode = BillingClient.BillingResponseCode.ERROR
+        backend.nextPurchaseUpdate = PurchaseUpdate(
+            billingResult(BillingClient.BillingResponseCode.OK),
+            listOf(
+                PlayPurchase(
+                    purchaseToken = "tok-ack-fail",
+                    packageName = "ai.nuxie.test",
+                    products = listOf("pro_sub"),
+                    state = StoredPurchaseState.PURCHASED,
+                    acknowledged = false,
+                    obfuscatedAccountId = null,
+                    originalJson = "{}",
+                    signature = "",
+                ),
+            ),
+        )
+        assertEquals(NuxStorePurchaseStatus.FAILED, adapter.purchase("pro_sub:annual"))
+        backend.acknowledgeResponseCode = BillingClient.BillingResponseCode.OK
+
+        // Restore acknowledges active purchases and returns COMPLETED; empty returns FAILED
+        assertEquals(NuxStorePurchaseStatus.COMPLETED, adapter.restore())
+        assertTrue("tok-unack" in backend.acknowledgedTokens)
+
+        backend.activeSubs = emptyList()
+        backend.activeInApp = emptyList()
+        assertEquals(NuxStorePurchaseStatus.FAILED, adapter.restore())
+
+        // Offline / Timeout classification
+        backend.queryErrorCode = BillingClient.BillingResponseCode.NETWORK_ERROR
+        try {
+            adapter.product("pro_sub:annual")
+            fail("Expected NuxStoreError.Offline")
+        } catch (_: NuxStoreError.Offline) {
+        }
+        backend.queryErrorCode = BillingClient.BillingResponseCode.SERVICE_TIMEOUT
+        try {
+            adapter.product("pro_sub:annual")
+            fail("Expected NuxStoreError.Timeout")
+        } catch (_: NuxStoreError.Timeout) {
+        }
+
+        // Close releases backend and fails further calls
+        adapter.close()
+        assertTrue(backend.closed)
+        try {
+            adapter.product("pro_sub:annual")
+            fail("Expected closed adapter to throw")
+        } catch (_: NuxStoreError.Other) {
+        }
+    }
+
+    @Test
+    fun playBillingAdapterIsLazyUntilFirstStoreCall() {
+        var factoryCalls = 0
+        val adapter = NuxPlayBillingAdapter(
+            contextProvider = { RuntimeEnvironment.getApplication() },
+            activityProvider = { null },
+            localeProvider = { Locale.US },
+            backendFactory = {
+                factoryCalls += 1
+                FakeStandalonePlayBillingBackend()
+            },
+            prebuiltBackend = null,
+            purchaseTimeoutMillis = 5_000L,
+            hasExplicitBinding = true,
+        )
+        assertEquals(0, factoryCalls)
+        adapter.close()
+        assertEquals(0, factoryCalls)
+    }
+
+    // MARK: - NuxExternRouter
+
+    @Test
+    fun externRouterEnforcesTrustGateCustomScopingBuiltinsAndReplyEncoding() = runTest {
+        val openedUrls = mutableListOf<String>()
+        val fakeApp = object : NuxAppAdapter {
+            override suspend fun openLink(url: String): Boolean {
+                openedUrls.add(url)
+                return !url.contains("fail")
+            }
+
+            override suspend fun notificationStatus(): NuxPermissionState = NuxPermissionState.GRANTED
+            override suspend fun requestNotificationPermission(): NuxPermissionState = NuxPermissionState.DENIED
+            override suspend fun trackingStatus(): NuxPermissionState = NuxPermissionState.UNKNOWN
+            override suspend fun requestTrackingPermission(): NuxPermissionState = NuxPermissionState.PROMPT
+        }
+        val fakeStore = object : NuxStoreDelegate {
+            override suspend fun product(id: String): NuxStoreProduct? =
+                if (id == "play_pro") NuxStoreProduct(id = id, title = "Pro", price = "$9.99", period = "month") else null
+
+            override suspend fun purchase(productId: String): NuxStorePurchaseStatus =
+                if (productId == "play_pro") NuxStorePurchaseStatus.COMPLETED else NuxStorePurchaseStatus.FAILED
+
+            override suspend fun restore(): NuxStorePurchaseStatus = NuxStorePurchaseStatus.CANCELED
+        }
+
+        val router = NuxExternRouter(
+            sendHandlers = mapOf(
+                NuxExternKey("acme/analytics", "track") to NuxExternHandler { NuxExternResult.Ok(null) },
+                NuxExternKey(null, "local_send") to NuxExternHandler { NuxExternResult.Ok(NuxValue.Bool(true)) },
+            ),
+            sourceHandlers = mapOf(
+                NuxExternKey("acme/account", "tier") to NuxExternHandler { NuxExternResult.Ok(NuxValue.StringValue("gold")) },
+                NuxExternKey("acme/account", "offline_err") to NuxExternHandler { throw UnknownHostException("offline") },
+                NuxExternKey("acme/account", "timeout_err") to NuxExternHandler { throw SocketTimeoutException("slow") },
+            ),
+            app = fakeApp,
+            store = fakeStore,
+        )
+
+        // Priority 0: trust policy blocks everything when allowsHostExterns = false
+        val blocked = router.route(
+            NuxExternCall(library = "nux/app", name = "open_link", awaited = true, arguments = mapOf("url" to NuxValue.StringValue("https://nuxie.io"))),
+            allowsHostExterns = false,
+        )
+        assertEquals(NuxFailureCode.REFUSED, (blocked as NuxExternResult.Failure).code)
+        assertEquals("untrusted_feature", blocked.reason)
+        assertTrue(openedUrls.isEmpty())
+
+        // Priority 1: strict (library, name) scoping — qualified call must NOT match unqualified handler
+        val unscopedMiss = router.route(
+            NuxExternCall(library = "other/lib", name = "local_send", awaited = false),
+            allowsHostExterns = true,
+        )
+        assertEquals("unhandled_extern", (unscopedMiss as NuxExternResult.Failure).reason)
+
+        assertEquals(
+            NuxExternResult.Ok(NuxValue.StringValue("gold")),
+            router.route(NuxExternCall("acme/account", "tier", awaited = true), allowsHostExterns = true),
+        )
+        assertEquals(
+            NuxFailureCode.OFFLINE,
+            (router.route(NuxExternCall("acme/account", "offline_err", awaited = true), allowsHostExterns = true) as NuxExternResult.Failure).code,
+        )
+        assertEquals(
+            NuxFailureCode.TIMEOUT,
+            (router.route(NuxExternCall("acme/account", "timeout_err", awaited = true), allowsHostExterns = true) as NuxExternResult.Failure).code,
+        )
+
+        // Priority 2: built-in nux/app
+        val openOk = router.route(
+            NuxExternCall("nux/app", "open_link", awaited = true, mapOf("url" to NuxValue.StringValue("https://nuxie.io"))),
+            allowsHostExterns = true,
+        )
+        assertEquals(NuxExternResult.Ok(null), openOk)
+        assertEquals(listOf("https://nuxie.io"), openedUrls)
+
+        val openBad = router.route(
+            NuxExternCall("nux/app", "open_link", awaited = true, mapOf("url" to NuxValue.StringValue("javascript:alert(1)"))),
+            allowsHostExterns = true,
+        )
+        assertEquals("invalid-url", (openBad as NuxExternResult.Failure).reason)
+
+        assertEquals(
+            NuxExternResult.Fields(listOf(NuxValue.StringValue("granted"))),
+            router.route(NuxExternCall("nux/app", "notificationStatus", awaited = true), allowsHostExterns = true),
+        )
+        assertEquals(
+            NuxExternResult.Fields(listOf(NuxValue.StringValue("denied"))),
+            router.route(NuxExternCall("nux/app", "requestNotificationPermission", awaited = true), allowsHostExterns = true),
+        )
+
+        // Priority 2: built-in nux/store reads `android` argument (not `ios`)
+        val iosOnlyProduct = router.route(
+            NuxExternCall("nux/store", "product", awaited = true, mapOf("ios" to NuxValue.StringValue("ios_pro"))),
+            allowsHostExterns = true,
+        )
+        assertEquals("no-product", (iosOnlyProduct as NuxExternResult.Failure).reason)
+
+        val androidProduct = router.route(
+            NuxExternCall(
+                "nux/store",
+                "product",
+                awaited = true,
+                mapOf(
+                    "ios" to NuxValue.StringValue("ios_pro"),
+                    "android" to NuxValue.StringValue("play_pro"),
+                ),
+            ),
+            allowsHostExterns = true,
+        ) as NuxExternResult.Fields
+        assertEquals(12, androidProduct.values.size)
+        assertEquals(NuxValue.StringValue("play_pro"), androidProduct.values[0])
+
+        val purchaseReply = router.route(
+            NuxExternCall(
+                "nux/store",
+                "purchase",
+                awaited = true,
+                mapOf("product" to NuxValue.record("id" to "play_pro")),
+            ),
+            allowsHostExterns = true,
+        )
+        assertEquals(NuxExternResult.Fields(listOf(NuxValue.StringValue("completed"))), purchaseReply)
+
+        val restoreReply = router.route(
+            NuxExternCall("nux/store", "restore", awaited = true),
+            allowsHostExterns = true,
+        )
+        assertEquals(NuxExternResult.Fields(listOf(NuxValue.StringValue("canceled"))), restoreReply)
+
+        // Machine reply encoding rejects unordered multi-field records and non-finite numbers
+        val multiRecord = NuxExternRouter.toMachineReply(
+            NuxExternResult.Ok(NuxValue.record("a" to 1, "b" to 2)),
+        ) as NuxMachineReply.Failure
+        assertEquals(NuxMachineFailure.Code.SHAPE, multiRecord.failure.code)
+        assertEquals("unordered_record_reply", multiRecord.failure.reason)
+
+        val nanReply = NuxExternRouter.toMachineReply(
+            NuxExternResult.Ok(NuxValue.Number(Double.NaN)),
+        ) as NuxMachineReply.Failure
+        assertEquals(NuxMachineFailure.Code.SHAPE, nanReply.failure.code)
+        assertEquals("unsupported_reply_value", nanReply.failure.reason)
+
+        val handler = router.makeMachineCallHandler(allowsHostExterns = true)
+        val routed = handler(
+            NuxMachineCall(
+                externName = "tier",
+                arguments = emptyList(),
+                library = "acme/account",
+                awaited = true,
+            ),
+        ) as NuxMachineReply.Answer
+        assertEquals(listOf(NuxMachineValue.TextValue("gold")), routed.fields)
+    }
+
+    // MARK: - NuxCheckpointWriter & NuxStandaloneWorldMonitor
+
+    @Test
+    fun checkpointWriterDeduplicatesWritesAndNeverRecreatesAfterRetirement() {
+        val dir = Files.createTempDirectory("nux-checkpoint-test").toFile()
+        try {
+            val file = File(dir, "nested/state.bin")
+            val writer = NuxCheckpointWriter(file)
+
+            assertTrue(writer.write(byteArrayOf(1, 2, 3)))
+            assertTrue(file.isFile)
+            assertArrayEquals(byteArrayOf(1, 2, 3), file.readBytes())
+
+            // Identical payload performs zero I/O (verify by deleting file out-of-band:
+            // deduplicated write returns true without rewriting)
+            assertTrue(file.delete())
+            assertTrue(writer.write(byteArrayOf(1, 2, 3)))
+            assertFalse(file.exists())
+
+            // Changed payload writes atomically
+            assertTrue(writer.write(byteArrayOf(4, 5, 6)))
+            assertTrue(file.isFile)
+            assertArrayEquals(byteArrayOf(4, 5, 6), file.readBytes())
+
+            // Retirement deletes file; write returns false, writeIfActive returns true, neither recreates file
+            writer.retireAndRemove()
+            assertFalse(file.exists())
+            assertFalse(writer.write(byteArrayOf(7, 8, 9)))
+            assertTrue(writer.writeIfActive(byteArrayOf(7, 8, 9)))
+            assertFalse(file.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun worldMonitorForwardsConnectivityTimezoneAndActivityPresence() {
+        val app = RuntimeEnvironment.getApplication()
+        val activityController = Robolectric.buildActivity(Activity::class.java).create().start().resume()
+        val activity = activityController.get()
+
+        var onlineCallback: ((Boolean) -> Unit)? = null
+        var tzCallback: ((NuxClock) -> Unit)? = null
+        var currentTzId = "UTC"
+        val onlineEvents = mutableListOf<Boolean>()
+        val clockEvents = mutableListOf<NuxClock>()
+        val presenceEvents = mutableListOf<Boolean>()
+        var connStopped = false
+        var tzStopped = false
+
+        val monitor = NuxStandaloneWorldMonitor(
+            context = activity,
+            onClockChange = { clockEvents.add(it) },
+            onOnlineChange = { onlineEvents.add(it) },
+            onPresenceChange = { presenceEvents.add(it) },
+            connectionWatcher = NuxConnectionWatcher { cb ->
+                onlineCallback = cb
+                object : NuxConnectionHandle {
+                    override val currentlyOnline: Boolean = false
+                    override fun stop() {
+                        connStopped = true
+                    }
+                }
+            },
+            timeZoneWatcher = NuxTimeZoneWatcher { cb ->
+                tzCallback = cb
+                object : NuxTimeZoneHandle {
+                    override fun stop() {
+                        tzStopped = true
+                    }
+                }
+            },
+            timeZoneIdProvider = { currentTzId },
+        )
+
+        assertFalse(monitor.startAndReadInitialOnline())
+        assertEquals(activity, monitor.currentActivity())
+
+        // Deduplicated online transitions
+        onlineCallback?.invoke(false)
+        onlineCallback?.invoke(true)
+        onlineCallback?.invoke(true)
+        assertEquals(listOf(true), onlineEvents)
+
+        // Deduplicated timezone transitions
+        tzCallback?.invoke(NuxClock())
+        currentTzId = "America/Los_Angeles"
+        tzCallback?.invoke(NuxClock())
+        assertEquals(1, clockEvents.size)
+
+        // Activity stop/start presence transitions via Application lifecycle callbacks
+        activityController.pause().stop()
+        assertEquals(listOf(false), presenceEvents)
+        activityController.start().resume()
+        assertEquals(listOf(false, true), presenceEvents)
+
+        monitor.stop()
+        assertTrue(connStopped)
+        assertTrue(tzStopped)
+        assertNull(monitor.currentActivity())
+
+        // Post-stop callbacks are ignored
+        onlineCallback?.invoke(false)
+        assertEquals(listOf(true), onlineEvents)
+    }
+
+    private class FakeStandalonePlayBillingBackend : StandalonePlayBillingBackend {
+        val productsByKey = HashMap<Pair<String, String>, PlayProductDetails>()
+        var activeSubs: List<PlayPurchase> = emptyList()
+        var activeInApp: List<PlayPurchase> = emptyList()
+        var queryErrorCode: Int? = null
+        var nextPurchaseUpdate: PurchaseUpdate? = null
+        var acknowledgeResponseCode: Int = BillingClient.BillingResponseCode.OK
+        val acknowledgedTokens = mutableListOf<String>()
+        var lastLaunchedOfferToken: String? = null
+        var closed: Boolean = false
+
+        override suspend fun queryProducts(queries: List<ProductQuery>): ProductDetailsQueryResult {
+            queryErrorCode?.let { return ProductDetailsQueryResult.Failed(it, "simulated error $it") }
+            val matched = queries.mapNotNull { productsByKey[it.productId to it.productType] }
+            return ProductDetailsQueryResult.Success(matched)
+        }
+
+        override suspend fun queryActive(productType: String): ActivePurchasesResult {
+            val list = if (productType == BillingClient.ProductType.SUBS) activeSubs else activeInApp
+            return ActivePurchasesResult.Success(list)
+        }
+
+        override suspend fun launchPurchase(
+            activity: Activity,
+            details: PlayProductDetails,
+            offerToken: String?,
+            purchaseTimeoutMillis: Long,
+        ): PurchaseUpdate {
+            lastLaunchedOfferToken = offerToken
+            return nextPurchaseUpdate ?: PurchaseUpdate(billingResult(BillingClient.BillingResponseCode.ERROR), null)
+        }
+
+        override suspend fun acknowledge(purchaseToken: String): BillingResult {
+            acknowledgedTokens.add(purchaseToken)
+            return billingResult(acknowledgeResponseCode)
+        }
+
+        override fun close() {
+            closed = true
+        }
+    }
+
+    private companion object {
+        fun billingResult(code: Int): BillingResult =
+            BillingResult.newBuilder().setResponseCode(code).setDebugMessage("code=$code").build()
+    }
+}

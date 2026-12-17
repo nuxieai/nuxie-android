@@ -149,6 +149,8 @@ internal class NuxMachineEdge(
     private val preStartReadTimeoutMillis: Long = DEFAULT_PRE_START_READ_TIMEOUT_MILLIS,
     private val trustsNativeShaders: Boolean = false,
     private val scene3dAudio: Scene3dAudioPlayer = Scene3dAudioPlayer(cacheDirectory = videoCacheDirectory),
+    private val callHandler: (suspend (NuxMachineCall) -> NuxMachineReply?)? = null,
+    private val renderPages: Boolean = true,
 ) : NuxMachinePresenterEdge {
 
     internal class PageRuntime(
@@ -322,6 +324,66 @@ internal class NuxMachineEdge(
                 handleDeliveryError(error, "start($event)", effectiveNow)
             }
         }
+    }
+
+    /** Resumes an open standalone checkpoint restored before starting. */
+    suspend fun resume(nowMillis: Long): Boolean = inTurnResult(false) {
+        try {
+            val (resumed, rows) = session.resume(nowMillis)
+            if (resumed || rows.isNotEmpty()) {
+                finishDelivery(rows, nowMillis)
+            }
+            resumed
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "resume", nowMillis)
+            false
+        }
+    }
+
+    /**
+     * Updates a host-supplied `resource client` from UTF-8 JSON.
+     *
+     * Atomic caller validation refusals ([NuxMachineError.UnknownResource],
+     * [NuxMachineError.ResourceDoesNotFit]) are rethrown directly without
+     * faulting the running session.
+     */
+    suspend fun setResourceJson(name: String, json: String, nowMillis: Long) {
+        withContext(presenterDispatcher) {
+            synchronized(sessionLock) {
+                if (closed) {
+                    throw NuxMachineError.Ended("Nux machine edge is closed")
+                }
+                val currentFault = faulted
+                if (currentFault != null) {
+                    throw NuxMachineError.Fault(currentFault.detail)
+                }
+                try {
+                    val rows = session.setResourceJson(name, json, nowMillis)
+                    finishDelivery(rows, nowMillis)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (refused: NuxMachineError.UnknownResource) {
+                    throw refused
+                } catch (refused: NuxMachineError.ResourceDoesNotFit) {
+                    throw refused
+                } catch (error: Throwable) {
+                    handleDeliveryError(error, "setResourceJson($name)", nowMillis)
+                    throw error
+                }
+            }
+        }
+    }
+
+    /** Reads and clears the last non-fatal refusal recorded during a driver round. */
+    suspend fun takeRoundRefusal(): Int? = inTurnResult(null) {
+        runCatching { session.takeRoundRefusal() }.getOrNull()
+    }
+
+    /** Returns the root currently presented entry, if any. */
+    suspend fun shownRoot(): NuxMachineShown? = inTurnResult(null) {
+        runCatching { session.readPresented().firstOrNull()?.shown }.getOrNull()
     }
 
     override suspend fun copy(bytes: ByteArray, nowMillis: Long) = inTurn {
@@ -1680,6 +1742,53 @@ internal class NuxMachineEdge(
             }
             return
         }
+        val customCallHandler = callHandler
+        if (customCallHandler != null) {
+            val machineCall = NuxMachineCall(
+                externName = call.externName,
+                arguments = call.arguments,
+                library = call.library,
+                awaited = call.awaited,
+            )
+            if (!call.awaited) {
+                unansweredCalls.remove(call.id)
+                pendingAsyncDispatches.add {
+                    workScope.launch {
+                        try {
+                            customCallHandler(machineCall)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Throwable) {
+                            // Fire-and-forget standalone client calls never fault the session.
+                        }
+                    }
+                }
+            } else {
+                pendingAsyncDispatches.add {
+                    workScope.launch {
+                        val outcome = try {
+                            val reply = customCallHandler(machineCall)
+                                ?: NuxMachineReply.Failure(
+                                    NuxMachineFailure(
+                                        code = NuxMachineFailure.Code.REFUSED,
+                                        reason = "unhandled_extern",
+                                        message = "No host handler returned a reply for '${call.externName}'",
+                                    ),
+                                )
+                            Result.success(reply)
+                        } catch (cancelled: CancellationException) {
+                            return@launch
+                        } catch (error: Throwable) {
+                            Result.failure(error)
+                        }
+                        dispatchOnPresenter {
+                            deliverCallReply(call, outcome, maxOf(nowMillis, clockMillis()))
+                        }
+                    }
+                }
+            }
+            return
+        }
         if (call.externName == OPEN_LINK_EXTERN_NAME) {
             val rawUrl = (call.arguments.firstOrNull { it.name == "url" }?.value as? NuxMachineValue.TextValue)?.value
             if (!call.awaited) {
@@ -1879,6 +1988,7 @@ internal class NuxMachineEdge(
         shown: List<NuxMachinePresented>,
         hostRows: MutableList<NuxMachineHostRow>,
     ) {
+        if (!renderPages) return
         val activePagesById = shown.filter { it.isPage }.associateBy { it.shown }
         val toClose = pages.keys.filter { it !in activePagesById }
         for (id in toClose) {

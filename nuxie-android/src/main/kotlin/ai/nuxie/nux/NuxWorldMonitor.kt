@@ -1,0 +1,311 @@
+package ai.nuxie.nux
+
+import ai.nuxie.sdk.logging.NuxieLog
+import ai.nuxie.sdk.nux.AndroidNuxConnectionWatcher
+import ai.nuxie.sdk.nux.AndroidNuxTimeZoneWatcher
+import ai.nuxie.sdk.nux.NuxClock
+import ai.nuxie.sdk.nux.NuxConnectionHandle
+import ai.nuxie.sdk.nux.NuxConnectionWatcher
+import ai.nuxie.sdk.nux.NuxTimeZoneHandle
+import ai.nuxie.sdk.nux.NuxTimeZoneWatcher
+import android.app.Activity
+import android.app.Application
+import android.content.Context
+import android.content.ContextWrapper
+import android.os.Bundle
+import java.io.File
+import java.io.FileOutputStream
+import java.lang.ref.WeakReference
+import java.util.Collections
+import java.util.TimeZone
+import java.util.UUID
+import java.util.WeakHashMap
+
+/**
+ * Deduplicating, retirable atomic checkpoint writer for standalone `persist` state.
+ *
+ * Serializes [write] against [retireAndRemove] under a single lock so pending
+ * deliveries queued before an explicit dismissal can never recreate a deleted
+ * checkpoint file. Unchanged payloads perform zero filesystem I/O.
+ */
+internal class NuxCheckpointWriter(
+    private val file: File,
+    initialBytes: ByteArray? = null,
+) {
+    private val lock = Any()
+    private var lastWritten: ByteArray? = initialBytes?.copyOf()
+    private var retired = false
+
+    /**
+     * Atomically writes [bytes] to [file] when active and changed.
+     * Returns `false` if this writer has been retired or if disk I/O fails.
+     */
+    fun write(bytes: ByteArray): Boolean = synchronized(lock) {
+        if (retired) return false
+        writeLocked(bytes)
+    }
+
+    /**
+     * Variant used by [ai.nuxie.sdk.nux.NuxMachineEdge.keepDisk]: returns `true`
+     * without touching disk once retired (so teardown after explicit dismissal
+     * does not trigger a spurious `edge.disk-write` fault).
+     */
+    fun writeIfActive(bytes: ByteArray): Boolean = synchronized(lock) {
+        if (retired) return true
+        writeLocked(bytes)
+    }
+
+    private fun writeLocked(bytes: ByteArray): Boolean {
+        val previous = lastWritten
+        if (previous != null && previous.contentEquals(bytes)) {
+            return true
+        }
+        val parent = file.parentFile
+        if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.exists()) {
+            NuxieLog.e(LOG_TAG, "Failed creating standalone checkpoint directory")
+            return false
+        }
+        val temp = File(parent ?: File("."), ".${file.name}.${UUID.randomUUID()}.tmp")
+        return try {
+            FileOutputStream(temp).use { fos ->
+                fos.write(bytes)
+                fos.fd.sync()
+            }
+            if (!temp.renameTo(file)) {
+                runCatching { temp.delete() }
+                NuxieLog.e(LOG_TAG, "Failed atomically replacing standalone checkpoint file")
+                return false
+            }
+            lastWritten = bytes.copyOf()
+            true
+        } catch (error: Throwable) {
+            runCatching { temp.delete() }
+            NuxieLog.e(LOG_TAG, "Failed writing standalone checkpoint", error)
+            false
+        }
+    }
+
+    /**
+     * Atomically retires this writer (rejecting all future writes) and removes
+     * the checkpoint file from disk.
+     */
+    fun retireAndRemove() {
+        synchronized(lock) {
+            retired = true
+            lastWritten = null
+            runCatching { file.delete() }
+        }
+    }
+
+    companion object {
+        private const val LOG_TAG = "NuxWorld"
+
+        /** Removes a checkpoint file directly when dismissal occurs before a writer exists. */
+        fun removeFile(file: File?) {
+            if (file == null) return
+            runCatching { file.delete() }
+        }
+    }
+}
+
+/** Control handle for an active standalone world monitor (also injectable in tests). */
+internal interface NuxWorldMonitorHandle {
+    fun startAndReadInitialOnline(): Boolean
+    fun currentActivity(): Activity? = null
+    fun stop()
+}
+
+/**
+ * Lightweight standalone Android system observer providing initial network
+ * reachability and forwarding timezone changes, connectivity transitions, and
+ * foreground/background presence transitions to a running standalone session or
+ * embedded view — with zero Nuxie Cloud dependency.
+ */
+internal class NuxStandaloneWorldMonitor(
+    context: Context,
+    private val onClockChange: (NuxClock) -> Unit,
+    private val onOnlineChange: (Boolean) -> Unit,
+    private val onPresenceChange: (Boolean) -> Unit,
+    private val connectionWatcher: NuxConnectionWatcher = AndroidNuxConnectionWatcher(context),
+    private val timeZoneWatcher: NuxTimeZoneWatcher = AndroidNuxTimeZoneWatcher(context),
+    private val timeZoneIdProvider: () -> String = { TimeZone.getDefault().id },
+) : NuxWorldMonitorHandle {
+
+    private val lock = Any()
+    private val appContext: Context = context.applicationContext ?: context
+    private val application: Application? = appContext as? Application
+    private val initialActivityRef = WeakReference(unwrapActivity(context))
+    private val startedActivities = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
+
+    private var started = false
+    private var stopped = false
+    private var connectionHandle: NuxConnectionHandle? = null
+    private var timeZoneHandle: NuxTimeZoneHandle? = null
+    private var lastOnline: Boolean? = null
+    private var lastTimeZoneId: String = timeZoneIdProvider()
+    private var currentHere: Boolean? = null
+    private var lastResumedActivity = WeakReference<Activity>(null)
+
+    private val lifecycleCallbacks = object : Application.ActivityLifecycleCallbacks {
+        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+
+        override fun onActivityStarted(activity: Activity) {
+            val notifyHere = synchronized(lock) {
+                if (stopped) return
+                startedActivities.add(activity)
+                if (currentHere != true) {
+                    currentHere = true
+                    true
+                } else {
+                    null
+                }
+            }
+            if (notifyHere != null) {
+                onPresenceChange(notifyHere)
+            }
+        }
+
+        override fun onActivityResumed(activity: Activity) {
+            synchronized(lock) {
+                if (!stopped) {
+                    startedActivities.add(activity)
+                    lastResumedActivity = WeakReference(activity)
+                }
+            }
+        }
+
+        override fun onActivityPaused(activity: Activity) = Unit
+
+        override fun onActivityStopped(activity: Activity) {
+            val notifyHere = synchronized(lock) {
+                if (stopped) return
+                val removed = startedActivities.remove(activity)
+                if (activity.isChangingConfigurations) return
+                if (startedActivities.isEmpty() && (removed || currentHere != false)) {
+                    currentHere = false
+                    false
+                } else {
+                    null
+                }
+            }
+            if (notifyHere != null) {
+                onPresenceChange(notifyHere)
+            }
+        }
+
+        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+
+        override fun onActivityDestroyed(activity: Activity) {
+            synchronized(lock) {
+                startedActivities.remove(activity)
+                if (lastResumedActivity.get() === activity) {
+                    lastResumedActivity = WeakReference(null)
+                }
+            }
+        }
+    }
+
+    override fun startAndReadInitialOnline(): Boolean {
+        synchronized(lock) {
+            if (stopped) return lastOnline ?: true
+            if (started) return lastOnline ?: true
+            started = true
+            initialActivityRef.get()?.takeIf(::isUsableActivity)?.let { host ->
+                startedActivities.add(host)
+                lastResumedActivity = WeakReference(host)
+                currentHere = true
+            }
+        }
+
+        val conn = connectionWatcher.start { online ->
+            val emit = synchronized(lock) {
+                if (stopped || lastOnline == online) {
+                    false
+                } else {
+                    lastOnline = online
+                    true
+                }
+            }
+            if (emit) {
+                onOnlineChange(online)
+            }
+        }
+        val initialOnline = conn.currentlyOnline
+
+        val tz = timeZoneWatcher.start { clock ->
+            val emit = synchronized(lock) {
+                if (stopped) {
+                    false
+                } else {
+                    val currentId = timeZoneIdProvider()
+                    if (currentId == lastTimeZoneId) {
+                        false
+                    } else {
+                        lastTimeZoneId = currentId
+                        true
+                    }
+                }
+            }
+            if (emit) {
+                onClockChange(clock)
+            }
+        }
+
+        val alreadyStopped = synchronized(lock) {
+            if (stopped) {
+                true
+            } else {
+                connectionHandle = conn
+                timeZoneHandle = tz
+                lastOnline = initialOnline
+                false
+            }
+        }
+        if (alreadyStopped) {
+            runCatching { conn.stop() }
+            runCatching { tz.stop() }
+            return initialOnline
+        }
+
+        runCatching { application?.registerActivityLifecycleCallbacks(lifecycleCallbacks) }
+        return initialOnline
+    }
+
+    override fun currentActivity(): Activity? = synchronized(lock) {
+        if (stopped) return null
+        lastResumedActivity.get()?.takeIf(::isUsableActivity)
+            ?: startedActivities.firstOrNull(::isUsableActivity)
+            ?: initialActivityRef.get()?.takeIf(::isUsableActivity)
+    }
+
+    override fun stop() {
+        val (conn, tz, app) = synchronized(lock) {
+            if (stopped) return
+            stopped = true
+            val c = connectionHandle.also { connectionHandle = null }
+            val t = timeZoneHandle.also { timeZoneHandle = null }
+            startedActivities.clear()
+            lastResumedActivity = WeakReference(null)
+            Triple(c, t, application)
+        }
+        runCatching { conn?.stop() }
+        runCatching { tz?.stop() }
+        runCatching { app?.unregisterActivityLifecycleCallbacks(lifecycleCallbacks) }
+    }
+
+    internal companion object {
+        internal fun unwrapActivity(context: Context?): Activity? {
+            var current = context
+            var hops = 0
+            while (current != null && hops < 16) {
+                if (current is Activity) return current
+                current = (current as? ContextWrapper)?.baseContext
+                hops++
+            }
+            return null
+        }
+
+        private fun isUsableActivity(activity: Activity): Boolean =
+            !activity.isFinishing && !activity.isDestroyed
+    }
+}

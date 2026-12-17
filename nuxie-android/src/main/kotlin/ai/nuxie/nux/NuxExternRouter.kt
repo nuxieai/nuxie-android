@@ -1,0 +1,423 @@
+package ai.nuxie.nux
+
+import ai.nuxie.sdk.nux.NuxMachineCall
+import ai.nuxie.sdk.nux.NuxMachineFailure
+import ai.nuxie.sdk.nux.NuxMachineReply
+import ai.nuxie.sdk.nux.NuxMachineStore
+import ai.nuxie.sdk.nux.NuxMachineValue
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
+
+/**
+ * Thread-safe `(library, name)` extern call router enforcing strict dispatch priority:
+ * 0. Trust policy gate ([allowsHostExterns]) — refuses all client externs when `false`.
+ * 1. Developer-registered custom handlers strictly scoped to `(library, name)`.
+ * 2. Built-in standalone adapters (`nux/app` via [NuxAppAdapter], `nux/store` via [NuxStoreDelegate]).
+ * 3. Structured `refused` / `unhandled_extern` failure (never faults the session).
+ */
+internal class NuxExternRouter(
+    sendHandlers: Map<NuxExternKey, NuxExternHandler> = emptyMap(),
+    sourceHandlers: Map<NuxExternKey, NuxExternHandler> = emptyMap(),
+    app: NuxAppAdapter? = null,
+    store: NuxStoreDelegate? = null,
+) {
+    private data class Snapshot(
+        val send: Map<NuxExternKey, NuxExternHandler>,
+        val source: Map<NuxExternKey, NuxExternHandler>,
+        val app: NuxAppAdapter?,
+        val store: NuxStoreDelegate?,
+    )
+
+    private val lock = Any()
+    private var sendHandlers: Map<NuxExternKey, NuxExternHandler> = sendHandlers.toMap()
+    private var sourceHandlers: Map<NuxExternKey, NuxExternHandler> = sourceHandlers.toMap()
+    private var appAdapter: NuxAppAdapter? = app
+    private var storeDelegate: NuxStoreDelegate? = store
+
+    fun update(
+        sendHandlers: Map<NuxExternKey, NuxExternHandler>,
+        sourceHandlers: Map<NuxExternKey, NuxExternHandler>,
+        app: NuxAppAdapter?,
+        store: NuxStoreDelegate?,
+    ) {
+        synchronized(lock) {
+            this.sendHandlers = sendHandlers.toMap()
+            this.sourceHandlers = sourceHandlers.toMap()
+            this.appAdapter = app
+            this.storeDelegate = store
+        }
+    }
+
+    fun updateHandlers(
+        sendHandlers: Map<NuxExternKey, NuxExternHandler>,
+        sourceHandlers: Map<NuxExternKey, NuxExternHandler>,
+    ) {
+        synchronized(lock) {
+            this.sendHandlers = sendHandlers.toMap()
+            this.sourceHandlers = sourceHandlers.toMap()
+        }
+    }
+
+    private fun snapshot(): Snapshot = synchronized(lock) {
+        Snapshot(
+            send = sendHandlers,
+            source = sourceHandlers,
+            app = appAdapter,
+            store = storeDelegate,
+        )
+    }
+
+    /** Routes a single client extern call and returns its structured [NuxExternResult]. */
+    suspend fun route(call: NuxExternCall, allowsHostExterns: Boolean): NuxExternResult {
+        if (!allowsHostExterns) {
+            return NuxExternResult.Failure(
+                code = NuxFailureCode.REFUSED,
+                reason = "untrusted_feature",
+                message = "Host extern calls are disabled by trust policy",
+            )
+        }
+
+        val current = snapshot()
+        val key = call.key
+
+        // 1. Developer custom handler strictly keyed on (library, name).
+        val customHandler = if (call.awaited) {
+            current.source[key] ?: current.send[key]
+        } else {
+            current.send[key] ?: current.source[key]
+        }
+        if (customHandler != null) {
+            return try {
+                customHandler.handle(call.arguments)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                mapErrorToFailure(error)
+            }
+        }
+
+        // 2. Built-in standalone adapters: `nux/app` and `nux/store`.
+        if (call.library == "nux/app" && current.app != null) {
+            routeAppCall(call, current.app)?.let { return it }
+        }
+        if (call.library == "nux/store" && current.store != null) {
+            routeStoreCall(call, current.store)?.let { return it }
+        }
+
+        // 3. Unhandled extern: structured refusal rather than runtime fault.
+        return NuxExternResult.Failure(
+            code = NuxFailureCode.REFUSED,
+            reason = "unhandled_extern",
+            message = "No host handler registered for extern '${key.displayName}'",
+        )
+    }
+
+    /**
+     * Produces a [ai.nuxie.sdk.nux.NuxMachineEdge] `callHandler` lambda bridging
+     * machine calls through this standalone router.
+     */
+    fun makeMachineCallHandler(
+        allowsHostExterns: Boolean,
+    ): suspend (NuxMachineCall) -> NuxMachineReply = { machineCall ->
+        val args = LinkedHashMap<String, NuxValue>(machineCall.arguments.size)
+        for (field in machineCall.arguments) {
+            args[field.name] = NuxValue.fromMachineValue(field.value)
+        }
+        val call = NuxExternCall(
+            library = machineCall.library,
+            name = machineCall.externName,
+            awaited = machineCall.awaited,
+            arguments = args,
+        )
+        val result = route(call, allowsHostExterns = allowsHostExterns)
+        toMachineReply(result)
+    }
+
+    companion object {
+        private suspend fun routeAppCall(call: NuxExternCall, app: NuxAppAdapter): NuxExternResult? {
+            return when (call.name) {
+                "open_link" -> {
+                    val rawUrl = (call.arguments["url"] as? NuxValue.StringValue)?.value
+                        ?: if (call.arguments.size == 1) {
+                            (call.arguments.values.firstOrNull() as? NuxValue.StringValue)?.value
+                        } else {
+                            null
+                        }
+                    val validUrl = NuxDefaultAppAdapter.validatedLinkUrl(rawUrl)
+                        ?: return NuxExternResult.Failure(
+                            code = NuxFailureCode.REFUSED,
+                            reason = "invalid-url",
+                            message = "The link URL is invalid.",
+                        )
+                    val opened = try {
+                        app.openLink(validUrl)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        return mapErrorToFailure(error)
+                    }
+                    if (opened) {
+                        // `library/nux/app.pr`: `send client open_link(url: string)` has void return.
+                        NuxExternResult.Ok(null)
+                    } else {
+                        NuxExternResult.Failure(
+                            code = NuxFailureCode.REFUSED,
+                            reason = "open-link-failed",
+                            message = "The link could not be opened.",
+                        )
+                    }
+                }
+                "notificationStatus" -> runPermissionCall { app.notificationStatus() }
+                "requestNotificationPermission" -> runPermissionCall { app.requestNotificationPermission() }
+                "trackingStatus" -> runPermissionCall { app.trackingStatus() }
+                "requestTrackingPermission" -> runPermissionCall { app.requestTrackingPermission() }
+                else -> null
+            }
+        }
+
+        private suspend fun runPermissionCall(block: suspend () -> NuxPermissionState): NuxExternResult = try {
+            val state = block()
+            NuxExternResult.Fields(listOf(NuxValue.StringValue(state.wireValue)))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            mapErrorToFailure(error)
+        }
+
+        private suspend fun routeStoreCall(call: NuxExternCall, store: NuxStoreDelegate): NuxExternResult? {
+            return when (call.name) {
+                "product" -> {
+                    val id = (call.arguments["android"] as? NuxValue.StringValue)?.value
+                    if (id.isNullOrEmpty()) {
+                        return NuxExternResult.Failure(
+                            code = NuxFailureCode.REFUSED,
+                            reason = "no-product",
+                            message = "no Google Play product is named",
+                        )
+                    }
+                    try {
+                        val product = store.product(id)
+                            ?: return NuxExternResult.Failure(
+                                code = NuxFailureCode.REFUSED,
+                                reason = "no-product",
+                                message = "Google Play has no product $id",
+                            )
+                        NuxExternResult.Fields(product.orderedPrimerFields())
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        mapStoreErrorToFailure(error)
+                    }
+                }
+                "has" -> {
+                    val id = extractHasIdentifier(call.arguments)
+                        ?: return NuxExternResult.Failure(
+                            code = NuxFailureCode.REFUSED,
+                            reason = "no-product",
+                            message = "no entitlement or product is named",
+                        )
+                    try {
+                        NuxExternResult.Ok(NuxValue.Bool(store.has(id)))
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        mapStoreErrorToFailure(error)
+                    }
+                }
+                "purchase" -> {
+                    val productRecord = call.arguments["product"] as? NuxValue.Record
+                    val id = (productRecord?.fields?.get("id") as? NuxValue.StringValue)?.value
+                    if (id.isNullOrEmpty()) {
+                        return NuxExternResult.Failure(
+                            code = NuxFailureCode.REFUSED,
+                            reason = "no-product",
+                            message = "the purchase names no product",
+                        )
+                    }
+                    try {
+                        val status = store.purchase(id)
+                        NuxExternResult.Fields(listOf(NuxValue.StringValue(status.wireValue)))
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        mapStoreErrorToFailure(error)
+                    }
+                }
+                "restore" -> {
+                    try {
+                        val status = store.restore()
+                        NuxExternResult.Fields(listOf(NuxValue.StringValue(status.wireValue)))
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        mapStoreErrorToFailure(error)
+                    }
+                }
+                else -> null
+            }
+        }
+
+        private fun extractHasIdentifier(arguments: Map<String, NuxValue>): String? {
+            for (key in listOf("android", "entitlement", "product", "id", "name")) {
+                val value = (arguments[key] as? NuxValue.StringValue)?.value
+                if (!value.isNullOrEmpty()) return value
+            }
+            if (arguments.size == 1) {
+                val only = (arguments.values.firstOrNull() as? NuxValue.StringValue)?.value
+                if (!only.isNullOrEmpty()) return only
+            }
+            return null
+        }
+
+        private fun mapStoreErrorToFailure(error: Throwable): NuxExternResult = when (error) {
+            is NuxStoreError.Offline -> NuxExternResult.Failure(
+                code = NuxFailureCode.OFFLINE,
+                reason = "offline",
+                message = error.message ?: "You're offline.",
+            )
+            is NuxStoreError.Timeout -> NuxExternResult.Failure(
+                code = NuxFailureCode.TIMEOUT,
+                reason = "timeout",
+                message = error.message ?: "The store did not answer in time.",
+            )
+            is NuxStoreError.Other -> NuxExternResult.Failure(
+                code = NuxFailureCode.ERROR,
+                reason = "store",
+                message = error.detail,
+            )
+            else -> mapErrorToFailure(error)
+        }
+
+        private fun mapErrorToFailure(error: Throwable): NuxExternResult = when (error) {
+            is NuxError.Offline -> NuxExternResult.Failure(
+                code = NuxFailureCode.OFFLINE,
+                reason = "offline",
+                message = error.detail,
+            )
+            is NuxError.UntrustedFeature -> NuxExternResult.Failure(
+                code = NuxFailureCode.REFUSED,
+                reason = "untrusted_feature",
+                message = error.message ?: error.feature,
+            )
+            is UnknownHostException -> NuxExternResult.Failure(
+                code = NuxFailureCode.OFFLINE,
+                reason = "offline",
+                message = error.message ?: "Network unreachable",
+            )
+            is SocketTimeoutException -> NuxExternResult.Failure(
+                code = NuxFailureCode.TIMEOUT,
+                reason = "timeout",
+                message = error.message ?: "Operation timed out",
+            )
+            else -> NuxExternResult.Failure(
+                code = NuxFailureCode.ERROR,
+                reason = "handler_error",
+                message = error.message ?: error.toString(),
+            )
+        }
+
+        internal fun toMachineReply(result: NuxExternResult): NuxMachineReply = when (result) {
+            is NuxExternResult.Ok -> {
+                val value = result.value
+                if (value == null) {
+                    NuxMachineReply.Answer(emptyList())
+                } else if (value is NuxValue.Record) {
+                    when {
+                        value.fields.isEmpty() -> NuxMachineReply.Answer(emptyList())
+                        value.fields.size == 1 -> {
+                            val (key, fieldValue) = value.fields.entries.first()
+                            val scalar = toScalarMachineValue(fieldValue)
+                            if (scalar != null) {
+                                NuxMachineReply.Answer(listOf(scalar))
+                            } else {
+                                NuxMachineReply.Failure(
+                                    NuxMachineFailure(
+                                        code = NuxMachineFailure.Code.SHAPE,
+                                        reason = "unsupported_reply_value",
+                                        message = "Extern reply field '$key' is not a scalar Primer reply value",
+                                    ),
+                                )
+                            }
+                        }
+                        else -> NuxMachineReply.Failure(
+                            NuxMachineFailure(
+                                code = NuxMachineFailure.Code.SHAPE,
+                                reason = "unordered_record_reply",
+                                message = "Multi-field shape replies must use NuxExternResult.Fields([...]) in declaration order",
+                            ),
+                        )
+                    }
+                } else {
+                    val scalar = toScalarMachineValue(value)
+                    if (scalar != null) {
+                        NuxMachineReply.Answer(listOf(scalar))
+                    } else {
+                        NuxMachineReply.Failure(
+                            NuxMachineFailure(
+                                code = NuxMachineFailure.Code.SHAPE,
+                                reason = "unsupported_reply_value",
+                                message = "Extern reply value is not a scalar Primer reply value",
+                            ),
+                        )
+                    }
+                }
+            }
+            is NuxExternResult.Fields -> {
+                val encoded = ArrayList<NuxMachineValue>(result.values.size)
+                for ((index, item) in result.values.withIndex()) {
+                    val scalar = toScalarMachineValue(item)
+                        ?: return NuxMachineReply.Failure(
+                            NuxMachineFailure(
+                                code = NuxMachineFailure.Code.SHAPE,
+                                reason = "unsupported_reply_value",
+                                message = "Extern reply field at index $index is not a scalar Primer reply value",
+                            ),
+                        )
+                    encoded.add(scalar)
+                }
+                NuxMachineReply.Answer(encoded)
+            }
+            is NuxExternResult.Failure -> NuxMachineReply.Failure(
+                NuxMachineFailure(
+                    code = result.code.toMachineCode(),
+                    reason = result.reason,
+                    message = result.message,
+                ),
+            )
+        }
+
+        private fun toScalarMachineValue(value: NuxValue): NuxMachineValue? = when (value) {
+            NuxValue.Null -> NuxMachineValue.NothingValue
+            is NuxValue.Bool -> NuxMachineValue.BoolValue(value.value)
+            is NuxValue.Number -> if (value.value.isFinite()) NuxMachineValue.NumberValue(value.value) else null
+            is NuxValue.StringValue -> NuxMachineValue.TextValue(value.value)
+            is NuxValue.DurationMillis,
+            is NuxValue.MomentMillis,
+            is NuxValue.ListValue,
+            is NuxValue.Record,
+            -> null
+        }
+    }
+}
+
+/**
+ * Fallback [NuxMachineStore] handed to [ai.nuxie.sdk.nux.NuxMachineEdge] when
+ * standalone [NuxExternRouter] intercepts all client calls.
+ */
+internal object NuxStandaloneFallbackStore : NuxMachineStore {
+    override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> {
+        val label = NuxExternKey(library = call.library, name = call.externName).displayName
+        return CompletableDeferred(
+            NuxMachineReply.Failure(
+                NuxMachineFailure(
+                    code = NuxMachineFailure.Code.REFUSED,
+                    reason = "unhandled_extern",
+                    message = "No host handler registered for extern '$label'",
+                ),
+            ),
+        )
+    }
+}

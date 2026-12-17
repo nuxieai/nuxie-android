@@ -21,6 +21,7 @@ internal enum class NuxWithdrawal {
 
 /** One scalar event property value handed to a Nux Experience (`bool`, finite `number`, or `text`). */
 internal sealed class NuxEventValue {
+    data object NothingValue : NuxEventValue()
     data class BoolValue(val value: Boolean) : NuxEventValue()
     data class NumberValue(val value: Double) : NuxEventValue()
     data class TextValue(val value: String) : NuxEventValue()
