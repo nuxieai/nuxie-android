@@ -168,6 +168,9 @@ dependencies {
   implementation(libs.androidx.browser)
   // Brief 10 Q2: Material owns modal sheet presentation and drag dismissal.
   implementation(libs.google.material)
+  // Standalone NuxFragment extends androidx.fragment.app.Fragment (already
+  // shipped transitively via Material 1.12.0); expose as api for consumers.
+  api(libs.androidx.fragment)
   // StoreProduct exposes ProductDetails, so Billing is part of consumers'
   // compile classpath. Use the plain artifact: billing-ktx ships Kotlin 2.2
   // metadata this repo's pinned compiler cannot read.

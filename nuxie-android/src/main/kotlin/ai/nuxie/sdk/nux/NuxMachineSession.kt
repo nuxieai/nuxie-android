@@ -222,7 +222,7 @@ internal sealed class NuxMachineWorldWord {
     data class Clear(val clear: Boolean) : NuxMachineWorldWord()
 }
 
-/** What starts a record in a Nux Experience: a committed client event or a server copy. */
+/** What starts a record in a Nux Experience: a committed client event, a server copy, or standalone resume-or-event. */
 internal sealed class NuxRecordStart {
     data class Event(
         val name: String,
@@ -237,6 +237,16 @@ internal sealed class NuxRecordStart {
 
         override fun hashCode(): Int = bytes.contentHashCode()
     }
+
+    /**
+     * Standalone checkpoint-first startup: attempts `resume()` before falling
+     * back to starting a fresh record with [name] / [values] (or emitting
+     * `NotStarted` when [name] is `null` and no checkpoint was open).
+     */
+    data class ResumeOrEvent(
+        val name: String?,
+        val values: Map<String, NuxEventValue> = emptyMap(),
+    ) : NuxRecordStart()
 }
 
 /** Structured errors raised by [NuxMachineSession] matching iOS `NuxieMachineError`. */

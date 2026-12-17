@@ -29,6 +29,7 @@ cc_binary(
 
 SDK_DEPS = [
     "@sdk_maven//:androidx_browser_browser",
+    "@sdk_maven//:androidx_fragment_fragment",
     "@sdk_maven//:androidx_sqlite_sqlite_framework",
     "@sdk_maven//:com_android_billingclient_billing",
     "@sdk_maven//:com_google_android_material_material",

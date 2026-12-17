@@ -381,6 +381,44 @@ public final class ai/nuxie/nux/NuxFailureCode : java/lang/Enum {
 	public static fun values ()[Lai/nuxie/nux/NuxFailureCode;
 }
 
+public final class ai/nuxie/nux/NuxFragment : androidx/fragment/app/Fragment {
+	public static final field Companion Lai/nuxie/nux/NuxFragment$Companion;
+	public fun <init> ()V
+	public final fun attach (Lai/nuxie/nux/NuxLoadedBundle;)V
+	public final fun attach (Lai/nuxie/nux/NuxLoadedBundle;Lai/nuxie/nux/NuxConfiguration;)V
+	public static synthetic fun attach$default (Lai/nuxie/nux/NuxFragment;Lai/nuxie/nux/NuxLoadedBundle;Lai/nuxie/nux/NuxConfiguration;ILjava/lang/Object;)V
+	public final fun dismiss (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun dismiss (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun dismiss$default (Lai/nuxie/nux/NuxFragment;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun getNuxSurfaceView ()Lai/nuxie/nux/NuxSurfaceView;
+	public final fun getOutcome ()Lai/nuxie/nux/NuxOutcome;
+	public final fun handleBackPress ()Z
+	public final fun load (Lai/nuxie/nux/NuxSource;)V
+	public final fun load (Lai/nuxie/nux/NuxSource;Lai/nuxie/nux/NuxConfiguration;)V
+	public static synthetic fun load$default (Lai/nuxie/nux/NuxFragment;Lai/nuxie/nux/NuxSource;Lai/nuxie/nux/NuxConfiguration;ILjava/lang/Object;)V
+	public static final fun newInstance (Lai/nuxie/nux/NuxLoadedBundle;)Lai/nuxie/nux/NuxFragment;
+	public static final fun newInstance (Lai/nuxie/nux/NuxLoadedBundle;Lai/nuxie/nux/NuxConfiguration;)Lai/nuxie/nux/NuxFragment;
+	public static final fun newInstance (Lai/nuxie/nux/NuxSource;)Lai/nuxie/nux/NuxFragment;
+	public static final fun newInstance (Lai/nuxie/nux/NuxSource;Lai/nuxie/nux/NuxConfiguration;)Lai/nuxie/nux/NuxFragment;
+	public fun onCreateView (Landroid/view/LayoutInflater;Landroid/view/ViewGroup;Landroid/os/Bundle;)Landroid/view/View;
+	public fun onDestroyView ()V
+	public final fun onOutcome (Lkotlin/jvm/functions/Function1;)V
+	public final fun setColorScheme (Lai/nuxie/nux/NuxColorSchemeMode;)V
+	public final fun setResource (Ljava/lang/String;Lai/nuxie/nux/NuxValue;)V
+	public final fun updateAdapters (Ljava/util/Map;Ljava/util/Map;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;)V
+	public final fun updateHandlers (Ljava/util/Map;Ljava/util/Map;)V
+	public final fun updateResources (Ljava/util/Map;)V
+}
+
+public final class ai/nuxie/nux/NuxFragment$Companion {
+	public final fun newInstance (Lai/nuxie/nux/NuxLoadedBundle;)Lai/nuxie/nux/NuxFragment;
+	public final fun newInstance (Lai/nuxie/nux/NuxLoadedBundle;Lai/nuxie/nux/NuxConfiguration;)Lai/nuxie/nux/NuxFragment;
+	public final fun newInstance (Lai/nuxie/nux/NuxSource;)Lai/nuxie/nux/NuxFragment;
+	public final fun newInstance (Lai/nuxie/nux/NuxSource;Lai/nuxie/nux/NuxConfiguration;)Lai/nuxie/nux/NuxFragment;
+	public static synthetic fun newInstance$default (Lai/nuxie/nux/NuxFragment$Companion;Lai/nuxie/nux/NuxLoadedBundle;Lai/nuxie/nux/NuxConfiguration;ILjava/lang/Object;)Lai/nuxie/nux/NuxFragment;
+	public static synthetic fun newInstance$default (Lai/nuxie/nux/NuxFragment$Companion;Lai/nuxie/nux/NuxSource;Lai/nuxie/nux/NuxConfiguration;ILjava/lang/Object;)Lai/nuxie/nux/NuxFragment;
+}
+
 public final class ai/nuxie/nux/NuxLoadedBundle {
 	public final fun getAllowsHostExterns ()Z
 	public final fun getAllowsScripts ()Z
@@ -589,6 +627,17 @@ public final class ai/nuxie/nux/NuxPlayBillingAdapter : ai/nuxie/nux/NuxStoreDel
 public final class ai/nuxie/nux/NuxPlayBillingAdapter$Companion {
 }
 
+public final class ai/nuxie/nux/NuxPresentationHandle {
+	public final fun dismiss (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun dismiss (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun dismiss$default (Lai/nuxie/nux/NuxPresentationHandle;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun getOutcome ()Lai/nuxie/nux/NuxOutcome;
+	public final fun setColorScheme (Lai/nuxie/nux/NuxColorSchemeMode;)V
+	public final fun setResource (Ljava/lang/String;Lai/nuxie/nux/NuxValue;)V
+	public final fun updateHandlers (Ljava/util/Map;Ljava/util/Map;)V
+	public final fun updateResources (Ljava/util/Map;)V
+}
+
 public final class ai/nuxie/nux/NuxPresentationMode : java/lang/Enum {
 	public static final field AUTOMATIC Lai/nuxie/nux/NuxPresentationMode;
 	public static final field INLINE_ONLY Lai/nuxie/nux/NuxPresentationMode;
@@ -596,6 +645,16 @@ public final class ai/nuxie/nux/NuxPresentationMode : java/lang/Enum {
 	public static fun getEntries ()Lkotlin/enums/EnumEntries;
 	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/nux/NuxPresentationMode;
 	public static fun values ()[Lai/nuxie/nux/NuxPresentationMode;
+}
+
+public final class ai/nuxie/nux/NuxPresenter {
+	public static final field INSTANCE Lai/nuxie/nux/NuxPresenter;
+	public static final fun present (Landroid/app/Activity;Lai/nuxie/nux/NuxLoadedBundle;)Lai/nuxie/nux/NuxPresentationHandle;
+	public static final fun present (Landroid/app/Activity;Lai/nuxie/nux/NuxLoadedBundle;Lai/nuxie/nux/NuxConfiguration;)Lai/nuxie/nux/NuxPresentationHandle;
+	public static final fun present (Landroid/app/Activity;Lai/nuxie/nux/NuxSource;)Lai/nuxie/nux/NuxPresentationHandle;
+	public static final fun present (Landroid/app/Activity;Lai/nuxie/nux/NuxSource;Lai/nuxie/nux/NuxConfiguration;)Lai/nuxie/nux/NuxPresentationHandle;
+	public static synthetic fun present$default (Landroid/app/Activity;Lai/nuxie/nux/NuxLoadedBundle;Lai/nuxie/nux/NuxConfiguration;ILjava/lang/Object;)Lai/nuxie/nux/NuxPresentationHandle;
+	public static synthetic fun present$default (Landroid/app/Activity;Lai/nuxie/nux/NuxSource;Lai/nuxie/nux/NuxConfiguration;ILjava/lang/Object;)Lai/nuxie/nux/NuxPresentationHandle;
 }
 
 public final class ai/nuxie/nux/NuxPublicKey {
@@ -867,6 +926,37 @@ public final class ai/nuxie/nux/NuxStorePurchaseStatus : java/lang/Enum {
 	public final fun getWireValue ()Ljava/lang/String;
 	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/nux/NuxStorePurchaseStatus;
 	public static fun values ()[Lai/nuxie/nux/NuxStorePurchaseStatus;
+}
+
+public final class ai/nuxie/nux/NuxSurfaceView : android/widget/FrameLayout {
+	public fun <init> (Landroid/content/Context;)V
+	public fun <init> (Landroid/content/Context;Lai/nuxie/nux/NuxLoadedBundle;)V
+	public fun <init> (Landroid/content/Context;Lai/nuxie/nux/NuxLoadedBundle;Lai/nuxie/nux/NuxConfiguration;)V
+	public synthetic fun <init> (Landroid/content/Context;Lai/nuxie/nux/NuxLoadedBundle;Lai/nuxie/nux/NuxConfiguration;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (Landroid/content/Context;Lai/nuxie/nux/NuxSource;)V
+	public fun <init> (Landroid/content/Context;Lai/nuxie/nux/NuxSource;Lai/nuxie/nux/NuxConfiguration;)V
+	public synthetic fun <init> (Landroid/content/Context;Lai/nuxie/nux/NuxSource;Lai/nuxie/nux/NuxConfiguration;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (Landroid/content/Context;Landroid/util/AttributeSet;)V
+	public fun <init> (Landroid/content/Context;Landroid/util/AttributeSet;I)V
+	public synthetic fun <init> (Landroid/content/Context;Landroid/util/AttributeSet;IILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun attach (Lai/nuxie/nux/NuxLoadedBundle;)V
+	public final fun attach (Lai/nuxie/nux/NuxLoadedBundle;Lai/nuxie/nux/NuxConfiguration;)V
+	public static synthetic fun attach$default (Lai/nuxie/nux/NuxSurfaceView;Lai/nuxie/nux/NuxLoadedBundle;Lai/nuxie/nux/NuxConfiguration;ILjava/lang/Object;)V
+	public final fun dismiss (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun dismiss (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun dismiss$default (Lai/nuxie/nux/NuxSurfaceView;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun getOutcome ()Lai/nuxie/nux/NuxOutcome;
+	public final fun handleBackPress ()Z
+	public final fun load (Lai/nuxie/nux/NuxSource;)V
+	public final fun load (Lai/nuxie/nux/NuxSource;Lai/nuxie/nux/NuxConfiguration;)V
+	public static synthetic fun load$default (Lai/nuxie/nux/NuxSurfaceView;Lai/nuxie/nux/NuxSource;Lai/nuxie/nux/NuxConfiguration;ILjava/lang/Object;)V
+	public final fun onOutcome (Lkotlin/jvm/functions/Function1;)V
+	public final fun setColorScheme (Lai/nuxie/nux/NuxColorSchemeMode;)V
+	public final fun setResource (Ljava/lang/String;Lai/nuxie/nux/NuxValue;)V
+	public final fun teardown ()V
+	public final fun updateAdapters (Ljava/util/Map;Ljava/util/Map;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;)V
+	public final fun updateHandlers (Ljava/util/Map;Ljava/util/Map;)V
+	public final fun updateResources (Ljava/util/Map;)V
 }
 
 public abstract class ai/nuxie/nux/NuxTrustPolicy {

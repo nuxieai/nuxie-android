@@ -333,7 +333,7 @@ internal class NuxMachineEdge(
     }
 
     /** Resumes an open standalone checkpoint restored before starting. */
-    suspend fun resume(nowMillis: Long): Boolean = inTurnResult(false) {
+    override suspend fun resume(nowMillis: Long): Boolean = inTurnResult(false) {
         try {
             val (resumed, rows) = session.resume(nowMillis)
             if (resumed || rows.isNotEmpty()) {
@@ -355,11 +355,11 @@ internal class NuxMachineEdge(
      * [NuxMachineError.ResourceDoesNotFit]) are rethrown directly without
      * faulting the running session.
      */
-    suspend fun setResourceJson(
+    override suspend fun setResourceJson(
         name: String,
         json: String,
         nowMillis: Long,
-        onApplied: (() -> Unit)? = null,
+        onApplied: (() -> Unit)?,
     ) {
         withContext(presenterDispatcher) {
             synchronized(sessionLock) {

@@ -1,0 +1,1095 @@
+package ai.nuxie.nux
+
+import ai.nuxie.sdk.logging.NuxieLog
+import ai.nuxie.sdk.nux.AndroidNuxFrameLoop
+import ai.nuxie.sdk.nux.AndroidNuxPageSurfaceView
+import ai.nuxie.sdk.nux.AndroidNuxPlatformFonts
+import ai.nuxie.sdk.nux.AndroidNuxSegmentHost
+import ai.nuxie.sdk.nux.NuxClock
+import ai.nuxie.sdk.nux.NuxMachineEdge
+import ai.nuxie.sdk.nux.NuxMachineEdgeFault
+import ai.nuxie.sdk.nux.NuxMachineEdgeReport
+import ai.nuxie.sdk.nux.NuxMachineEnvironment
+import ai.nuxie.sdk.nux.NuxMachineError
+import ai.nuxie.sdk.nux.NuxMachineHostRow
+import ai.nuxie.sdk.nux.NuxMachinePresentationMode
+import ai.nuxie.sdk.nux.NuxMachinePresenterEdge
+import ai.nuxie.sdk.nux.NuxMachineSegmentHost
+import ai.nuxie.sdk.nux.NuxMachineSession
+import ai.nuxie.sdk.nux.NuxMachineSheetPresenter
+import ai.nuxie.sdk.nux.NuxMachineSheetStatus
+import ai.nuxie.sdk.nux.NuxMachineWorldWord
+import ai.nuxie.sdk.nux.NuxRecordStart
+import ai.nuxie.sdk.runtime.NuxMachineNativeSession
+import ai.nuxie.sdk.runtime.NuxieAndroidVulkanRenderer
+import ai.nuxie.sdk.runtime.NuxieMachineVideoPlayback
+import ai.nuxie.sdk.runtime.NuxieRuntime
+import android.app.Activity
+import android.content.Context
+import android.content.res.Configuration
+import android.os.Handler
+import android.os.Looper
+import android.util.AttributeSet
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import java.io.File
+import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal sealed class NuxStandaloneSourceSpec {
+    data class Source(val source: NuxSource) : NuxStandaloneSourceSpec()
+    data class Loaded(val bundle: NuxLoadedBundle) : NuxStandaloneSourceSpec()
+}
+
+/**
+ * Shared standalone UI lifecycle controller backing [NuxSurfaceView],
+ * [NuxFragment], and [NuxPresenter].
+ *
+ * Loads & verifies a standalone `.nux` bundle off the main thread, restores any
+ * configured local checkpoint, wires [AndroidNuxSegmentHost] +
+ * [AndroidNuxPageSurfaceView] + [AndroidNuxFrameLoop] + [NuxMachineSheetPresenter],
+ * manages reactive `resources`, routes `(library, name)` client externs via
+ * [NuxExternRouter], and emits a single terminal [NuxOutcome] on the main thread.
+ */
+internal class NuxStandalonePresentationController(
+    context: Context,
+    private val inlineContainer: FrameLayout?,
+    private val presentationModeOverride: NuxMachinePresentationMode?,
+    private val sourceSpec: NuxStandaloneSourceSpec,
+    private val configuration: NuxConfiguration,
+    private val sessionOpener: (ByteArray) -> NuxMachineNativeSession = { planBytes ->
+        NuxMachineNativeSession.openStandalone(planBytes)
+    },
+    private val customEdgeBuilder: (
+        (
+            session: NuxMachineSession,
+            bundle: NuxLoadedBundle,
+            keepDisk: ((ByteArray) -> Boolean)?,
+            router: NuxExternRouter,
+            onReport: (NuxMachineEdgeReport) -> Unit,
+        ) -> NuxMachinePresenterEdge
+    )? = null,
+    private val runtime: NuxieRuntime = NuxieRuntime.shared,
+    private val rendererFactory: (pixelWidth: Int, pixelHeight: Int) -> NuxieAndroidVulkanRenderer? = { w, h ->
+        runtime.newAndroidVulkanRenderer(w, h)
+    },
+    private val platformFontBytes: (italic: Boolean) -> ByteArray? = AndroidNuxPlatformFonts.shared::load,
+    private val frameScheduler: ((callback: (Long) -> Unit) -> Unit)? = null,
+    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val workDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val clockMillis: () -> Long = System::currentTimeMillis,
+    private val worldMonitorFactory: (
+        onClockChange: (NuxClock) -> Unit,
+        onOnlineChange: (Boolean) -> Unit,
+        onPresenceChange: (Boolean) -> Unit,
+    ) -> NuxWorldMonitorHandle? = defaultWorldMonitorFactory(
+        appContext = context.applicationContext ?: context,
+        initialActivityRef = WeakReference(NuxStandaloneWorldMonitor.unwrapActivity(context)),
+    ),
+    private val onFinishedShowing: (() -> Unit)? = null,
+) {
+    private val viewContext: Context = context
+    private val appContext: Context = context.applicationContext ?: context
+    private val initialActivityRef: WeakReference<Activity?> =
+        WeakReference(NuxStandaloneWorldMonitor.unwrapActivity(context))
+    private val stateLock = Any()
+    private val mainScope = CoroutineScope(SupervisorJob() + mainDispatcher)
+    private val sessionClosed = AtomicBoolean(false)
+
+    private val router: NuxExternRouter
+    private var ownedStoreAdapter: NuxPlayBillingAdapter?
+    private var outcomeHandler: ((NuxOutcome) -> Unit)? = configuration.onOutcome
+    private var currentColorScheme: NuxColorSchemeMode = configuration.colorScheme
+    private val appliedResources = LinkedHashMap<String, NuxValue>()
+    private val pendingResources = LinkedHashMap<String, NuxValue>(configuration.resources)
+    private val inFlightResourceKeys = HashSet<String>()
+
+    private var didStart = false
+    private var isTornDown = false
+    private var presenterStarted = false
+    private var edgeOwnedByPresenter = false
+    private var emittedOutcome = false
+    private var dismissedExplicitly = false
+    private var explicitDismissReason: String? = null
+    private var receivedDismissRow = false
+    private var machineDismissReason: String? = null
+    private var lastFault: NuxMachineEdgeFault? = null
+
+    private var loadJob: Job? = null
+    private var machineSession: NuxMachineNativeSession? = null
+    private var checkpointWriter: NuxCheckpointWriter? = null
+    private var worldMonitor: NuxWorldMonitorHandle? = null
+    private var segmentHost: AndroidNuxSegmentHost? = null
+    private var presenter: NuxMachineSheetPresenter? = null
+
+    @Volatile
+    var outcome: NuxOutcome? = null
+        private set
+
+    internal val activeSegmentHostForTesting: AndroidNuxSegmentHost?
+        get() = synchronized(stateLock) { segmentHost }
+
+    internal val activePresenterForTesting: NuxMachineSheetPresenter?
+        get() = synchronized(stateLock) { presenter }
+
+    init {
+        val (effectiveApp, effectiveStore, ownedStore) = bindAdapters(
+            app = configuration.app,
+            store = configuration.store,
+        )
+        ownedStoreAdapter = ownedStore
+        router = NuxExternRouter(
+            sendHandlers = configuration.sendHandlers,
+            sourceHandlers = configuration.sourceHandlers,
+            app = effectiveApp,
+            store = effectiveStore,
+        )
+    }
+
+    fun startIfNeeded() {
+        val shouldStart = synchronized(stateLock) {
+            if (didStart || isTornDown || dismissedExplicitly) {
+                false
+            } else {
+                didStart = true
+                true
+            }
+        }
+        if (!shouldStart) return
+
+        val job = mainScope.launch {
+            try {
+                val loaded = when (sourceSpec) {
+                    is NuxStandaloneSourceSpec.Loaded -> sourceSpec.bundle
+                    is NuxStandaloneSourceSpec.Source -> {
+                        val loader = configuration.loader ?: NuxLoader(appContext)
+                        withContext(ioDispatcher) {
+                            loader.load(sourceSpec.source, viewContext)
+                        }
+                    }
+                }
+                if (!isActive || isStopped()) return@launch
+                mount(loaded)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                if (!isStopped()) {
+                    stopWorldMonitor()
+                    if (!synchronized(stateLock) { edgeOwnedByPresenter }) {
+                        closeSessionOnce()
+                        closeOwnedStore()
+                    }
+                    emitOutcomeOnce(NuxOutcome.Failed(mapError(error)))
+                    notifyFinishedIfNotShowing()
+                }
+            }
+        }
+        synchronized(stateLock) {
+            if (isTornDown || dismissedExplicitly) {
+                job.cancel()
+            } else {
+                loadJob = job
+            }
+        }
+    }
+
+    fun updateResources(resources: Map<String, NuxValue>) {
+        if (resources.isEmpty()) return
+        val shouldFlush = synchronized(stateLock) {
+            if (isTornDown || dismissedExplicitly) return
+            pendingResources.putAll(resources)
+            presenterStarted
+        }
+        if (shouldFlush) {
+            mainScope.launch { flushPendingResources() }
+        }
+    }
+
+    fun setResource(name: String, value: NuxValue) {
+        updateResources(mapOf(name to value))
+    }
+
+    fun updateHandlers(
+        sendHandlers: Map<NuxExternKey, NuxExternHandler>,
+        sourceHandlers: Map<NuxExternKey, NuxExternHandler>,
+    ) {
+        router.updateHandlers(sendHandlers = sendHandlers, sourceHandlers = sourceHandlers)
+    }
+
+    fun updateAdapters(
+        sendHandlers: Map<NuxExternKey, NuxExternHandler>,
+        sourceHandlers: Map<NuxExternKey, NuxExternHandler>,
+        app: NuxAppAdapter?,
+        store: NuxStoreDelegate?,
+    ) {
+        val (effectiveApp, effectiveStore, newOwnedStore) = bindAdapters(app = app, store = store)
+        val previousOwned = synchronized(stateLock) {
+            val prev = ownedStoreAdapter
+            ownedStoreAdapter = newOwnedStore
+            if (prev !== newOwnedStore) prev else null
+        }
+        router.update(
+            sendHandlers = sendHandlers,
+            sourceHandlers = sourceHandlers,
+            app = effectiveApp,
+            store = effectiveStore,
+        )
+        runCatching { previousOwned?.close() }
+    }
+
+    fun setColorScheme(mode: NuxColorSchemeMode) {
+        val host = synchronized(stateLock) {
+            currentColorScheme = mode
+            segmentHost
+        }
+        host?.setColorSchemeMode(mode.toMachineMode())
+    }
+
+    fun onConfigurationChanged() {
+        val activePresenter = synchronized(stateLock) { presenter }
+        activePresenter?.onEnvironmentChanged()
+    }
+
+    fun onOutcome(handler: ((NuxOutcome) -> Unit)?) {
+        synchronized(stateLock) {
+            outcomeHandler = handler
+        }
+    }
+
+    fun handleBackPress(): Boolean {
+        val host = synchronized(stateLock) {
+            if (isTornDown) null else segmentHost
+        } ?: return false
+        return host.handleBackPress()
+    }
+
+    suspend fun dismiss(reason: String? = null) {
+        val (writer, activePresenter, currentLoadJob) = synchronized(stateLock) {
+            dismissedExplicitly = true
+            if (reason != null || explicitDismissReason == null) {
+                explicitDismissReason = reason
+            }
+            receivedDismissRow = true
+            Triple(checkpointWriter, presenter, loadJob)
+        }
+        withContext(NonCancellable) {
+            withContext(ioDispatcher) {
+                if (writer != null) {
+                    writer.retireAndRemove()
+                } else {
+                    NuxCheckpointWriter.removeFile(configuration.persistenceFile)
+                }
+            }
+            currentLoadJob?.cancelAndJoin()
+            val livePresenter = synchronized(stateLock) { presenter } ?: activePresenter
+            livePresenter?.dismissPresented()
+            teardown()
+            val latestWriter = synchronized(stateLock) { checkpointWriter } ?: writer
+            withContext(ioDispatcher) {
+                if (latestWriter != null) {
+                    latestWriter.retireAndRemove()
+                } else {
+                    NuxCheckpointWriter.removeFile(configuration.persistenceFile)
+                }
+            }
+            val finalReason = synchronized(stateLock) { explicitDismissReason ?: machineDismissReason }
+            emitOutcomeOnce(NuxOutcome.Dismissed(finalReason))
+            notifyFinishedIfNotShowing()
+        }
+    }
+
+    fun teardown() {
+        val jobToCancel: Job?
+        val activePresenter: NuxMachineSheetPresenter?
+        val closeSessionNow: Boolean
+        synchronized(stateLock) {
+            if (isTornDown) return
+            isTornDown = true
+            presenterStarted = false
+            inFlightResourceKeys.clear()
+            jobToCancel = loadJob.also { loadJob = null }
+            activePresenter = presenter.also { presenter = null }
+            segmentHost = null
+            closeSessionNow = !edgeOwnedByPresenter
+        }
+        jobToCancel?.cancel()
+        stopWorldMonitor()
+        activePresenter?.end()
+        if (closeSessionNow) {
+            closeSessionOnce()
+            closeOwnedStore()
+        }
+        mainScope.cancel()
+        onFinishedShowing?.invoke()
+    }
+
+    private suspend fun mount(loadedBundle: NuxLoadedBundle) {
+        val nowMs = clockMillis()
+
+        val monitor = worldMonitorFactory(
+            { clock ->
+                synchronized(stateLock) { presenter }?.world(NuxMachineWorldWord.Clock(clock))
+            },
+            { online ->
+                synchronized(stateLock) { presenter }?.world(NuxMachineWorldWord.Online(online))
+            },
+            { here ->
+                val activePresenter = synchronized(stateLock) { presenter }
+                val at = clockMillis()
+                val token = activePresenter?.receivePresence(here, at)
+                if (activePresenter != null && token != null) {
+                    mainScope.launch { activePresenter.tellPresences(token) }
+                }
+            },
+        )
+        synchronized(stateLock) {
+            if (isTornDown || dismissedExplicitly) {
+                monitor?.stop()
+                return
+            }
+            worldMonitor = monitor
+        }
+        val initialOnline = monitor?.startAndReadInitialOnline() ?: true
+        if (isStopped()) {
+            stopWorldMonitor()
+            return
+        }
+
+        // Open standalone session, read optional checkpoint, and apply initial state off-main.
+        // Keep `session` strictly thread-local to this block until preparation completes so
+        // synchronous teardown on main can never close it concurrently with native prep calls.
+        val prepared = withContext(ioDispatcher) {
+            val session = try {
+                sessionOpener(loadedBundle.planBytes())
+            } catch (machineError: NuxMachineError) {
+                throw NuxSession.mapMachineError("session.open", machineError)
+            }
+            try {
+                if (isStopped()) {
+                    runCatching { session.close() }
+                    return@withContext null
+                }
+
+                val persistenceFile = configuration.persistenceFile
+                var restoredDiskBytes: ByteArray? = null
+                if (persistenceFile != null && persistenceFile.isFile) {
+                    val kept = runCatching { persistenceFile.readBytes() }.getOrNull()
+                    if (kept != null && kept.isNotEmpty()) {
+                        try {
+                            session.restore(kept)
+                            restoredDiskBytes = kept
+                        } catch (_: Throwable) {
+                            NuxieLog.w(
+                                LOG_TAG,
+                                "Discarding incompatible standalone checkpoint",
+                                null,
+                                NuxieLog.sensitive("file", persistenceFile.name),
+                            )
+                        }
+                    }
+                }
+
+                val colorMode = synchronized(stateLock) { currentColorScheme.toMachineMode() }
+                val initialEnv = NuxMachineEnvironment.fromContext(
+                    context = liveInitialActivity() ?: viewContext,
+                    colorSchemeMode = colorMode,
+                )
+                runCatching { session.setEnvironment(initialEnv, nowMs) }
+                runCatching { session.setClock(NuxClock(), nowMs) }
+                runCatching { session.setOnline(initialOnline, nowMs) }
+                runCatching { session.setClear(true, nowMs) }
+
+                val initialResources = synchronized(stateLock) { LinkedHashMap(pendingResources) }
+                NuxSession.applyInitialResources(initialResources, session, nowMs)
+                synchronized(stateLock) {
+                    appliedResources.clear()
+                    appliedResources.putAll(initialResources)
+                }
+
+                val starts = runCatching { session.startEvents() }.getOrDefault(emptySet())
+                val clientEvents = NuxSession.uniqueClientStartEvents(starts)
+                val beginning: NuxRecordStart = if (persistenceFile != null) {
+                    val fresh = runCatching {
+                        NuxSession.resolveStartEvent(configuration.startEvent, clientEvents) to
+                            NuxSession.encodeEventValues(configuration.startArguments)
+                    }.getOrNull()
+                    NuxRecordStart.ResumeOrEvent(
+                        name = fresh?.first,
+                        values = fresh?.second ?: emptyMap(),
+                    )
+                } else {
+                    val resolved = NuxSession.resolveStartEvent(configuration.startEvent, clientEvents)
+                    val encoded = NuxSession.encodeEventValues(configuration.startArguments)
+                    NuxRecordStart.Event(resolved, encoded)
+                }
+
+                if (isStopped()) {
+                    runCatching { session.close() }
+                    return@withContext null
+                }
+
+                val writer = persistenceFile?.let { NuxCheckpointWriter(it, initialBytes = restoredDiskBytes) }
+                Triple(session, beginning, writer)
+            } catch (error: Throwable) {
+                runCatching { session.close() }
+                throw error
+            }
+        } ?: return
+
+        val (session, beginning, writer) = prepared
+        val adopted = synchronized(stateLock) {
+            if (isTornDown || dismissedExplicitly) {
+                false
+            } else {
+                machineSession = session
+                checkpointWriter = writer
+                true
+            }
+        }
+        if (!adopted) {
+            stopWorldMonitor()
+            runCatching { session.close() }
+            closeOwnedStore()
+            return
+        }
+        val keepDisk: ((ByteArray) -> Boolean)? = writer?.let { w -> { bytes -> w.writeIfActive(bytes) } }
+
+        var activeNativeEdge: NuxMachineEdge? = null
+        lateinit var createdPresenter: NuxMachineSheetPresenter
+        lateinit var frameLoop: AndroidNuxFrameLoop
+
+        val loopScope = CoroutineScope(SupervisorJob() + mainDispatcher)
+        frameLoop = AndroidNuxFrameLoop(
+            onFrame = { frameTimeNanos, elapsedSeconds ->
+                loopScope.launch {
+                    val keepGoing = createdPresenter.onFrameTick(
+                        elapsedSeconds = elapsedSeconds,
+                        monotonicSeconds = frameTimeNanos / 1_000_000_000.0,
+                    )
+                    if (keepGoing) {
+                        frameLoop.requestFrame()
+                    } else {
+                        frameLoop.markIdle()
+                    }
+                }
+            },
+            scheduleFrame = frameScheduler ?: AndroidNuxFrameLoop.defaultChoreographerScheduler(),
+        )
+
+        val effectiveMode = presentationModeOverride ?: configuration.presentationMode.toMachineMode()
+        val colorMode = synchronized(stateLock) { currentColorScheme.toMachineMode() }
+        val host = AndroidNuxSegmentHost(
+            activity = liveInitialActivity(),
+            colorSchemeMode = colorMode,
+            pageContentFactory = { ctx, presented ->
+                AndroidNuxPageSurfaceView(
+                    context = ctx,
+                    shown = presented.shown,
+                    onSurfaceAvailable = { shown, surface, w, h, density ->
+                        createdPresenter.scheduleEdgeTurn {
+                            activeNativeEdge?.attachSurface(shown, surface, w, h, density)
+                        }
+                    },
+                    onSurfaceSizeChanged = { shown, w, h, density ->
+                        createdPresenter.scheduleEdgeTurn {
+                            activeNativeEdge?.resizeSurface(shown, w, h, density)
+                        }
+                    },
+                    onSurfaceDestroyed = { shown ->
+                        createdPresenter.scheduleEdgeTurn {
+                            activeNativeEdge?.detachSurface(shown)
+                        }
+                    },
+                    onPointers = { shown, pointers ->
+                        activeNativeEdge?.queuePointers(shown, pointers)
+                    },
+                )
+            },
+            onRequestFrame = { frameLoop.requestFrame() },
+            inlineContainer = inlineContainer,
+            presentationMode = effectiveMode,
+            hostContext = viewContext,
+        )
+
+        val managedHost = object : NuxMachineSegmentHost by host {
+            override fun onReleased() {
+                frameLoop.stop()
+                loopScope.cancel()
+                host.onReleased()
+            }
+        }
+
+        createdPresenter = NuxMachineSheetPresenter(
+            segmentHost = managedHost,
+            edgeBuilder = { rawSession, onReport ->
+                val built: NuxMachinePresenterEdge = if (customEdgeBuilder != null) {
+                    customEdgeBuilder.invoke(rawSession, loadedBundle, keepDisk, router, onReport)
+                } else {
+                    val nativeSession = rawSession as? NuxMachineNativeSession
+                        ?: error("Expected NuxMachineNativeSession for standalone NuxMachineEdge")
+                    val nativeEdge = NuxMachineEdge(
+                        session = nativeSession,
+                        store = NuxStandaloneFallbackStore,
+                        byteSource = loadedBundle.asMachineByteSource(),
+                        keepDisk = keepDisk,
+                        tracked = {},
+                        serverCall = {},
+                        onReport = onReport,
+                        runtime = runtime,
+                        rendererFactory = rendererFactory,
+                        platformFontBytes = platformFontBytes,
+                        videoPlaybackFactory = { player, sources, viewport, needsFrame ->
+                            NuxieMachineVideoPlayback(
+                                context = appContext,
+                                player = player,
+                                sources = sources,
+                                initialViewport = viewport,
+                                onNeedsFrame = needsFrame,
+                            )
+                        },
+                        videoCacheDirectory = File(appContext.cacheDir, "nuxie/nux-videos"),
+                        onNeedsFrame = { frameLoop.requestFrame() },
+                        onContentHeightMeasured = { shown, heightDp ->
+                            host.updateContentHeight(shown, heightDp)
+                        },
+                        onPageFrame = { shown, frame ->
+                            host.updatePageFrame(shown, frame)
+                        },
+                        clockMillis = clockMillis,
+                        dispatcher = mainDispatcher,
+                        presenterDispatcher = mainDispatcher,
+                        workDispatcher = workDispatcher,
+                        scheduleOnPresenter = { work -> createdPresenter.scheduleEdgeTurn(work) },
+                        trustsNativeShaders = loadedBundle.trustsNativeShaders,
+                        callHandler = router.makeMachineCallHandler(
+                            allowsHostExterns = loadedBundle.allowsHostExterns,
+                        ),
+                        renderPages = true,
+                    )
+                    activeNativeEdge = nativeEdge
+                    nativeEdge
+                }
+                synchronized(stateLock) { edgeOwnedByPresenter = true }
+                built
+            },
+            onSheetStatus = { status -> handleSheetStatus(status) },
+            onEdgeReport = { report -> handleEdgeReport(report) },
+            onEdgeClosed = {
+                closeSessionOnce()
+                closeOwnedStore()
+            },
+            mainDispatcher = mainDispatcher,
+            clockMillis = clockMillis,
+        )
+        host.attach(createdPresenter)
+        createdPresenter.onScreenClaimChanged = {
+            notifyFinishedIfNotShowing()
+        }
+
+        val installed = synchronized(stateLock) {
+            if (isTornDown || dismissedExplicitly) {
+                false
+            } else {
+                segmentHost = host
+                presenter = createdPresenter
+                true
+            }
+        }
+        if (!installed) {
+            createdPresenter.end()
+            closeSessionOnce()
+            closeOwnedStore()
+            return
+        }
+
+        createdPresenter.start(beginning) { makeEdge -> makeEdge(session) }
+        val startedCleanly = synchronized(stateLock) {
+            if (isTornDown || dismissedExplicitly) {
+                false
+            } else {
+                presenterStarted = true
+                true
+            }
+        }
+        if (!startedCleanly) {
+            if (!synchronized(stateLock) { edgeOwnedByPresenter }) {
+                closeSessionOnce()
+                closeOwnedStore()
+            }
+            return
+        }
+        flushPendingResources()
+        notifyFinishedIfNotShowing()
+    }
+
+    private fun flushPendingResources() {
+        val (activePresenter, candidates) = synchronized(stateLock) {
+            val p = presenter
+            if (!presenterStarted || isTornDown || dismissedExplicitly || p == null) {
+                return
+            }
+            val list = ArrayList<Pair<String, NuxValue>>()
+            val sortedKeys = pendingResources.keys.sortedWith(NuxValue::compareUtf8)
+            for (key in sortedKeys) {
+                if (key in inFlightResourceKeys) continue
+                val value = pendingResources[key] ?: continue
+                if (appliedResources[key] == value) continue
+                list.add(key to value)
+            }
+            p to list
+        }
+
+        for ((key, value) in candidates) {
+            val json = try {
+                value.toResourceJson()
+            } catch (error: Throwable) {
+                NuxieLog.e(
+                    LOG_TAG,
+                    "Rejected non-encodable standalone resource",
+                    error,
+                    NuxieLog.sensitive("resource", key),
+                )
+                continue
+            }
+            val claimed = synchronized(stateLock) {
+                if (!presenterStarted || isTornDown || dismissedExplicitly || key in inFlightResourceKeys) {
+                    false
+                } else {
+                    inFlightResourceKeys.add(key)
+                    true
+                }
+            }
+            if (!claimed) continue
+
+            activePresenter.setResourceJson(key, json) { result ->
+                val needsReflush = synchronized(stateLock) {
+                    inFlightResourceKeys.remove(key)
+                    if (result.isSuccess) {
+                        appliedResources[key] = value
+                    } else {
+                        NuxieLog.e(
+                            LOG_TAG,
+                            "Reactive standalone resource update rejected",
+                            result.exceptionOrNull(),
+                            NuxieLog.sensitive("resource", key),
+                        )
+                    }
+                    presenterStarted && !isTornDown && !dismissedExplicitly && pendingResources[key] != value
+                }
+                if (needsReflush) {
+                    mainScope.launch { flushPendingResources() }
+                }
+            }
+        }
+    }
+
+    private fun handleEdgeReport(report: NuxMachineEdgeReport) {
+        synchronized(stateLock) {
+            when (report) {
+                is NuxMachineEdgeReport.Delivered -> {
+                    var sawDismiss = false
+                    var sawEnd = false
+                    for (row in report.rows) {
+                        when (row) {
+                            is NuxMachineHostRow.Dismiss -> {
+                                sawDismiss = true
+                                receivedDismissRow = true
+                                machineDismissReason = row.reason
+                            }
+                            is NuxMachineHostRow.End -> {
+                                sawEnd = true
+                            }
+                            is NuxMachineHostRow.WakeAt,
+                            is NuxMachineHostRow.Assets,
+                            -> Unit
+                        }
+                    }
+                    if (report.shown.isNotEmpty() && !sawDismiss && !sawEnd) {
+                        receivedDismissRow = false
+                        machineDismissReason = null
+                    }
+                }
+                is NuxMachineEdgeReport.Fault -> {
+                    lastFault = report.fault
+                }
+                is NuxMachineEdgeReport.NotStarted -> Unit
+            }
+        }
+    }
+
+    private fun handleSheetStatus(status: NuxMachineSheetStatus) {
+        val terminal: NuxOutcome = when (val record = status.record) {
+            NuxMachineSheetStatus.Record.NotStarted,
+            is NuxMachineSheetStatus.Record.Open,
+            -> return
+            NuxMachineSheetStatus.Record.Ended -> {
+                val (isDismiss, reason) = synchronized(stateLock) {
+                    val dismissed = dismissedExplicitly || receivedDismissRow
+                    val r = explicitDismissReason ?: machineDismissReason
+                    dismissed to r
+                }
+                if (isDismiss) NuxOutcome.Dismissed(reason) else NuxOutcome.Exited
+            }
+            is NuxMachineSheetStatus.Record.Fault -> {
+                val fault = synchronized(stateLock) { lastFault }
+                NuxOutcome.Failed(
+                    NuxError.MachineFault(
+                        code = fault?.code ?: record.code,
+                        detail = fault?.detail ?: record.code,
+                    ),
+                )
+            }
+            NuxMachineSheetStatus.Record.DidNotStart -> {
+                NuxOutcome.Failed(
+                    NuxError.StartFailed("Experience did not start for the configured event"),
+                )
+            }
+        }
+        stopWorldMonitor()
+        emitOutcomeOnce(terminal)
+        notifyFinishedIfNotShowing()
+    }
+
+    private fun emitOutcomeOnce(terminal: NuxOutcome) {
+        val handler = synchronized(stateLock) {
+            if (emittedOutcome) return
+            emittedOutcome = true
+            outcome = terminal
+            outcomeHandler
+        } ?: return
+        val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+        if (mainLooper != null && Looper.myLooper() !== mainLooper) {
+            Handler(mainLooper).post { handler.invoke(terminal) }
+        } else {
+            handler.invoke(terminal)
+        }
+    }
+
+    private fun notifyFinishedIfNotShowing() {
+        val done = synchronized(stateLock) {
+            emittedOutcome && (presenter?.screenClaim?.showing != true)
+        }
+        if (done) {
+            onFinishedShowing?.invoke()
+        }
+    }
+
+    private fun stopWorldMonitor() {
+        val toStop = synchronized(stateLock) { worldMonitor.also { worldMonitor = null } }
+        runCatching { toStop?.stop() }
+    }
+
+    private fun closeSessionOnce() {
+        val toClose = synchronized(stateLock) { machineSession.also { machineSession = null } }
+        if (toClose != null && sessionClosed.compareAndSet(false, true)) {
+            runCatching { toClose.close() }
+        }
+    }
+
+    private fun closeOwnedStore() {
+        val toClose = synchronized(stateLock) { ownedStoreAdapter.also { ownedStoreAdapter = null } }
+        runCatching { toClose?.close() }
+    }
+
+    private fun isStopped(): Boolean = synchronized(stateLock) { isTornDown || dismissedExplicitly }
+
+    private fun liveInitialActivity(): Activity? =
+        initialActivityRef.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
+
+    private fun currentActivity(): Activity? =
+        synchronized(stateLock) { worldMonitor?.currentActivity() } ?: liveInitialActivity()
+
+    private fun bindAdapters(
+        app: NuxAppAdapter?,
+        store: NuxStoreDelegate?,
+    ): Triple<NuxAppAdapter?, NuxStoreDelegate?, NuxPlayBillingAdapter?> {
+        val effectiveApp = when (app) {
+            is NuxDefaultAppAdapter -> app.withContextProvider { currentActivity() ?: appContext }
+            else -> app
+        }
+        val (effectiveStore, ownsStore) = when (store) {
+            is NuxPlayBillingAdapter -> store.bindContextIfNeeded(
+                contextProvider = { appContext },
+                activityProvider = { currentActivity() },
+            )
+            else -> store to false
+        }
+        val ownedStore = if (ownsStore) effectiveStore as? NuxPlayBillingAdapter else null
+        return Triple(effectiveApp, effectiveStore, ownedStore)
+    }
+
+    companion object {
+        private const val LOG_TAG = "NuxSurface"
+
+        internal fun mapError(error: Throwable): NuxError = when (error) {
+            is NuxError -> error
+            is NuxMachineError -> NuxSession.mapMachineError("surface", error)
+            else -> NuxError.MachineFault(code = "host.error", detail = error.message ?: error.toString())
+        }
+
+        private fun defaultWorldMonitorFactory(
+            appContext: Context,
+            initialActivityRef: WeakReference<Activity?>,
+        ): (
+            onClockChange: (NuxClock) -> Unit,
+            onOnlineChange: (Boolean) -> Unit,
+            onPresenceChange: (Boolean) -> Unit,
+        ) -> NuxWorldMonitorHandle? = { onClock, onOnline, onPresence ->
+            NuxStandaloneWorldMonitor(
+                context = appContext,
+                onClockChange = onClock,
+                onOnlineChange = onOnline,
+                onPresenceChange = onPresence,
+                initialActivityRef = initialActivityRef,
+            )
+        }
+    }
+}
+
+/**
+ * Embeddable Android [FrameLayout] view that loads, verifies, and renders a
+ * standalone `.nux` Experience inline inside its own bounds (honoring safe area
+ * inset overlap, font scale, light/dark appearance, reduced motion, and layout
+ * resizes) with zero Nuxie Cloud dependency and zero Compose requirement.
+ */
+class NuxSurfaceView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+    defStyleAttr: Int = 0,
+) : FrameLayout(context, attrs, defStyleAttr) {
+
+    private var pendingSpec: NuxStandaloneSourceSpec? = null
+    private var pendingConfiguration: NuxConfiguration = NuxConfiguration()
+    private var controller: NuxStandalonePresentationController? = null
+    private var lastOutcome: NuxOutcome? = null
+
+    /**
+     * Test seam allowing unit/Robolectric tests to inject deterministic
+     * controllers (custom dispatchers, fake sessions/edges, manual frame loop).
+     */
+    internal var controllerFactory: (
+        context: Context,
+        inlineContainer: FrameLayout,
+        spec: NuxStandaloneSourceSpec,
+        configuration: NuxConfiguration,
+    ) -> NuxStandalonePresentationController = { ctx, container, spec, config ->
+        NuxStandalonePresentationController(
+            context = ctx,
+            inlineContainer = container,
+            presentationModeOverride = null,
+            sourceSpec = spec,
+            configuration = config,
+        )
+    }
+
+    @JvmOverloads
+    constructor(
+        context: Context,
+        source: NuxSource,
+        configuration: NuxConfiguration = NuxConfiguration(),
+    ) : this(context) {
+        load(source, configuration)
+    }
+
+    @JvmOverloads
+    constructor(
+        context: Context,
+        loadedBundle: NuxLoadedBundle,
+        configuration: NuxConfiguration = NuxConfiguration(),
+    ) : this(context) {
+        attach(loadedBundle, configuration)
+    }
+
+    /** Terminal outcome emitted by the current mount, or `null` while active / unloaded. */
+    val outcome: NuxOutcome?
+        get() = controller?.outcome ?: lastOutcome
+
+    internal val activeControllerForTesting: NuxStandalonePresentationController?
+        get() = controller
+
+    /**
+     * Loads and verifies [source] and mounts the Experience into this view.
+     * Any previously mounted Experience is torn down first (preserving its
+     * persisted checkpoint, if any).
+     */
+    @JvmOverloads
+    fun load(
+        source: NuxSource,
+        configuration: NuxConfiguration = NuxConfiguration(),
+    ) {
+        configureAndStart(NuxStandaloneSourceSpec.Source(source), configuration)
+    }
+
+    /**
+     * Attaches an already-verified [loadedBundle] and mounts the Experience
+     * into this view. Any previously mounted Experience is torn down first.
+     */
+    @JvmOverloads
+    fun attach(
+        loadedBundle: NuxLoadedBundle,
+        configuration: NuxConfiguration = NuxConfiguration(),
+    ) {
+        configureAndStart(NuxStandaloneSourceSpec.Loaded(loadedBundle), configuration)
+    }
+
+    /**
+     * Reactively updates host-supplied `resource client` values without
+     * restarting the mounted Experience. Safe to call before attachment or load
+     * completion.
+     */
+    fun updateResources(resources: Map<String, NuxValue>) {
+        if (resources.isEmpty()) return
+        val merged = LinkedHashMap<String, NuxValue>(pendingConfiguration.resources)
+        merged.putAll(resources)
+        pendingConfiguration = pendingConfiguration.copy(resources = merged)
+        controller?.updateResources(resources)
+    }
+
+    /** Convenience overload updating a single host-supplied `resource client` value. */
+    fun setResource(name: String, value: NuxValue) {
+        updateResources(mapOf(name to value))
+    }
+
+    /** Replaces custom extern handlers in place without restarting the live surface. */
+    fun updateHandlers(
+        sendHandlers: Map<NuxExternKey, NuxExternHandler>,
+        sourceHandlers: Map<NuxExternKey, NuxExternHandler>,
+    ) {
+        pendingConfiguration = pendingConfiguration.copy(
+            sendHandlers = sendHandlers,
+            sourceHandlers = sourceHandlers,
+        )
+        controller?.updateHandlers(sendHandlers = sendHandlers, sourceHandlers = sourceHandlers)
+    }
+
+    /** Replaces custom extern handlers and standalone adapters in place without restarting. */
+    fun updateAdapters(
+        sendHandlers: Map<NuxExternKey, NuxExternHandler>,
+        sourceHandlers: Map<NuxExternKey, NuxExternHandler>,
+        app: NuxAppAdapter?,
+        store: NuxStoreDelegate?,
+    ) {
+        pendingConfiguration = pendingConfiguration.copy(
+            sendHandlers = sendHandlers,
+            sourceHandlers = sourceHandlers,
+            app = app,
+            store = store,
+        )
+        controller?.updateAdapters(
+            sendHandlers = sendHandlers,
+            sourceHandlers = sourceHandlers,
+            app = app,
+            store = store,
+        )
+    }
+
+    /** Updates the color scheme override on the active surface (retained before mount). */
+    fun setColorScheme(mode: NuxColorSchemeMode) {
+        pendingConfiguration = pendingConfiguration.copy(colorScheme = mode)
+        controller?.setColorScheme(mode)
+    }
+
+    /** Updates the terminal outcome callback. */
+    fun onOutcome(handler: ((NuxOutcome) -> Unit)?) {
+        pendingConfiguration = pendingConfiguration.copy(onOutcome = handler)
+        controller?.onOutcome(handler)
+    }
+
+    /**
+     * Forwards an Android Back press to the active Experience stack.
+     * Returns `true` when the Experience handled or intentionally blocked the
+     * back action (for example, popping a pushed page or dismissing an inline
+     * child sheet), or `false` when the host Activity/Fragment should handle it.
+     */
+    fun handleBackPress(): Boolean = controller?.handleBackPress() == true
+
+    /**
+     * Programmatically dismisses the active Experience, retires and deletes any
+     * persisted checkpoint (even if called before mount completes), tears down
+     * the view, and emits [NuxOutcome.Dismissed].
+     */
+    @JvmOverloads
+    suspend fun dismiss(reason: String? = null) {
+        val active = controller
+        if (active != null) {
+            active.dismiss(reason)
+            lastOutcome = active.outcome ?: NuxOutcome.Dismissed(reason)
+            controller = null
+        } else {
+            val persistenceFile = pendingConfiguration.persistenceFile
+            withContext(NonCancellable + Dispatchers.IO) {
+                NuxCheckpointWriter.removeFile(persistenceFile)
+            }
+            val dismissed = NuxOutcome.Dismissed(reason)
+            lastOutcome = dismissed
+            pendingConfiguration.onOutcome?.let { cb ->
+                val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+                if (mainLooper != null && Looper.myLooper() !== mainLooper) {
+                    Handler(mainLooper).post { cb.invoke(dismissed) }
+                } else {
+                    cb.invoke(dismissed)
+                }
+            }
+        }
+    }
+
+    /**
+     * Stops rendering and releases native resources cleanly while leaving any
+     * persisted checkpoint intact on disk for subsequent relaunches.
+     */
+    fun teardown() {
+        val active = controller ?: return
+        lastOutcome = active.outcome ?: lastOutcome
+        controller = null
+        active.teardown()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        mountIfReady()
+    }
+
+    override fun onDetachedFromWindow() {
+        teardown()
+        super.onDetachedFromWindow()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration?) {
+        super.onConfigurationChanged(newConfig)
+        controller?.onConfigurationChanged()
+    }
+
+    private fun configureAndStart(
+        spec: NuxStandaloneSourceSpec,
+        configuration: NuxConfiguration,
+    ) {
+        teardown()
+        lastOutcome = null
+        pendingSpec = spec
+        pendingConfiguration = configuration
+        if (isAttachedToWindow) {
+            mountIfReady()
+        }
+    }
+
+    private fun mountIfReady() {
+        if (controller != null || lastOutcome != null) return
+        val spec = pendingSpec ?: return
+        val created = controllerFactory(context, this, spec, pendingConfiguration)
+        controller = created
+        created.startIfNeeded()
+    }
+}

@@ -2,6 +2,7 @@ package ai.nuxie.nux
 
 import ai.nuxie.sdk.nux.NuxMachineColorSchemeMode
 import ai.nuxie.sdk.nux.NuxMachineFailure
+import ai.nuxie.sdk.nux.NuxMachinePresentationMode
 import java.io.File
 
 /**
@@ -108,6 +109,13 @@ enum class NuxPresentationMode {
 
     /** Present child `sheet`/`cover` routes using native modal dialogs over the host Activity. */
     NATIVE_MODALS,
+    ;
+
+    internal fun toMachineMode(): NuxMachinePresentationMode = when (this) {
+        AUTOMATIC -> NuxMachinePresentationMode.AUTOMATIC
+        INLINE_ONLY -> NuxMachinePresentationMode.INLINE_ONLY
+        NATIVE_MODALS -> NuxMachinePresentationMode.NATIVE_MODALS
+    }
 }
 
 /** Color scheme override applied to a standalone Nux experience surface. */
