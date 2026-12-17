@@ -20,12 +20,18 @@ import ai.nuxie.sdk.nux.ExperienceAddresses
 import ai.nuxie.sdk.nux.NuxEvent
 import ai.nuxie.sdk.nux.NuxWithdrawal
 import ai.nuxie.sdk.sync.SyncUuid
+import ai.nuxie.sdk.webfunnel.WebBreakoutRequest
+import ai.nuxie.sdk.webfunnel.WebBreakoutSession
+import ai.nuxie.sdk.webfunnel.WebClaimRedemptionResult
+import ai.nuxie.sdk.webfunnel.WebClaimUrlParser
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import java.lang.ref.WeakReference
+import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -109,6 +115,7 @@ object Nuxie {
                         allowGenerationRollback = true,
                     )
                 }
+                val coreInstanceId = UUID.randomUUID()
                 NuxieCore(
                     context = context,
                     apiKey = trimmedKey,
@@ -120,11 +127,20 @@ object Nuxie {
                     testStoreEnabled = configuration.testStoreEnabled,
                     experiencesEnabled = configuration.experiencesEnabled,
                     apiEndpointOverride = configuration.testingOverrides.apiEndpoint,
+                    webApiEndpointOverride = configuration.testingOverrides.webApiEndpoint,
                     customStoragePath = configuration.testingOverrides.customStoragePath,
                     suppressBackgroundWork = configuration.testingOverrides.suppressBackgroundWork,
                     httpTransportOverride = configuration.testingOverrides.httpTransport,
                     overrides = overridesForTesting ?: NuxieCore.Overrides(),
                     construction = construction,
+                    instanceId = coreInstanceId,
+                    onWebClaimRedeemed = { result, expectedPersonGeneration ->
+                        deliverWebClaimRedeemed(
+                            result = result,
+                            expectedPersonGeneration = expectedPersonGeneration,
+                            ownerCoreId = coreInstanceId,
+                        )
+                    },
                 )
             }
         }, start = { it.start(context as? Activity) })
@@ -294,6 +310,7 @@ object Nuxie {
                     core.identity.applyIdentify(trimmed)
                 }
                 if (result.changed) {
+                    core.webFunnel.handleIdentityChanged()
                     if (result.personChanged) {
                         core.clearNuxOwnershipCache()
                     }
@@ -353,6 +370,7 @@ object Nuxie {
                     // Persist durable reset first; if SQLite fails, propagate without
                     // mutating in-memory identity so durable and in-memory state stay aligned.
                     core.syncCoordinator.resetInstall(newDistinctId = freshAnon)
+                    core.webFunnel.handleIdentityChanged()
                     val snap = synchronized(identityAdmissionLock) {
                         core.identity.applyReset(freshAnon)
                     }
@@ -438,9 +456,146 @@ object Nuxie {
         }
     }
 
+    // MARK: - Web Funnels & Breakout Checkout
+
+    /**
+     * Returns `true` when [uri] carries a Web2App or Breakout return claim token (`/r/<token>`,
+     * `/funnels/<platformId>/r/<token>`, `?nuxie_claim=<token>`, `?deep_link_sub1=<token>`, or
+     * the optional [claimQueryParameter]).
+     */
+    fun canHandleWebClaimUri(uri: Uri, claimQueryParameter: String? = null): Boolean =
+        canHandleWebClaimUrl(uri.toString(), claimQueryParameter)
+
+    /**
+     * Returns `true` when [url] carries a Web2App or Breakout return claim token.
+     */
+    fun canHandleWebClaimUrl(url: String, claimQueryParameter: String? = null): Boolean =
+        WebClaimUrlParser.extractToken(url, claimQueryParameter) != null
+
+    /**
+     * Inspects an incoming Android App Link or MMP deep link [uri] and redeems any embedded
+     * Web2App or Breakout return claim token.
+     *
+     * Returns `null` when [uri] does not carry a web claim token so callers can fall through to
+     * other deep-link handlers or [navigate].
+     */
+    suspend fun handleDeepLink(
+        uri: Uri,
+        claimQueryParameter: String? = null,
+    ): WebClaimRedemptionResult? = handleDeepLink(uri.toString(), claimQueryParameter)
+
+    /**
+     * Inspects an incoming App Link or MMP deep link [url] and redeems any embedded Web2App or
+     * Breakout return claim token.
+     */
+    suspend fun handleDeepLink(
+        url: String,
+        claimQueryParameter: String? = null,
+    ): WebClaimRedemptionResult? {
+        val token = WebClaimUrlParser.extractToken(url, claimQueryParameter) ?: return null
+        return redeemWebClaim(token)
+    }
+
+    /**
+     * Inspects an Activity [intent]'s `data` URI and redeems any embedded Web2App or Breakout
+     * return claim token.
+     */
+    suspend fun handleIntent(
+        intent: Intent?,
+        claimQueryParameter: String? = null,
+    ): WebClaimRedemptionResult? {
+        val data = intent?.data ?: return null
+        return handleDeepLink(data, claimQueryParameter)
+    }
+
+    /**
+     * Redeems a raw Web2App or Breakout return claim token (for example, forwarded from an MMP
+     * deferred deep-link callback), refreshes entitlements via `/v1/sync`, and notifies [listener].
+     */
+    suspend fun redeemWebClaim(token: String): WebClaimRedemptionResult =
+        lifecycle.withOperation { core ->
+            var initiatingGeneration = 0L
+            core.runFacadeOperation {
+                initiatingGeneration = core.identity.snapshot().personGeneration
+            }
+            core.webFunnel.redeemClaim(
+                rawToken = token,
+                expectedPersonGeneration = initiatingGeneration,
+            )
+        }
+
+    /**
+     * Pre-stages an App2Web Breakout checkout session (`POST /v1/web/breakouts/prepare`) for the
+     * active customer and synced install.
+     */
+    suspend fun prepareWebBreakout(request: WebBreakoutRequest): WebBreakoutSession =
+        lifecycle.withOperation { core ->
+            var initiatingGeneration = 0L
+            core.runFacadeOperation {
+                initiatingGeneration = core.identity.snapshot().personGeneration
+            }
+            core.webFunnel.prepareBreakout(
+                request = request,
+                expectedPersonGeneration = initiatingGeneration,
+            )
+        }
+
+    /**
+     * Opens a prepared App2Web Breakout session in Chrome Custom Tabs (falling back to the system
+     * browser) and arms foreground entitlement reconciliation upon return.
+     */
+    suspend fun openWebBreakout(activity: Activity, session: WebBreakoutSession) =
+        lifecycle.withOperation { core ->
+            var initiatingGeneration = 0L
+            core.runFacadeOperation {
+                initiatingGeneration = core.identity.snapshot().personGeneration
+            }
+            core.webFunnel.openBreakout(
+                activity = activity,
+                session = session,
+                expectedPersonGeneration = initiatingGeneration,
+            )
+        }
+
+    /**
+     * Prepares an App2Web Breakout session and opens it in Chrome Custom Tabs (or the system browser).
+     */
+    suspend fun startWebBreakout(
+        activity: Activity,
+        request: WebBreakoutRequest,
+    ): WebBreakoutSession = lifecycle.withOperation { core ->
+        var initiatingGeneration = 0L
+        core.runFacadeOperation {
+            initiatingGeneration = core.identity.snapshot().personGeneration
+        }
+        core.webFunnel.startBreakout(
+            activity = activity,
+            request = request,
+            expectedPersonGeneration = initiatingGeneration,
+        )
+    }
+
     /** Last-mile App Action delivery on the main thread through the weak listener seam. */
     internal suspend fun deliverAppAction(action: AppAction) {
         deliverOnMain("App Action") { it.onAppActionRequested(this, action) }
+    }
+
+    private suspend fun deliverWebClaimRedeemed(
+        result: WebClaimRedemptionResult,
+        expectedPersonGeneration: Long,
+        ownerCoreId: UUID,
+    ) {
+        deliverOnMain(
+            label = "Web Claim Redemption",
+            isCurrent = {
+                val activeCore = core
+                activeCore != null &&
+                    activeCore.instanceId == ownerCoreId &&
+                    activeCore.identity.snapshot().personGeneration == expectedPersonGeneration
+            },
+        ) {
+            it.onWebClaimRedeemed(this, result)
+        }
     }
 
     private fun postFeatureAccessChange(
@@ -584,6 +739,10 @@ object Nuxie {
     internal suspend fun flushEventsForTesting(): Int = lifecycle.withOperation { core ->
         core.runFacadeOperation {}
         core.syncCoordinator.flushEvents()
+    }
+
+    internal suspend fun reconcilePendingBreakoutForTesting() = lifecycle.withOperation { core ->
+        core.webFunnel.reconcilePendingBreakoutOnForeground()
     }
 
     internal fun resetForTesting() {

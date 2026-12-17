@@ -1,6 +1,7 @@
 package ai.nuxie.sdk
 
 import ai.nuxie.sdk.features.FeatureAccess
+import ai.nuxie.sdk.webfunnel.WebClaimRedemptionResult
 
 /** Listener for callbacks requested by the Nuxie SDK. */
 fun interface NuxieListener {
@@ -12,5 +13,11 @@ fun interface NuxieListener {
         featureId: String,
         oldAccess: FeatureAccess?,
         newAccess: FeatureAccess,
+    ) = Unit
+
+    /** Called on the main thread when a Web2App or Breakout return claim token finishes redeeming. */
+    fun onWebClaimRedeemed(
+        sdk: Nuxie,
+        result: WebClaimRedemptionResult,
     ) = Unit
 }
