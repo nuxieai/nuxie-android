@@ -1095,6 +1095,9 @@ internal class NuxMachineNativeSession internal constructor(
         val textsUtf8 = Array(entries.size) { ByteArray(0) }
         for (i in entries.indices) {
             when (val v = entries[i].value) {
+                NuxEventValue.NothingValue -> {
+                    kinds[i] = NUX_MACHINE_VALUE_NONE
+                }
                 is NuxEventValue.BoolValue -> {
                     kinds[i] = NUX_MACHINE_VALUE_BOOLEAN
                     bools[i] = v.value
@@ -1178,6 +1181,7 @@ internal class NuxMachineNativeSession internal constructor(
                     NuxMachineFailure.Code.OFFLINE -> NUX_MACHINE_FAILURE_OFFLINE
                     NuxMachineFailure.Code.TIMEOUT -> NUX_MACHINE_FAILURE_TIMEOUT
                     NuxMachineFailure.Code.REFUSED -> NUX_MACHINE_FAILURE_REFUSED
+                    NuxMachineFailure.Code.SHAPE -> NUX_MACHINE_FAILURE_SHAPE
                     NuxMachineFailure.Code.ERROR -> NUX_MACHINE_FAILURE_ERROR
                 },
                 failureReasonUtf8 = reply.failure.reason.encodeToByteArray(),
@@ -1818,6 +1822,20 @@ internal class NuxMachineNativeSession internal constructor(
             checkStatus(status, op)
         }
 
+        internal fun roundRefusalCodeName(status: Int): String = when (status) {
+            NUX_MACHINE_REFUSED -> "refused"
+            NUX_MACHINE_DECLINED -> "declined"
+            NUX_MACHINE_ENDED -> "ended"
+            NUX_MACHINE_NO_RECORD -> "no_record"
+            NUX_MACHINE_SERVER_UNAVAILABLE -> "server_unavailable"
+            NUX_MACHINE_UNKNOWN_RESOURCE -> "unknown_resource"
+            NUX_MACHINE_RESOURCE_DOES_NOT_FIT -> "resource_does_not_fit"
+            NUX_MACHINE_REPLY_DOES_NOT_FIT -> "reply_does_not_fit"
+            NUX_MACHINE_BYTES_REFUSED -> "bytes_refused"
+            NUX_MACHINE_DISK_REFUSED -> "disk_refused"
+            else -> "status_$status"
+        }
+
         internal fun checkStatus(status: Int, op: String) {
             when (status) {
                 NUX_MACHINE_OK -> return
@@ -1844,4 +1862,7 @@ internal class NuxMachineNativeSessionFactory(
 ) : NuxMachineSessionFactory {
     override fun open(plan: ByteArray): NuxMachineSession =
         NuxMachineNativeSession.open(plan, api)
+
+    fun openStandalone(plan: ByteArray): NuxMachineNativeSession =
+        NuxMachineNativeSession.openStandalone(plan, api)
 }

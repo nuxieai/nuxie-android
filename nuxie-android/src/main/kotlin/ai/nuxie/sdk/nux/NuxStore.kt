@@ -31,6 +31,7 @@ internal data class NuxMachineCall(
     val externName: String,
     val arguments: List<NuxMachineValue.NamedField>,
     val library: String? = null,
+    val awaited: Boolean = true,
 )
 
 /** Machine-level failure reported back to a Nux session for an extern call. */
@@ -43,6 +44,7 @@ internal data class NuxMachineFailure(
         OFFLINE,
         TIMEOUT,
         REFUSED,
+        SHAPE,
         ERROR,
     }
 }

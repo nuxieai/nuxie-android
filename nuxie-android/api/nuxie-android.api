@@ -1,3 +1,11 @@
+public abstract interface class ai/nuxie/nux/NuxAppAdapter {
+	public fun notificationStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun openLink (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestNotificationPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestTrackingPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun trackingStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
 public final class ai/nuxie/nux/NuxBundleManifest {
 	public static final field Companion Lai/nuxie/nux/NuxBundleManifest$Companion;
 	public static final field MAX_FILE_BYTES J
@@ -53,6 +61,83 @@ public final class ai/nuxie/nux/NuxCachePolicy : java/lang/Enum {
 	public static fun getEntries ()Lkotlin/enums/EnumEntries;
 	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/nux/NuxCachePolicy;
 	public static fun values ()[Lai/nuxie/nux/NuxCachePolicy;
+}
+
+public final class ai/nuxie/nux/NuxColorSchemeMode : java/lang/Enum {
+	public static final field DARK Lai/nuxie/nux/NuxColorSchemeMode;
+	public static final field LIGHT Lai/nuxie/nux/NuxColorSchemeMode;
+	public static final field SYSTEM Lai/nuxie/nux/NuxColorSchemeMode;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/nux/NuxColorSchemeMode;
+	public static fun values ()[Lai/nuxie/nux/NuxColorSchemeMode;
+}
+
+public final class ai/nuxie/nux/NuxConfiguration {
+	public fun <init> ()V
+	public fun <init> (Ljava/util/Map;)V
+	public fun <init> (Ljava/util/Map;Ljava/lang/String;)V
+	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;)V
+	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;)V
+	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;)V
+	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;)V
+	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;)V
+	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;)V
+	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;)V
+	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Ljava/util/Map;)V
+	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Ljava/util/Map;Ljava/util/Map;)V
+	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Ljava/util/Map;Ljava/util/Map;Lkotlin/jvm/functions/Function1;)V
+	public synthetic fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Ljava/util/Map;Ljava/util/Map;Lkotlin/jvm/functions/Function1;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/util/Map;
+	public final fun component10 ()Ljava/util/Map;
+	public final fun component11 ()Ljava/util/Map;
+	public final fun component12 ()Lkotlin/jvm/functions/Function1;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/util/Map;
+	public final fun component4 ()Lai/nuxie/nux/NuxPresentationMode;
+	public final fun component5 ()Lai/nuxie/nux/NuxColorSchemeMode;
+	public final fun component6 ()Ljava/io/File;
+	public final fun component7 ()Lai/nuxie/nux/NuxLoader;
+	public final fun component8 ()Lai/nuxie/nux/NuxAppAdapter;
+	public final fun component9 ()Lai/nuxie/nux/NuxStoreDelegate;
+	public final fun copy (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Ljava/util/Map;Ljava/util/Map;Lkotlin/jvm/functions/Function1;)Lai/nuxie/nux/NuxConfiguration;
+	public static synthetic fun copy$default (Lai/nuxie/nux/NuxConfiguration;Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Ljava/util/Map;Ljava/util/Map;Lkotlin/jvm/functions/Function1;ILjava/lang/Object;)Lai/nuxie/nux/NuxConfiguration;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getApp ()Lai/nuxie/nux/NuxAppAdapter;
+	public final fun getColorScheme ()Lai/nuxie/nux/NuxColorSchemeMode;
+	public final fun getLoader ()Lai/nuxie/nux/NuxLoader;
+	public final fun getOnOutcome ()Lkotlin/jvm/functions/Function1;
+	public final fun getPersistenceFile ()Ljava/io/File;
+	public final fun getPresentationMode ()Lai/nuxie/nux/NuxPresentationMode;
+	public final fun getResources ()Ljava/util/Map;
+	public final fun getSendHandlers ()Ljava/util/Map;
+	public final fun getSourceHandlers ()Ljava/util/Map;
+	public final fun getStartArguments ()Ljava/util/Map;
+	public final fun getStartEvent ()Ljava/lang/String;
+	public final fun getStore ()Lai/nuxie/nux/NuxStoreDelegate;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/nux/NuxDefaultAppAdapter : ai/nuxie/nux/NuxAppAdapter {
+	public static final field Companion Lai/nuxie/nux/NuxDefaultAppAdapter$Companion;
+	public fun <init> ()V
+	public fun <init> (Landroid/content/Context;)V
+	public fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function2;)V
+	public fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function1;)V
+	public fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;)V
+	public fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;)V
+	public fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;)V
+	public synthetic fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun notificationStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun openLink (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestNotificationPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestTrackingPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun trackingStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static final fun validatedLinkUrl (Ljava/lang/String;)Ljava/lang/String;
+}
+
+public final class ai/nuxie/nux/NuxDefaultAppAdapter$Companion {
+	public final fun validatedLinkUrl (Ljava/lang/String;)Ljava/lang/String;
 }
 
 public abstract class ai/nuxie/nux/NuxError : java/lang/Exception {
@@ -197,6 +282,103 @@ public final class ai/nuxie/nux/NuxError$VersionRollback : ai/nuxie/nux/NuxError
 	public fun <init> (JLjava/lang/Long;)V
 	public final fun getActual ()Ljava/lang/Long;
 	public final fun getMinimum ()J
+}
+
+public final class ai/nuxie/nux/NuxExternCall {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Z)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;ZLjava/util/Map;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;ZLjava/util/Map;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (Ljava/lang/String;Z)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Z
+	public final fun component4 ()Ljava/util/Map;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;ZLjava/util/Map;)Lai/nuxie/nux/NuxExternCall;
+	public static synthetic fun copy$default (Lai/nuxie/nux/NuxExternCall;Ljava/lang/String;Ljava/lang/String;ZLjava/util/Map;ILjava/lang/Object;)Lai/nuxie/nux/NuxExternCall;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getArguments ()Ljava/util/Map;
+	public final fun getAwaited ()Z
+	public final fun getKey ()Lai/nuxie/nux/NuxExternKey;
+	public final fun getLibrary ()Ljava/lang/String;
+	public final fun getName ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class ai/nuxie/nux/NuxExternHandler {
+	public abstract fun handle (Ljava/util/Map;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class ai/nuxie/nux/NuxExternKey {
+	public fun <init> (Ljava/lang/String;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;)Lai/nuxie/nux/NuxExternKey;
+	public static synthetic fun copy$default (Lai/nuxie/nux/NuxExternKey;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/nux/NuxExternKey;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDisplayName ()Ljava/lang/String;
+	public final fun getLibrary ()Ljava/lang/String;
+	public final fun getName ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract class ai/nuxie/nux/NuxExternResult {
+}
+
+public final class ai/nuxie/nux/NuxExternResult$Failure : ai/nuxie/nux/NuxExternResult {
+	public fun <init> (Lai/nuxie/nux/NuxFailureCode;Ljava/lang/String;Ljava/lang/String;)V
+	public synthetic fun <init> (Lai/nuxie/nux/NuxFailureCode;Ljava/lang/String;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;)V
+	public final fun component1 ()Lai/nuxie/nux/NuxFailureCode;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun copy (Lai/nuxie/nux/NuxFailureCode;Ljava/lang/String;Ljava/lang/String;)Lai/nuxie/nux/NuxExternResult$Failure;
+	public static synthetic fun copy$default (Lai/nuxie/nux/NuxExternResult$Failure;Lai/nuxie/nux/NuxFailureCode;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/nux/NuxExternResult$Failure;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCode ()Lai/nuxie/nux/NuxFailureCode;
+	public final fun getMessage ()Ljava/lang/String;
+	public final fun getReason ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/nux/NuxExternResult$Fields : ai/nuxie/nux/NuxExternResult {
+	public fun <init> (Ljava/util/List;)V
+	public final fun component1 ()Ljava/util/List;
+	public final fun copy (Ljava/util/List;)Lai/nuxie/nux/NuxExternResult$Fields;
+	public static synthetic fun copy$default (Lai/nuxie/nux/NuxExternResult$Fields;Ljava/util/List;ILjava/lang/Object;)Lai/nuxie/nux/NuxExternResult$Fields;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getValues ()Ljava/util/List;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/nux/NuxExternResult$Ok : ai/nuxie/nux/NuxExternResult {
+	public fun <init> ()V
+	public fun <init> (Lai/nuxie/nux/NuxValue;)V
+	public synthetic fun <init> (Lai/nuxie/nux/NuxValue;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Lai/nuxie/nux/NuxValue;
+	public final fun copy (Lai/nuxie/nux/NuxValue;)Lai/nuxie/nux/NuxExternResult$Ok;
+	public static synthetic fun copy$default (Lai/nuxie/nux/NuxExternResult$Ok;Lai/nuxie/nux/NuxValue;ILjava/lang/Object;)Lai/nuxie/nux/NuxExternResult$Ok;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getValue ()Lai/nuxie/nux/NuxValue;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/nux/NuxFailureCode : java/lang/Enum {
+	public static final field ERROR Lai/nuxie/nux/NuxFailureCode;
+	public static final field OFFLINE Lai/nuxie/nux/NuxFailureCode;
+	public static final field REFUSED Lai/nuxie/nux/NuxFailureCode;
+	public static final field SHAPE Lai/nuxie/nux/NuxFailureCode;
+	public static final field TIMEOUT Lai/nuxie/nux/NuxFailureCode;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getWireValue ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/nux/NuxFailureCode;
+	public static fun values ()[Lai/nuxie/nux/NuxFailureCode;
 }
 
 public final class ai/nuxie/nux/NuxLoadedBundle {
@@ -345,6 +527,77 @@ public final class ai/nuxie/nux/NuxManifestMinRuntime {
 	public fun toString ()Ljava/lang/String;
 }
 
+public abstract class ai/nuxie/nux/NuxOutcome {
+}
+
+public final class ai/nuxie/nux/NuxOutcome$Dismissed : ai/nuxie/nux/NuxOutcome {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;)Lai/nuxie/nux/NuxOutcome$Dismissed;
+	public static synthetic fun copy$default (Lai/nuxie/nux/NuxOutcome$Dismissed;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/nux/NuxOutcome$Dismissed;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getReason ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/nux/NuxOutcome$Exited : ai/nuxie/nux/NuxOutcome {
+	public static final field INSTANCE Lai/nuxie/nux/NuxOutcome$Exited;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/nux/NuxOutcome$Failed : ai/nuxie/nux/NuxOutcome {
+	public fun <init> (Lai/nuxie/nux/NuxError;)V
+	public final fun component1 ()Lai/nuxie/nux/NuxError;
+	public final fun copy (Lai/nuxie/nux/NuxError;)Lai/nuxie/nux/NuxOutcome$Failed;
+	public static synthetic fun copy$default (Lai/nuxie/nux/NuxOutcome$Failed;Lai/nuxie/nux/NuxError;ILjava/lang/Object;)Lai/nuxie/nux/NuxOutcome$Failed;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getError ()Lai/nuxie/nux/NuxError;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/nux/NuxPermissionState : java/lang/Enum {
+	public static final field DENIED Lai/nuxie/nux/NuxPermissionState;
+	public static final field GRANTED Lai/nuxie/nux/NuxPermissionState;
+	public static final field PROMPT Lai/nuxie/nux/NuxPermissionState;
+	public static final field UNKNOWN Lai/nuxie/nux/NuxPermissionState;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getWireValue ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/nux/NuxPermissionState;
+	public static fun values ()[Lai/nuxie/nux/NuxPermissionState;
+}
+
+public final class ai/nuxie/nux/NuxPlayBillingAdapter : ai/nuxie/nux/NuxStoreDelegate, java/lang/AutoCloseable {
+	public static final field Companion Lai/nuxie/nux/NuxPlayBillingAdapter$Companion;
+	public fun <init> ()V
+	public fun <init> (Landroid/content/Context;)V
+	public fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function0;)V
+	public fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;)V
+	public synthetic fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun close ()V
+	public fun has (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun product (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun purchase (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun restore (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class ai/nuxie/nux/NuxPlayBillingAdapter$Companion {
+}
+
+public final class ai/nuxie/nux/NuxPresentationMode : java/lang/Enum {
+	public static final field AUTOMATIC Lai/nuxie/nux/NuxPresentationMode;
+	public static final field INLINE_ONLY Lai/nuxie/nux/NuxPresentationMode;
+	public static final field NATIVE_MODALS Lai/nuxie/nux/NuxPresentationMode;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/nux/NuxPresentationMode;
+	public static fun values ()[Lai/nuxie/nux/NuxPresentationMode;
+}
+
 public final class ai/nuxie/nux/NuxPublicKey {
 	public static final field Companion Lai/nuxie/nux/NuxPublicKey$Companion;
 	public synthetic fun <init> (Ljava/lang/String;[BLkotlin/jvm/internal/DefaultConstructorMarker;)V
@@ -373,6 +626,44 @@ public final class ai/nuxie/nux/NuxPublicKey$Companion {
 	public final fun parse (Ljava/lang/String;)Lai/nuxie/nux/NuxPublicKey;
 	public final fun parse (Ljava/lang/String;Ljava/lang/String;)Lai/nuxie/nux/NuxPublicKey;
 	public static synthetic fun parse$default (Lai/nuxie/nux/NuxPublicKey$Companion;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/nux/NuxPublicKey;
+}
+
+public final class ai/nuxie/nux/NuxSession : java/lang/AutoCloseable {
+	public static final field Companion Lai/nuxie/nux/NuxSession$Companion;
+	public fun <init> (Lai/nuxie/nux/NuxLoadedBundle;)V
+	public fun <init> (Lai/nuxie/nux/NuxLoadedBundle;Lai/nuxie/nux/NuxConfiguration;)V
+	public fun <init> (Lai/nuxie/nux/NuxLoadedBundle;Lai/nuxie/nux/NuxConfiguration;Landroid/content/Context;)V
+	public synthetic fun <init> (Lai/nuxie/nux/NuxLoadedBundle;Lai/nuxie/nux/NuxConfiguration;Landroid/content/Context;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun close ()V
+	public final fun closeAsync (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun dismiss (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun dismiss (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun dismiss$default (Lai/nuxie/nux/NuxSession;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun getBundle ()Lai/nuxie/nux/NuxLoadedBundle;
+	public final fun getDeclaredClientStartEvents ()Ljava/util/List;
+	public final fun getDeclaredResourceNames ()Ljava/util/List;
+	public final fun getNextWakeAtMillis ()Ljava/lang/Long;
+	public final fun getOutcome ()Lai/nuxie/nux/NuxOutcome;
+	public final fun isOpen ()Z
+	public final fun onOutcome (Lkotlin/jvm/functions/Function1;)V
+	public static final fun open (Lai/nuxie/nux/NuxSource;Lai/nuxie/nux/NuxConfiguration;Landroid/content/Context;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static final fun open (Lai/nuxie/nux/NuxSource;Lai/nuxie/nux/NuxConfiguration;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static final fun open (Lai/nuxie/nux/NuxSource;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun setResource (Ljava/lang/String;Lai/nuxie/nux/NuxValue;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun setResources (Ljava/util/Map;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun start (Ljava/lang/String;Ljava/util/Map;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun start (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun start (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun start$default (Lai/nuxie/nux/NuxSession;Ljava/lang/String;Ljava/util/Map;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun takeRoundRefusal (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun updateHandlers (Ljava/util/Map;Ljava/util/Map;)V
+}
+
+public final class ai/nuxie/nux/NuxSession$Companion {
+	public final fun open (Lai/nuxie/nux/NuxSource;Lai/nuxie/nux/NuxConfiguration;Landroid/content/Context;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun open (Lai/nuxie/nux/NuxSource;Lai/nuxie/nux/NuxConfiguration;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun open (Lai/nuxie/nux/NuxSource;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun open$default (Lai/nuxie/nux/NuxSession$Companion;Lai/nuxie/nux/NuxSource;Lai/nuxie/nux/NuxConfiguration;Landroid/content/Context;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 }
 
 public final class ai/nuxie/nux/NuxShaderSpec {
@@ -470,6 +761,112 @@ public final class ai/nuxie/nux/NuxSource$Remote : ai/nuxie/nux/NuxSource {
 	public final fun getUrl ()Ljava/lang/String;
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class ai/nuxie/nux/NuxStoreDelegate {
+	public fun has (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun product (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun purchase (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun restore (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public abstract class ai/nuxie/nux/NuxStoreError : java/lang/Exception {
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/Throwable;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/Throwable;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class ai/nuxie/nux/NuxStoreError$Offline : ai/nuxie/nux/NuxStoreError {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;Ljava/lang/Throwable;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/Throwable;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class ai/nuxie/nux/NuxStoreError$Other : ai/nuxie/nux/NuxStoreError {
+	public fun <init> (Ljava/lang/String;Ljava/lang/Throwable;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/Throwable;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun getDetail ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/nux/NuxStoreError$Timeout : ai/nuxie/nux/NuxStoreError {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;Ljava/lang/Throwable;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/Throwable;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class ai/nuxie/nux/NuxStoreOffer {
+	public fun <init> (Lai/nuxie/nux/NuxStoreOfferKind;)V
+	public fun <init> (Lai/nuxie/nux/NuxStoreOfferKind;Ljava/lang/String;)V
+	public fun <init> (Lai/nuxie/nux/NuxStoreOfferKind;Ljava/lang/String;Ljava/lang/String;)V
+	public fun <init> (Lai/nuxie/nux/NuxStoreOfferKind;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Double;)V
+	public fun <init> (Lai/nuxie/nux/NuxStoreOfferKind;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Double;Ljava/lang/Double;)V
+	public fun <init> (Lai/nuxie/nux/NuxStoreOfferKind;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Double;Ljava/lang/Double;Z)V
+	public synthetic fun <init> (Lai/nuxie/nux/NuxStoreOfferKind;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Double;Ljava/lang/Double;ZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Lai/nuxie/nux/NuxStoreOfferKind;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/lang/Double;
+	public final fun component5 ()Ljava/lang/Double;
+	public final fun component6 ()Z
+	public final fun copy (Lai/nuxie/nux/NuxStoreOfferKind;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Double;Ljava/lang/Double;Z)Lai/nuxie/nux/NuxStoreOffer;
+	public static synthetic fun copy$default (Lai/nuxie/nux/NuxStoreOffer;Lai/nuxie/nux/NuxStoreOfferKind;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Double;Ljava/lang/Double;ZILjava/lang/Object;)Lai/nuxie/nux/NuxStoreOffer;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getEligible ()Z
+	public final fun getKind ()Lai/nuxie/nux/NuxStoreOfferKind;
+	public final fun getPeriod ()Ljava/lang/String;
+	public final fun getPeriods ()Ljava/lang/Double;
+	public final fun getPrice ()Ljava/lang/String;
+	public final fun getUnits ()Ljava/lang/Double;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/nux/NuxStoreOfferKind : java/lang/Enum {
+	public static final field FREE_TRIAL Lai/nuxie/nux/NuxStoreOfferKind;
+	public static final field PAY_AS_YOU_GO Lai/nuxie/nux/NuxStoreOfferKind;
+	public static final field PAY_UP_FRONT Lai/nuxie/nux/NuxStoreOfferKind;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getWireValue ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/nux/NuxStoreOfferKind;
+	public static fun values ()[Lai/nuxie/nux/NuxStoreOfferKind;
+}
+
+public final class ai/nuxie/nux/NuxStoreProduct {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLai/nuxie/nux/NuxStoreOffer;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLai/nuxie/nux/NuxStoreOffer;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()Ljava/lang/String;
+	public final fun component6 ()Z
+	public final fun component7 ()Lai/nuxie/nux/NuxStoreOffer;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLai/nuxie/nux/NuxStoreOffer;)Lai/nuxie/nux/NuxStoreProduct;
+	public static synthetic fun copy$default (Lai/nuxie/nux/NuxStoreProduct;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLai/nuxie/nux/NuxStoreOffer;ILjava/lang/Object;)Lai/nuxie/nux/NuxStoreProduct;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getId ()Ljava/lang/String;
+	public final fun getOffer ()Lai/nuxie/nux/NuxStoreOffer;
+	public final fun getOwned ()Z
+	public final fun getPerMonth ()Ljava/lang/String;
+	public final fun getPeriod ()Ljava/lang/String;
+	public final fun getPrice ()Ljava/lang/String;
+	public final fun getTitle ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/nux/NuxStorePurchaseStatus : java/lang/Enum {
+	public static final field CANCELED Lai/nuxie/nux/NuxStorePurchaseStatus;
+	public static final field COMPLETED Lai/nuxie/nux/NuxStorePurchaseStatus;
+	public static final field FAILED Lai/nuxie/nux/NuxStorePurchaseStatus;
+	public static final field PENDING Lai/nuxie/nux/NuxStorePurchaseStatus;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getWireValue ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/nux/NuxStorePurchaseStatus;
+	public static fun values ()[Lai/nuxie/nux/NuxStorePurchaseStatus;
 }
 
 public abstract class ai/nuxie/nux/NuxTrustPolicy {
