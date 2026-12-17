@@ -101,7 +101,7 @@ sealed class NuxTrustPolicy {
      * pinned Ed25519 public keys BEFORE parsing `manifest.json`.
      */
     class Signed(
-        val publicKeys: List<NuxPublicKey>,
+        publicKeys: List<NuxPublicKey>,
         val bundleId: String,
         val minimumVersion: Long? = null,
         val enforceExpiration: Boolean = true,
@@ -109,8 +109,11 @@ sealed class NuxTrustPolicy {
         val enforceMonotonicVersion: Boolean = false,
         val watermarkStoreFile: File? = null,
     ) : NuxTrustPolicy() {
+        /** Immutable snapshot of pinned Ed25519 verification keys captured at construction. */
+        val publicKeys: List<NuxPublicKey> = publicKeys.toList()
+
         init {
-            if (publicKeys.isEmpty() || publicKeys.size > NuxBundleSignatureVerifier.MAX_PINNED_KEYS) {
+            if (this.publicKeys.isEmpty() || this.publicKeys.size > NuxBundleSignatureVerifier.MAX_PINNED_KEYS) {
                 throw NuxError.InvalidTrustPolicy(
                     "Signed policy requires 1..${NuxBundleSignatureVerifier.MAX_PINNED_KEYS} pinned public keys",
                 )

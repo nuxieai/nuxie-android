@@ -2,13 +2,24 @@ package ai.nuxie.nux
 
 import ai.nuxie.sdk.network.HttpTransport
 import ai.nuxie.sdk.nux.NuxBundleSignatureVerifier
+import android.content.Context
+import android.content.ContextWrapper
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.net.URI
 import java.nio.file.Files
 import java.security.KeyPairGenerator
 import java.security.PrivateKey
 import java.security.Signature
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.Deflater
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -74,7 +85,7 @@ class NuxLoaderAndTrustTest {
             val sha = NuxBundleSignatureVerifier.sha256Hex(data)
             val contentType = when (kind) {
                 "picture" -> "image/png"
-                "shader" -> "application/vnd.nux.shader+wgsl"
+                "shader" -> "application/octet-stream"
                 "script" -> "application/vnd.nux.luau"
                 "video" -> "video/mp4"
                 else -> "application/octet-stream"
@@ -513,5 +524,463 @@ class NuxLoaderAndTrustTest {
             runCatching { NuxLoader.normalizeAssetPath("/leading") }.exceptionOrNull() is NuxError.BoundaryEscape,
         )
         assertNotNull(NuxLoader.normalizeAssetPath("experiences/onboarding.nux"))
+    }
+
+    @Test
+    fun producerGeneratedSignedArchiveVerifiesEndToEnd() = runBlocking {
+        val archiveBytes = requireNotNull(
+            javaClass.classLoader?.getResourceAsStream("nux/producer-signed-bundle.nux")?.readBytes(),
+        ) { "Missing producer-signed-bundle.nux test resource" }
+        val pubKeyText = requireNotNull(
+            javaClass.classLoader?.getResourceAsStream("nux/producer-public-key.txt")?.readBytes(),
+        ) { "Missing producer-public-key.txt test resource" }.decodeToString().trim()
+
+        val archiveFile = temp.newFile("producer-signed.nux")
+        archiveFile.writeBytes(archiveBytes)
+
+        val pubKey = NuxPublicKey.parse(pubKeyText, id = "test-k1")
+        val policy = NuxTrustPolicy.Signed(
+            publicKeys = listOf(pubKey),
+            bundleId = "com.nuxie.test.signed",
+            minimumVersion = 3L,
+        )
+        val loaded = createLoader(cacheDir = temp.newFolder("producer-cache"))
+            .load(NuxSource.archive(archiveFile, policy))
+
+        assertEquals("com.nuxie.test.signed", loaded.manifest.bundleId)
+        assertEquals(3L, loaded.manifest.version)
+        assertEquals("test-k1", loaded.verifiedSignature?.keyId)
+        assertEquals(30, loaded.manifest.minRuntime?.planFormat)
+        assertTrue(loaded.planBytes().size > 100)
+        assertTrue(loaded.trustsNativeShaders)
+
+        // Wrong pinned key fails closed.
+        val wrongKey = generateEd25519Key("wrong")
+        val wrongPolicy = NuxTrustPolicy.Signed(
+            publicKeys = listOf(wrongKey.publicKey),
+            bundleId = "com.nuxie.test.signed",
+        )
+        assertTrue(
+            runCatching {
+                createLoader(cacheDir = temp.newFolder("producer-cache-wrong"))
+                    .load(NuxSource.archive(archiveFile, wrongPolicy))
+            }.exceptionOrNull() is NuxError.SignatureInvalid,
+        )
+    }
+
+    @Test
+    fun archiveWithMissingOrCorruptAssetFailsBeforeAdvancingWatermark() = runBlocking {
+        val kp = generateEd25519Key("k1")
+        val watermarkFile = File(temp.newFolder("archive-wm"), "watermarks.json")
+        val policy = NuxTrustPolicy.Signed(
+            publicKeys = listOf(kp.publicKey),
+            bundleId = "com.acme.paywall",
+            enforceMonotonicVersion = true,
+            watermarkStoreFile = watermarkFile,
+        )
+        val plan = samplePlanBytes(1)
+        val asset = "hello-asset".encodeToByteArray()
+        val assetSha = NuxBundleSignatureVerifier.sha256Hex(asset)
+        val manifest = sampleManifest(
+            planBytes = plan,
+            version = 5L,
+            assetEntries = listOf(Triple("images/hero.png", "picture", asset)),
+        )
+        val sig = signManifest(manifest, kp)
+
+        // Archive omits declared asset -> must fail closed and NOT record version 5!
+        val missingAssetArchive = temp.newFile("missing-asset.nux")
+        missingAssetArchive.writeBytes(
+            buildZip(
+                listOf(
+                    "manifest.json" to manifest,
+                    "signature.json" to sig,
+                    "plan.bin" to plan,
+                ),
+            ),
+        )
+        val loader = createLoader(cacheDir = temp.newFolder("archive-cache"))
+        assertTrue(
+            runCatching { loader.load(NuxSource.archive(missingAssetArchive, policy)) }
+                .exceptionOrNull() is NuxError.AssetNotFound,
+        )
+        assertEquals(null, NuxAntiRollbackStore(watermarkFile).recordedVersion("com.acme.paywall", listOf(kp.publicKey)))
+
+        // Archive with corrupt asset bytes -> must fail IntegrityMismatch and NOT record version 5!
+        val corruptAssetArchive = temp.newFile("corrupt-asset.nux")
+        corruptAssetArchive.writeBytes(
+            buildZip(
+                listOf(
+                    "manifest.json" to manifest,
+                    "signature.json" to sig,
+                    "plan.bin" to plan,
+                    "sha256/$assetSha" to "corrupt-xxx".encodeToByteArray(),
+                ),
+            ),
+        )
+        assertTrue(
+            runCatching { loader.load(NuxSource.archive(corruptAssetArchive, policy)) }
+                .exceptionOrNull() is NuxError.IntegrityMismatch,
+        )
+        assertEquals(null, NuxAntiRollbackStore(watermarkFile).recordedVersion("com.acme.paywall", listOf(kp.publicKey)))
+    }
+
+    @Test
+    fun antiRollbackStoreFailsClosedWhenExistingFileIsEmptyOrCorrupt() {
+        val dir = temp.newFolder("wm-corrupt")
+        val wmFile = File(dir, "watermarks.json")
+        wmFile.writeBytes(ByteArray(0))
+        val kp = generateEd25519Key("k1")
+        val store = NuxAntiRollbackStore(wmFile)
+
+        assertTrue(
+            runCatching {
+                store.checkAndRecord("com.acme.paywall", listOf(kp.publicKey), version = 1L, record = true)
+            }.exceptionOrNull() is NuxError.IoError,
+        )
+        // Must preserve existing empty file rather than overwriting it.
+        assertEquals(0L, wmFile.length())
+
+        wmFile.writeText("{not-json")
+        assertTrue(
+            runCatching {
+                store.checkAndRecord("com.acme.paywall", listOf(kp.publicKey), version = 1L, record = true)
+            }.exceptionOrNull() is NuxError.IoError,
+        )
+        assertEquals("{not-json", wmFile.readText())
+    }
+
+    @Test
+    fun shaderBytesEnforcesApplicationOctetStreamMediaType() = runBlocking {
+        val kp = generateEd25519Key("k1")
+        val plan = samplePlanBytes(9)
+        val planSha = NuxBundleSignatureVerifier.sha256Hex(plan)
+        val shader = "RSTB".encodeToByteArray()
+        val shaderSha = NuxBundleSignatureVerifier.sha256Hex(shader)
+        val manifest = """
+            {
+              "schema": "nux.bundle.v2",
+              "bundleId": "com.acme.shader-mime",
+              "version": 1,
+              "mode": "standalone",
+              "program": {
+                "key": "plan.bin",
+                "sha256": "$planSha",
+                "sizeBytes": ${plan.size},
+                "contentType": "application/octet-stream"
+              },
+              "assets": [
+                {
+                  "path": "shaders/bad.rstb",
+                  "kind": "shader",
+                  "key": "sha256/$shaderSha",
+                  "sha256": "$shaderSha",
+                  "sizeBytes": ${shader.size},
+                  "contentType": "text/plain",
+                  "shaderSpec": {"geometry":"quad","hookKind":"fill","mode":"fragment"}
+                }
+              ],
+              "capabilities": {"hasNativeShaders": true, "hasScripts": false, "hasModel3d": false}
+            }
+        """.trimIndent().encodeToByteArray()
+        val dir = temp.newFolder("shader-mime-dir")
+        File(dir, "manifest.json").writeBytes(manifest)
+        File(dir, "signature.json").writeBytes(signManifest(manifest, kp))
+        File(dir, "plan.bin").writeBytes(plan)
+        File(dir, "sha256/$shaderSha").apply { parentFile?.mkdirs(); writeBytes(shader) }
+
+        val loaded = createLoader(cacheDir = temp.newFolder("shader-mime-cache")).load(
+            NuxSource.directory(dir, NuxTrustPolicy.Signed(listOf(kp.publicKey), bundleId = "com.acme.shader-mime")),
+        )
+        assertTrue(
+            runCatching { loaded.byteSource.shaderBytes("shaders/bad.rstb") }
+                .exceptionOrNull() is NuxError.UnsupportedMediaType,
+        )
+    }
+
+    @Test
+    fun cacheFirstThenRefreshUpdatesCacheInBackgroundAndRetainsCacheOnFailure() = runBlocking {
+        val kp = generateEd25519Key("k1")
+        val policy = NuxTrustPolicy.Signed(publicKeys = listOf(kp.publicKey), bundleId = "com.acme.paywall")
+        val planV1 = samplePlanBytes(1)
+        val manifestV1 = sampleManifest(planBytes = planV1, version = 1L)
+        val sigV1 = signManifest(manifestV1, kp)
+        val planV2 = samplePlanBytes(2)
+        val manifestV2 = sampleManifest(planBytes = planV2, version = 2L)
+        val sigV2 = signManifest(manifestV2, kp)
+
+        val serverVersion = AtomicInteger(1)
+        val failNext = AtomicBoolean(false)
+        val transport = HttpTransport { req ->
+            if (failNext.get()) throw IOException("simulated offline")
+            val v = serverVersion.get()
+            val expectedEtag = "\"v$v\""
+            when (req.url.path) {
+                "/exp/manifest.json" -> {
+                    if (req.headers["If-None-Match"] == expectedEtag) {
+                        HttpTransport.Response(304, ByteArray(0), mapOf("ETag" to expectedEtag))
+                    } else {
+                        val body = if (v == 1) manifestV1 else manifestV2
+                        HttpTransport.Response(200, body, mapOf("ETag" to expectedEtag))
+                    }
+                }
+                "/exp/signature.json" -> HttpTransport.Response(200, if (v == 1) sigV1 else sigV2)
+                "/exp/plan.bin" -> HttpTransport.Response(200, if (v == 1) planV1 else planV2)
+                else -> HttpTransport.Response(404, ByteArray(0))
+            }
+        }
+        val loader = createLoader(transport = transport, cacheDir = temp.newFolder("cfr-cache"))
+        val src = NuxSource.remote("https://cdn.acme.com/exp/", policy, NuxCachePolicy.CACHE_FIRST_THEN_REFRESH)
+
+        val first = loader.load(src)
+        assertEquals(1L, first.manifest.version)
+
+        // Update server to v2. Next load returns cached v1 immediately and refreshes in background.
+        serverVersion.set(2)
+        val second = loader.load(src)
+        assertEquals(1L, second.manifest.version)
+        loader.awaitPendingRefreshes()
+
+        // Following load observes refreshed v2!
+        val third = loader.load(src)
+        assertEquals(2L, third.manifest.version)
+
+        // Failed background refresh retains verified v2 cache.
+        failNext.set(true)
+        loader.awaitPendingRefreshes()
+        val fourth = loader.load(NuxSource.remote("https://cdn.acme.com/exp/", policy, NuxCachePolicy.CACHE_ONLY))
+        assertEquals(2L, fourth.manifest.version)
+    }
+
+    @Test
+    fun networkFirstFallsBackToCacheWhenPlanDownloadFails() = runBlocking {
+        val kp = generateEd25519Key("k1")
+        val policy = NuxTrustPolicy.Signed(publicKeys = listOf(kp.publicKey), bundleId = "com.acme.paywall")
+        val planV1 = samplePlanBytes(1)
+        val manifestV1 = sampleManifest(planBytes = planV1, version = 1L)
+        val sigV1 = signManifest(manifestV1, kp)
+        val planV2 = samplePlanBytes(2)
+        val manifestV2 = sampleManifest(planBytes = planV2, version = 2L)
+        val sigV2 = signManifest(manifestV2, kp)
+
+        val phase = AtomicInteger(1)
+        val transport = HttpTransport { req ->
+            if (phase.get() == 1) {
+                when (req.url.path) {
+                    "/fb/manifest.json" -> HttpTransport.Response(200, manifestV1, mapOf("ETag" to "\"v1\""))
+                    "/fb/signature.json" -> HttpTransport.Response(200, sigV1)
+                    "/fb/plan.bin" -> HttpTransport.Response(200, planV1)
+                    else -> HttpTransport.Response(404, ByteArray(0))
+                }
+            } else {
+                when (req.url.path) {
+                    "/fb/manifest.json" -> HttpTransport.Response(200, manifestV2, mapOf("ETag" to "\"v2\""))
+                    "/fb/signature.json" -> HttpTransport.Response(200, sigV2)
+                    "/fb/plan.bin" -> throw IOException("connection dropped during plan download")
+                    else -> HttpTransport.Response(404, ByteArray(0))
+                }
+            }
+        }
+        val loader = createLoader(transport = transport, cacheDir = temp.newFolder("fb-cache"))
+        val src = NuxSource.remote("https://cdn.acme.com/fb/", policy, NuxCachePolicy.NETWORK_FIRST_WITH_FALLBACK)
+
+        val initial = loader.load(src)
+        assertEquals(1L, initial.manifest.version)
+
+        phase.set(2)
+        val fallback = loader.load(src)
+        assertEquals(1L, fallback.manifest.version)
+        assertArrayEquals(planV1, fallback.planBytes())
+    }
+
+    @Test
+    fun resolveChildUriPreservesEscapedPathAndQueryWithoutDoubleEncoding() {
+        val base = NuxLoader.ensureDirectoryBaseUri(URI("https://cdn.example.com/my%20exp?key=a%2Bb&sig=1"))
+        assertEquals("https://cdn.example.com/my%20exp/?key=a%2Bb&sig=1", base.toASCIIString())
+
+        val manifestUri = NuxLoader.resolveChildUri(base, "manifest.json")
+        assertEquals("https://cdn.example.com/my%20exp/manifest.json?key=a%2Bb&sig=1", manifestUri.toASCIIString())
+
+        val assetUri = NuxLoader.resolveChildUri(base, "assets/hero image.png")
+        assertEquals("https://cdn.example.com/my%20exp/assets/hero%20image.png?key=a%2Bb&sig=1", assetUri.toASCIIString())
+    }
+
+    @Test
+    fun archiveMetadataByteLimitsEnforcedBeforeInflationAndEmptyDeflateAccepted() {
+        // 1. Oversized manifest (> 1 MiB) inside archive fails LimitExceeded before inflation.
+        val oversized = ByteArray(NuxBundleManifest.MAX_MANIFEST_BYTES + 64) { 'a'.code.toByte() }
+        val oversizedZip = buildZip(listOf("manifest.json" to oversized))
+        val oversizedArchive = NuxArchiveReader(oversizedZip)
+        assertTrue(
+            runCatching {
+                oversizedArchive.readEntry("manifest.json", maxBytes = NuxBundleManifest.MAX_MANIFEST_BYTES)
+            }.exceptionOrNull() is NuxError.LimitExceeded,
+        )
+
+        // 2. Empty DEFLATE entry (sizeBytes = 0, raw DEFLATE stream 0x03 0x00) is accepted cleanly.
+        val deflater = Deflater(Deflater.DEFAULT_COMPRESSION, true)
+        deflater.setInput(ByteArray(0))
+        deflater.finish()
+        val compBuf = ByteArray(64)
+        val compLen = deflater.deflate(compBuf)
+        deflater.end()
+        val emptyDeflated = compBuf.copyOf(compLen)
+        val zipWithEmptyDeflate = buildDeflatedZipEntry("empty.txt", compressed = emptyDeflated, uncompressed = ByteArray(0))
+        val reader = NuxArchiveReader(zipWithEmptyDeflate)
+        assertArrayEquals(ByteArray(0), reader.readEntry("empty.txt"))
+    }
+
+    @Test
+    fun directoryFileReturnsImmutableVerifiedSnapshotAndSignedSnapshotsPublicKeyList() = runBlocking {
+        val kp1 = generateEd25519Key("k1")
+        val kp2 = generateEd25519Key("k2")
+        val mutableKeys = mutableListOf(kp1.publicKey)
+        val policy = NuxTrustPolicy.Signed(publicKeys = mutableKeys, bundleId = "com.acme.paywall")
+        // Mutating the caller's list must not alter the policy's pinned key snapshot.
+        mutableKeys.clear()
+        mutableKeys.add(kp2.publicKey)
+        assertEquals(listOf(kp1.publicKey), policy.publicKeys)
+
+        val plan = samplePlanBytes(4)
+        val video = "fake-mp4-video-content".encodeToByteArray()
+        val videoSha = NuxBundleSignatureVerifier.sha256Hex(video)
+        val manifest = sampleManifest(
+            planBytes = plan,
+            version = 1L,
+            assetEntries = listOf(Triple("media/intro.mp4", "video", video)),
+        )
+        val dir = temp.newFolder("video-dir")
+        File(dir, "manifest.json").writeBytes(manifest)
+        File(dir, "signature.json").writeBytes(signManifest(manifest, kp1))
+        File(dir, "plan.bin").writeBytes(plan)
+        val sourceVideoFile = File(dir, "sha256/$videoSha").apply { parentFile?.mkdirs(); writeBytes(video) }
+
+        val loaded = createLoader(cacheDir = temp.newFolder("video-cache")).load(NuxSource.directory(dir, policy))
+        val snapshotFile = loaded.byteSource.file("media/intro.mp4")
+        assertTrue(snapshotFile.canonicalPath != sourceVideoFile.canonicalPath)
+        assertArrayEquals(video, snapshotFile.readBytes())
+
+        // Mutating the source directory file afterward cannot alter the returned snapshot.
+        sourceVideoFile.writeBytes("tampered-video-content!".encodeToByteArray())
+        assertArrayEquals(video, snapshotFile.readBytes())
+    }
+
+    @Test
+    fun coroutineCancellationAbortsHttpCancellationBeforeCommittingWatermark() = runBlocking {
+        val kp = generateEd25519Key("k1")
+        val watermarkFile = File(temp.newFolder("cancel-wm"), "watermarks.json")
+        val policy = NuxTrustPolicy.Signed(
+            publicKeys = listOf(kp.publicKey),
+            bundleId = "com.acme.paywall",
+            enforceMonotonicVersion = true,
+            watermarkStoreFile = watermarkFile,
+        )
+        val requestStarted = CountDownLatch(1)
+        val abortObserved = CountDownLatch(1)
+        val transport = HttpTransport { req ->
+            req.cancellation?.register { abortObserved.countDown() }
+            requestStarted.countDown()
+            assertTrue(abortObserved.await(5, TimeUnit.SECONDS))
+            throw IOException("aborted by cancellation")
+        }
+        val loader = createLoader(transport = transport, cacheDir = temp.newFolder("cancel-cache"))
+        val job = launch(Dispatchers.IO) {
+            loader.load(NuxSource.remote("https://cdn.acme.com/slow/", policy))
+        }
+        assertTrue(requestStarted.await(5, TimeUnit.SECONDS))
+        job.cancel()
+        job.join()
+        assertTrue(abortObserved.count == 0L)
+        assertFalse(watermarkFile.exists())
+    }
+
+    @Test
+    fun durableRollbackWatermarkSharedAcrossRemoteAndLocalArchiveSources() = runBlocking {
+        val kp = generateEd25519Key("k1")
+        val policy = NuxTrustPolicy.Signed(
+            publicKeys = listOf(kp.publicKey),
+            bundleId = "com.acme.paywall",
+            enforceMonotonicVersion = true,
+        )
+        val fakeFilesDir = temp.newFolder("ctx-files")
+        val fakeCacheDir = temp.newFolder("ctx-cache")
+        val fakeContext = object : ContextWrapper(null) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = fakeFilesDir
+            override fun getCacheDir(): File = fakeCacheDir
+        }
+
+        val planV5 = samplePlanBytes(5)
+        val manifestV5 = sampleManifest(planBytes = planV5, version = 5L)
+        val sigV5 = signManifest(manifestV5, kp)
+        val transport = HttpTransport { req ->
+            when (req.url.path) {
+                "/wm/manifest.json" -> HttpTransport.Response(200, manifestV5)
+                "/wm/signature.json" -> HttpTransport.Response(200, sigV5)
+                "/wm/plan.bin" -> HttpTransport.Response(200, planV5)
+                else -> HttpTransport.Response(404, ByteArray(0))
+            }
+        }
+        val loader = NuxLoader(
+            appContext = fakeContext,
+            cacheDirectory = File(fakeCacheDir, "nux-cache"),
+            transport = transport,
+            nowMillis = { 1_760_000_000_000L },
+            ioDispatcher = Dispatchers.IO,
+            debuggableOverride = true,
+        )
+
+        // 1. Load version 5 remotely -> advances watermark inside context.filesDir.
+        val remoteV5 = loader.load(NuxSource.remote("https://cdn.acme.com/wm/", policy))
+        assertEquals(5L, remoteV5.manifest.version)
+
+        // 2. Evict cacheDir completely; loading version 4 from a local archive MUST still fail rollback!
+        fakeCacheDir.deleteRecursively()
+        val planV4 = samplePlanBytes(4)
+        val manifestV4 = sampleManifest(planBytes = planV4, version = 4L)
+        val sigV4 = signManifest(manifestV4, kp)
+        val localArchiveV4 = temp.newFile("local-v4.nux").apply {
+            writeBytes(buildZip(listOf("manifest.json" to manifestV4, "signature.json" to sigV4, "plan.bin" to planV4)))
+        }
+        assertTrue(
+            runCatching { loader.load(NuxSource.archive(localArchiveV4, policy)) }
+                .exceptionOrNull() is NuxError.VersionRollback,
+        )
+    }
+
+    private fun buildZip(entries: List<Pair<String, ByteArray>>): ByteArray =
+        NuxManifestAndValueTest.buildZip(entries.map { NuxManifestAndValueTest.ZipSpec(it.first, it.second) })
+
+    private fun buildDeflatedZipEntry(
+        name: String,
+        compressed: ByteArray,
+        uncompressed: ByteArray,
+    ): ByteArray {
+        val nameBytes = name.encodeToByteArray()
+        val crc = java.util.zip.CRC32().apply { update(uncompressed) }.value
+        val out = ByteArrayOutputStream()
+        fun put16(v: Int) { out.write(v and 0xFF); out.write((v ushr 8) and 0xFF) }
+        fun put32(v: Long) {
+            out.write((v and 0xFF).toInt())
+            out.write(((v ushr 8) and 0xFF).toInt())
+            out.write(((v ushr 16) and 0xFF).toInt())
+            out.write(((v ushr 24) and 0xFF).toInt())
+        }
+        // LFH
+        put32(0x0403_4B50L); put16(20); put16(0); put16(8); put16(0); put16(0)
+        put32(crc); put32(compressed.size.toLong()); put32(uncompressed.size.toLong())
+        put16(nameBytes.size); put16(0)
+        out.write(nameBytes); out.write(compressed)
+        val cdOffset = out.size()
+        // CD
+        put32(0x0201_4B50L); put16(20); put16(20); put16(0); put16(8); put16(0); put16(0)
+        put32(crc); put32(compressed.size.toLong()); put32(uncompressed.size.toLong())
+        put16(nameBytes.size); put16(0); put16(0); put16(0); put16(0); put32(0); put32(0)
+        out.write(nameBytes)
+        val cdSize = out.size() - cdOffset
+        // EOCD
+        put32(0x0605_4B50L); put16(0); put16(0); put16(1); put16(1)
+        put32(cdSize.toLong()); put32(cdOffset.toLong()); put16(0)
+        return out.toByteArray()
     }
 }

@@ -17,7 +17,20 @@ import kotlinx.coroutines.withContext
  */
 internal interface NuxAssetReader {
     suspend fun readAssetBytes(asset: NuxManifestAsset): ByteArray
-    suspend fun readAssetFile(asset: NuxManifestAsset): File? = null
+
+    /**
+     * Returns a private, immutable content-addressed file already managed by the
+     * loader (such as a remote blob cache entry), or `null` when the source is
+     * mutable or non-file-backed and must be materialized into a private snapshot.
+     */
+    suspend fun readImmutableAssetFile(asset: NuxManifestAsset): File? = null
+
+    /**
+     * Streams the asset directly into [destination] (with O(16 KiB) memory) and
+     * returns `true` when supported, or `false` to fall back to [readAssetBytes].
+     */
+    suspend fun writeAssetToFile(asset: NuxManifestAsset, destination: File): Boolean = false
+
     suspend fun evictAsset(asset: NuxManifestAsset) {}
     val supportsRefetchAfterEviction: Boolean get() = false
 }
@@ -55,7 +68,8 @@ class NuxVerifiedByteSource internal constructor(
 
     /**
      * Reads and SHA-256-verifies a `shader` asset. Fails closed with
-     * [NuxError.UntrustedFeature] when [trust] does not allow native shaders.
+     * [NuxError.UntrustedFeature] when [trust] does not allow native shaders and
+     * with [NuxError.UnsupportedMediaType] unless `contentType` is `application/octet-stream`.
      */
     suspend fun shaderBytes(path: String): ByteArray {
         if (!trust.trustsNativeShaders) {
@@ -84,28 +98,21 @@ class NuxVerifiedByteSource internal constructor(
     }
 
     /**
-     * Returns a verified local [File] for streaming large assets (such as `video`).
-     * Enforces the supported video content-type allowlist and verifies SHA-256.
+     * Returns a verified, immutable private [File] for streaming large assets (such as `video`).
+     * Enforces supported content-type allowlists and verifies SHA-256 before returning.
      */
     suspend fun file(path: String): File = withContext(ioDispatcher) {
         val asset = resolveAsset(path)
-        if (asset.kind == "shader" && !trust.trustsNativeShaders) {
-            throw NuxError.UntrustedFeature("native shaders")
-        }
-        if (asset.kind == "script" && !trust.allowsScripts) {
-            throw NuxError.UntrustedFeature("scripts")
-        }
-        if (asset.kind == "video") {
-            validateVideoContentType(asset)
-        }
-        val direct = reader.readAssetFile(asset)
-        if (direct != null && direct.isFile) {
-            if (verifyFileSha256(direct, asset.sizeBytes, asset.sha256)) {
-                return@withContext direct
+        enforceAssetPolicy(asset)
+
+        val immutable = reader.readImmutableAssetFile(asset)
+        if (immutable != null && immutable.isFile) {
+            if (verifyFileSha256(immutable, asset.sizeBytes, asset.sha256)) {
+                return@withContext immutable
             }
             reader.evictAsset(asset)
             if (reader.supportsRefetchAfterEviction) {
-                val refetched = reader.readAssetFile(asset)
+                val refetched = reader.readImmutableAssetFile(asset)
                 if (refetched != null && refetched.isFile &&
                     verifyFileSha256(refetched, asset.sizeBytes, asset.sha256)
                 ) {
@@ -115,12 +122,8 @@ class NuxVerifiedByteSource internal constructor(
             throw NuxError.IntegrityMismatch(path)
         }
 
-        // Materialize verified bytes into a private content-addressed file for streaming playback.
-        val verifiedBytes = readVerifiedBytes(
-            path = path,
-            expectedKind = null,
-            maxBytes = NuxBundleManifest.MAX_FILE_BYTES,
-        )
+        // Materialize verified bytes into a private content-addressed snapshot file
+        // so mutable filesystem directories cannot mutate media bytes after verification.
         val cacheDir = tempVideoDir ?: File(System.getProperty("java.io.tmpdir", "."), "nux-standalone-stream")
         if (!cacheDir.exists()) cacheDir.mkdirs()
         val ext = asset.path.substringAfterLast('.', missingDelimiterValue = "bin")
@@ -131,11 +134,24 @@ class NuxVerifiedByteSource internal constructor(
         if (target.isFile && verifyFileSha256(target, asset.sizeBytes, asset.sha256)) {
             return@withContext target
         }
+
         val temp = File(cacheDir, ".${asset.sha256}.${UUID.randomUUID()}.tmp")
         try {
-            FileOutputStream(temp).use { fos ->
-                fos.write(verifiedBytes)
-                fos.fd.sync()
+            val streamed = reader.writeAssetToFile(asset, temp)
+            if (streamed) {
+                if (!verifyFileSha256(temp, asset.sizeBytes, asset.sha256)) {
+                    throw NuxError.IntegrityMismatch(path)
+                }
+            } else {
+                val verifiedBytes = readVerifiedBytes(
+                    path = path,
+                    expectedKind = null,
+                    maxBytes = NuxBundleManifest.MAX_FILE_BYTES,
+                )
+                FileOutputStream(temp).use { fos ->
+                    fos.write(verifiedBytes)
+                    fos.fd.sync()
+                }
             }
             if (!temp.renameTo(target)) {
                 if (target.exists() && verifyFileSha256(target, asset.sizeBytes, asset.sha256)) {
@@ -211,15 +227,7 @@ class NuxVerifiedByteSource internal constructor(
         if (expectedKind != null && asset.kind != expectedKind) {
             throw NuxError.IntegrityMismatch(path)
         }
-        if (asset.kind == "shader" && !trust.trustsNativeShaders) {
-            throw NuxError.UntrustedFeature("native shaders")
-        }
-        if (asset.kind == "script" && !trust.allowsScripts) {
-            throw NuxError.UntrustedFeature("scripts")
-        }
-        if (asset.kind == "video") {
-            validateVideoContentType(asset)
-        }
+        enforceAssetPolicy(asset)
         if (asset.sizeBytes > maxBytes) {
             throw NuxError.LimitExceeded(
                 what = "asset '$path'",
@@ -242,8 +250,30 @@ class NuxVerifiedByteSource internal constructor(
         throw NuxError.IntegrityMismatch(path)
     }
 
+    private fun enforceAssetPolicy(asset: NuxManifestAsset) {
+        if (asset.kind == "shader") {
+            if (!trust.trustsNativeShaders) {
+                throw NuxError.UntrustedFeature("native shaders")
+            }
+            validateShaderContentType(asset)
+        }
+        if (asset.kind == "script" && !trust.allowsScripts) {
+            throw NuxError.UntrustedFeature("scripts")
+        }
+        if (asset.kind == "video") {
+            validateVideoContentType(asset)
+        }
+    }
+
+    private fun validateShaderContentType(asset: NuxManifestAsset) {
+        val normalized = asset.contentType.substringBefore(';').trim().lowercase(Locale.ROOT)
+        if (normalized != REQUIRED_SHADER_CONTENT_TYPE) {
+            throw NuxError.UnsupportedMediaType(asset.path, asset.contentType)
+        }
+    }
+
     private fun validateVideoContentType(asset: NuxManifestAsset) {
-        val normalized = asset.contentType.lowercase(Locale.ROOT)
+        val normalized = asset.contentType.substringBefore(';').trim().lowercase(Locale.ROOT)
         if (normalized !in SUPPORTED_VIDEO_CONTENT_TYPES) {
             throw NuxError.UnsupportedMediaType(asset.path, asset.contentType)
         }
@@ -252,6 +282,7 @@ class NuxVerifiedByteSource internal constructor(
     companion object {
         const val DEFAULT_MAX_IN_MEMORY_BYTES = 16L * 1024L * 1024L
         const val DEFAULT_MAX_MODEL3D_BYTES = 32L * 1024L * 1024L
+        private const val REQUIRED_SHADER_CONTENT_TYPE = "application/octet-stream"
         private val SUPPORTED_VIDEO_CONTENT_TYPES = setOf("video/mp4", "video/quicktime", "video/webm")
 
         internal fun verifyBytesSha256(
