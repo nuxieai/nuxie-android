@@ -17,3 +17,9 @@ Levi approved Material's bottom sheet in Q2 of brief 10, confirmed by `10-start.
 Use the implementation-scoped `com.google.android.material:material:1.12.0` dependency. This is the explicit dependency decision required by `AGENTS.md`. Appearance uses Material's theme defaults; no custom corner, shadow or scrim values are introduced here.
 
 References: [Material bottom sheets](https://github.com/material-components/material-components-android/blob/master/docs/components/BottomSheet.md), [BottomSheetDialog](https://github.com/material-components/material-components-android/blob/master/lib/java/com/google/android/material/bottomsheet/BottomSheetDialog.java).
+
+## 2026-12-16: standalone `NuxFragment` exposes AndroidX Fragment as `api`
+
+Standalone `NuxFragment` (`ai.nuxie.nux.NuxFragment`) extends `androidx.fragment.app.Fragment` rather than the deprecated platform `android.app.Fragment` (deprecated in API 28). Because `androidx.fragment:fragment:1.3.6` is already in the runtime closure of `com.google.android.material:material:1.12.0`, declaring `api(libs.androidx.fragment)` adds no new runtime dependency while placing `Fragment` cleanly on consumers' compile classpath.
+
+References: [AndroidX Fragment releases](https://developer.android.com/jetpack/androidx/releases/fragment).

@@ -61,6 +61,13 @@ internal sealed class NuxMachineSegmentPresentResult {
 internal interface NuxMachinePresenterEdge : NuxRecordEdge {
     suspend fun start(event: String, values: Map<String, NuxEventValue>, nowMillis: Long)
     suspend fun copy(bytes: ByteArray, nowMillis: Long)
+    suspend fun resume(nowMillis: Long): Boolean = false
+    suspend fun setResourceJson(
+        name: String,
+        json: String,
+        nowMillis: Long,
+        onApplied: (() -> Unit)? = null,
+    ) {}
     suspend fun wake(nowMillis: Long)
     suspend fun presence(here: Boolean, nowMillis: Long)
     suspend fun world(word: NuxMachineWorldWord, nowMillis: Long)
@@ -225,6 +232,8 @@ internal class NuxMachineSheetPresenter(
     ) -> NuxMachinePresenterEdge,
     private val addressRouter: NuxMachineAddressRouter? = null,
     private val onSheetStatus: ((NuxMachineSheetStatus) -> Unit)? = null,
+    private val onEdgeReport: ((NuxMachineEdgeReport) -> Unit)? = null,
+    private val onEdgeClosed: (() -> Unit)? = null,
     private val onIslandUnplaced: ((NuxMachineUnplacedIsland) -> Unit)? = null,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val clockMillis: () -> Long = { System.currentTimeMillis() },
@@ -475,7 +484,11 @@ internal class NuxMachineSheetPresenter(
             }
         }
         if (endedDuringOpen) {
-            runCatching { openedEdge.close() }
+            try {
+                runCatching { openedEdge.close() }
+            } finally {
+                onEdgeClosed?.invoke()
+            }
             return
         }
 
@@ -495,6 +508,25 @@ internal class NuxMachineSheetPresenter(
             when (beginning) {
                 is NuxRecordStart.Event -> openedEdge.start(beginning.name, beginning.values, now)
                 is NuxRecordStart.Copy -> openedEdge.copy(beginning.bytes, now)
+                is NuxRecordStart.ResumeOrEvent -> {
+                    val resumed = openedEdge.resume(now)
+                    if (!resumed) {
+                        val resumeReports = reports.take()
+                        if (resumeReports.isNotEmpty()) {
+                            for (report in resumeReports) {
+                                reports.post(report)
+                            }
+                        } else if (beginning.name != null) {
+                            openedEdge.start(beginning.name, beginning.values, now)
+                        } else {
+                            reports.post(
+                                NuxMachineEdgeReport.NotStarted(
+                                    "No checkpoint to resume and no start event resolved",
+                                ),
+                            )
+                        }
+                    }
+                }
             }
             takeStartReports()
             readPlan()
@@ -803,6 +835,57 @@ internal class NuxMachineSheetPresenter(
         }
     }
 
+    /**
+     * Updates a host-supplied `resource client` from UTF-8 JSON on the
+     * presenter's serialized delivery lane and reports the outcome to [onResult].
+     */
+    internal fun setResourceJson(
+        name: String,
+        json: String,
+        onResult: (Result<Unit>) -> Unit,
+    ) {
+        if (isEnded() || isLaneStopped() || !scope.isActive) {
+            onResult(Result.failure(NuxMachineError.Ended("Nux machine presenter is not active")))
+            return
+        }
+        val completed = AtomicBoolean(false)
+        fun finishOnce(result: Result<Unit>) {
+            if (completed.compareAndSet(false, true)) {
+                onResult(result)
+            }
+        }
+        val posted = postToLane(
+            onCancelled = { cause -> finishOnce(Result.failure(cause)) },
+        ) {
+            var applied = false
+            try {
+                val delivered = runDelivery { currentEdge, now ->
+                    currentEdge.setResourceJson(name, json, now) {
+                        applied = true
+                    }
+                    Unit
+                }
+                if (delivered != null) {
+                    finishOnce(Result.success(Unit))
+                } else {
+                    finishOnce(
+                        Result.failure(
+                            NuxMachineError.Ended("Nux machine presenter stopped before resource update applied"),
+                        ),
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                finishOnce(if (applied) Result.success(Unit) else Result.failure(cancelled))
+                if (!currentCoroutineContext().isActive) throw cancelled
+            } catch (error: Throwable) {
+                finishOnce(if (applied) Result.success(Unit) else Result.failure(error))
+            }
+        }
+        if (!posted) {
+            finishOnce(Result.failure(NuxMachineError.Ended("Nux machine presenter lane closed")))
+        }
+    }
+
     /** Reports a platform control's measured intrinsic size (in dp) to the engine layout box. */
     fun onIslandNaturalSize(
         pageShown: NuxMachineShown,
@@ -1034,6 +1117,7 @@ internal class NuxMachineSheetPresenter(
 
     private fun handReports(taken: List<NuxMachineEdgeReport>) {
         for (report in taken) {
+            onEdgeReport?.invoke(report)
             send(NuxMachineSheetState.Event.Report(report))
         }
     }
@@ -1189,11 +1273,21 @@ internal class NuxMachineSheetPresenter(
         } ?: return
         val posted = postToLane {
             synchronized(lock) { laneStopped = true }
-            runCatching { closingEdge.close() }
+            try {
+                runCatching { closingEdge.close() }
+            } finally {
+                onEdgeClosed?.invoke()
+            }
         }
         if (!posted) {
             synchronized(lock) { laneStopped = true }
-            scope.launch { runCatching { closingEdge.close() } }
+            scope.launch {
+                try {
+                    runCatching { closingEdge.close() }
+                } finally {
+                    onEdgeClosed?.invoke()
+                }
+            }
         }
         if (fault != null) {
             clearAddressSlot()

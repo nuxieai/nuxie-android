@@ -156,6 +156,7 @@ def artifact(label, *, filename=None):
 def dependencies():
     versions = tomllib.loads((ROOT / "gradle/libs.versions.toml").read_text())["versions"]
     return [
+        ("androidx.fragment", "fragment", versions["fragment"], "compile"),
         ("com.android.billingclient", "billing", versions["billing"], "compile"),
         ("org.jetbrains.kotlinx", "kotlinx-coroutines-android", versions["coroutines"], "compile"),
         ("org.jetbrains.kotlin", "kotlin-stdlib", versions["kotlin"], "compile"),

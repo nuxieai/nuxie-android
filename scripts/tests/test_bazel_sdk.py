@@ -316,6 +316,7 @@ class BazelSdkPackagingTests(unittest.TestCase):
     def test_maven_compile_and_runtime_scopes_match_the_owning_gradle_pom(self):
         # Scopes follow the owning Gradle module's api/implementation boundary.
         expected = {
+            ("androidx.fragment", "fragment", "1.3.6", "compile"),
             ("com.android.billingclient", "billing", "9.1.0", "compile"),
             ("org.jetbrains.kotlinx", "kotlinx-coroutines-android", "1.9.0", "compile"),
             ("org.jetbrains.kotlin", "kotlin-stdlib", "2.0.21", "compile"),
@@ -338,7 +339,7 @@ class BazelSdkPackagingTests(unittest.TestCase):
         variants = {item["attributes"].get("org.gradle.usage") + ":" + item["attributes"].get("org.gradle.docstype", "library"): item for item in value["variants"]}
         api = {dep["module"] for dep in variants["java-api:library"]["dependencies"]}
         runtime_modules = {dep["module"] for dep in variants["java-runtime:library"]["dependencies"]}
-        self.assertEqual(api, {"billing", "kotlinx-coroutines-android", "kotlin-stdlib"})
+        self.assertEqual(api, {"fragment", "billing", "kotlinx-coroutines-android", "kotlin-stdlib"})
         self.assertEqual(runtime_modules - api, {"sqlite-framework", "browser", "material", "kotlinx-serialization-json"})
         self.assertIn("java-runtime:sources", variants)
         self.assertIn("java-runtime:javadoc", variants)
