@@ -94,7 +94,9 @@ internal class NuxCheckpointWriter(
             if (retired) return
             retired = true
             lastWritten = null
-            runCatching { file.delete() }
+            if (file.exists() && !runCatching { file.delete() }.getOrDefault(false) && file.exists()) {
+                NuxieLog.w(LOG_TAG, "Unable to delete standalone checkpoint file during retirement")
+            }
         }
     }
 

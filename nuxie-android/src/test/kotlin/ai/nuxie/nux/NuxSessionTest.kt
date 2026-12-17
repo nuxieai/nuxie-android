@@ -320,10 +320,13 @@ class NuxSessionTest {
             assertTrue(checkpointFile.isFile)
             assertArrayEquals(byteArrayOf(0x11, 0x22, 0x33), checkpointFile.readBytes())
 
-            // closeAsync preserves checkpoint on disk
+            // closeAsync preserves checkpoint on disk; calling dismiss() on an already-closed
+            // session MUST NOT delete a checkpoint written by a later session!
             s1.closeAsync()
             assertTrue(checkpointFile.isFile)
             assertTrue(api1.sessionFreed)
+            s1.dismiss(reason = "late_after_close")
+            assertTrue("Closed session dismiss() must not delete checkpoint", checkpointFile.isFile)
 
             // Launch 2: NO explicit startEvent despite ambiguous starts ("alpha", "beta") —
             // resume() runs BEFORE fresh-start validation and succeeds!
@@ -333,7 +336,10 @@ class NuxSessionTest {
                     NativeMachineStartEvent("beta", NUX_MACHINE_PLACE_CLIENT),
                 ),
                 diskBytes = byteArrayOf(0x44, 0x55),
-                presented = arrayOf(presentedScreen(1L, 100L, "home")),
+                presented = arrayOf(
+                    presentedScreen(1L, 100L, "home"),
+                    presentedScreen(1L, 200L, "sheet"),
+                ),
             )
             val s2Outcomes = mutableListOf<NuxOutcome>()
             val s2 = createSession(
@@ -360,6 +366,7 @@ class NuxSessionTest {
             assertFalse(checkpointFile.exists())
             assertEquals(listOf<NuxOutcome>(NuxOutcome.Dismissed("host_dismissed")), s2Outcomes)
             assertTrue(api2.closedCalled)
+            assertEquals(200L, api2.lastClosedInstance)
             assertTrue(api2.sessionFreed)
 
             // Repeated dismiss() on an already-dismissed session must NOT delete a newer checkpoint
@@ -855,6 +862,7 @@ class NuxSessionTest {
         var restoredBytes: ByteArray? = null
         var resumeCalled = false
         var closedCalled = false
+        var lastClosedInstance: Long? = null
         var wakeCallCount = 0
         var nextRoundRefusal: Int? = null
         val resourceValues = LinkedHashMap<String, String>()
@@ -1000,6 +1008,7 @@ class NuxSessionTest {
 
         override fun closed(handle: Long, instance: Long, nowMillis: Long): Int {
             closedCalled = true
+            lastClosedInstance = instance
             pendingEffects = onClosedEffects.toTypedArray()
             return NUX_MACHINE_OK
         }

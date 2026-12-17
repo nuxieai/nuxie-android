@@ -439,12 +439,13 @@ class NuxSession internal constructor(
                         throw NuxError.MachineFault("session.closed", "Session closed before resource update applied")
                     }
                     try {
-                        edge.setResourceJson(name, json, nowMs)
+                        edge.setResourceJson(name, json, nowMs) {
+                            synchronized(stateLock) {
+                                appliedResources[name] = value
+                            }
+                        }
                     } catch (machineError: NuxMachineError) {
                         throw mapMachineError("set_resource", machineError)
-                    }
-                    synchronized(stateLock) {
-                        appliedResources[name] = value
                     }
                 }
                 is LifecycleState.Starting,
@@ -508,8 +509,8 @@ class NuxSession internal constructor(
     @JvmOverloads
     suspend fun dismiss(reason: String? = null) {
         lifecycleMutex.withLock {
-            val (alreadyDismissed, writer) = synchronized(stateLock) {
-                if (dismissedExplicitly) {
+            val (skipDismiss, writer) = synchronized(stateLock) {
+                if (dismissedExplicitly || lifecycle is LifecycleState.Closing || lifecycle is LifecycleState.Closed) {
                     true to null
                 } else {
                     dismissedExplicitly = true
@@ -517,7 +518,7 @@ class NuxSession internal constructor(
                     false to checkpointWriter
                 }
             }
-            if (alreadyDismissed) {
+            if (skipDismiss) {
                 withContext(NonCancellable) {
                     closeLocked()
                 }
@@ -636,20 +637,24 @@ class NuxSession internal constructor(
         monitorToStop?.stop()
         sessionScope.cancel()
         if (edgeToClose != null) {
-            try {
-                runCatching { edgeToClose.close() }
-                synchronized(stateLock) {
-                    val current = lifecycle
-                    if (current is LifecycleState.Closing && current.edge === edgeToClose) {
-                        lifecycle = LifecycleState.Closed
+            withContext(NonCancellable) {
+                try {
+                    runCatching { edgeToClose.close() }
+                    synchronized(stateLock) {
+                        val current = lifecycle
+                        if (current is LifecycleState.Closing && current.edge === edgeToClose) {
+                            lifecycle = LifecycleState.Closed
+                        }
                     }
+                    closeOwnedResources()
+                } finally {
+                    completionToComplete?.complete(Unit)
                 }
-                closeOwnedResources()
-            } finally {
-                completionToComplete?.complete(Unit)
             }
         } else if (existingCompletion != null) {
-            existingCompletion.await()
+            withContext(NonCancellable) {
+                existingCompletion.await()
+            }
         } else {
             closeOwnedResources()
         }
@@ -749,7 +754,22 @@ class NuxSession internal constructor(
                     }
                 }
             } ?: break
-            edge.wake(due)
+            try {
+                edge.wake(due)
+            } catch (cancelled: CancellationException) {
+                val restoreWake = synchronized(stateLock) {
+                    if (activeEdgeLocked() === edge && nextWakeAtMillis == null) {
+                        nextWakeAtMillis = due
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (restoreWake) {
+                    scheduleWakeTimer(due)
+                }
+                throw cancelled
+            }
             steps += 1
         }
     }

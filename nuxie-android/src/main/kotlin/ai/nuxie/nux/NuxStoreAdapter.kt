@@ -297,8 +297,16 @@ class NuxPlayBillingAdapter internal constructor(
             NuxieStoreService.selectOneTimeOffer(matched)?.offerToken ?: matched.oneTimePurchaseOfferToken
         }
 
+        // Re-resolve the foreground Activity immediately before launching Play Billing
+        // so configuration changes during product lookup never launch against a destroyed Activity.
+        val checkoutActivity = activityProvider()
+        if (checkoutActivity == null || checkoutActivity.isFinishing || checkoutActivity.isDestroyed) {
+            NuxieLog.w(LOG_TAG, "Standalone purchase failed because foreground Activity became unavailable")
+            return NuxStorePurchaseStatus.FAILED
+        }
+
         val update = try {
-            backend.launchPurchase(activity, matched, offerToken, purchaseTimeoutMillis)
+            backend.launchPurchase(checkoutActivity, matched, offerToken, purchaseTimeoutMillis)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
@@ -860,7 +868,19 @@ internal class LazyGooglePlayBillingBackend(
                 throw error
             }
         }
-        signal.await()
+        try {
+            withTimeout(requestTimeoutMillis) {
+                signal.await()
+            }
+        } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
+            synchronized(lock) {
+                if (ready === signal) {
+                    ready = null
+                    connecting = false
+                }
+            }
+            throw NuxStoreError.Timeout("Play Billing connection timed out", cause = timeout)
+        }
         return synchronized(lock) {
             if (closed) throw IllegalStateException("Standalone Play Billing backend closed")
             checkNotNull(client)
