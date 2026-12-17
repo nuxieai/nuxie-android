@@ -124,6 +124,7 @@ object Nuxie {
                     featureInfo = featureInfoInstance,
                     purchaseDelegate = configuration.purchaseDelegate,
                     purchaseHandlingMode = configuration.purchaseHandlingMode,
+                    webCheckoutRouting = configuration.webCheckoutRouting,
                     testStoreEnabled = configuration.testStoreEnabled,
                     experiencesEnabled = configuration.experiencesEnabled,
                     apiEndpointOverride = configuration.testingOverrides.apiEndpoint,
@@ -743,6 +744,14 @@ object Nuxie {
 
     internal suspend fun reconcilePendingBreakoutForTesting() = lifecycle.withOperation { core ->
         core.webFunnel.reconcilePendingBreakoutOnForeground()
+    }
+
+    internal suspend fun purchaseViaBreakoutForTesting(
+        activity: Activity,
+        request: WebBreakoutRequest,
+    ): ai.nuxie.sdk.webfunnel.WebBreakoutPurchaseOutcome = lifecycle.withOperation { core ->
+        val generation = core.identity.snapshot().personGeneration
+        core.webFunnel.purchaseViaBreakout(activity, request, expectedPersonGeneration = generation)
     }
 
     internal fun resetForTesting() {

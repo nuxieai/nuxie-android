@@ -401,4 +401,133 @@ class NuxStoreTest {
         assertEquals("promo-opt", selected.purchaseOptionId)
         assertEquals("discount-token", selected.offerToken)
     }
+
+    @Test
+    fun cancelledPurchaseStatusUsesSingleLCanceledWireValue() {
+        assertEquals("canceled", NuxPurchaseStatus.CANCELLED.wireValue)
+    }
+
+    @Test
+    fun purchaseRoutesToWebBreakoutByExplicitCheckoutAndPrefersWebBreakout() = runBlocking {
+        val productShape = NuxMachineValue.ShapeValue(
+            listOf(NuxMachineValue.NamedField("id", NuxMachineValue.TextValue("pro_sub:yearly"))),
+        )
+        val playProduct = NuxStoreProduct(
+            id = "pro_sub:yearly",
+            title = "Pro Yearly",
+            price = "$59.99",
+            period = "year",
+            perMonth = "$4.99",
+            owned = false,
+        )
+
+        // 1. Default policy (prefersWebBreakout == false): explicit checkout="web_breakout" uses mapped web ID.
+        val askedA = mutableListOf<String>()
+        val serviceA = object : NuxStoreService {
+            override val prefersWebBreakout: Boolean = false
+            override suspend fun product(id: String): NuxStoreProduct {
+                askedA.add("product $id")
+                return playProduct
+            }
+            override suspend fun purchase(id: String, person: Long, publication: NuxPublication): NuxPurchaseStatus {
+                askedA.add("purchase $id")
+                return NuxPurchaseStatus.COMPLETED
+            }
+            override suspend fun purchaseViaWebBreakout(
+                webProductId: String,
+                person: Long,
+                publication: NuxPublication,
+            ): NuxPurchaseStatus {
+                askedA.add("breakout $webProductId")
+                return NuxPurchaseStatus.CANCELLED
+            }
+            override suspend fun restore(person: Long): NuxPurchaseStatus = NuxPurchaseStatus.FAILED
+        }
+        val storeA = NuxStore(service = serviceA, person = 42L, publication = publication)
+        storeA.perform(
+            NuxMachineCall(
+                externName = "product",
+                arguments = listOf(
+                    NuxMachineValue.NamedField("android", NuxMachineValue.TextValue("pro_sub:yearly")),
+                    NuxMachineValue.NamedField("web", NuxMachineValue.TextValue("price_web_yearly")),
+                ),
+            ),
+        ).await()
+
+        val defaultReply = storeA.perform(
+            NuxMachineCall(
+                externName = "purchase",
+                arguments = listOf(NuxMachineValue.NamedField("product", productShape)),
+            ),
+        ).await()
+        assertEquals(NuxMachineReply.Purchase(NuxPurchaseStatus.COMPLETED), defaultReply)
+
+        val explicitBreakoutReply = storeA.perform(
+            NuxMachineCall(
+                externName = "purchase",
+                arguments = listOf(
+                    NuxMachineValue.NamedField("product", productShape),
+                    NuxMachineValue.NamedField("checkout", NuxMachineValue.EnumValue("web_breakout")),
+                ),
+            ),
+        ).await()
+        assertEquals(NuxMachineReply.Purchase(NuxPurchaseStatus.CANCELLED), explicitBreakoutReply)
+        assertEquals(
+            listOf("product pro_sub:yearly", "purchase pro_sub:yearly", "breakout price_web_yearly"),
+            askedA,
+        )
+
+        // 2. prefersWebBreakout == true: omitted checkout uses mapped web ID, explicit "native" forces Play.
+        val askedB = mutableListOf<String>()
+        val serviceB = object : NuxStoreService {
+            override val prefersWebBreakout: Boolean = true
+            override suspend fun product(id: String): NuxStoreProduct {
+                askedB.add("product $id")
+                return playProduct
+            }
+            override suspend fun purchase(id: String, person: Long, publication: NuxPublication): NuxPurchaseStatus {
+                askedB.add("purchase $id")
+                return NuxPurchaseStatus.COMPLETED
+            }
+            override suspend fun purchaseViaWebBreakout(
+                webProductId: String,
+                person: Long,
+                publication: NuxPublication,
+            ): NuxPurchaseStatus {
+                askedB.add("breakout $webProductId")
+                return NuxPurchaseStatus.COMPLETED
+            }
+            override suspend fun restore(person: Long): NuxPurchaseStatus = NuxPurchaseStatus.FAILED
+        }
+        val storeB = NuxStore(service = serviceB, person = 42L, publication = publication)
+        storeB.perform(
+            NuxMachineCall(
+                externName = "product",
+                arguments = listOf(
+                    NuxMachineValue.NamedField("android", NuxMachineValue.TextValue("pro_sub:yearly")),
+                    NuxMachineValue.NamedField("web", NuxMachineValue.TextValue("price_web_yearly")),
+                ),
+            ),
+        ).await()
+
+        storeB.perform(
+            NuxMachineCall(
+                externName = "purchase",
+                arguments = listOf(NuxMachineValue.NamedField("product", productShape)),
+            ),
+        ).await()
+        storeB.perform(
+            NuxMachineCall(
+                externName = "purchase",
+                arguments = listOf(
+                    NuxMachineValue.NamedField("product", productShape),
+                    NuxMachineValue.NamedField("checkout", NuxMachineValue.EnumValue("native")),
+                ),
+            ),
+        ).await()
+        assertEquals(
+            listOf("product pro_sub:yearly", "breakout price_web_yearly", "purchase pro_sub:yearly"),
+            askedB,
+        )
+    }
 }
