@@ -651,6 +651,11 @@ internal class NuxMachineSheetPresenter(
         )
     }
 
+    /** Reports an asynchronous host-side fault (such as off-main checkpoint persistence failure). */
+    fun onHostFault(fault: NuxMachineEdgeFault) {
+        dispatchEvent(NuxMachineSheetState.Event.HostFault(fault))
+    }
+
     /** Notifies the presenter that the person began swiping a sheet down. */
     fun onSwipeBegan(segmentId: NuxMachineShown) {
         dispatchEvent(NuxMachineSheetState.Event.SwipeBegan(segmentId))

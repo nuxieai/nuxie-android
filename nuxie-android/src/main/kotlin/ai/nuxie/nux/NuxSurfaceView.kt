@@ -37,6 +37,7 @@ import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -101,6 +102,7 @@ internal class NuxStandalonePresentationController(
         initialActivityRef = WeakReference(NuxStandaloneWorldMonitor.unwrapActivity(context)),
     ),
     private val onFinishedShowing: (() -> Unit)? = null,
+    private val onResourceRejected: ((String, NuxValue) -> Unit)? = null,
 ) {
     private sealed class PendingWorldEvent {
         data class Clock(val clock: NuxClock) : PendingWorldEvent()
@@ -128,7 +130,10 @@ internal class NuxStandalonePresentationController(
 
     private var didStart = false
     private var isTornDown = false
+    private var appliedInitialResources = false
     private var presenterStarted = false
+    private var worldReplayComplete = false
+    private var worldDraining = false
     private var edgeOwnedByPresenter = false
     private var emittedOutcome = false
     private var dismissedExplicitly = false
@@ -137,6 +142,7 @@ internal class NuxStandalonePresentationController(
     private var machineDismissReason: String? = null
     private var lastFault: NuxMachineEdgeFault? = null
     private var startValidationError: Throwable? = null
+    private var dismissCompletion: CompletableDeferred<Unit>? = null
 
     private var loadJob: Job? = null
     private var machineSession: NuxMachineNativeSession? = null
@@ -288,42 +294,56 @@ internal class NuxStandalonePresentationController(
     }
 
     suspend fun dismiss(reason: String? = null) {
-        val (skipDismiss, writer, activePresenter, currentLoadJob) = synchronized(stateLock) {
-            if (emittedOutcome || dismissedExplicitly) {
-                Quadruple(true, null, null, null)
+        var ownsDismissal = false
+        val (inFlightCompletion, writer, activePresenter, currentLoadJob) = synchronized(stateLock) {
+            if (emittedOutcome) {
+                Quadruple(null, null, null, null)
+            } else if (dismissedExplicitly) {
+                Quadruple(dismissCompletion, null, null, null)
             } else {
+                ownsDismissal = true
                 dismissedExplicitly = true
                 if (reason != null || explicitDismissReason == null) {
                     explicitDismissReason = reason
                 }
                 receivedDismissRow = true
-                Quadruple(false, checkpointWriter, presenter, loadJob)
+                val completion = CompletableDeferred<Unit>()
+                dismissCompletion = completion
+                Quadruple(completion, checkpointWriter, presenter, loadJob)
             }
         }
-        if (skipDismiss) return
+        if (inFlightCompletion == null) return
+        if (!ownsDismissal) {
+            inFlightCompletion.await()
+            return
+        }
         withContext(NonCancellable) {
-            withContext(ioDispatcher) {
-                if (writer != null) {
-                    writer.retireAndRemove()
-                } else {
-                    NuxCheckpointWriter.removeFile(configuration.persistenceFile)
+            try {
+                withContext(ioDispatcher) {
+                    if (writer != null) {
+                        writer.retireAndRemove()
+                    } else {
+                        NuxCheckpointWriter.removeFile(configuration.persistenceFile)
+                    }
                 }
-            }
-            currentLoadJob?.cancelAndJoin()
-            val livePresenter = synchronized(stateLock) { presenter } ?: activePresenter
-            livePresenter?.dismissPresented()
-            teardown()
-            val latestWriter = synchronized(stateLock) { checkpointWriter } ?: writer
-            withContext(ioDispatcher) {
-                if (latestWriter != null) {
-                    latestWriter.retireAndRemove()
-                } else {
-                    NuxCheckpointWriter.removeFile(configuration.persistenceFile)
+                currentLoadJob?.cancelAndJoin()
+                val livePresenter = synchronized(stateLock) { presenter } ?: activePresenter
+                livePresenter?.dismissPresented()
+                teardown()
+                val latestWriter = synchronized(stateLock) { checkpointWriter } ?: writer
+                withContext(ioDispatcher) {
+                    if (latestWriter != null) {
+                        latestWriter.retireAndRemove()
+                    } else {
+                        NuxCheckpointWriter.removeFile(configuration.persistenceFile)
+                    }
                 }
+                val finalReason = synchronized(stateLock) { explicitDismissReason ?: machineDismissReason }
+                emitOutcomeOnce(NuxOutcome.Dismissed(finalReason))
+                notifyFinishedIfNotShowing()
+            } finally {
+                inFlightCompletion.complete(Unit)
             }
-            val finalReason = synchronized(stateLock) { explicitDismissReason ?: machineDismissReason }
-            emitOutcomeOnce(NuxOutcome.Dismissed(finalReason))
-            notifyFinishedIfNotShowing()
         }
     }
 
@@ -362,12 +382,11 @@ internal class NuxStandalonePresentationController(
                 val target = synchronized(stateLock) {
                     if (isTornDown || dismissedExplicitly) {
                         null
+                    } else if (!worldReplayComplete) {
+                        pendingWorldEvents.addLast(PendingWorldEvent.Clock(clock))
+                        null
                     } else {
-                        val active = presenter
-                        if (active == null) {
-                            pendingWorldEvents.addLast(PendingWorldEvent.Clock(clock))
-                        }
-                        active
+                        presenter
                     }
                 }
                 target?.world(NuxMachineWorldWord.Clock(clock))
@@ -376,12 +395,11 @@ internal class NuxStandalonePresentationController(
                 val target = synchronized(stateLock) {
                     if (isTornDown || dismissedExplicitly) {
                         null
+                    } else if (!worldReplayComplete) {
+                        pendingWorldEvents.addLast(PendingWorldEvent.Online(online))
+                        null
                     } else {
-                        val active = presenter
-                        if (active == null) {
-                            pendingWorldEvents.addLast(PendingWorldEvent.Online(online))
-                        }
-                        active
+                        presenter
                     }
                 }
                 target?.world(NuxMachineWorldWord.Online(online))
@@ -391,12 +409,11 @@ internal class NuxStandalonePresentationController(
                 val target = synchronized(stateLock) {
                     if (isTornDown || dismissedExplicitly) {
                         null
+                    } else if (!worldReplayComplete) {
+                        pendingWorldEvents.addLast(PendingWorldEvent.Presence(here, at))
+                        null
                     } else {
-                        val active = presenter
-                        if (active == null) {
-                            pendingWorldEvents.addLast(PendingWorldEvent.Presence(here, at))
-                        }
-                        active
+                        presenter
                     }
                 }
                 val token = target?.receivePresence(here, at)
@@ -437,8 +454,8 @@ internal class NuxStandalonePresentationController(
 
                 val persistenceFile = configuration.persistenceFile
                 var restoredDiskBytes: ByteArray? = null
-                if (persistenceFile != null && persistenceFile.isFile) {
-                    val kept = runCatching { persistenceFile.readBytes() }.getOrNull()
+                if (persistenceFile != null) {
+                    val kept = NuxCheckpointWriter.readBytesSynchronized(persistenceFile)
                     if (kept != null && kept.isNotEmpty()) {
                         try {
                             session.restore(kept)
@@ -469,6 +486,7 @@ internal class NuxStandalonePresentationController(
                 synchronized(stateLock) {
                     appliedResources.clear()
                     appliedResources.putAll(initialResources)
+                    appliedInitialResources = true
                 }
 
                 val starts = runCatching { session.startEvents() }.getOrDefault(emptySet())
@@ -531,13 +549,37 @@ internal class NuxStandalonePresentationController(
             closeOwnedStore()
             return
         }
-        val keepDisk: ((ByteArray) -> Boolean)? = writer?.let { w ->
-            { bytes -> w.enqueueWriteIfActive(bytes, ioDispatcher) }
+        val hostActivity = liveInitialActivity()
+        val isModalOnly = synchronized(stateLock) { inlineContainerRef == null }
+        if (isModalOnly && hostActivity == null) {
+            stopWorldMonitor()
+            closeSessionOnce()
+            closeOwnedStore()
+            emitOutcomeOnce(
+                NuxOutcome.Failed(
+                    NuxError.MachineFault("edge.no-host", "Host activity was destroyed while loading"),
+                ),
+            )
+            notifyFinishedIfNotShowing()
+            return
         }
 
         var activeNativeEdge: NuxMachineEdge? = null
         lateinit var createdPresenter: NuxMachineSheetPresenter
         lateinit var frameLoop: AndroidNuxFrameLoop
+        val keepDisk: ((ByteArray) -> Boolean)? = writer?.let { w ->
+            { bytes ->
+                w.enqueueWriteIfActive(bytes, ioDispatcher) {
+                    val activePresenter = synchronized(stateLock) { presenter }
+                    activePresenter?.onHostFault(
+                        NuxMachineEdgeFault(
+                            code = "edge.disk-write",
+                            detail = "Failed persisting standalone checkpoint",
+                        ),
+                    )
+                }
+            }
+        }
 
         val loopScope = CoroutineScope(SupervisorJob() + mainDispatcher)
         frameLoop = AndroidNuxFrameLoop(
@@ -559,9 +601,9 @@ internal class NuxStandalonePresentationController(
 
         val effectiveMode = presentationModeOverride ?: configuration.presentationMode.toMachineMode()
         val colorMode = synchronized(stateLock) { currentColorScheme.toMachineMode() }
-        val hostContext = liveInitialActivity() ?: viewContextRef.get() ?: appContext
+        val hostContext = hostActivity ?: viewContextRef.get() ?: appContext
         val host = AndroidNuxSegmentHost(
-            activity = liveInitialActivity(),
+            activity = hostActivity,
             colorSchemeMode = colorMode,
             pageContentFactory = { ctx, presented ->
                 AndroidNuxPageSurfaceView(
@@ -668,16 +710,23 @@ internal class NuxStandalonePresentationController(
             notifyFinishedIfNotShowing()
         }
 
-        val bufferedWorld = ArrayList<PendingWorldEvent>()
+        val preStartPresences = ArrayList<PendingWorldEvent.Presence>()
         val installed = synchronized(stateLock) {
             if (isTornDown || dismissedExplicitly) {
                 false
             } else {
                 segmentHost = host
                 presenter = createdPresenter
+                val remaining = ArrayDeque<PendingWorldEvent>()
                 while (pendingWorldEvents.isNotEmpty()) {
-                    bufferedWorld.add(pendingWorldEvents.removeFirst())
+                    val event = pendingWorldEvents.removeFirst()
+                    if (event is PendingWorldEvent.Presence) {
+                        preStartPresences.add(event)
+                    } else {
+                        remaining.addLast(event)
+                    }
                 }
+                pendingWorldEvents.addAll(remaining)
                 true
             }
         }
@@ -690,16 +739,8 @@ internal class NuxStandalonePresentationController(
 
         // Queue buffered presence notices before start() so presenter.start() delivers them
         // in chronological order prior to starting/resuming the machine.
-        val deferredWorldWords = ArrayList<NuxMachineWorldWord>()
-        for (buffered in bufferedWorld) {
-            when (buffered) {
-                is PendingWorldEvent.Presence ->
-                    createdPresenter.receivePresence(buffered.here, buffered.atMillis)
-                is PendingWorldEvent.Clock ->
-                    deferredWorldWords.add(NuxMachineWorldWord.Clock(buffered.clock))
-                is PendingWorldEvent.Online ->
-                    deferredWorldWords.add(NuxMachineWorldWord.Online(buffered.online))
-            }
+        for (presence in preStartPresences) {
+            createdPresenter.receivePresence(presence.here, presence.atMillis)
         }
 
         createdPresenter.start(beginning) { makeEdge -> makeEdge(session) }
@@ -708,6 +749,7 @@ internal class NuxStandalonePresentationController(
                 false
             } else {
                 presenterStarted = true
+                worldDraining = true
                 true
             }
         }
@@ -718,8 +760,33 @@ internal class NuxStandalonePresentationController(
             }
             return
         }
-        for (word in deferredWorldWords) {
-            createdPresenter.world(word)
+        // Drain every buffered clock/online/presence transition strictly in FIFO order
+        // before opening live forwarding so a newer callback can never overtake an older one.
+        while (true) {
+            val nextEvent = synchronized(stateLock) {
+                if (isTornDown || dismissedExplicitly) {
+                    pendingWorldEvents.clear()
+                    worldDraining = false
+                    return
+                }
+                if (pendingWorldEvents.isEmpty()) {
+                    worldDraining = false
+                    worldReplayComplete = true
+                    null
+                } else {
+                    pendingWorldEvents.removeFirst()
+                }
+            } ?: break
+            when (nextEvent) {
+                is PendingWorldEvent.Clock -> createdPresenter.world(NuxMachineWorldWord.Clock(nextEvent.clock))
+                is PendingWorldEvent.Online -> createdPresenter.world(NuxMachineWorldWord.Online(nextEvent.online))
+                is PendingWorldEvent.Presence -> {
+                    val token = createdPresenter.receivePresence(nextEvent.here, nextEvent.atMillis)
+                    if (token != null) {
+                        mainScope.launch { createdPresenter.tellPresences(token) }
+                    }
+                }
+            }
         }
         flushPendingResources()
         notifyFinishedIfNotShowing()
@@ -752,6 +819,7 @@ internal class NuxStandalonePresentationController(
                     error,
                     NuxieLog.sensitive("resource", key),
                 )
+                revertRejectedPendingResource(key, value)
                 continue
             }
             val claimed = synchronized(stateLock) {
@@ -777,13 +845,43 @@ internal class NuxStandalonePresentationController(
                             NuxieLog.sensitive("resource", key),
                         )
                     }
-                    presenterStarted && !isTornDown && !dismissedExplicitly && pendingResources[key] != value
+                    val newerArrived = presenterStarted && !isTornDown && !dismissedExplicitly && pendingResources[key] != value
+                    if (!result.isSuccess && !newerArrived) {
+                        val priorAccepted = appliedResources[key]
+                        if (priorAccepted != null) {
+                            pendingResources[key] = priorAccepted
+                        } else {
+                            pendingResources.remove(key)
+                        }
+                    }
+                    newerArrived
+                }
+                if (!result.isSuccess) {
+                    onResourceRejected?.invoke(key, value)
                 }
                 if (needsReflush) {
                     mainScope.launch { flushPendingResources() }
                 }
             }
         }
+    }
+
+    private fun revertRejectedPendingResource(key: String, rejected: NuxValue) {
+        synchronized(stateLock) {
+            if (pendingResources[key] == rejected) {
+                val priorAccepted = appliedResources[key]
+                if (priorAccepted != null) {
+                    pendingResources[key] = priorAccepted
+                } else {
+                    pendingResources.remove(key)
+                }
+            }
+        }
+        onResourceRejected?.invoke(key, rejected)
+    }
+
+    internal fun acceptedResourcesSnapshot(): Map<String, NuxValue>? = synchronized(stateLock) {
+        if (!appliedInitialResources) null else LinkedHashMap(appliedResources)
     }
 
     private fun handleEdgeReport(report: NuxMachineEdgeReport) {
@@ -967,10 +1065,13 @@ class NuxSurfaceView @JvmOverloads constructor(
 
     private var pendingSpec: NuxStandaloneSourceSpec? = null
     private var pendingConfiguration: NuxConfiguration = NuxConfiguration()
+    private val acceptedResourcesForRemount = LinkedHashMap<String, NuxValue>()
     private var controller: NuxStandalonePresentationController? = null
     private var lastOutcome: NuxOutcome? = null
     private var mountGeneration: Long = 0L
     private var dismissedGeneration: Long? = null
+
+    internal var onResourceRejectedListener: ((String, NuxValue) -> Unit)? = null
 
     /**
      * Test seam allowing unit/Robolectric tests to inject deterministic
@@ -988,6 +1089,7 @@ class NuxSurfaceView @JvmOverloads constructor(
             presentationModeOverride = null,
             sourceSpec = spec,
             configuration = config,
+            onResourceRejected = { key, rejected -> handleRejectedResource(key, rejected) },
         )
     }
 
@@ -1156,9 +1258,33 @@ class NuxSurfaceView @JvmOverloads constructor(
      */
     fun teardown() {
         val active = controller ?: return
+        val accepted = active.acceptedResourcesSnapshot()
+        if (accepted != null) {
+            acceptedResourcesForRemount.clear()
+            acceptedResourcesForRemount.putAll(accepted)
+            // Keep only last-accepted resources for subsequent remounts so a
+            // non-fatal rejected reactive update never becomes a fatal start failure.
+            if (active.outcome == null) {
+                pendingConfiguration = pendingConfiguration.copy(resources = LinkedHashMap(accepted))
+            }
+        }
         lastOutcome = active.outcome ?: lastOutcome
         controller = null
         active.teardown()
+    }
+
+    internal fun handleRejectedResource(key: String, rejected: NuxValue) {
+        if (pendingConfiguration.resources[key] == rejected) {
+            val updated = LinkedHashMap(pendingConfiguration.resources)
+            val fallback = controller?.acceptedResourcesSnapshot()?.get(key) ?: acceptedResourcesForRemount[key]
+            if (fallback != null) {
+                updated[key] = fallback
+            } else {
+                updated.remove(key)
+            }
+            pendingConfiguration = pendingConfiguration.copy(resources = updated)
+        }
+        onResourceRejectedListener?.invoke(key, rejected)
     }
 
     override fun onAttachedToWindow() {
@@ -1186,6 +1312,8 @@ class NuxSurfaceView @JvmOverloads constructor(
         lastOutcome = null
         pendingSpec = spec
         pendingConfiguration = configuration
+        acceptedResourcesForRemount.clear()
+        acceptedResourcesForRemount.putAll(configuration.resources)
         if (isAttachedToWindow) {
             mountIfReady()
         }

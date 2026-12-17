@@ -40,7 +40,9 @@ class NuxPresentationHandle internal constructor(
         try {
             active.dismiss(reason)
         } finally {
-            release(active.outcome ?: NuxOutcome.Dismissed(reason))
+            // Only record the controller's committed terminal outcome (never overwrite
+            // an in-flight first dismissal with a concurrent caller's synthetic reason).
+            release(active.outcome)
             onAfterDismiss?.invoke(active)
         }
     }
