@@ -16,6 +16,8 @@ import ai.nuxie.sdk.runtime.NuxiePlayerPointerEvent
 import ai.nuxie.sdk.runtime.NuxiePlayerPointerKind
 import ai.nuxie.sdk.runtime.NuxiePlayerPress
 import ai.nuxie.sdk.runtime.NuxiePlayerPressKind
+import ai.nuxie.sdk.runtime.NuxiePlayerPresentationDrag
+import ai.nuxie.sdk.runtime.NuxiePlayerPresentationDragPhase
 import ai.nuxie.sdk.runtime.NuxiePlayerStepOutcome
 import ai.nuxie.sdk.runtime.NuxiePlayerSwipe
 import ai.nuxie.sdk.runtime.NuxiePlayerTextEdit
@@ -242,6 +244,8 @@ internal class NuxMachineEdge(
     private val pendingDrawnActions = LinkedHashMap<NuxMachineShown, MutableList<DrawnFieldAction>>()
     private val reportedNaturalSizes = LinkedHashMap<Pair<NuxMachineShown, String>, Pair<Float?, Float?>>()
     private val knownPlaces = LinkedHashMap<NuxMachineShown, NuxMachineScreenPlace>()
+    private var lastReduceMotion: Boolean? = null
+    private var activeEngineDragShown: NuxMachineShown? = null
     private val unansweredCalls = LinkedHashSet<NuxMachineCallID>()
     private val inFlightServerCalls = LinkedHashMap<NuxMachineCallID, Job>()
     private val pendingAsyncDispatches = ArrayList<() -> Unit>()
@@ -458,6 +462,10 @@ internal class NuxMachineEdge(
 
     override suspend fun environment(environment: NuxMachineEnvironment, nowMillis: Long) = inTurn {
         try {
+            lastReduceMotion = environment.reduceMotion
+            for (page in pages.values) {
+                runCatching { page.player.setReduceMotion(environment.reduceMotion) }
+            }
             val rows = session.setEnvironment(environment, nowMillis)
             finishDelivery(rows, nowMillis)
         } catch (cancelled: CancellationException) {
@@ -577,11 +585,32 @@ internal class NuxMachineEdge(
         }
     }
 
-    override suspend fun moveScrub(shown: NuxMachineShown, progress: Float) {
+    override suspend fun presentationBeginInteractive(
+        shown: NuxMachineShown,
+        gesture: NuxMachineSwipeGesture,
+    ): Boolean = inTurnResult(false) {
+        try {
+            val started = session.presentationBeginInteractive(shown, gesture)
+            if (started) {
+                markAllPagesDirty()
+                if (pages.isNotEmpty()) {
+                    onNeedsFrame()
+                }
+            }
+            started
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "presentationBeginInteractive(${shown.instance})", clockMillis())
+            false
+        }
+    }
+
+    override suspend fun presentationScrub(shown: NuxMachineShown, progress: Float) {
         if (!progress.isFinite()) return
         inTurn {
             try {
-                session.moveScrub(shown, progress)
+                session.presentationScrub(shown, progress)
                 markAllPagesDirty()
                 if (pages.isNotEmpty()) {
                     onNeedsFrame()
@@ -589,18 +618,18 @@ internal class NuxMachineEdge(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
-                handleDeliveryError(error, "moveScrub(${shown.instance})", clockMillis())
+                handleDeliveryError(error, "presentationScrub(${shown.instance})", clockMillis())
             }
         }
     }
 
-    override suspend fun moveRelease(shown: NuxMachineShown, commit: Boolean, velocity: Float) {
+    override suspend fun presentationRelease(shown: NuxMachineShown, commit: Boolean, velocity: Float) {
         if (!velocity.isFinite()) return
         inTurn {
             val nowMillis = clockMillis()
             try {
                 session.setNow(nowMillis)
-                session.moveRelease(shown, commit, velocity)
+                session.presentationRelease(shown, commit, velocity)
                 markAllPagesDirty()
                 if (pages.isNotEmpty()) {
                     onNeedsFrame()
@@ -608,7 +637,53 @@ internal class NuxMachineEdge(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
-                handleDeliveryError(error, "moveRelease(${shown.instance})", nowMillis)
+                handleDeliveryError(error, "presentationRelease(${shown.instance})", nowMillis)
+            }
+        }
+    }
+
+    override suspend fun presentationForceSettleInteractive() {
+        inTurn {
+            val nowMillis = clockMillis()
+            try {
+                session.setNow(nowMillis)
+                session.presentationForceSettleInteractive()
+                markAllPagesDirty()
+                if (pages.isNotEmpty()) {
+                    onNeedsFrame()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                handleDeliveryError(error, "presentationForceSettleInteractive", nowMillis)
+            }
+        }
+    }
+
+    override suspend fun presentationBeginNativeInteractive(shown: NuxMachineShown) {
+        inTurn {
+            try {
+                session.presentationBeginNativeInteractive(shown)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                handleDeliveryError(error, "presentationBeginNativeInteractive(${shown.instance})", clockMillis())
+            }
+        }
+    }
+
+    override suspend fun presentationEndNativeInteractive(shown: NuxMachineShown) {
+        inTurn {
+            try {
+                session.presentationEndNativeInteractive(shown)
+                markAllPagesDirty()
+                if (pages.isNotEmpty()) {
+                    onNeedsFrame()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                handleDeliveryError(error, "presentationEndNativeInteractive(${shown.instance})", clockMillis())
             }
         }
     }
@@ -1198,6 +1273,11 @@ internal class NuxMachineEdge(
             val initialRows = session.readEffects()
             applyEffectRows(initialRows, nowMillis, hostRows)
 
+            // Forward engine-claimed interactive presentation drags (PROP_TRANSITION_DRAG_MODE).
+            if (faulted == null && outcome.presentationDrags.isNotEmpty()) {
+                forwardPresentationDrags(outcome.presentationDrags, shown, nowMillis, hostRows)
+            }
+
             // Forward committed CSS DragSource swipes one by one, applying each call's rows immediately.
             if (faulted == null) {
                 forwardSwipes(outcome.swipes, shown, nowMillis, hostRows)
@@ -1500,7 +1580,8 @@ internal class NuxMachineEdge(
             page.needsStep = outcome.keepGoing
             page.needsRender = true
             if (pagePointers.isNotEmpty() || edits.isNotEmpty() ||
-                outcome.presses.isNotEmpty() || outcome.swipes.isNotEmpty()
+                outcome.presses.isNotEmpty() || outcome.swipes.isNotEmpty() ||
+                outcome.presentationDrags.isNotEmpty()
             ) {
                 mutated = true
             }
@@ -1508,6 +1589,10 @@ internal class NuxMachineEdge(
             if (initialRows.isNotEmpty()) {
                 mutated = true
                 applyEffectRows(initialRows, nowMillis, hostRows)
+            }
+            if (faulted != null) return mutated
+            if (outcome.presentationDrags.isNotEmpty()) {
+                forwardPresentationDrags(outcome.presentationDrags, shown, nowMillis, hostRows)
             }
             if (faulted != null) return mutated
             if (outcome.swipes.isNotEmpty()) {
@@ -1549,7 +1634,8 @@ internal class NuxMachineEdge(
             page.needsStep = page.needsStep || outcome.keepGoing
             page.needsRender = true
             if (pointers.isNotEmpty() || focusInputs.isNotEmpty() || textEdits.isNotEmpty() ||
-                outcome.presses.isNotEmpty() || outcome.swipes.isNotEmpty()
+                outcome.presses.isNotEmpty() || outcome.swipes.isNotEmpty() ||
+                outcome.presentationDrags.isNotEmpty()
             ) {
                 mutated = true
             }
@@ -1557,6 +1643,10 @@ internal class NuxMachineEdge(
             if (rows.isNotEmpty()) {
                 mutated = true
                 applyEffectRows(rows, nowMillis, hostRows)
+            }
+            if (faulted != null) return false
+            if (outcome.presentationDrags.isNotEmpty()) {
+                forwardPresentationDrags(outcome.presentationDrags, shown, nowMillis, hostRows)
             }
             if (faulted != null) return false
             if (outcome.swipes.isNotEmpty()) forwardSwipes(outcome.swipes, shown, nowMillis, hostRows)
@@ -1917,6 +2007,57 @@ internal class NuxMachineEdge(
             // Record already ended before the reply arrived: drop cleanly.
         } catch (error: Throwable) {
             handleDeliveryError(error, "reply(${call.externName})", nowMillis)
+        }
+    }
+
+    private fun forwardPresentationDrags(
+        drags: List<NuxiePlayerPresentationDrag>,
+        shown: NuxMachineShown,
+        nowMillis: Long,
+        hostRows: MutableList<NuxMachineHostRow>,
+    ) {
+        for (drag in drags) {
+            if (faulted != null) return
+            when (drag.phase) {
+                NuxiePlayerPresentationDragPhase.BEGIN -> {
+                    if (!isShownLive(shown)) return
+                    val startedBack = runCatching {
+                        session.presentationBeginInteractive(shown, NuxMachineSwipeGesture.BACK)
+                    }.getOrDefault(false)
+                    val started = if (startedBack) {
+                        true
+                    } else {
+                        runCatching {
+                            session.presentationBeginInteractive(shown, NuxMachineSwipeGesture.DOWN)
+                        }.getOrDefault(false)
+                    }
+                    if (started) {
+                        activeEngineDragShown = shown
+                        runCatching { session.presentationScrub(shown, drag.progress) }
+                        applyEffectRows(session.readEffects(), nowMillis, hostRows)
+                    }
+                }
+                NuxiePlayerPresentationDragPhase.SCRUB -> {
+                    val target = activeEngineDragShown ?: shown
+                    if (!isShownLive(target)) continue
+                    runCatching { session.presentationScrub(target, drag.progress) }
+                    applyEffectRows(session.readEffects(), nowMillis, hostRows)
+                }
+                NuxiePlayerPresentationDragPhase.RELEASE -> {
+                    val target = activeEngineDragShown ?: shown
+                    activeEngineDragShown = null
+                    if (!isShownLive(target)) continue
+                    runCatching { session.presentationRelease(target, drag.commit, drag.velocity) }
+                    applyEffectRows(session.readEffects(), nowMillis, hostRows)
+                }
+                NuxiePlayerPresentationDragPhase.CANCEL -> {
+                    val target = activeEngineDragShown ?: shown
+                    activeEngineDragShown = null
+                    if (!isShownLive(target)) continue
+                    runCatching { session.presentationRelease(target, false, 0f) }
+                    applyEffectRows(session.readEffects(), nowMillis, hostRows)
+                }
+            }
         }
     }
 
@@ -2432,6 +2573,9 @@ internal class NuxMachineEdge(
             session.attachSceneDriver(presented.shown, player)
             player.enableSemantics()
             runCatching { player.trustPointerTimes() }
+            lastReduceMotion?.let { reduced ->
+                runCatching { player.setReduceMotion(reduced) }
+            }
 
             if (knownPlace != null && knownPlace.width > 0f && knownPlace.height > 0f) {
                 runCatching { player.setLayoutSize(knownPlace.width, knownPlace.height) }

@@ -379,6 +379,7 @@ internal object NuxieRuntimeBridge {
     external fun nativePlayerStepBegin(player: Long, incoming: ByteArray, step: ByteArray?): Int
     external fun nativePlayerStepEnd(player: Long, incoming: ByteArray, step: ByteArray?): Int
     external fun nativePlayerSetRowCollapsed(player: Long, list: ByteArray, index: Int, collapsed: Boolean): Int
+    external fun nativePlayerSetReduceMotion(player: Long, reduceMotion: Boolean): Int
 
     external fun nativePlayerGlobalViewModelSet(player: Long, name: ByteArray, viewModel: Long): Int
 

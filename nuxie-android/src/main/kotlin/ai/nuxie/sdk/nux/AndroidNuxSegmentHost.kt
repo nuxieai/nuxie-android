@@ -5,6 +5,7 @@ import ai.nuxie.sdk.runtime.NuxiePlayerTextEdit
 import ai.nuxie.sdk.runtime.NuxieSceneObject
 import ai.nuxie.sdk.runtime.NuxMachineIslandControlKind
 import ai.nuxie.sdk.runtime.NuxMachineIslandState
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Application
@@ -23,6 +24,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
@@ -39,10 +41,16 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
+import android.window.BackEvent
+import android.window.OnBackAnimationCallback
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /** Controls how [AndroidNuxSegmentHost] mounts root and child presentation segments. */
 internal enum class NuxMachinePresentationMode {
@@ -964,10 +972,27 @@ internal class AndroidNuxSegmentDialog(
         private var disallowDragForGesture = false
         private var activeDragSwipeDown: NuxMachineSwipeWould? = null
         private var currentDy = 0f
+        private var velocityTracker: VelocityTracker? = null
+        private var lastMoveEventTimeMs = 0L
+        private var settleAnimator: ValueAnimator? = null
+
+        private fun cancelSettleAnimator() {
+            settleAnimator?.cancel()
+            settleAnimator = null
+        }
+
+        private fun recycleVelocityTracker() {
+            velocityTracker?.recycle()
+            velocityTracker = null
+        }
 
         fun cancelActiveDrag() {
+            cancelSettleAnimator()
             if (dragging) {
-                finishDrag(allowDismiss = false)
+                finishDrag(allowDismiss = false, releaseVelocityPxPerSec = 0f)
+            } else {
+                recycleVelocityTracker()
+                translationY = 0f
             }
         }
 
@@ -978,17 +1003,25 @@ internal class AndroidNuxSegmentDialog(
             }
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    cancelSettleAnimator()
+                    recycleVelocityTracker()
+                    velocityTracker = VelocityTracker.obtain().also { it.addMovement(ev) }
+                    lastMoveEventTimeMs = ev.eventTime
                     downRawX = ev.rawX
                     downRawY = ev.rawY
                     dragging = false
                     activeDragSwipeDown = null
-                    currentDy = 0f
+                    currentDy = translationY.coerceAtLeast(0f)
                     disallowDragForGesture = canChildConsumeDownwardDrag(this, ev.x, ev.y)
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    velocityTracker?.addMovement(ev)
                     if (disallowDragForGesture) return false
                     val dx = ev.rawX - downRawX
                     val dy = ev.rawY - downRawY
+                    if (abs(dy) > 0.5f) {
+                        lastMoveEventTimeMs = ev.eventTime
+                    }
                     if (!dragging && dy > touchSlop && dy > abs(dx)) {
                         if (canChildConsumeDownwardDrag(this, ev.x, ev.y)) {
                             disallowDragForGesture = true
@@ -1000,6 +1033,9 @@ internal class AndroidNuxSegmentDialog(
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     disallowDragForGesture = false
+                    if (!dragging) {
+                        recycleVelocityTracker()
+                    }
                 }
             }
             return super.onInterceptTouchEvent(ev)
@@ -1009,25 +1045,33 @@ internal class AndroidNuxSegmentDialog(
         override fun onTouchEvent(event: MotionEvent): Boolean {
             if (!isSheet || NuxMachineModalReason.LOADING in modalReasons) {
                 if (dragging) {
-                    finishDrag(allowDismiss = false)
+                    finishDrag(allowDismiss = false, releaseVelocityPxPerSec = 0f)
                     return true
                 }
                 return false
             }
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    cancelSettleAnimator()
+                    recycleVelocityTracker()
+                    velocityTracker = VelocityTracker.obtain().also { it.addMovement(event) }
+                    lastMoveEventTimeMs = event.eventTime
                     downRawX = event.rawX
                     downRawY = event.rawY
                     dragging = false
                     activeDragSwipeDown = null
-                    currentDy = 0f
+                    currentDy = translationY.coerceAtLeast(0f)
                     disallowDragForGesture = canChildConsumeDownwardDrag(this, event.x, event.y)
                     return !disallowDragForGesture
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    velocityTracker?.addMovement(event)
                     if (disallowDragForGesture) return false
                     val dx = event.rawX - downRawX
                     val dy = event.rawY - downRawY
+                    if (abs(dy - currentDy) > 0.5f) {
+                        lastMoveEventTimeMs = event.eventTime
+                    }
                     if (!dragging && dy > touchSlop && dy > abs(dx)) {
                         beginDrag(dy)
                     }
@@ -1040,9 +1084,20 @@ internal class AndroidNuxSegmentDialog(
                     disallowDragForGesture = false
                     if (dragging) {
                         val completed = event.actionMasked == MotionEvent.ACTION_UP
-                        finishDrag(allowDismiss = completed)
+                        val liftStillMs = event.eventTime - lastMoveEventTimeMs
+                        val velocityY = if (completed && liftStillMs <= LIFT_STILL_MS) {
+                            velocityTracker?.let { tracker ->
+                                tracker.addMovement(event)
+                                tracker.computeCurrentVelocity(1000)
+                                tracker.yVelocity
+                            } ?: 0f
+                        } else {
+                            0f
+                        }
+                        finishDrag(allowDismiss = completed, releaseVelocityPxPerSec = velocityY)
                         return true
                     }
+                    recycleVelocityTracker()
                 }
             }
             return super.onTouchEvent(event)
@@ -1068,35 +1123,81 @@ internal class AndroidNuxSegmentDialog(
             }
         }
 
-        private fun finishDrag(allowDismiss: Boolean) {
+        /**
+         * Settle `translationY` back to `0f` using an analytical underdamped/critically damped
+         * spring preserving release velocity `v0` (replacing the legacy zero-velocity snap).
+         */
+        private fun springBackToRest(startY: Float, velocityPxPerSec: Float) {
+            cancelSettleAnimator()
+            if (abs(startY) < 0.5f && abs(velocityPxPerSec) < 1f) {
+                translationY = 0f
+                return
+            }
+            val omega0 = sqrt(300.0)
+            val zeta = 30.0 / (2.0 * omega0)
+            val wd = omega0 * sqrt((1.0 - zeta * zeta).coerceAtLeast(1e-6))
+            val x0 = startY.toDouble()
+            val v0 = velocityPxPerSec.toDouble().coerceIn(-8000.0, 8000.0)
+            val durationMs = 450L
+            val animator = ValueAnimator.ofFloat(0f, durationMs / 1000f).apply {
+                duration = durationMs
+                interpolator = android.view.animation.LinearInterpolator()
+                addUpdateListener { anim ->
+                    val t = (anim.animatedValue as Float).toDouble()
+                    val decay = exp(-zeta * omega0 * t)
+                    val b = (v0 + zeta * omega0 * x0) / wd
+                    val x = decay * (x0 * cos(wd * t) + b * sin(wd * t))
+                    translationY = x.toFloat().coerceAtLeast(0f)
+                }
+                addListener(object : android.animation.AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: android.animation.Animator) {
+                        translationY = 0f
+                        if (settleAnimator === animation) {
+                            settleAnimator = null
+                        }
+                    }
+                })
+            }
+            settleAnimator = animator
+            animator.start()
+        }
+
+        private fun finishDrag(allowDismiss: Boolean, releaseVelocityPxPerSec: Float) {
             val policy = activeDragSwipeDown
             val finalDy = currentDy
+            val startY = translationY
             dragging = false
             activeDragSwipeDown = null
             currentDy = 0f
-            translationY = 0f
+            recycleVelocityTracker()
             val density = resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
             val threshold = minOf(
                 (height * 0.25f).takeIf { it > 0f } ?: (120f * density),
                 120f * density,
             ).coerceAtLeast(touchSlop + 1f)
-            val pastThreshold = allowDismiss && finalDy >= threshold
+            val flickVelocityThreshold = 600f * density
+            val pastThreshold = allowDismiss &&
+                (finalDy >= threshold || (finalDy > touchSlop && releaseVelocityPxPerSec >= flickVelocityThreshold))
             when (policy) {
                 NuxMachineSwipeWould.CLOSES -> {
                     if (pastThreshold) {
+                        cancelSettleAnimator()
+                        translationY = 0f
                         onUserDismissed(segmentId)
                         dismissProgrammatically()
                         callbacks.onSwipeEnded(segmentId, completed = true)
                     } else {
+                        springBackToRest(startY, releaseVelocityPxPerSec)
                         callbacks.onSwipeEnded(segmentId, completed = false)
                     }
                 }
                 NuxMachineSwipeWould.STAYS, NuxMachineSwipeWould.PRESSES -> {
+                    springBackToRest(startY, releaseVelocityPxPerSec * 0.15f)
                     if (pastThreshold) {
                         callbacks.onSwipeRefused(segmentId)
                     }
                 }
-                null -> Unit
+                null -> translationY = 0f
             }
         }
 
@@ -1266,7 +1367,31 @@ internal class AndroidNuxSegmentDialog(
 
     private fun registerBackInvokedCallback() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || backInvokedCallback != null) return
-        backInvokedCallback = Api33BackRegistration.register(this) { handleBackPress() }
+        backInvokedCallback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            Api34BackRegistration.register(
+                dialog = this,
+                onStarted = {
+                    pageContainer.translationX = 0f
+                },
+                onProgressed = { progress ->
+                    val clamped = progress.coerceIn(0f, 1f)
+                    val travel = (pageContainer.width.toFloat()).takeIf { it > 0f } ?: 300f
+                    pageContainer.translationX = clamped * travel * 0.15f
+                    pageContainer.alpha = 1f - clamped * 0.12f
+                },
+                onInvoked = {
+                    pageContainer.translationX = 0f
+                    pageContainer.alpha = 1f
+                    handleBackPress()
+                },
+                onCancelled = {
+                    pageContainer.translationX = 0f
+                    pageContainer.alpha = 1f
+                },
+            )
+        } else {
+            Api33BackRegistration.register(this) { handleBackPress() }
+        }
     }
 
     private fun unregisterBackInvokedCallback() {
@@ -1274,6 +1399,42 @@ internal class AndroidNuxSegmentDialog(
         val callback = backInvokedCallback ?: return
         backInvokedCallback = null
         Api33BackRegistration.unregister(this, callback)
+    }
+
+    @SuppressLint("NewApi")
+    private object Api34BackRegistration {
+        fun register(
+            dialog: Dialog,
+            onStarted: () -> Unit,
+            onProgressed: (Float) -> Unit,
+            onInvoked: () -> Unit,
+            onCancelled: () -> Unit,
+        ): Any? {
+            val callback = object : OnBackAnimationCallback {
+                override fun onBackStarted(backEvent: BackEvent) {
+                    onStarted()
+                }
+
+                override fun onBackProgressed(backEvent: BackEvent) {
+                    onProgressed(backEvent.progress)
+                }
+
+                override fun onBackInvoked() {
+                    onInvoked()
+                }
+
+                override fun onBackCancelled() {
+                    onCancelled()
+                }
+            }
+            return runCatching {
+                dialog.onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    callback,
+                )
+                callback
+            }.getOrNull()
+        }
     }
 
     @SuppressLint("NewApi")
@@ -1451,6 +1612,8 @@ internal class AndroidNuxSegmentDialog(
     }
 
     companion object {
+        internal const val LIFT_STILL_MS = 40L
+
         /**
          * Resolves the resting height (in px) for a sheet's [detents] list,
          * clamped to `[1, maxSheetHeightPx]`, defaulting to full sheet height

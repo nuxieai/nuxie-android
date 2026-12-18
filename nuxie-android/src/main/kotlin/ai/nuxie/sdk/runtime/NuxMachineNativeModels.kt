@@ -771,7 +771,7 @@ internal fun Int.toMachinePresentation(): NuxMachinePresentation = when (this) {
     2 -> NuxMachinePresentation.COVER
     3 -> NuxMachinePresentation.FADE
     4 -> NuxMachinePresentation.NONE
-    5 -> NuxMachinePresentation.MOVE
+    5 -> NuxMachinePresentation.CUSTOM
     else -> NuxMachinePresentation.UNKNOWN
 }
 

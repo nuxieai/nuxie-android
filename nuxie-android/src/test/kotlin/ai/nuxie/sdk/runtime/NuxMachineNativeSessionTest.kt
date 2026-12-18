@@ -787,10 +787,14 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
     var hostFaultCodes = mutableListOf<Int>()
     var lastEnvironmentLocale: String? = null
     var lastEnvironmentPlatform: String? = null
-    var moveScrubCalls = mutableListOf<Triple<Long, Long, Float>>()
-    var moveReleaseCalls = mutableListOf<Pair<NuxMachineShown, Pair<Boolean, Float>>>()
-    var moveScrubStatus: Int = NUX_MACHINE_OK
-    var moveReleaseStatus: Int = NUX_MACHINE_OK
+    var presentationBeginCalls = mutableListOf<Triple<Long, Long, Int>>()
+    var presentationScrubCalls = mutableListOf<Triple<Long, Long, Float>>()
+    var presentationReleaseCalls = mutableListOf<Pair<NuxMachineShown, Pair<Boolean, Float>>>()
+    var presentationForceSettleCalls = 0
+    var presentationBeginStatus: Int = NUX_MACHINE_OK
+    var presentationBeginStarted: Boolean = true
+    var presentationScrubStatus: Int = NUX_MACHINE_OK
+    var presentationReleaseStatus: Int = NUX_MACHINE_OK
     var freeCount: Int = 0
 
     override fun sessionOpen(
@@ -901,22 +905,51 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
         return onHostFault?.invoke(code) ?: NUX_MACHINE_OK
     }
 
-    override fun moveScrub(handle: Long, journey: Long, instance: Long, progress: Float): Int {
-        moveScrubCalls.add(Triple(journey, instance, progress))
-        callLog.add("moveScrub:$progress")
-        return moveScrubStatus
+    override fun presentationBeginInteractive(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        gesture: Int,
+        startedOut: BooleanArray,
+    ): Int {
+        presentationBeginCalls.add(Triple(journey, instance, gesture))
+        callLog.add("presentationBeginInteractive:$gesture")
+        if (startedOut.isNotEmpty()) startedOut[0] = presentationBeginStarted
+        return presentationBeginStatus
     }
 
-    override fun moveRelease(
+    override fun presentationScrub(handle: Long, journey: Long, instance: Long, progress: Float): Int {
+        presentationScrubCalls.add(Triple(journey, instance, progress))
+        callLog.add("presentationScrub:$progress")
+        return presentationScrubStatus
+    }
+
+    override fun presentationRelease(
         handle: Long,
         journey: Long,
         instance: Long,
         commit: Boolean,
         velocity: Float,
     ): Int {
-        moveReleaseCalls.add(NuxMachineShown(journey, instance) to (commit to velocity))
-        callLog.add("moveRelease:$commit:$velocity")
-        return moveReleaseStatus
+        presentationReleaseCalls.add(NuxMachineShown(journey, instance) to (commit to velocity))
+        callLog.add("presentationRelease:$commit:$velocity")
+        return presentationReleaseStatus
+    }
+
+    override fun presentationForceSettleInteractive(handle: Long): Int {
+        presentationForceSettleCalls += 1
+        callLog.add("presentationForceSettleInteractive")
+        return NUX_MACHINE_OK
+    }
+
+    override fun presentationBeginNativeInteractive(handle: Long, journey: Long, instance: Long): Int {
+        callLog.add("presentationBeginNativeInteractive:$instance")
+        return NUX_MACHINE_OK
+    }
+
+    override fun presentationEndNativeInteractive(handle: Long, journey: Long, instance: Long): Int {
+        callLog.add("presentationEndNativeInteractive:$instance")
+        return NUX_MACHINE_OK
     }
 
     override fun reply(

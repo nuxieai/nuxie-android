@@ -293,19 +293,43 @@ internal interface NuxMachineNativeApi {
         nowMillis: Long,
     ): Int = NUX_MACHINE_JNI_UNAVAILABLE
 
-    fun moveScrub(
+    fun presentationBeginInteractive(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        gesture: Int,
+        startedOut: BooleanArray,
+    ): Int = NUX_MACHINE_JNI_UNAVAILABLE
+
+    fun presentationScrub(
         handle: Long,
         journey: Long,
         instance: Long,
         progress: Float,
     ): Int = NUX_MACHINE_JNI_UNAVAILABLE
 
-    fun moveRelease(
+    fun presentationRelease(
         handle: Long,
         journey: Long,
         instance: Long,
         commit: Boolean,
         velocity: Float,
+    ): Int = NUX_MACHINE_JNI_UNAVAILABLE
+
+    fun presentationForceSettleInteractive(
+        handle: Long,
+    ): Int = NUX_MACHINE_JNI_UNAVAILABLE
+
+    fun presentationBeginNativeInteractive(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+    ): Int = NUX_MACHINE_JNI_UNAVAILABLE
+
+    fun presentationEndNativeInteractive(
+        handle: Long,
+        journey: Long,
+        instance: Long,
     ): Int = NUX_MACHINE_JNI_UNAVAILABLE
 }
 
@@ -705,20 +729,46 @@ internal object JniNuxMachineNativeApi : NuxMachineNativeApi {
         pathArtboards, pathLocals, rowKeyArtboards, rowKeyHosts, rowKeyBytes, normalized, nowMillis,
     )
 
-    override fun moveScrub(
+    override fun presentationBeginInteractive(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        gesture: Int,
+        startedOut: BooleanArray,
+    ): Int = NuxMachineNativeBridge.nativePresentationBeginInteractive(
+        handle, journey, instance, gesture, startedOut,
+    )
+
+    override fun presentationScrub(
         handle: Long,
         journey: Long,
         instance: Long,
         progress: Float,
-    ): Int = NuxMachineNativeBridge.nativeMoveScrub(handle, journey, instance, progress)
+    ): Int = NuxMachineNativeBridge.nativePresentationScrub(handle, journey, instance, progress)
 
-    override fun moveRelease(
+    override fun presentationRelease(
         handle: Long,
         journey: Long,
         instance: Long,
         commit: Boolean,
         velocity: Float,
-    ): Int = NuxMachineNativeBridge.nativeMoveRelease(handle, journey, instance, commit, velocity)
+    ): Int = NuxMachineNativeBridge.nativePresentationRelease(handle, journey, instance, commit, velocity)
+
+    override fun presentationForceSettleInteractive(
+        handle: Long,
+    ): Int = NuxMachineNativeBridge.nativePresentationForceSettleInteractive(handle)
+
+    override fun presentationBeginNativeInteractive(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+    ): Int = NuxMachineNativeBridge.nativePresentationBeginNativeInteractive(handle, journey, instance)
+
+    override fun presentationEndNativeInteractive(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+    ): Int = NuxMachineNativeBridge.nativePresentationEndNativeInteractive(handle, journey, instance)
 }
 
 /** Boundary-safe availability probe usable from `ai.nuxie.sdk.nux` / `ai.nuxie.sdk.core`. */
@@ -1722,40 +1772,86 @@ internal class NuxMachineNativeSession internal constructor(
     }
 
     /**
-     * Drives an active `move` transition interactively at finger [progress] in `[0.0, 1.0]`
-     * (`nux_machine_move_scrub`). Non-finite inputs, stale instances, and older runtimes
-     * lacking `nux_machine_move_scrub` return cleanly as no-ops.
+     * Begins (or re-catches mid-settle) a Wake-Beneath Lazy-Commit interactive back or dismiss
+     * gesture on an in-scene `"custom"` or `"fade"` route (`nux_machine_presentation_begin_interactive`).
      */
-    fun moveScrub(journey: Long, instance: Long, progress: Float) {
+    fun presentationBeginInteractive(
+        journey: Long,
+        instance: Long,
+        gesture: NuxMachineSwipeGesture,
+    ): Boolean {
+        val started = BooleanArray(1)
+        val status = api.presentationBeginInteractive(
+            requireHandle(),
+            journey,
+            instance,
+            gesture.nativeValue(),
+            started,
+        )
+        if (status == NUX_MACHINE_UNKNOWN_INSTANCE || status == NUX_MACHINE_JNI_UNAVAILABLE) {
+            return false
+        }
+        checkStatus(status, "presentationBeginInteractive")
+        return started[0]
+    }
+
+    fun presentationBeginInteractive(
+        shown: NuxMachineShown,
+        gesture: NuxMachineSwipeGesture,
+    ): Boolean = presentationBeginInteractive(shown.journey, shown.instance, gesture)
+
+    /**
+     * Drives an active interactive presentation at finger [progress] (`nux_machine_presentation_scrub`).
+     */
+    fun presentationScrub(journey: Long, instance: Long, progress: Float) {
         if (!progress.isFinite()) return
-        val status = api.moveScrub(requireHandle(), journey, instance, progress)
+        val status = api.presentationScrub(requireHandle(), journey, instance, progress)
         if (status == NUX_MACHINE_UNKNOWN_INSTANCE || status == NUX_MACHINE_JNI_UNAVAILABLE) {
             return
         }
-        checkStatus(status, "moveScrub")
+        checkStatus(status, "presentationScrub")
     }
 
-    fun moveScrub(shown: NuxMachineShown, progress: Float) {
-        moveScrub(shown.journey, shown.instance, progress)
+    fun presentationScrub(shown: NuxMachineShown, progress: Float) {
+        presentationScrub(shown.journey, shown.instance, progress)
     }
 
     /**
-     * Releases an interactively scrubbed `move` transition to settle toward `1.0`
-     * ([commit] == `true`) or back to `0.0` ([commit] == `false`) with release [velocity]
-     * (`nux_machine_move_release`). Non-finite inputs, stale instances, and older runtimes
-     * lacking `nux_machine_move_release` return cleanly as no-ops.
+     * Releases an interactively scrubbed presentation to settle via analytical 3-regime damped
+     * spring (`nux_machine_presentation_release`).
      */
-    fun moveRelease(journey: Long, instance: Long, commit: Boolean, velocity: Float) {
+    fun presentationRelease(journey: Long, instance: Long, commit: Boolean, velocity: Float) {
         if (!velocity.isFinite()) return
-        val status = api.moveRelease(requireHandle(), journey, instance, commit, velocity)
+        val status = api.presentationRelease(requireHandle(), journey, instance, commit, velocity)
         if (status == NUX_MACHINE_UNKNOWN_INSTANCE || status == NUX_MACHINE_JNI_UNAVAILABLE) {
             return
         }
-        checkStatus(status, "moveRelease")
+        checkStatus(status, "presentationRelease")
     }
 
-    fun moveRelease(shown: NuxMachineShown, commit: Boolean, velocity: Float) {
-        moveRelease(shown.journey, shown.instance, commit, velocity)
+    fun presentationRelease(shown: NuxMachineShown, commit: Boolean, velocity: Float) {
+        presentationRelease(shown.journey, shown.instance, commit, velocity)
+    }
+
+    /** Force-settles any active interactive presentation (backgrounding / teardown). */
+    fun presentationForceSettleInteractive() {
+        val status = api.presentationForceSettleInteractive(requireHandle())
+        if (status == NUX_MACHINE_JNI_UNAVAILABLE) return
+        checkStatus(status, "presentationForceSettleInteractive")
+    }
+
+    /** Begins a native platform interactive transition fence (predictive back / sheet drag). */
+    fun presentationBeginNativeInteractive(shown: NuxMachineShown) {
+        val status = api.presentationBeginNativeInteractive(requireHandle(), shown.journey, shown.instance)
+        if (status == NUX_MACHINE_UNKNOWN_INSTANCE || status == NUX_MACHINE_JNI_UNAVAILABLE) return
+        checkStatus(status, "presentationBeginNativeInteractive")
+    }
+
+    /** Ends a native platform interactive transition fence and flushes queued external events. */
+    fun presentationEndNativeInteractive(shown: NuxMachineShown) {
+        val status = api.presentationEndNativeInteractive(requireHandle(), shown.journey, shown.instance)
+        if (status == NUX_MACHINE_UNKNOWN_INSTANCE || status == NUX_MACHINE_JNI_UNAVAILABLE) return
+        checkStatus(status, "presentationEndNativeInteractive")
     }
 
     override fun close() {

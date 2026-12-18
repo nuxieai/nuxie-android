@@ -38,20 +38,37 @@ static void *resolve_nux_capi_ext_symbol(const char *name) {
   return sym;
 }
 
-#if defined(NUX_PLAYER_PRESS_TAP) && defined(NUX_PLAYER_SWIPE_DIRECTION_RIGHT)
+#if defined(NUX_PLAYER_PRESENTATION_DRAG_BEGIN)
 typedef struct NuxPlayerStepInfo NuxPlayerStepInfoExt;
 #define NUX_STEP_INFO_BASE_PTR(ext) (&(ext))
 #define NUX_STEP_INFO_BASE(ext) (ext)
 #define NUX_STEP_INFO_TAKEN_POINTER_COUNT(ext) ((ext).taken_pointer_count)
 #define NUX_STEP_INFO_SWIPE_COUNT(ext) ((ext).swipe_count)
 #define NUX_STEP_INFO_PRESS_COUNT(ext) ((ext).press_count)
+#define NUX_STEP_INFO_PRESENTATION_DRAG_COUNT(ext) ((ext).presentation_drag_count)
+_Static_assert(sizeof(NuxExtPlayerPresentationDrag) == sizeof(struct NuxPlayerPresentationDrag),
+               "NuxExtPlayerPresentationDrag size must match NuxPlayerPresentationDrag");
+#elif defined(NUX_PLAYER_PRESS_TAP) && defined(NUX_PLAYER_SWIPE_DIRECTION_RIGHT)
+typedef struct NuxPlayerStepInfoExt {
+  struct NuxPlayerStepInfo base;
+  size_t presentation_drag_count;
+} NuxPlayerStepInfoExt;
+#define NUX_STEP_INFO_BASE_PTR(ext) (&(ext).base)
+#define NUX_STEP_INFO_BASE(ext) ((ext).base)
+#define NUX_STEP_INFO_TAKEN_POINTER_COUNT(ext) ((ext).base.taken_pointer_count)
+#define NUX_STEP_INFO_SWIPE_COUNT(ext) ((ext).base.swipe_count)
+#define NUX_STEP_INFO_PRESS_COUNT(ext) ((ext).base.press_count)
+#define NUX_STEP_INFO_PRESENTATION_DRAG_COUNT(ext) ((ext).presentation_drag_count)
 
-_Static_assert(offsetof(NuxPlayerStepInfoExt, swipe_count) ==
-                   offsetof(NuxPlayerStepInfoExt, taken_pointer_count) + sizeof(size_t),
+_Static_assert(offsetof(struct NuxPlayerStepInfo, swipe_count) ==
+                   offsetof(struct NuxPlayerStepInfo, taken_pointer_count) + sizeof(size_t),
                "Stage 8 NuxPlayerStepInfo::swipe_count layout mismatch");
-_Static_assert(offsetof(NuxPlayerStepInfoExt, press_count) ==
-                   offsetof(NuxPlayerStepInfoExt, swipe_count) + sizeof(size_t),
+_Static_assert(offsetof(struct NuxPlayerStepInfo, press_count) ==
+                   offsetof(struct NuxPlayerStepInfo, swipe_count) + sizeof(size_t),
                "Stage 8 NuxPlayerStepInfo::press_count layout mismatch");
+_Static_assert(offsetof(NuxPlayerStepInfoExt, presentation_drag_count) ==
+                   sizeof(struct NuxPlayerStepInfo),
+               "NuxPlayerStepInfoExt::presentation_drag_count must append directly to Stage 8 NuxPlayerStepInfo");
 #if defined(NUX_PLAYER_PRESS_SLIDE)
 _Static_assert(sizeof(NuxExtPlayerPress) == sizeof(struct NuxPlayerPress),
                "NuxExtPlayerPress size must match NuxPlayerPress");
@@ -67,12 +84,14 @@ typedef struct NuxPlayerStepInfoExt {
   size_t taken_pointer_count;
   size_t swipe_count;
   size_t press_count;
+  size_t presentation_drag_count;
 } NuxPlayerStepInfoExt;
 #define NUX_STEP_INFO_BASE_PTR(ext) (&(ext).base)
 #define NUX_STEP_INFO_BASE(ext) ((ext).base)
 #define NUX_STEP_INFO_TAKEN_POINTER_COUNT(ext) ((ext).taken_pointer_count)
 #define NUX_STEP_INFO_SWIPE_COUNT(ext) ((ext).swipe_count)
 #define NUX_STEP_INFO_PRESS_COUNT(ext) ((ext).press_count)
+#define NUX_STEP_INFO_PRESENTATION_DRAG_COUNT(ext) ((ext).presentation_drag_count)
 
 _Static_assert(offsetof(NuxPlayerStepInfoExt, taken_pointer_count) ==
                    sizeof(struct NuxPlayerStepInfo),
@@ -83,6 +102,9 @@ _Static_assert(offsetof(NuxPlayerStepInfoExt, swipe_count) ==
 _Static_assert(offsetof(NuxPlayerStepInfoExt, press_count) ==
                    offsetof(NuxPlayerStepInfoExt, swipe_count) + sizeof(size_t),
                "NuxPlayerStepInfoExt::press_count layout mismatch");
+_Static_assert(offsetof(NuxPlayerStepInfoExt, presentation_drag_count) ==
+                   offsetof(NuxPlayerStepInfoExt, press_count) + sizeof(size_t),
+               "NuxPlayerStepInfoExt::presentation_drag_count layout mismatch");
 #endif
 
 #if defined(NUX_PLAYER_TEXT_EDIT_FOCUS)
@@ -2908,6 +2930,19 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerSetRowCollapsed(
 }
 
 JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerSetReduceMotion(
+    JNIEnv *env, jobject self, jlong player, jboolean reduce_motion) {
+  (void)env;
+  (void)self;
+  typedef NuxStatus (*SetReduceMotionFn)(struct NuxPlayer *, bool);
+  void *sym = resolve_nux_capi_ext_symbol("nux_player_set_reduce_motion");
+  if (sym == NULL) return NUX_STATUS_OK;
+  SetReduceMotionFn fn = NULL;
+  memcpy(&fn, &sym, sizeof(sym));
+  return (jint)fn((struct NuxPlayer *)from_handle(player), reduce_motion == JNI_TRUE);
+}
+
+JNIEXPORT jint JNICALL
 Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerGlobalViewModelSet(
     JNIEnv *env, jobject self, jlong player, jbyteArray name, jlong view_model) {
   (void)self;
@@ -3525,6 +3560,7 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
   jclass change_class = NULL;
   jclass press_class = NULL;
   jclass swipe_class = NULL;
+  jclass presentation_drag_class = NULL;
   jclass scene_obj_class = NULL;
   jclass byte_array_class = NULL;
   jclass outcome_class = NULL;
@@ -3535,6 +3571,7 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
   jobjectArray changes = NULL;
   jobjectArray presses = NULL;
   jobjectArray swipes = NULL;
+  jobjectArray presentation_drags = NULL;
   jintArray taken_pointers = NULL;
   jobject outcome = NULL;
   int failed = 0;
@@ -3768,7 +3805,8 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
       info.view_model_change_count > INT32_MAX ||
       NUX_STEP_INFO_TAKEN_POINTER_COUNT(info_ext) > INT32_MAX ||
       NUX_STEP_INFO_PRESS_COUNT(info_ext) > INT32_MAX ||
-      NUX_STEP_INFO_SWIPE_COUNT(info_ext) > INT32_MAX) {
+      NUX_STEP_INFO_SWIPE_COUNT(info_ext) > INT32_MAX ||
+      NUX_STEP_INFO_PRESENTATION_DRAG_COUNT(info_ext) > INT32_MAX) {
     failed = 1;
     goto typed_step_cleanup;
   }
@@ -3816,6 +3854,11 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
   }
   swipe_class = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativePlayerSwipe");
   if (clear_jni_exception(env) || swipe_class == NULL) {
+    failed = 1;
+    goto typed_step_cleanup;
+  }
+  presentation_drag_class = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativePlayerPresentationDrag");
+  if (clear_jni_exception(env) || presentation_drag_class == NULL) {
     failed = 1;
     goto typed_step_cleanup;
   }
@@ -3883,10 +3926,13 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
   jmethodID swipe_constructor = (*env)->GetMethodID(
       env, swipe_class, "<init>",
       "(ILai/nuxie/sdk/runtime/NativeMachineSceneObject;)V");
+  jmethodID presentation_drag_constructor = (*env)->GetMethodID(
+      env, presentation_drag_class, "<init>", "(IFFZ)V");
   jmethodID scene_obj_constructor = (*env)->GetMethodID(
       env, scene_obj_class, "<init>", "(IJJ[I[J[I[J[[B)V");
   if (clear_jni_exception(env) || press_constructor == NULL ||
-      swipe_constructor == NULL || scene_obj_constructor == NULL) {
+      swipe_constructor == NULL || presentation_drag_constructor == NULL ||
+      scene_obj_constructor == NULL) {
     failed = 1;
     goto typed_step_cleanup;
   }
@@ -3897,7 +3943,8 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
       "[Lai/nuxie/sdk/runtime/NativeViewModelChange;"
       "Lai/nuxie/sdk/runtime/NativeTextGeometryCapture;[Z"
       "[Lai/nuxie/sdk/runtime/NativePlayerPress;"
-      "[Lai/nuxie/sdk/runtime/NativePlayerSwipe;[I)V");
+      "[Lai/nuxie/sdk/runtime/NativePlayerSwipe;[I"
+      "[Lai/nuxie/sdk/runtime/NativePlayerPresentationDrag;)V");
   if (clear_jni_exception(env) || outcome_constructor == NULL) {
     failed = 1;
     goto typed_step_cleanup;
@@ -4225,9 +4272,12 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
   if (!failed) {
     typedef NuxStatus (*StepPressFn)(const struct NuxPlayerStepResult *, size_t, NuxExtPlayerPress *);
     typedef NuxStatus (*StepSwipeFn)(const struct NuxPlayerStepResult *, size_t, NuxExtPlayerSwipe *);
+    typedef NuxStatus (*StepPresentationDragFn)(
+        const struct NuxPlayerStepResult *, size_t, NuxExtPlayerPresentationDrag *);
     typedef NuxStatus (*StepTakenPointerFn)(const struct NuxPlayerStepResult *, size_t, int32_t *);
     StepPressFn press_fn = NULL;
     StepSwipeFn swipe_fn = NULL;
+    StepPresentationDragFn presentation_drag_fn = NULL;
     StepTakenPointerFn taken_pointer_fn = NULL;
     if (NUX_STEP_INFO_PRESS_COUNT(info_ext) > 0) {
       void *sym = resolve_nux_capi_ext_symbol("nux_player_step_result_press");
@@ -4237,18 +4287,29 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
       void *sym = resolve_nux_capi_ext_symbol("nux_player_step_result_swipe");
       if (sym != NULL) memcpy(&swipe_fn, &sym, sizeof(sym));
     }
+    if (NUX_STEP_INFO_PRESENTATION_DRAG_COUNT(info_ext) > 0) {
+      void *sym = resolve_nux_capi_ext_symbol("nux_player_step_result_presentation_drag");
+      if (sym != NULL) memcpy(&presentation_drag_fn, &sym, sizeof(sym));
+    }
     if (NUX_STEP_INFO_TAKEN_POINTER_COUNT(info_ext) > 0) {
       void *sym = resolve_nux_capi_ext_symbol("nux_player_step_result_taken_pointer");
       if (sym != NULL) memcpy(&taken_pointer_fn, &sym, sizeof(sym));
     }
     jsize press_total = (press_fn != NULL) ? (jsize)NUX_STEP_INFO_PRESS_COUNT(info_ext) : 0;
     jsize swipe_total = (swipe_fn != NULL) ? (jsize)NUX_STEP_INFO_SWIPE_COUNT(info_ext) : 0;
+    jsize presentation_drag_total =
+        (presentation_drag_fn != NULL)
+            ? (jsize)NUX_STEP_INFO_PRESENTATION_DRAG_COUNT(info_ext)
+            : 0;
     jsize taken_total =
         (taken_pointer_fn != NULL) ? (jsize)NUX_STEP_INFO_TAKEN_POINTER_COUNT(info_ext) : 0;
     presses = (*env)->NewObjectArray(env, press_total, press_class, NULL);
     swipes = (*env)->NewObjectArray(env, swipe_total, swipe_class, NULL);
+    presentation_drags =
+        (*env)->NewObjectArray(env, presentation_drag_total, presentation_drag_class, NULL);
     taken_pointers = (*env)->NewIntArray(env, taken_total);
-    if (clear_jni_exception(env) || presses == NULL || swipes == NULL || taken_pointers == NULL) {
+    if (clear_jni_exception(env) || presses == NULL || swipes == NULL ||
+        presentation_drags == NULL || taken_pointers == NULL) {
       failed = 1;
     }
     for (jsize ti = 0; !failed && ti < taken_total; ti++) {
@@ -4446,13 +4507,35 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
       if (pl != NULL) (*env)->DeleteLocalRef(env, pl);
       if (pa != NULL) (*env)->DeleteLocalRef(env, pa);
     }
+    for (jsize di = 0; !failed && di < presentation_drag_total; di++) {
+      NuxExtPlayerPresentationDrag d;
+      memset(&d, 0, sizeof(d));
+      d.struct_size = (uint32_t)sizeof(d);
+      accessor_status = presentation_drag_fn(step_result, (size_t)di, &d);
+      if (accessor_status != NUX_STATUS_OK) {
+        reported_status = accessor_status;
+        failed = 1;
+        break;
+      }
+      jobject dobj = (*env)->NewObject(
+          env, presentation_drag_class, presentation_drag_constructor,
+          (jint)d.phase, (jfloat)d.progress, (jfloat)d.velocity,
+          d.commit ? JNI_TRUE : JNI_FALSE);
+      if (!clear_jni_exception(env) && dobj != NULL) {
+        (*env)->SetObjectArrayElement(env, presentation_drags, di, dobj);
+        if (clear_jni_exception(env)) failed = 1;
+      } else {
+        failed = 1;
+      }
+      if (dobj != NULL) (*env)->DeleteLocalRef(env, dobj);
+    }
   }
   if (!failed) {
     outcome = (*env)->NewObject(
         env, outcome_class, outcome_constructor,
         (jboolean)(info.keep_going ? JNI_TRUE : JNI_FALSE), pointer_hits,
         events, host_commands, changes, text_geometry, focus_results, presses, swipes,
-        taken_pointers);
+        taken_pointers, presentation_drags);
     if (clear_jni_exception(env) || outcome == NULL) failed = 1;
   }
   if (!failed && step_result != NULL) {
@@ -4463,6 +4546,7 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
 typed_step_cleanup:
   free_text_edits(&text_edits);
   free_focus_inputs(&focus_inputs);
+  if (presentation_drags != NULL) (*env)->DeleteLocalRef(env, presentation_drags);
   if (taken_pointers != NULL) (*env)->DeleteLocalRef(env, taken_pointers);
   if (swipes != NULL) (*env)->DeleteLocalRef(env, swipes);
   if (presses != NULL) (*env)->DeleteLocalRef(env, presses);
@@ -4479,6 +4563,7 @@ typed_step_cleanup:
   if (outcome_class != NULL) (*env)->DeleteLocalRef(env, outcome_class);
   if (byte_array_class != NULL) (*env)->DeleteLocalRef(env, byte_array_class);
   if (scene_obj_class != NULL) (*env)->DeleteLocalRef(env, scene_obj_class);
+  if (presentation_drag_class != NULL) (*env)->DeleteLocalRef(env, presentation_drag_class);
   if (swipe_class != NULL) (*env)->DeleteLocalRef(env, swipe_class);
   if (press_class != NULL) (*env)->DeleteLocalRef(env, press_class);
   if (change_class != NULL) (*env)->DeleteLocalRef(env, change_class);

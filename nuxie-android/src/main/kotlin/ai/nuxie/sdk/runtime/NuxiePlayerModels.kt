@@ -210,7 +210,43 @@ internal data class NuxiePlayerStepOutcome(
     val presses: List<NuxiePlayerPress> = emptyList(),
     val swipes: List<NuxiePlayerSwipe> = emptyList(),
     val takenPointers: List<Int> = emptyList(),
+    val presentationDrags: List<NuxiePlayerPresentationDrag> = emptyList(),
 )
+
+/** Interactive presentation drag phase emitted by `nux_player_step_result_presentation_drag`. */
+internal enum class NuxiePlayerPresentationDragPhase(val nativeValue: Int) {
+    BEGIN(0),
+    SCRUB(1),
+    RELEASE(2),
+    CANCEL(3),
+    ;
+
+    companion object {
+        fun fromNativeValue(value: Int): NuxiePlayerPresentationDragPhase =
+            entries.firstOrNull { it.nativeValue == value } ?: CANCEL
+    }
+}
+
+internal data class NuxiePlayerPresentationDrag(
+    val phase: NuxiePlayerPresentationDragPhase,
+    val progress: Float,
+    val velocity: Float,
+    val commit: Boolean,
+)
+
+internal class NativePlayerPresentationDrag(
+    val phase: Int,
+    val progress: Float,
+    val velocity: Float,
+    val commit: Boolean,
+) {
+    fun toPlayerPresentationDrag(): NuxiePlayerPresentationDrag = NuxiePlayerPresentationDrag(
+        phase = NuxiePlayerPresentationDragPhase.fromNativeValue(phase),
+        progress = progress,
+        velocity = velocity,
+        commit = commit,
+    )
+}
 
 /** JNI construction shapes copied from one owned `NuxPlayerStepResult`. */
 internal data class NativePlayerStepOutcome(
@@ -224,6 +260,7 @@ internal data class NativePlayerStepOutcome(
     val presses: Array<NativePlayerPress> = emptyArray(),
     val swipes: Array<NativePlayerSwipe> = emptyArray(),
     val takenPointers: IntArray = intArrayOf(),
+    val presentationDrags: Array<NativePlayerPresentationDrag> = emptyArray(),
 )
 
 internal data class NativeHostCommand(
@@ -329,6 +366,7 @@ internal fun NativePlayerStepOutcome.toPlayerStepOutcome(): NuxiePlayerStepOutco
         presses = presses.map(NativePlayerPress::toPlayerPress),
         swipes = swipes.map(NativePlayerSwipe::toPlayerSwipe),
         takenPointers = takenPointers.toList(),
+        presentationDrags = presentationDrags.map(NativePlayerPresentationDrag::toPlayerPresentationDrag),
     )
 
 private fun NativeHostValue.toHostValue(): NuxieHostValue = when (kind) {

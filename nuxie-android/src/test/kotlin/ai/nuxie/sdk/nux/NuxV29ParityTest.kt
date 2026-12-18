@@ -959,43 +959,46 @@ class NuxV29ParityTest {
     }
 
     // -------------------------------------------------------------------------
-    // Interactive Magic Move scrub/release
+    // Interactive Presentations begin/scrub/release & native fencing (Phase 4b)
     // -------------------------------------------------------------------------
 
     @Test
-    fun moveScrubAndMoveReleaseDropNonFiniteIgnoreStaleOrUnavailableAndSetNowBeforeRelease() = runBlocking {
+    fun presentationInteractiveBeginScrubReleaseDropsNonFiniteIgnoresStaleAndSetsNowBeforeRelease() = runBlocking {
         val api = RecordingMachineNativeApi()
         val session = NuxMachineNativeSession.open(byteArrayOf(1), api)
         val shown = NuxMachineShown(journey = 2L, instance = 9L)
 
-        // 1. Valid scrub & release forward cleanly.
-        session.moveScrub(journey = 2L, instance = 9L, progress = 0.45f)
-        session.moveRelease(journey = 2L, instance = 9L, commit = true, velocity = 1.75f)
-        assertEquals(listOf(Triple(2L, 9L, 0.45f)), api.moveScrubCalls)
-        assertEquals(listOf(shown to (true to 1.75f)), api.moveReleaseCalls)
+        // 1. Valid begin, scrub & release forward cleanly.
+        assertTrue(session.presentationBeginInteractive(shown, NuxMachineSwipeGesture.BACK))
+        session.presentationScrub(journey = 2L, instance = 9L, progress = 0.45f)
+        session.presentationRelease(journey = 2L, instance = 9L, commit = true, velocity = -1.75f)
+        assertEquals(listOf(Triple(2L, 9L, 1)), api.presentationBeginCalls)
+        assertEquals(listOf(Triple(2L, 9L, 0.45f)), api.presentationScrubCalls)
+        assertEquals(listOf(shown to (true to -1.75f)), api.presentationReleaseCalls)
 
         // 2. Non-finite values are dropped cleanly without throwing or reaching native API.
-        val scrubCountBefore = api.moveScrubCalls.size
-        val releaseCountBefore = api.moveReleaseCalls.size
-        session.moveScrub(2L, 9L, Float.NaN)
-        session.moveRelease(2L, 9L, false, Float.POSITIVE_INFINITY)
-        assertEquals(scrubCountBefore, api.moveScrubCalls.size)
-        assertEquals(releaseCountBefore, api.moveReleaseCalls.size)
+        val scrubCountBefore = api.presentationScrubCalls.size
+        val releaseCountBefore = api.presentationReleaseCalls.size
+        session.presentationScrub(2L, 9L, Float.NaN)
+        session.presentationRelease(2L, 9L, false, Float.POSITIVE_INFINITY)
+        assertEquals(scrubCountBefore, api.presentationScrubCalls.size)
+        assertEquals(releaseCountBefore, api.presentationReleaseCalls.size)
 
         // 3. UNKNOWN_INSTANCE and JNI_UNAVAILABLE are non-fatal no-ops (never throw or fault).
-        api.moveScrubStatus = NUX_MACHINE_UNKNOWN_INSTANCE
-        api.moveReleaseStatus = NUX_MACHINE_UNKNOWN_INSTANCE
-        session.moveScrub(2L, 999L, 0.5f)
-        session.moveRelease(2L, 999L, true, 1.0f)
+        api.presentationScrubStatus = NUX_MACHINE_UNKNOWN_INSTANCE
+        api.presentationReleaseStatus = NUX_MACHINE_UNKNOWN_INSTANCE
+        session.presentationScrub(2L, 999L, 0.5f)
+        session.presentationRelease(2L, 999L, true, 1.0f)
 
-        api.moveScrubStatus = NUX_MACHINE_JNI_UNAVAILABLE
-        api.moveReleaseStatus = NUX_MACHINE_JNI_UNAVAILABLE
-        session.moveScrub(2L, 9L, 0.5f)
-        session.moveRelease(2L, 9L, false, 0.0f)
+        api.presentationScrubStatus = NUX_MACHINE_JNI_UNAVAILABLE
+        api.presentationReleaseStatus = NUX_MACHINE_JNI_UNAVAILABLE
+        session.presentationScrub(2L, 9L, 0.5f)
+        session.presentationRelease(2L, 9L, false, 0.0f)
 
-        // 4. Edge drops non-finite, never faults on UNKNOWN_INSTANCE, and calls setNow BEFORE moveRelease!
-        api.moveScrubStatus = NUX_MACHINE_OK
-        api.moveReleaseStatus = NUX_MACHINE_OK
+        // 4. Edge drops non-finite, never faults on UNKNOWN_INSTANCE, calls setNow BEFORE release,
+        //    and forwards begin/forceSettle/native interactive fences cleanly.
+        api.presentationScrubStatus = NUX_MACHINE_OK
+        api.presentationReleaseStatus = NUX_MACHINE_OK
         api.callLog.clear()
         val reports = CopyOnWriteArrayList<NuxMachineEdgeReport>()
         val edge = NuxMachineEdge(
@@ -1011,22 +1014,35 @@ class NuxV29ParityTest {
             clockMillis = { 42_000L },
             dispatcher = Dispatchers.Default.limitedParallelism(1),
         )
-        edge.moveScrub(shown, Float.NaN)
-        edge.moveRelease(shown, commit = true, velocity = Float.NEGATIVE_INFINITY)
+        edge.presentationScrub(shown, Float.NaN)
+        edge.presentationRelease(shown, commit = true, velocity = Float.NEGATIVE_INFINITY)
         assertTrue(api.callLog.isEmpty())
 
-        edge.moveScrub(shown, 0.8f)
-        edge.moveRelease(shown, commit = false, velocity = -0.5f)
+        assertTrue(edge.presentationBeginInteractive(shown, NuxMachineSwipeGesture.BACK))
+        edge.presentationScrub(shown, 0.8f)
+        edge.presentationRelease(shown, commit = false, velocity = 0.5f)
+        edge.presentationBeginNativeInteractive(shown)
+        edge.presentationEndNativeInteractive(shown)
+        edge.presentationForceSettleInteractive()
         assertEquals(
-            listOf("moveScrub:0.8", "setNow:42000", "moveRelease:false:-0.5"),
+            listOf(
+                "presentationBeginInteractive:1",
+                "presentationScrub:0.8",
+                "setNow:42000",
+                "presentationRelease:false:0.5",
+                "presentationBeginNativeInteractive:9",
+                "presentationEndNativeInteractive:9",
+                "setNow:42000",
+                "presentationForceSettleInteractive",
+            ),
             api.callLog,
         )
         assertTrue("Edge must not emit any fault report", reports.none { it is NuxMachineEdgeReport.Fault })
 
-        api.moveScrubStatus = NUX_MACHINE_UNKNOWN_INSTANCE
-        api.moveReleaseStatus = NUX_MACHINE_UNKNOWN_INSTANCE
-        edge.moveScrub(shown, 0.3f)
-        edge.moveRelease(shown, commit = true, velocity = 0.2f)
+        api.presentationScrubStatus = NUX_MACHINE_UNKNOWN_INSTANCE
+        api.presentationReleaseStatus = NUX_MACHINE_UNKNOWN_INSTANCE
+        edge.presentationScrub(shown, 0.3f)
+        edge.presentationRelease(shown, commit = true, velocity = -0.2f)
         assertTrue("Stale instance scrub/release must not fault edge", reports.none { it is NuxMachineEdgeReport.Fault })
 
         edge.close()

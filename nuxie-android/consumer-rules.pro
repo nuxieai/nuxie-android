@@ -77,6 +77,7 @@
 -keep class ai.nuxie.sdk.runtime.NativePlayerStepOutcome { *; }
 -keep class ai.nuxie.sdk.runtime.NativePlayerPress { *; }
 -keep class ai.nuxie.sdk.runtime.NativePlayerSwipe { *; }
+-keep class ai.nuxie.sdk.runtime.NativePlayerPresentationDrag { *; }
 -keep class ai.nuxie.sdk.runtime.NativeIslandFrame { *; }
 -keep class ai.nuxie.sdk.runtime.NativeIslandClip { *; }
 -keep class ai.nuxie.sdk.runtime.NativeTextFieldLook { *; }
