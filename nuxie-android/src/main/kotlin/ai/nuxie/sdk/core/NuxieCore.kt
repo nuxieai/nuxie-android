@@ -60,6 +60,7 @@ import ai.nuxie.sdk.sync.SyncUuid
 import ai.nuxie.sdk.webfunnel.WebClaimRedemptionResult
 import ai.nuxie.sdk.webfunnel.WebFunnelApi
 import ai.nuxie.sdk.webfunnel.WebFunnelApiClient
+import ai.nuxie.sdk.webfunnel.WebFunnelException
 import ai.nuxie.sdk.webfunnel.WebFunnelService
 import android.app.Activity
 import android.app.Application
@@ -110,6 +111,8 @@ internal class NuxieCore(
     configureStartedAtNanos: Long = NuxStartupMetrics.defaultElapsedNanos(),
     configureStartedAtEpochMillis: Long? = null,
     onWebClaimRedeemed: suspend (WebClaimRedemptionResult, Long) -> Unit = { _, _ -> },
+    onWebClaimFailed: suspend (WebFunnelException, Long, String, UUID?, () -> Boolean) -> Unit =
+        { _, _, _, _, _ -> },
 ) {
     init {
         if (testStoreEnabled) {
@@ -336,6 +339,7 @@ internal class NuxieCore(
         sleepMillis = overrides.webFunnelSleepMillis ?: ::delay,
         openWebSessionUrl = overrides.openWebSessionUrl ?: WebFunnelService::defaultOpenWebSessionUrl,
         onClaimRedeemed = onWebClaimRedeemed,
+        onClaimFailed = onWebClaimFailed,
         onWebSurfaceReturn = { webReturn ->
             val runner = nuxExperiences ?: return@WebFunnelService
             awaitNuxReady()

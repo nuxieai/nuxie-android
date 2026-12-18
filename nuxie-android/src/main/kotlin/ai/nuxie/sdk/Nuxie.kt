@@ -23,6 +23,7 @@ import ai.nuxie.sdk.nux.NuxWithdrawal
 import ai.nuxie.sdk.sync.SyncUuid
 import ai.nuxie.sdk.webfunnel.WebClaimRedemptionResult
 import ai.nuxie.sdk.webfunnel.WebClaimUrlParser
+import ai.nuxie.sdk.webfunnel.WebFunnelException
 import ai.nuxie.sdk.webfunnel.WebSession
 import ai.nuxie.sdk.webfunnel.WebSessionRequest
 import ai.nuxie.sdk.webfunnel.WebSessionStatus
@@ -144,6 +145,16 @@ object Nuxie {
                         deliverWebClaimRedeemed(
                             result = result,
                             expectedPersonGeneration = expectedPersonGeneration,
+                            ownerCoreId = coreInstanceId,
+                        )
+                    },
+                    onWebClaimFailed = { error, expectedPersonGeneration, expectedDistinctId, expectedInstallId, isStillCurrent ->
+                        deliverWebClaimFailed(
+                            error = error,
+                            expectedPersonGeneration = expectedPersonGeneration,
+                            expectedDistinctId = expectedDistinctId,
+                            expectedInstallId = expectedInstallId,
+                            isStillCurrent = isStillCurrent,
                             ownerCoreId = coreInstanceId,
                         )
                     },
@@ -644,6 +655,34 @@ object Nuxie {
             },
         ) {
             it.onWebClaimRedeemed(this, result)
+        }
+    }
+
+    private suspend fun deliverWebClaimFailed(
+        error: WebFunnelException,
+        expectedPersonGeneration: Long,
+        expectedDistinctId: String,
+        expectedInstallId: UUID?,
+        isStillCurrent: () -> Boolean,
+        ownerCoreId: UUID,
+    ) {
+        deliverOnMain(
+            label = "Web Claim Failure",
+            isCurrent = {
+                val activeCore = core
+                if (activeCore == null || activeCore.instanceId != ownerCoreId || !isStillCurrent()) {
+                    false
+                } else {
+                    val live = activeCore.identity.snapshot()
+                    val installCurrent = expectedInstallId == null ||
+                        activeCore.syncCoordinator.isInstallLiveSync(expectedInstallId)
+                    installCurrent &&
+                        live.personGeneration == expectedPersonGeneration &&
+                        live.distinctId == expectedDistinctId
+                }
+            },
+        ) {
+            it.onWebClaimFailed(this, error)
         }
     }
 

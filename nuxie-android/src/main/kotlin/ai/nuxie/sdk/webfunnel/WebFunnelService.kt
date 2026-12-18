@@ -51,6 +51,8 @@ internal class WebFunnelService(
     private val foregroundStatusRetryDelayMillis: Long = DEFAULT_FOREGROUND_STATUS_RETRY_DELAY_MILLIS,
     private val openWebSessionUrl: (Activity, String) -> Boolean = ::defaultOpenWebSessionUrl,
     private val onClaimRedeemed: suspend (WebClaimRedemptionResult, Long) -> Unit = { _, _ -> },
+    private val onClaimFailed: suspend (WebFunnelException, Long, String, UUID?, () -> Boolean) -> Unit =
+        { _, _, _, _, _ -> },
     private val onWebSurfaceReturn: suspend (NuxWebSurfaceReturn) -> Unit = {},
 ) {
     private data class PendingWebSession(
@@ -95,100 +97,122 @@ internal class WebFunnelService(
         reconcilingSessionId: String?,
     ): WebClaimRedemptionResult {
         ensureNotStopped()
-        val token = WebClaimUrlParser.validateToken(rawToken) ?: throw WebFunnelException(
-            code = "invalid_token",
-            message = "Claim token must be 16 to 256 base64url characters.",
-            isRetryable = false,
-        )
+        // Pin the initiating identity BEFORE validating or suspending on `/v1/sync`.
+        val startIdentity = identity.snapshot()
+        if (expectedPersonGeneration != null && startIdentity.personGeneration != expectedPersonGeneration) {
+            throw CancellationException("Identity changed before web claim redemption started.")
+        }
+        val token = WebClaimUrlParser.validateToken(rawToken) ?: run {
+            val error = WebFunnelException(
+                code = "invalid_token",
+                message = "Claim token must be 16 to 256 base64url characters.",
+                isRetryable = false,
+            )
+            if (reconcilingSessionId != null) {
+                waitForActiveRedemptions()
+            }
+            notifyClaimFailedIfCurrent(
+                error = error,
+                expectedIdentity = startIdentity,
+                expectedInstallId = null,
+                reconcilingSessionId = reconcilingSessionId,
+            )
+            throw error
+        }
 
         beginActiveRedemption()
+        var pendingFailure: Pair<WebFunnelException, UUID?>? = null
         try {
-            // Pin the initiating identity & install BEFORE suspending on `/v1/sync`.
-            val startIdentity = identity.snapshot()
-            if (expectedPersonGeneration != null && startIdentity.personGeneration != expectedPersonGeneration) {
-                throw CancellationException("Identity changed before web claim redemption started.")
-            }
             val startDistinctId = startIdentity.distinctId
             if (startDistinctId.isEmpty() || startDistinctId.toByteArray(Charsets.UTF_8).size > 2048) {
-                throw WebFunnelException(
+                val error = WebFunnelException(
                     code = "invalid_request",
                     message = "Active distinctId is invalid for claim redemption.",
                     isRetryable = false,
                 )
+                pendingFailure = error to null
+                throw error
             }
             val initialInstall = syncCoordinator.installState()
             if (initialInstall.isTombstoned) {
-                throw WebFunnelException(
+                val error = WebFunnelException(
                     code = "install_tombstoned",
                     message = "Install has been reset or erased; call reset() before redeeming a web claim.",
                     statusCode = 410,
                     isRetryable = false,
                 )
+                pendingFailure = error to null
+                throw error
             }
             val startInstallId = initialInstall.installId
 
-            syncBeforeWebCall(
-                expectedIdentity = startIdentity,
-                expectedInstallId = startInstallId,
-                forceFullSync = false,
-            )
-
-            var attempt = 0
-            var result: WebClaimRedemptionResult? = null
-            while (result == null) {
-                coroutineContext.ensureActive()
-                verifyPinnedIdentity(
+            val redeemed = try {
+                syncBeforeWebCall(
                     expectedIdentity = startIdentity,
                     expectedInstallId = startInstallId,
-                    currentInstall = syncCoordinator.installState(),
+                    forceFullSync = false,
                 )
-                try {
-                    result = api.redeemClaim(
-                        token = token,
-                        installId = startInstallId,
-                        distinctId = startDistinctId,
+
+                var attempt = 0
+                var result: WebClaimRedemptionResult? = null
+                while (result == null) {
+                    coroutineContext.ensureActive()
+                    verifyPinnedIdentity(
+                        expectedIdentity = startIdentity,
+                        expectedInstallId = startInstallId,
+                        currentInstall = syncCoordinator.installState(),
                     )
-                } catch (error: WebFunnelException) {
-                    if (attempt >= MAX_CLAIM_RETRIES) {
-                        throw error
-                    }
-                    if (error.statusCode == 403 && error.code == "claim_recipient_unverified") {
+                    try {
+                        result = api.redeemClaim(
+                            token = token,
+                            installId = startInstallId,
+                            distinctId = startDistinctId,
+                        )
+                    } catch (error: WebFunnelException) {
+                        if (attempt >= MAX_CLAIM_RETRIES) {
+                            throw error
+                        }
+                        if (error.statusCode == 403 && error.code == "claim_recipient_unverified") {
+                            attempt += 1
+                            Log.d(
+                                LOG_TAG,
+                                "Web claim recipient unverified; resyncing install before retry",
+                                null,
+                                Log.status("attempt", attempt),
+                            )
+                            syncBeforeWebCall(
+                                expectedIdentity = startIdentity,
+                                expectedInstallId = startInstallId,
+                                forceFullSync = true,
+                            )
+                            continue
+                        }
+                        val isBusyOrUnavailable =
+                            (error.statusCode == 409 && error.code == "claim_redemption_in_progress") ||
+                                error.statusCode == 503
+                        if (!isBusyOrUnavailable) {
+                            throw error
+                        }
                         attempt += 1
+                        val backoffMillis = 1_000L shl (attempt - 1) // 1s, 2s
+                        val serverHintMillis = error.retryAfterMillis ?: 0L
+                        val delayMillis = maxOf(serverHintMillis, backoffMillis)
+                            .coerceIn(MIN_RETRY_DELAY_MILLIS, MAX_RETRY_DELAY_MILLIS)
                         Log.d(
                             LOG_TAG,
-                            "Web claim recipient unverified; resyncing install before retry",
+                            "Web claim redemption busy; retrying",
                             null,
+                            Log.sensitive("code", error.code),
                             Log.status("attempt", attempt),
                         )
-                        syncBeforeWebCall(
-                            expectedIdentity = startIdentity,
-                            expectedInstallId = startInstallId,
-                            forceFullSync = true,
-                        )
-                        continue
+                        sleepMillis(delayMillis)
                     }
-                    val isBusyOrUnavailable =
-                        (error.statusCode == 409 && error.code == "claim_redemption_in_progress") ||
-                            error.statusCode == 503
-                    if (!isBusyOrUnavailable) {
-                        throw error
-                    }
-                    attempt += 1
-                    val backoffMillis = 1_000L shl (attempt - 1) // 1s, 2s
-                    val serverHintMillis = error.retryAfterMillis ?: 0L
-                    val delayMillis = maxOf(serverHintMillis, backoffMillis)
-                        .coerceIn(MIN_RETRY_DELAY_MILLIS, MAX_RETRY_DELAY_MILLIS)
-                    Log.d(
-                        LOG_TAG,
-                        "Web claim redemption busy; retrying",
-                        null,
-                        Log.sensitive("code", error.code),
-                        Log.status("attempt", attempt),
-                    )
-                    sleepMillis(delayMillis)
                 }
+                result
+            } catch (error: WebFunnelException) {
+                pendingFailure = error to startInstallId
+                throw error
             }
-            val redeemed = result
 
             // An explicit session ID is strictly authoritative: never clear a newer pending session
             // via experience-ID fallback when a delayed return names an older session.
@@ -263,6 +287,17 @@ internal class WebFunnelService(
             return redeemed
         } finally {
             finishActiveRedemption()
+            pendingFailure?.let { (error, expectedInstallId) ->
+                if (reconcilingSessionId != null) {
+                    waitForActiveRedemptions()
+                }
+                notifyClaimFailedIfCurrent(
+                    error = error,
+                    expectedIdentity = startIdentity,
+                    expectedInstallId = expectedInstallId,
+                    reconcilingSessionId = reconcilingSessionId,
+                )
+            }
         }
     }
 
@@ -1171,6 +1206,47 @@ internal class WebFunnelService(
             current
         } else {
             null
+        }
+    }
+
+    private suspend fun notifyClaimFailedIfCurrent(
+        error: WebFunnelException,
+        expectedIdentity: IdentitySnapshot,
+        expectedInstallId: UUID?,
+        reconcilingSessionId: String?,
+    ) {
+        val isStillCurrent: () -> Boolean = {
+            !stopped.get() && (reconcilingSessionId == null || synchronized(stateLock) {
+                pendingSession?.sessionId == reconcilingSessionId
+            })
+        }
+        if (!isStillCurrent()) return
+        val liveIdentity = identity.snapshot()
+        if (liveIdentity.personGeneration != expectedIdentity.personGeneration ||
+            liveIdentity.distinctId != expectedIdentity.distinctId
+        ) {
+            return
+        }
+        if (expectedInstallId != null) {
+            val install = syncCoordinator.installState()
+            if (stopped.get() || install.isTombstoned || install.installId != expectedInstallId) {
+                return
+            }
+        }
+        if (!isStillCurrent()) return
+        try {
+            onClaimFailed(
+                error,
+                expectedIdentity.personGeneration,
+                expectedIdentity.distinctId,
+                expectedInstallId,
+                isStillCurrent,
+            )
+        } catch (cancelled: CancellationException) {
+            coroutineContext.ensureActive()
+            Log.w(LOG_TAG, "Web claim failure listener callback threw CancellationException", cancelled)
+        } catch (callbackError: Throwable) {
+            Log.w(LOG_TAG, "Web claim failure listener callback threw", callbackError)
         }
     }
 

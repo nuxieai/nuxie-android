@@ -818,11 +818,25 @@ class NuxMachineNativeSessionTest {
         assertEquals("""{"paid":true}""", api.lastWebSurfaceResumeStateJson)
         assertEquals(NUX_MACHINE_WEB_RETURN_GO, api.lastWebSurfaceResumeMode)
 
+        // PUSH and REPLACE return modes map to their corresponding v0.13.0 C enum values.
+        assertNotNull(session.webSurfaceResume("summary", emptyList(), "{}", WebReturnMode.PUSH, 2_010L))
+        assertEquals(NUX_MACHINE_WEB_RETURN_PUSH, api.lastWebSurfaceResumeMode)
+        assertNotNull(session.webSurfaceResume("summary", listOf("tier"), "", WebReturnMode.REPLACE, 2_020L))
+        assertEquals(NUX_MACHINE_WEB_RETURN_REPLACE, api.lastWebSurfaceResumeMode)
+
         // Non-faulting refusals return null cleanly without throwing Fault.
         api.nextWebSurfaceResumeStatus = NUX_MACHINE_VALUE_NOT_CARRIED
         assertNull(session.webSurfaceResume("bad", emptyList(), "", WebReturnMode.REPLACE, 2_100L))
+        api.nextWebSurfaceResumeStatus = NUX_MACHINE_NO_RECORD
+        assertNull(session.webSurfaceResume("bad", emptyList(), "", WebReturnMode.PUSH, 2_150L))
+
+        // Unavailable JNI symbols fail fast with Fault rather than silently falling back.
         api.nextWebSurfaceResumeStatus = NUX_MACHINE_JNI_UNAVAILABLE
-        assertNull(session.webSurfaceResume("bad", emptyList(), "", WebReturnMode.PUSH, 2_200L))
+        assertTrue(
+            runCatching {
+                session.webSurfaceResume("bad", emptyList(), "", WebReturnMode.PUSH, 2_200L)
+            }.exceptionOrNull() is NuxMachineError.Fault,
+        )
 
         api.nextWebSurfaceCancelStatus = NUX_MACHINE_OK
         api.effectsResult = emptyArray()
@@ -831,9 +845,94 @@ class NuxMachineNativeSessionTest {
 
         api.nextWebSurfaceCancelStatus = NUX_MACHINE_NO_RECORD
         assertNull(session.webSurfaceCancel(2_400L))
+        api.nextWebSurfaceCancelStatus = NUX_MACHINE_VALUE_NOT_CARRIED
+        assertNull(session.webSurfaceCancel(2_450L))
+        api.nextWebSurfaceCancelStatus = NUX_MACHINE_JNI_UNAVAILABLE
+        assertTrue(
+            runCatching { session.webSurfaceCancel(2_500L) }.exceptionOrNull() is NuxMachineError.Fault,
+        )
 
         api.isWaitingWebSurfaceStatus = NUX_MACHINE_JNI_UNAVAILABLE
-        assertFalse(session.isWaitingWebSurface())
+        assertTrue(
+            runCatching { session.isWaitingWebSurface() }.exceptionOrNull() is NuxMachineError.Fault,
+        )
+        api.startEntrySurfaceStatus = NUX_MACHINE_JNI_UNAVAILABLE
+        assertTrue(
+            runCatching { session.startEntrySurface(0) }.exceptionOrNull() is NuxMachineError.Fault,
+        )
+        session.close()
+    }
+
+    @Test
+    fun openWebSurfaceEffectHandlesEmptyOptionalMetadataAndResumeCancelFaultDrainsRows() {
+        val api = RecordingMachineNativeApi()
+        api.effectsResult = arrayOf(
+            NativeMachineEffect(
+                kind = NUX_MACHINE_ROW_OPEN_WEB_SURFACE,
+                route = "billing",
+                instance = 0L,
+                presentation = 0,
+                hasReason = false,
+                reason = null,
+                callRecord = 0L,
+                callGeneration = 0,
+                callCounter = 0L,
+                externName = null,
+                awaited = false,
+                place = 0,
+                hasMoment = false,
+                momentMillis = 0L,
+                endOrNoteCode = 0,
+                arguments = emptyArray(),
+                webQuery = "",
+                webParamNames = emptyArray(),
+                webParamValues = emptyArray(),
+            ),
+        )
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), api)
+        val started = session.startWith("go", emptyMap(), 1_000L) as NuxMachineStartOutcome.Started
+        val openRow = started.rows.single() as NuxieMachineEffectRow.OpenWebSurface
+        assertEquals("billing", openRow.route)
+        assertEquals("", openRow.query)
+        assertTrue(openRow.params.isEmpty())
+        assertTrue(openRow.persistedState.isEmpty())
+
+        // Fault during webSurfaceResume drains terminal effect rows onto NuxMachineError.Fault.
+        api.nextWebSurfaceResumeStatus = NUX_MACHINE_FAULTED
+        api.effectsResult = arrayOf(
+            NativeMachineEffect(
+                kind = NUX_MACHINE_ROW_END,
+                route = null,
+                instance = 0L,
+                presentation = 0,
+                hasReason = true,
+                reason = "web.resume.fault",
+                callRecord = 0L,
+                callGeneration = 0,
+                callCounter = 0L,
+                externName = null,
+                awaited = false,
+                place = 0,
+                hasMoment = false,
+                momentMillis = 0L,
+                endOrNoteCode = 2,
+                arguments = emptyArray(),
+            ),
+        )
+        val resumeFault = runCatching {
+            session.webSurfaceResume("thanks", emptyList(), "{}", WebReturnMode.REPLACE, 2_000L)
+        }.exceptionOrNull() as? NuxMachineError.Fault
+        assertNotNull(resumeFault)
+        assertEquals(
+            listOf(NuxieMachineEffectRow.End(ending = null, faultCode = "web.resume.fault")),
+            resumeFault!!.rows,
+        )
+
+        // Fault during webSurfaceCancel likewise drains terminal effect rows.
+        api.nextWebSurfaceCancelStatus = NUX_MACHINE_FAULTED
+        val cancelFault = runCatching { session.webSurfaceCancel(2_100L) }.exceptionOrNull() as? NuxMachineError.Fault
+        assertNotNull(cancelFault)
+        assertEquals(1, cancelFault!!.rows.size)
         session.close()
     }
 }

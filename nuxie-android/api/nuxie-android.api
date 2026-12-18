@@ -1699,6 +1699,7 @@ public final class ai/nuxie/sdk/NuxieEnvironment : java/lang/Enum {
 public abstract interface class ai/nuxie/sdk/NuxieListener {
 	public fun featureAccessDidChange (Ljava/lang/String;Lai/nuxie/sdk/features/FeatureAccess;Lai/nuxie/sdk/features/FeatureAccess;)V
 	public abstract fun onAppActionRequested (Lai/nuxie/sdk/Nuxie;Lai/nuxie/sdk/AppAction;)V
+	public fun onWebClaimFailed (Lai/nuxie/sdk/Nuxie;Lai/nuxie/sdk/webfunnel/WebFunnelException;)V
 	public fun onWebClaimRedeemed (Lai/nuxie/sdk/Nuxie;Lai/nuxie/sdk/webfunnel/WebClaimRedemptionResult;)V
 }
 
