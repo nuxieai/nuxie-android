@@ -527,6 +527,8 @@ internal interface NuxieTypedRuntimeNative : NuxieSemanticNative {
     fun setPlayerLayoutSize(playerHandle: Long, width: Float, height: Float): Int =
         error("setPlayerLayoutSize is not implemented")
 
+    fun setPlayerReduceMotion(playerHandle: Long, reduceMotion: Boolean): Int = NUX_STATUS_OK
+
     fun playerLayoutSize(playerHandle: Long): NativeCallResult<FloatArray> =
         error("playerLayoutSize is not implemented")
 
@@ -1118,6 +1120,9 @@ internal object JniNuxieTypedRuntimeNative : NuxieTypedRuntimeNative {
 
     override fun setPlayerLayoutSize(playerHandle: Long, width: Float, height: Float): Int =
         NuxieRuntimeBridge.nativePlayerLayoutSizeSet(playerHandle, width, height)
+
+    override fun setPlayerReduceMotion(playerHandle: Long, reduceMotion: Boolean): Int =
+        NuxieRuntimeBridge.nativePlayerSetReduceMotion(playerHandle, reduceMotion)
 
     override fun playerLayoutSize(playerHandle: Long): NativeCallResult<FloatArray> {
         val status = intArrayOf(NUX_STATUS_RUNTIME_ERROR)

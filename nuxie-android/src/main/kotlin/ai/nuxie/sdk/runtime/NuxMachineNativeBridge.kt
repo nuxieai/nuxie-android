@@ -356,19 +356,43 @@ internal object NuxMachineNativeBridge {
         nowMillis: Long,
     ): Int
 
-    external fun nativeMoveScrub(
+    external fun nativePresentationBeginInteractive(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        gesture: Int,
+        startedOut: BooleanArray,
+    ): Int
+
+    external fun nativePresentationScrub(
         handle: Long,
         journey: Long,
         instance: Long,
         progress: Float,
     ): Int
 
-    external fun nativeMoveRelease(
+    external fun nativePresentationRelease(
         handle: Long,
         journey: Long,
         instance: Long,
         commit: Boolean,
         velocity: Float,
+    ): Int
+
+    external fun nativePresentationForceSettleInteractive(
+        handle: Long,
+    ): Int
+
+    external fun nativePresentationBeginNativeInteractive(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+    ): Int
+
+    external fun nativePresentationEndNativeInteractive(
+        handle: Long,
+        journey: Long,
+        instance: Long,
     ): Int
 
     external fun nativeResourceInfos(

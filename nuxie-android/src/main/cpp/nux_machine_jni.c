@@ -176,10 +176,18 @@ typedef struct {
                           const NuxMachineSceneObject *object, int64_t now);
   uint32_t (*scene_slide)(NuxMachineSession *session, uint64_t journey, uint64_t instance,
                           const NuxMachineSceneObject *object, double normalized, int64_t now);
-  uint32_t (*move_scrub)(NuxMachineSession *session, uint64_t journey, uint64_t instance,
-                         float progress);
-  uint32_t (*move_release)(NuxMachineSession *session, uint64_t journey, uint64_t instance,
-                           bool commit, float velocity);
+  uint32_t (*presentation_begin_interactive)(NuxMachineSession *session, uint64_t journey,
+                                             uint64_t instance, uint32_t gesture,
+                                             bool *out_started);
+  uint32_t (*presentation_scrub)(NuxMachineSession *session, uint64_t journey, uint64_t instance,
+                                 float progress);
+  uint32_t (*presentation_release)(NuxMachineSession *session, uint64_t journey, uint64_t instance,
+                                   bool commit, float velocity);
+  uint32_t (*presentation_force_settle_interactive)(NuxMachineSession *session);
+  uint32_t (*presentation_begin_native_interactive)(NuxMachineSession *session, uint64_t journey,
+                                                    uint64_t instance);
+  uint32_t (*presentation_end_native_interactive)(NuxMachineSession *session, uint64_t journey,
+                                                  uint64_t instance);
   uint32_t (*verify_ed25519_strict)(const uint8_t *message, size_t message_len,
                                     const uint8_t *signature, size_t signature_len,
                                     const uint8_t *public_key, size_t public_key_len);
@@ -321,8 +329,15 @@ static bool populate_machine_api_locked(void *handle) {
   RESOLVE_OPT(handle, api.scene_swipe, "nux_machine_scene_swipe");
   RESOLVE_OPT(handle, api.scene_press, "nux_machine_scene_press");
   RESOLVE_OPT(handle, api.scene_slide, "nux_machine_scene_slide");
-  RESOLVE_OPT(handle, api.move_scrub, "nux_machine_move_scrub");
-  RESOLVE_OPT(handle, api.move_release, "nux_machine_move_release");
+  RESOLVE_OPT(handle, api.presentation_begin_interactive, "nux_machine_presentation_begin_interactive");
+  RESOLVE_OPT(handle, api.presentation_scrub, "nux_machine_presentation_scrub");
+  RESOLVE_OPT(handle, api.presentation_release, "nux_machine_presentation_release");
+  RESOLVE_OPT(handle, api.presentation_force_settle_interactive,
+              "nux_machine_presentation_force_settle_interactive");
+  RESOLVE_OPT(handle, api.presentation_begin_native_interactive,
+              "nux_machine_presentation_begin_native_interactive");
+  RESOLVE_OPT(handle, api.presentation_end_native_interactive,
+              "nux_machine_presentation_end_native_interactive");
   RESOLVE_OPT(handle, api.verify_ed25519_strict, "nux_machine_verify_ed25519_strict");
   RESOLVE_OPT(handle, api.verify_manifest_signature, "nux_machine_verify_manifest_signature");
   api.ready = true;
@@ -3167,28 +3182,90 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSceneSlide(
 }
 
 JNIEXPORT jint JNICALL
-Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeMoveScrub(
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativePresentationBeginInteractive(
+    JNIEnv *env, jobject self, jlong handle, jlong journey, jlong instance, jint gesture,
+    jbooleanArray started_out) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->presentation_begin_interactive == NULL) {
+    return NUX_MACHINE_JNI_UNAVAILABLE;
+  }
+  if (handle == 0) return NUX_MACHINE_NOT_A_SESSION;
+  bool started = false;
+  uint32_t status = api->presentation_begin_interactive(
+      from_box_handle(handle)->session, (uint64_t)journey, (uint64_t)instance, (uint32_t)gesture,
+      &started);
+  if (started_out != NULL && (*env)->GetArrayLength(env, started_out) > 0) {
+    jboolean val = started ? JNI_TRUE : JNI_FALSE;
+    (*env)->SetBooleanArrayRegion(env, started_out, 0, 1, &val);
+  }
+  return (jint)status;
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativePresentationScrub(
     JNIEnv *env, jobject self, jlong handle, jlong journey, jlong instance, jfloat progress) {
   (void)env;
   (void)self;
   const MachineApi *api = ensure_machine_api();
-  if (api == NULL || api->move_scrub == NULL) return NUX_MACHINE_JNI_UNAVAILABLE;
+  if (api == NULL || api->presentation_scrub == NULL) return NUX_MACHINE_JNI_UNAVAILABLE;
   if (handle == 0) return NUX_MACHINE_NOT_A_SESSION;
-  return (jint)api->move_scrub(from_box_handle(handle)->session, (uint64_t)journey,
-                               (uint64_t)instance, (float)progress);
+  return (jint)api->presentation_scrub(from_box_handle(handle)->session, (uint64_t)journey,
+                                       (uint64_t)instance, (float)progress);
 }
 
 JNIEXPORT jint JNICALL
-Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeMoveRelease(
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativePresentationRelease(
     JNIEnv *env, jobject self, jlong handle, jlong journey, jlong instance, jboolean commit,
     jfloat velocity) {
   (void)env;
   (void)self;
   const MachineApi *api = ensure_machine_api();
-  if (api == NULL || api->move_release == NULL) return NUX_MACHINE_JNI_UNAVAILABLE;
+  if (api == NULL || api->presentation_release == NULL) return NUX_MACHINE_JNI_UNAVAILABLE;
   if (handle == 0) return NUX_MACHINE_NOT_A_SESSION;
-  return (jint)api->move_release(from_box_handle(handle)->session, (uint64_t)journey,
-                                 (uint64_t)instance, commit == JNI_TRUE, (float)velocity);
+  return (jint)api->presentation_release(from_box_handle(handle)->session, (uint64_t)journey,
+                                         (uint64_t)instance, commit == JNI_TRUE, (float)velocity);
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativePresentationForceSettleInteractive(
+    JNIEnv *env, jobject self, jlong handle) {
+  (void)env;
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->presentation_force_settle_interactive == NULL) {
+    return NUX_MACHINE_JNI_UNAVAILABLE;
+  }
+  if (handle == 0) return NUX_MACHINE_NOT_A_SESSION;
+  return (jint)api->presentation_force_settle_interactive(from_box_handle(handle)->session);
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativePresentationBeginNativeInteractive(
+    JNIEnv *env, jobject self, jlong handle, jlong journey, jlong instance) {
+  (void)env;
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->presentation_begin_native_interactive == NULL) {
+    return NUX_MACHINE_JNI_UNAVAILABLE;
+  }
+  if (handle == 0) return NUX_MACHINE_NOT_A_SESSION;
+  return (jint)api->presentation_begin_native_interactive(
+      from_box_handle(handle)->session, (uint64_t)journey, (uint64_t)instance);
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativePresentationEndNativeInteractive(
+    JNIEnv *env, jobject self, jlong handle, jlong journey, jlong instance) {
+  (void)env;
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->presentation_end_native_interactive == NULL) {
+    return NUX_MACHINE_JNI_UNAVAILABLE;
+  }
+  if (handle == 0) return NUX_MACHINE_NOT_A_SESSION;
+  return (jint)api->presentation_end_native_interactive(
+      from_box_handle(handle)->session, (uint64_t)journey, (uint64_t)instance);
 }
 
 // ============================================================================

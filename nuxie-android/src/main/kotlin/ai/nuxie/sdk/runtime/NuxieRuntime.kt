@@ -820,6 +820,11 @@ internal class NuxieRuntimePlayer internal constructor(
         if (status != NUX_STATUS_OK) throw NuxieRuntimeCallException("set player layout size", status)
     }
 
+    /** Updates engine-level reduced motion flag (`nux_player_set_reduce_motion`, UNIV-7929). */
+    fun setReduceMotion(reduceMotion: Boolean) {
+        native.setPlayerReduceMotion(requireHandle(), reduceMotion)
+    }
+
     /** Installs a one-shot driver applying an NXCB command buffer on the next player step. */
     fun installOneShotSceneCommands(commands: ByteArray) {
         require(commands.isNotEmpty()) { "Scene command buffer must not be empty" }
@@ -1102,6 +1107,7 @@ internal class NuxieRuntimePlayer internal constructor(
                 presses = primary.presses + interaction.presses,
                 swipes = primary.swipes + interaction.swipes,
                 takenPointers = (primary.takenPointers + interaction.takenPointers).distinct(),
+                presentationDrags = primary.presentationDrags + interaction.presentationDrags,
             )
         } catch (error: Throwable) {
             // Native mutations cannot be rolled back after a partial composite step.

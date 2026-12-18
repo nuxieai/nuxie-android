@@ -223,7 +223,7 @@ enum {
   NUX_MACHINE_PRESENTATION_COVER = 2,
   NUX_MACHINE_PRESENTATION_FADE = 3,
   NUX_MACHINE_PRESENTATION_NONE = 4,
-  NUX_MACHINE_PRESENTATION_MOVE = 5,
+  NUX_MACHINE_PRESENTATION_CUSTOM = 5,
 };
 enum {
   NUX_MACHINE_DETENT_MEDIUM = 0,
@@ -629,10 +629,18 @@ uint32_t nux_machine_scene_video_event(NuxMachineSession *session, uint64_t jour
 uint32_t nux_machine_video_events_armed(const NuxMachineSession *session, uint64_t journey,
                                         uint64_t instance, const NuxMachineSceneObject *object,
                                         uint32_t *out_flags);
-uint32_t nux_machine_move_scrub(NuxMachineSession *session, uint64_t journey, uint64_t instance,
-                                   float progress);
-uint32_t nux_machine_move_release(NuxMachineSession *session, uint64_t journey, uint64_t instance,
-                                     bool commit, float velocity);
+uint32_t nux_machine_presentation_begin_interactive(NuxMachineSession *session, uint64_t journey,
+                                                    uint64_t instance, uint32_t gesture,
+                                                    bool *out_started);
+uint32_t nux_machine_presentation_scrub(NuxMachineSession *session, uint64_t journey,
+                                        uint64_t instance, float progress);
+uint32_t nux_machine_presentation_release(NuxMachineSession *session, uint64_t journey,
+                                          uint64_t instance, bool commit, float velocity);
+uint32_t nux_machine_presentation_force_settle_interactive(NuxMachineSession *session);
+uint32_t nux_machine_presentation_begin_native_interactive(NuxMachineSession *session,
+                                                           uint64_t journey, uint64_t instance);
+uint32_t nux_machine_presentation_end_native_interactive(NuxMachineSession *session,
+                                                         uint64_t journey, uint64_t instance);
 typedef struct NuxMachinePinnedKey {
   NuxMachineStr key_id;
   uint8_t public_key[32];
@@ -734,6 +742,20 @@ typedef struct NuxExtPlayerSwipe {
   const NuxMachineSceneRowKey *row_keys;
   size_t row_key_count;
 } NuxExtPlayerSwipe;
+
+#define NUX_EXT_PLAYER_PRESENTATION_DRAG_BEGIN 0u
+#define NUX_EXT_PLAYER_PRESENTATION_DRAG_SCRUB 1u
+#define NUX_EXT_PLAYER_PRESENTATION_DRAG_RELEASE 2u
+#define NUX_EXT_PLAYER_PRESENTATION_DRAG_CANCEL 3u
+
+typedef struct NuxExtPlayerPresentationDrag {
+  uint32_t struct_size;
+  uint32_t phase;
+  NuxMachineSceneCommandObject object;
+  float progress;
+  float velocity;
+  bool commit;
+} NuxExtPlayerPresentationDrag;
 
 typedef struct NuxExtIslandFrame {
   uint32_t struct_size;

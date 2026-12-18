@@ -124,9 +124,20 @@ internal interface NuxMachinePresenterEdge : NuxRecordEdge {
         worldY: Float,
     ): Int? = null
 
-    suspend fun moveScrub(shown: NuxMachineShown, progress: Float) {}
+    suspend fun presentationBeginInteractive(
+        shown: NuxMachineShown,
+        gesture: NuxMachineSwipeGesture,
+    ): Boolean = false
 
-    suspend fun moveRelease(shown: NuxMachineShown, commit: Boolean, velocity: Float) {}
+    suspend fun presentationScrub(shown: NuxMachineShown, progress: Float) {}
+
+    suspend fun presentationRelease(shown: NuxMachineShown, commit: Boolean, velocity: Float) {}
+
+    suspend fun presentationForceSettleInteractive() {}
+
+    suspend fun presentationBeginNativeInteractive(shown: NuxMachineShown) {}
+
+    suspend fun presentationEndNativeInteractive(shown: NuxMachineShown) {}
 }
 
 /**
@@ -701,24 +712,46 @@ internal class NuxMachineSheetPresenter(
         dispatchEvent(NuxMachineSheetState.Event.EngineDeadlineExpired)
     }
 
-    /** Drives an active interactive `move` transition at finger [progress] in `[0.0, 1.0]`. */
-    fun onMoveScrub(shown: NuxMachineShown, progress: Float) {
-        if (!progress.isFinite()) return
+    /** Begins a Wake-Beneath Lazy-Commit interactive back or dismiss gesture. */
+    fun onPresentationBeginInteractive(shown: NuxMachineShown, gesture: NuxMachineSwipeGesture) {
         postToLane {
             val currentEdge = activeEdge() ?: return@postToLane
-            currentEdge.moveScrub(shown, progress)
+            currentEdge.presentationBeginInteractive(shown, gesture)
             if (!isEnded()) {
                 takeReports()
             }
         }
     }
 
-    /** Releases an interactively scrubbed `move` transition toward `1.0` ([commit]) or `0.0`. */
-    fun onMoveRelease(shown: NuxMachineShown, commit: Boolean, velocity: Float) {
+    /** Drives an active interactive presentation at finger [progress] (`1.0` resting -> `0.0` away). */
+    fun onPresentationScrub(shown: NuxMachineShown, progress: Float) {
+        if (!progress.isFinite()) return
+        postToLane {
+            val currentEdge = activeEdge() ?: return@postToLane
+            currentEdge.presentationScrub(shown, progress)
+            if (!isEnded()) {
+                takeReports()
+            }
+        }
+    }
+
+    /** Releases an interactively scrubbed presentation to settle via analytical damped spring. */
+    fun onPresentationRelease(shown: NuxMachineShown, commit: Boolean, velocity: Float) {
         if (!velocity.isFinite()) return
         postToLane {
             val currentEdge = activeEdge() ?: return@postToLane
-            currentEdge.moveRelease(shown, commit, velocity)
+            currentEdge.presentationRelease(shown, commit, velocity)
+            if (!isEnded()) {
+                takeReports()
+            }
+        }
+    }
+
+    /** Force-settles any active interactive presentation on backgrounding or teardown. */
+    fun onPresentationForceSettleInteractive() {
+        postToLane {
+            val currentEdge = activeEdge() ?: return@postToLane
+            currentEdge.presentationForceSettleInteractive()
             if (!isEnded()) {
                 takeReports()
             }

@@ -13,7 +13,7 @@ internal enum class NuxMachinePresentation {
     COVER,
     FADE,
     NONE,
-    MOVE,
+    CUSTOM,
     UNKNOWN,
 }
 
