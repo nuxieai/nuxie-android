@@ -15,6 +15,12 @@ internal interface NuxMachineSession : AutoCloseable {
     /** Events this plan's client starts on (`nux_machine_start_event`). */
     fun startEvents(): Set<String>
 
+    /**
+     * Whether this plan declares server-placed starts or server resources requiring
+     * launch-time server currency before starting on a client event.
+     */
+    fun requiresServerGateOnStart(): Boolean = false
+
     /** Client ReadIds that start entry [startIndex] waits on (`nux_machine_start_entry_client_reads`). */
     fun startEntryClientReads(startIndex: Int): IntArray = IntArray(0)
 

@@ -22,6 +22,7 @@ import ai.nuxie.sdk.identity.IdentityProvider
 import ai.nuxie.sdk.logging.NuxieLog
 import android.app.Activity
 import com.android.billingclient.api.BillingClient
+import com.android.billingclient.api.UnfetchedProduct
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.net.SocketTimeoutException
@@ -79,29 +80,76 @@ internal class NuxieStoreService(
             )
         }
         val ownershipEpoch = productCache?.currentOwnershipEpoch()
-        val matched = try {
-            queryProduct(parsed)
+        val skuOwnershipSeq = productCache?.currentSkuOwnershipSeq(id)
+        val productWriteGen = productCache?.currentProductWriteGen(id)
+        val lookup = try {
+            queryProductStatus(parsed)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: NuxStoreFailure) {
             productCache?.getProduct(id)?.let { return it }
             throw error
-        } ?: return null
-        val owned = isOwned(matched.productId, matched.productType, expectedEpoch = ownershipEpoch)
+        }
+        val matched = when (lookup) {
+            is ProductLookupResult.Found -> lookup.details
+            ProductLookupResult.AuthoritativelyAbsent -> {
+                // Definitive absence from Play Billing: evict stale cached SKU only if the
+                // account epoch and product generation still match what this lookup observed.
+                productCache?.removeProduct(
+                    id = id,
+                    expectedEpoch = ownershipEpoch,
+                    expectedProductGen = productWriteGen,
+                )
+                return null
+            }
+            ProductLookupResult.Indeterminate -> {
+                // Play returned an indeterminate unfetched status (e.g. UNKNOWN):
+                // preserve any cached fallback instead of deleting valid metadata.
+                return productCache?.getProduct(id)
+            }
+        }
+        val (owned, ownershipConfirmed) = queryOwnedStatus(matched.productId, matched.productType)
         val projected = projectProduct(id, parsed, matched, owned, localeProvider())
         if (projected != null) {
-            productCache?.putProduct(projected, expectedEpoch = ownershipEpoch)
+            productCache?.putProduct(
+                product = projected,
+                expectedEpoch = ownershipEpoch,
+                expectedSkuOwnershipSeq = skuOwnershipSeq,
+                updateOwnership = ownershipConfirmed,
+            )
+        } else {
+            productCache?.removeProduct(
+                id = id,
+                expectedEpoch = ownershipEpoch,
+                expectedProductGen = productWriteGen,
+            )
         }
         return projected
     }
 
     override fun cachedProduct(id: String): NuxStoreProduct? = productCache?.getProduct(id)
 
-    override suspend fun warmForStart() {
-        refreshOwnershipSnapshot(expectedEpoch = productCache?.currentOwnershipEpoch())
+    override fun warmCachedProduct(id: String): NuxStoreProduct? {
+        if (testStore != null) return null
+        return productCache?.getWarmProduct(id)
     }
 
-    private suspend fun refreshOwnershipSnapshot(expectedEpoch: Long?) {
+    override fun hasWarmCache(): Boolean {
+        if (testStore != null) return true
+        return productCache?.hasWarmOwnershipSnapshot() == true
+    }
+
+    override suspend fun warmForStart() {
+        refreshOwnershipSnapshot(
+            expectedEpoch = productCache?.currentOwnershipEpoch(),
+            expectedWriteSeq = productCache?.currentOwnershipWriteSeq(),
+        )
+    }
+
+    private suspend fun refreshOwnershipSnapshot(
+        expectedEpoch: Long?,
+        expectedWriteSeq: Long? = null,
+    ) {
         val activeTestStore = testStore
         if (activeTestStore != null) return
         val collected = LinkedHashSet<String>()
@@ -124,7 +172,11 @@ internal class NuxieStoreService(
             }
         }
         if (succeededCount == 2) {
-            productCache?.setOwnedIds(collected, expectedEpoch = expectedEpoch)
+            productCache?.setOwnedIds(
+                activeOwnedIds = collected,
+                expectedEpoch = expectedEpoch,
+                expectedWriteSeq = expectedWriteSeq,
+            )
         } else if (succeededCount > 0) {
             for (sku in collected) {
                 productCache?.recordOwned(sku, true, expectedEpoch = expectedEpoch)
@@ -253,13 +305,23 @@ internal class NuxieStoreService(
         }
     }
 
-    private suspend fun queryProduct(parsed: ParsedProductId): PlayProductDetails? {
+    private sealed class ProductLookupResult {
+        data class Found(val details: PlayProductDetails) : ProductLookupResult()
+        data object AuthoritativelyAbsent : ProductLookupResult()
+        data object Indeterminate : ProductLookupResult()
+    }
+
+    private suspend fun queryProduct(parsed: ParsedProductId): PlayProductDetails? =
+        (queryProductStatus(parsed) as? ProductLookupResult.Found)?.details
+
+    private suspend fun queryProductStatus(parsed: ParsedProductId): ProductLookupResult {
         val types = if (parsed.basePlanId != null) {
             listOf(BillingClient.ProductType.SUBS)
         } else {
             listOf(BillingClient.ProductType.SUBS, BillingClient.ProductType.INAPP)
         }
         var lastFailure: NuxStoreFailure? = null
+        var sawIndeterminateUnfetched = false
         for (type in types) {
             val result = try {
                 productDetailsQuery.query(listOf(ProductQuery(parsed.storeProductId, type)))
@@ -273,7 +335,17 @@ internal class NuxieStoreService(
                     val found = result.products.firstOrNull {
                         it.productId == parsed.storeProductId && it.productType == type
                     }
-                    if (found != null) return found
+                    if (found != null) return ProductLookupResult.Found(found)
+                    val unfetched = result.unfetchedProducts.firstOrNull {
+                        it.productId == parsed.storeProductId && it.productType == type
+                    }
+                    if (unfetched != null &&
+                        unfetched.statusCode != UnfetchedProduct.StatusCode.PRODUCT_NOT_FOUND &&
+                        unfetched.statusCode != UnfetchedProduct.StatusCode.NO_ELIGIBLE_OFFER &&
+                        unfetched.statusCode != UnfetchedProduct.StatusCode.INVALID_PRODUCT_ID_FORMAT
+                    ) {
+                        sawIndeterminateUnfetched = true
+                    }
                 }
                 is ProductDetailsQueryResult.Failed -> {
                     lastFailure = classifyBillingCode(result.responseCode, result.debugMessage)
@@ -281,30 +353,32 @@ internal class NuxieStoreService(
             }
         }
         lastFailure?.let { throw it }
-        return null
+        return if (sawIndeterminateUnfetched) {
+            ProductLookupResult.Indeterminate
+        } else {
+            ProductLookupResult.AuthoritativelyAbsent
+        }
     }
 
-    private suspend fun isOwned(
+    private suspend fun queryOwnedStatus(
         storeProductId: String,
         productType: String,
-        expectedEpoch: Long? = null,
-    ): Boolean {
+    ): Pair<Boolean, Boolean> {
         val active = try {
             billingGateway.queryActive(productType)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Throwable) {
-            return productCache?.hasEntitlement(storeProductId) ?: false
+            return (productCache?.hasEntitlement(storeProductId) ?: false) to false
         }
         return when (active) {
             is ActivePurchasesResult.Success -> {
                 val owned = active.purchases.any { purchase ->
                     purchase.state == StoredPurchaseState.PURCHASED && storeProductId in purchase.products
                 }
-                productCache?.recordOwned(storeProductId, owned, expectedEpoch = expectedEpoch)
-                owned
+                owned to true
             }
-            is ActivePurchasesResult.Failed -> productCache?.hasEntitlement(storeProductId) ?: false
+            is ActivePurchasesResult.Failed -> (productCache?.hasEntitlement(storeProductId) ?: false) to false
         }
     }
 

@@ -1,0 +1,1979 @@
+package ai.nuxie.sdk.nux
+
+import ai.nuxie.sdk.LogLevel
+import ai.nuxie.sdk.NuxieEnvironment
+import ai.nuxie.sdk.billing.ActivePurchasesResult
+import ai.nuxie.sdk.billing.CheckoutRequest
+import ai.nuxie.sdk.billing.FilePurchaseEvidenceStore
+import ai.nuxie.sdk.billing.PlayBillingGateway
+import ai.nuxie.sdk.billing.PlayPricingPhase
+import ai.nuxie.sdk.billing.PlayProductDetails
+import ai.nuxie.sdk.billing.PlayRecurrenceMode
+import ai.nuxie.sdk.billing.PlaySubscriptionOffer
+import ai.nuxie.sdk.billing.PlayUnfetchedProduct
+import ai.nuxie.sdk.billing.ProductDetailsQuery
+import ai.nuxie.sdk.billing.ProductDetailsQueryResult
+import ai.nuxie.sdk.billing.ProductQuery
+import ai.nuxie.sdk.billing.PurchaseHandlingMode
+import ai.nuxie.sdk.billing.PurchaseService
+import ai.nuxie.sdk.billing.PurchaseSettings
+import ai.nuxie.sdk.billing.PurchaseSyncOutcome
+import ai.nuxie.sdk.billing.PurchaseSynchronizer
+import ai.nuxie.sdk.core.NuxieCore
+import ai.nuxie.sdk.identity.CustomerKind
+import ai.nuxie.sdk.identity.IdentityProvider
+import ai.nuxie.sdk.network.HttpTransport
+import ai.nuxie.sdk.runtime.NUX_MACHINE_ENTRY_SURFACE_CLIENT
+import ai.nuxie.sdk.runtime.NUX_MACHINE_JNI_UNAVAILABLE
+import ai.nuxie.sdk.runtime.NUX_MACHINE_OK
+import ai.nuxie.sdk.runtime.NUX_MACHINE_PLACE_CLIENT
+import ai.nuxie.sdk.runtime.NUX_MACHINE_PLACE_SERVER
+import ai.nuxie.sdk.runtime.NativeMachineResourceInfo
+import ai.nuxie.sdk.runtime.NativeMachineStartEvent
+import ai.nuxie.sdk.runtime.NuxMachineNativeApi
+import ai.nuxie.sdk.runtime.NuxMachineNativeSession
+import ai.nuxie.sdk.runtime.RecordingMachineNativeApi
+import ai.nuxie.sdk.sync.HeldCopy
+import ai.nuxie.sdk.sync.NuxieSyncApi
+import ai.nuxie.sdk.sync.NuxieSyncApiError
+import ai.nuxie.sdk.sync.SyncBootstrapRequest
+import ai.nuxie.sdk.sync.SyncCoordinator
+import ai.nuxie.sdk.sync.SyncCoordinatorConfiguration
+import ai.nuxie.sdk.sync.SyncHex
+import ai.nuxie.sdk.sync.SyncInlineBlob
+import ai.nuxie.sdk.sync.SyncPlanAnswer
+import ai.nuxie.sdk.sync.SyncPublished
+import ai.nuxie.sdk.sync.SyncPublishedAsset
+import ai.nuxie.sdk.sync.SyncPublishedExperience
+import ai.nuxie.sdk.sync.SyncPublishedFile
+import ai.nuxie.sdk.sync.SyncPublishedManifest
+import ai.nuxie.sdk.sync.SyncRecord
+import ai.nuxie.sdk.sync.SyncResponse
+import ai.nuxie.sdk.sync.SyncStateSnapshot
+import ai.nuxie.sdk.sync.SyncStore
+import ai.nuxie.sdk.sync.SyncTimestamp
+import ai.nuxie.sdk.testsupport.FakeTransport
+import ai.nuxie.sdk.testsupport.InertBillingClientAdapter
+import android.app.Activity
+import android.database.sqlite.SQLiteDatabase
+import com.android.billingclient.api.BillingClient
+import com.android.billingclient.api.BillingResult
+import com.android.billingclient.api.UnfetchedProduct
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.URI
+import java.net.URL
+import java.nio.file.Files
+import java.security.KeyFactory
+import java.security.Signature
+import java.security.spec.PKCS8EncodedKeySpec
+import java.util.Locale
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.GZIPOutputStream
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.SQLiteMode
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@SQLiteMode(SQLiteMode.Mode.NATIVE)
+class NuxFastLaunchBootstrapTest {
+
+    private lateinit var tempDir: File
+
+    @Before
+    fun setUp() {
+        tempDir = Files.createTempDirectory("nux-fast-launch-test").toFile()
+    }
+
+    @After
+    fun tearDown() {
+        tempDir.deleteRecursively()
+    }
+
+    private fun gzipBytes(raw: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        GZIPOutputStream(out).use { it.write(raw) }
+        return out.toByteArray()
+    }
+
+    private fun signDevEntry(
+        experience: String,
+        version: String,
+        planBytes: ByteArray,
+        assets: List<Triple<String, String, ByteArray>> = emptyList(),
+    ): Pair<SyncPublishedExperience, NuxPublication> {
+        val devPkcs8Base64 = "MC4CAQAwBQYDK2VwBCIEIEJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJC"
+        val planSha = sha256Hex(planBytes)
+        val manifestAssets = assets.mapIndexed { idx, (path, kind, data) ->
+            SyncPublishedAsset(
+                path = path,
+                kind = kind,
+                key = "$experience/asset-$idx.bin",
+                sha256 = sha256Hex(data),
+                sizeBytes = data.size.toLong(),
+                contentType = when (kind) {
+                    "script" -> "text/plain"
+                    "shader" -> "application/octet-stream"
+                    "font" -> "font/ttf"
+                    else -> "image/png"
+                },
+            )
+        }
+        val manifest = SyncPublishedManifest(
+            schema = NuxPublication.SUPPORTED_SCHEMA,
+            experienceId = experience,
+            experienceVersionId = version,
+            versionNumber = 1,
+            environment = "test",
+            appPlatformId = "plat_android",
+            buildId = "build_1",
+            plan = SyncPublishedFile(
+                key = "$experience/plan.bin",
+                sha256 = planSha,
+                sizeBytes = planBytes.size.toLong(),
+            ),
+            assets = manifestAssets,
+        )
+        val manifestBytes = manifest.toJsonObject().toString().encodeToByteArray()
+        val pkcs8 = NuxBundleSignatureVerifier.decodeBase64Strict(devPkcs8Base64)!!
+        val privateKey = KeyFactory.getInstance("Ed25519").generatePrivate(PKCS8EncodedKeySpec(pkcs8))
+        val sig = Signature.getInstance("Ed25519").run {
+            initSign(privateKey)
+            update("nux-bundle-sig-v1\u0000".encodeToByteArray())
+            update(manifestBytes)
+            sign()
+        }
+        val entry = SyncPublishedExperience(
+            experience = experience,
+            version = version,
+            manifestBytesBase64 = NuxBundleSignatureVerifier.encodeBase64(manifestBytes),
+            signature = NuxSignatureEnvelope(
+                manifestSha256 = NuxBundleSignatureVerifier.sha256Hex(manifestBytes),
+                signatures = listOf(
+                    NuxSignatureEntry(
+                        keyId = NuxTrustRoots.TEST_ONLY_DEV_KEY_ID,
+                        signedAt = "2026-12-18T00:00:00Z",
+                        signature = NuxBundleSignatureVerifier.encodeBase64(sig),
+                    ),
+                ),
+            ),
+        )
+        val pub = requireNotNull(
+            NuxPublication.fromSyncEntry(
+                entry = entry,
+                defaultEnvironment = "test",
+                trustedKeys = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            ),
+        )
+        return entry to pub
+    }
+
+    @Test
+    fun coldBootstrapSyncSendsBootstrapIngestsBlobsSkipsPublishedAndUsesSingleRoundTrip() = runBlocking {
+        val planBytes = "compiled-plan-binary-v1".encodeToByteArray()
+        val scriptBytes = "return { ok = true }".encodeToByteArray()
+        val planSha = sha256Hex(planBytes)
+        val scriptSha = sha256Hex(scriptBytes)
+        val (signedEntry, _) = signDevEntry(
+            experience = "exp_cold",
+            version = "ver_1",
+            planBytes = planBytes,
+            assets = listOf(Triple("assets/card.lua", "script", scriptBytes)),
+        )
+
+        val transport = FakeTransport()
+        val waitStopLatch = CountDownLatch(1)
+        val syncRequests = CopyOnWriteArrayList<JsonObject>()
+        val publishedHits = AtomicInteger(0)
+        val cdnHits = CopyOnWriteArrayList<String>()
+        val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+
+        transport.respond = { request ->
+            when (request.url.path) {
+                "/v1/published" -> {
+                    publishedHits.incrementAndGet()
+                    HttpTransport.Response(500, """{"error":"unexpected"}""".encodeToByteArray())
+                }
+                "/v1/sync" -> {
+                    val bodyJson = Json.parseToJsonElement(request.body.decodeToString()).jsonObject
+                    syncRequests.add(bodyJson)
+                    val personId = bodyJson["person"]?.jsonObject?.get("id")?.jsonPrimitive?.content ?: "anon_cold"
+                    // Deduplicated v2 catalog entry: NO duplicated `manifest` field, only `manifestBytesBase64` + `signature`.
+                    val responseJson = buildJsonObject {
+                        put("taken", 0)
+                        put("now", nowIso)
+                        put("id", personId)
+                        put("revision", 1)
+                        put("asset_base_url", "https://cdn.nuxie.test")
+                        put(
+                            "published",
+                            buildJsonObject {
+                                put("tag", "tag-cold-1")
+                                put("experiences", JsonArray(listOf(signedEntry.toJsonObject())))
+                                put("counted_events", JsonArray(emptyList()))
+                            },
+                        )
+                        put(
+                            "answers",
+                            buildJsonObject {
+                                put(
+                                    "exp_cold",
+                                    buildJsonObject {
+                                        put("plan", planSha)
+                                        put("answer", SyncHex.encode("current".encodeToByteArray()))
+                                    },
+                                )
+                            },
+                        )
+                        put(
+                            "blobs",
+                            buildJsonObject {
+                                put(
+                                    planSha,
+                                    buildJsonObject {
+                                        put("encoding", "gzip")
+                                        put("raw_size_bytes", planBytes.size)
+                                        put("data_b64", NuxBundleSignatureVerifier.encodeBase64(gzipBytes(planBytes)))
+                                    },
+                                )
+                                put(
+                                    scriptSha,
+                                    buildJsonObject {
+                                        put("encoding", "gzip")
+                                        put("raw_size_bytes", scriptBytes.size)
+                                        put("data_b64", NuxBundleSignatureVerifier.encodeBase64(gzipBytes(scriptBytes)))
+                                    },
+                                )
+                            },
+                        )
+                    }
+                    HttpTransport.Response(200, responseJson.toString().encodeToByteArray())
+                }
+                "/v1/wait" -> {
+                    // Hold long-poll open quietly until test teardown without churning.
+                    waitStopLatch.await(5, TimeUnit.SECONDS)
+                    HttpTransport.Response(200, """{"changed":false}""".encodeToByteArray())
+                }
+                else -> {
+                    cdnHits.add(request.url.path)
+                    HttpTransport.Response(404, ByteArray(0))
+                }
+            }
+        }
+
+        val sessionOpenCount = AtomicInteger(0)
+        val presenters = CopyOnWriteArrayList<FakeNuxRecordPresenter>()
+        val host = NuxHost(
+            sessionFactory = { _ ->
+                sessionOpenCount.incrementAndGet()
+                FakeNuxMachineSession(starts = setOf("launch_offer"))
+            },
+            presenterFactory = { req -> FakeNuxRecordPresenter(req).also { presenters.add(it) } },
+        )
+
+        val core = NuxieCore(
+            context = RuntimeEnvironment.getApplication(),
+            apiKey = "pk_test_cold_bootstrap",
+            environment = NuxieEnvironment.DEVELOPMENT,
+            logLevel = LogLevel.NONE,
+            overrides = NuxieCore.Overrides(
+                transport = transport,
+                registerLifecycle = false,
+                suppressBackgroundWork = false,
+                debugBuild = true,
+                customStoragePath = File(tempDir, "core-cold"),
+                nuxExperiences = host,
+                billingClientFactory = InertBillingClientAdapter.factory,
+                syncCoordinatorConfiguration = SyncCoordinatorConfiguration(
+                    heartbeatIntervalMillis = 60_000L,
+                ),
+            ),
+        )
+
+        try {
+            core.start()
+            withTimeout(5_000) {
+                while (host.device("exp_cold") == null) delay(10)
+            }
+            host.waitForIdle()
+            delay(50)
+
+            // 1. Single cold bootstrap POST /v1/sync with exact bootstrap contract and ZERO GET /v1/published!
+            assertEquals("Normal startup must NOT fire redundant GET /v1/published", 0, publishedHits.get())
+            assertEquals("Cold launch must issue exactly 1 POST /v1/sync round-trip", 1, syncRequests.size)
+            val bootstrap = syncRequests.single()["bootstrap"]?.jsonObject
+            assertNotNull("Cold /v1/sync must include bootstrap payload", bootstrap)
+            assertEquals("android", bootstrap!!["platform"]?.jsonPrimitive?.content)
+            assertEquals(0, bootstrap["have_blobs"]?.jsonArray?.size)
+            assertEquals(SyncBootstrapRequest.DEFAULT_INLINE_BUDGET_BYTES, bootstrap["inline_budget_bytes"]?.jsonPrimitive?.int)
+            assertEquals(listOf("gzip"), bootstrap["accept_blob_encodings"]?.jsonArray?.map { it.jsonPrimitive.content })
+
+            // 2. Zero CDN fetches for inlined plan.bin and script, and single deduplicated session open!
+            assertEquals("Inlined plan.bin & script must require 0 CDN fetches", emptyList<String>(), cdnHits.toList())
+            assertEquals("Plan open and device open must share 1 NuxMachineSession", 1, sessionOpenCount.get())
+
+            // 3. Steady-state heartbeat (`revision != null && published != null`) MUST omit `bootstrap` for still_open fast-path.
+            core.syncCoordinator.sync(open = true)
+            assertEquals(2, syncRequests.size)
+            assertNull("Steady-state sync with revision+published must omit bootstrap", syncRequests[1]["bootstrap"])
+        } finally {
+            waitStopLatch.countDown()
+            core.stopAndAwait()
+        }
+    }
+
+    @Test
+    fun sync503DegradedFallbackFetchesPublishedWhenNoUsableCatalogCached() = runBlocking {
+        val planBytes = "fallback-plan".encodeToByteArray()
+        val (signedEntry, _) = signDevEntry("exp_fallback", "ver_1", planBytes)
+        val publishedCalls = AtomicInteger(0)
+
+        val transport = FakeTransport().apply {
+            respond = { request ->
+                when (request.url.path) {
+                    "/v1/sync" -> HttpTransport.Response(503, """{"error":"origin down"}""".encodeToByteArray())
+                    "/v1/published" -> {
+                        publishedCalls.incrementAndGet()
+                        val body = buildJsonObject {
+                            put("tag", "tag-edge-fallback")
+                            put("experiences", JsonArray(listOf(signedEntry.toJsonObject())))
+                            put("counted_events", JsonArray(emptyList()))
+                        }.toString()
+                        HttpTransport.Response(200, body.encodeToByteArray())
+                    }
+                    else -> HttpTransport.Response(404, ByteArray(0))
+                }
+            }
+        }
+
+        val store = SyncStore(
+            databaseFile = File(tempDir, "fallback.db"),
+            initialDistinctId = "anon_503",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        val api = NuxieSyncApi(
+            apiKey = "pk_test_503",
+            baseUrl = URL("https://sdk.nuxie.test"),
+            transport = transport,
+        )
+        val coordinator = SyncCoordinator(api = api, store = store)
+        try {
+            val result = runCatching { coordinator.sync(open = true) }
+            assertTrue("503 should still surface ServiceUnavailable", result.exceptionOrNull() is NuxieSyncApiError.ServiceUnavailable)
+            assertEquals("503 with empty cache must trigger degraded GET /v1/published fallback", 1, publishedCalls.get())
+            assertEquals(
+                listOf("exp_fallback"),
+                store.snapshot().published?.experiences?.map { it.experience },
+            )
+        } finally {
+            coordinator.close()
+            store.close()
+        }
+    }
+
+    @Test
+    fun inlineBlobIngestorFailsClosedOnTamperedOversizedUnreferencedAndUnsupportedBlobs() = runBlocking {
+        val planBytes = "valid-plan-bytes-123456".encodeToByteArray()
+        val scriptBytes = "local x = 42".encodeToByteArray()
+        val planSha = sha256Hex(planBytes)
+        val scriptSha = sha256Hex(scriptBytes)
+        val (_, pub) = signDevEntry(
+            experience = "exp_sec",
+            version = "ver_1",
+            planBytes = planBytes,
+            assets = listOf(Triple("assets/app.lua", "script", scriptBytes)),
+        )
+
+        val files = NuxFiles(directory = File(tempDir, "sec-files"), transport = FakeHttpAssetTransport())
+        try {
+            val unreferencedBytes = "rogue-blob".encodeToByteArray()
+            val unreferencedSha = sha256Hex(unreferencedBytes)
+
+            // 1. Valid plan + valid script ingest cleanly; unreferenced blob rejected.
+            val mixedResult = NuxBootstrapBlobIngestor.ingest(
+                blobs = mapOf(
+                    planSha to SyncInlineBlob(
+                        encoding = "gzip",
+                        rawSizeBytes = planBytes.size.toLong(),
+                        dataBase64 = NuxBundleSignatureVerifier.encodeBase64(gzipBytes(planBytes)),
+                    ),
+                    unreferencedSha to SyncInlineBlob(
+                        encoding = "gzip",
+                        rawSizeBytes = unreferencedBytes.size.toLong(),
+                        dataBase64 = NuxBundleSignatureVerifier.encodeBase64(gzipBytes(unreferencedBytes)),
+                    ),
+                ),
+                verifiedPublications = listOf(pub),
+                files = files,
+            )
+            assertEquals(setOf(planSha), mixedResult.ingestedHashes)
+            assertEquals(setOf(unreferencedSha), mixedResult.rejectedHashes)
+            assertArrayEquals(planBytes, files.stored(planSha))
+            assertNull("Unreferenced blob must never be written to NuxFiles", files.stored(unreferencedSha))
+            assertTrue(files.cachedSha256Hashes(limit = 512).contains(planSha))
+
+            // 2. Tampered content (wrong SHA-256) rejected fail-closed.
+            val tamperedScript = "local x = 99".encodeToByteArray()
+            val tamperedRes = NuxBootstrapBlobIngestor.ingest(
+                blobs = mapOf(
+                    scriptSha to SyncInlineBlob(
+                        encoding = "gzip",
+                        rawSizeBytes = scriptBytes.size.toLong(),
+                        dataBase64 = NuxBundleSignatureVerifier.encodeBase64(gzipBytes(tamperedScript)),
+                    ),
+                ),
+                verifiedPublications = listOf(pub),
+                files = files,
+            )
+            assertTrue(tamperedRes.ingestedHashes.isEmpty())
+            assertEquals(setOf(scriptSha), tamperedRes.rejectedHashes)
+            assertNull(files.stored(scriptSha))
+
+            // 3. Zip bomb (compressed payload expanding beyond raw_size_bytes) rejected fail-closed.
+            val bombRaw = ByteArray(128 * 1024) { 'A'.code.toByte() }
+            val bombRes = NuxBootstrapBlobIngestor.ingest(
+                blobs = mapOf(
+                    scriptSha to SyncInlineBlob(
+                        encoding = "gzip",
+                        rawSizeBytes = scriptBytes.size.toLong(),
+                        dataBase64 = NuxBundleSignatureVerifier.encodeBase64(gzipBytes(bombRaw)),
+                    ),
+                ),
+                verifiedPublications = listOf(pub),
+                files = files,
+            )
+            assertTrue(bombRes.ingestedHashes.isEmpty())
+            assertEquals(setOf(scriptSha), bombRes.rejectedHashes)
+            assertNull(files.stored(scriptSha))
+
+            // 4. Unsupported encoding & mismatched raw_size_bytes rejected fail-closed.
+            val badEncodingRes = NuxBootstrapBlobIngestor.ingest(
+                blobs = mapOf(
+                    scriptSha to SyncInlineBlob(
+                        encoding = "zstd",
+                        rawSizeBytes = scriptBytes.size.toLong(),
+                        dataBase64 = NuxBundleSignatureVerifier.encodeBase64(gzipBytes(scriptBytes)),
+                    ),
+                ),
+                verifiedPublications = listOf(pub),
+                files = files,
+            )
+            assertTrue(badEncodingRes.ingestedHashes.isEmpty())
+            assertNull(files.stored(scriptSha))
+
+            val wrongSizeRes = NuxBootstrapBlobIngestor.ingest(
+                blobs = mapOf(
+                    scriptSha to SyncInlineBlob(
+                        encoding = "gzip",
+                        rawSizeBytes = scriptBytes.size.toLong() + 1L,
+                        dataBase64 = NuxBundleSignatureVerifier.encodeBase64(gzipBytes(scriptBytes)),
+                    ),
+                ),
+                verifiedPublications = listOf(pub),
+                files = files,
+            )
+            assertTrue(wrongSizeRes.ingestedHashes.isEmpty())
+            assertNull(files.stored(scriptSha))
+
+            // 5. Empty verified publications list fails closed even for valid blob bytes.
+            val unverifiedRes = NuxBootstrapBlobIngestor.ingest(
+                blobs = mapOf(
+                    scriptSha to SyncInlineBlob(
+                        encoding = "gzip",
+                        rawSizeBytes = scriptBytes.size.toLong(),
+                        dataBase64 = NuxBundleSignatureVerifier.encodeBase64(gzipBytes(scriptBytes)),
+                    ),
+                ),
+                verifiedPublications = emptyList(),
+                files = files,
+            )
+            assertTrue(unverifiedRes.ingestedHashes.isEmpty())
+            assertNull(files.stored(scriptSha))
+        } finally {
+            files.close()
+        }
+    }
+
+    @Test
+    fun warmHydrationVerifiesSynchronouslyOnFrame0AndFailsClosedOnRotationOrTampering() = runBlocking {
+        val dbFile = File(tempDir, "warm-hydration.db")
+        val planBytes = "warm-plan".encodeToByteArray()
+        val (signedEntry, _) = signDevEntry("exp_warm", "ver_1", planBytes)
+        val devRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true)
+        val prodRoots = NuxTrustRoots.keys(NuxieEnvironment.PRODUCTION)
+
+        val initialStore = SyncStore(
+            databaseFile = dbFile,
+            initialDistinctId = "anon_warm",
+            publicationTrustRoots = devRoots,
+            defaultPublicationEnvironment = "test",
+        )
+        val installId = initialStore.installState().installId
+        initialStore.applyPublished(
+            published = SyncPublished(tag = "tag-warm", experiences = listOf(signedEntry)),
+            etag = "\"tag-warm\"",
+            installId = installId,
+        )
+        initialStore.close()
+
+        // 1. Reopening with matching trust roots verifies synchronously on Frame 0 (zero async hop!).
+        val warmStore = SyncStore(
+            databaseFile = dbFile,
+            initialDistinctId = "anon_warm",
+            publicationTrustRoots = devRoots,
+            defaultPublicationEnvironment = "test",
+        )
+        assertFalse("Small warm catalog should verify synchronously without pending reverify", warmStore.hasPendingHydrationReverify)
+        assertTrue(warmStore.hasCachedPublishedOnHydration)
+        val frame0 = warmStore.snapshotSync()
+        assertEquals(listOf("exp_warm"), frame0.published?.experiences?.map { it.experience })
+        assertEquals("tag-warm", frame0.publishedTag)
+        assertNotNull("Verified catalog must be attached synchronously on Frame 0", frame0.published?.verifiedCatalog)
+        warmStore.close()
+
+        // 2. Reopening with rotated trust roots fails closed synchronously on Frame 0!
+        val rotatedStore = SyncStore(
+            databaseFile = dbFile,
+            initialDistinctId = "anon_warm",
+            publicationTrustRoots = prodRoots,
+            defaultPublicationEnvironment = "test",
+        )
+        val rotatedFrame0 = rotatedStore.snapshotSync()
+        assertTrue(
+            "Rotated trust roots must never expose untrusted entries synchronously on Frame 0",
+            rotatedFrame0.published?.experiences.isNullOrEmpty(),
+        )
+        assertNull(rotatedFrame0.publishedTag)
+        assertNull(rotatedFrame0.publishedETag)
+        assertFalse(rotatedStore.hasCachedPublishedOnHydration)
+        val afterReverify = rotatedStore.snapshot()
+        assertEquals(emptyList<SyncPublishedExperience>(), afterReverify.published?.experiences)
+        assertEquals(true, afterReverify.published?.hasDroppedEntries)
+        rotatedStore.close()
+
+        // 3. Tampering with persisted state_json fails closed synchronously on Frame 0!
+        val dbFileTampered = File(tempDir, "tampered-hydration.db")
+        val cleanStore = SyncStore(
+            databaseFile = dbFileTampered,
+            initialDistinctId = "anon_tamp",
+            publicationTrustRoots = devRoots,
+            defaultPublicationEnvironment = "test",
+        )
+        cleanStore.applyPublished(
+            published = SyncPublished(tag = "tag-tamp", experiences = listOf(signedEntry)),
+            etag = "\"tag-tamp\"",
+            installId = cleanStore.installState().installId,
+        )
+        cleanStore.close()
+
+        SQLiteDatabase.openDatabase(dbFileTampered.path, null, SQLiteDatabase.OPEN_READWRITE).use { sqlDb ->
+            val rawState = sqlDb.rawQuery("SELECT state_json FROM install_meta WHERE id = 1;", null).use { c ->
+                assertTrue(c.moveToFirst())
+                c.getBlob(0)
+            }
+            val tamperedJson = rawState.decodeToString().replace("ver_1", "ver_X")
+            sqlDb.execSQL("UPDATE install_meta SET state_json = ? WHERE id = 1;", arrayOf<Any>(tamperedJson.encodeToByteArray()))
+        }
+
+        val tamperedStore = SyncStore(
+            databaseFile = dbFileTampered,
+            initialDistinctId = "anon_tamp",
+            publicationTrustRoots = devRoots,
+            defaultPublicationEnvironment = "test",
+        )
+        val tamperedFrame0 = tamperedStore.snapshotSync()
+        assertEquals(emptyList<SyncPublishedExperience>(), tamperedFrame0.published?.experiences)
+        assertEquals(true, tamperedFrame0.published?.hasDroppedEntries)
+        assertNull(tamperedFrame0.publishedTag)
+        assertNull(tamperedFrame0.publishedETag)
+        tamperedStore.close()
+    }
+
+    @Test
+    fun warmCachedClientReadyHostStartsImmediatelyWithoutLaunchAskWaitWhileServerGatedStillWaits() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(50_000L)
+        val planClient = "warm-client-plan".encodeToByteArray()
+        val planServer = "warm-server-plan".encodeToByteArray()
+        val pubClient = samplePublication("exp_warm_client", planClient)
+        val pubServer = samplePublication("exp_warm_server", planServer)
+
+        val transport = FakeHttpAssetTransport().apply { failAll = true } // Network offline / unavailable!
+        val neverAnswers = CompletableDeferred<ai.nuxie.sdk.sync.SyncStateSnapshot>()
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_warm").apply {
+            syncHandler = { _, _, _ -> neverAnswers.await() }
+        }
+        val services = testServices(tempDir, httpTransport = transport, syncChannel = syncChannel, ioDispatcher = dispatcher)
+        // Pre-populate both plans in NuxFiles (warm cache).
+        assertNotNull(services.files.ingestVerifiedBlob(pubClient.plan.sha256, planClient, planClient.size.toLong(), durable = true))
+        assertNotNull(services.files.ingestVerifiedBlob(pubServer.plan.sha256, planServer, planServer.size.toLong(), durable = true))
+
+        val metrics = NuxStartupMetrics(elapsedNanos = { 100L }, epochMillis = { clock.get() })
+        metrics.markConfigureStarted(atNanos = 100L, atEpochMillis = 50_000L)
+        metrics.markCacheHydrated(hasWarmCatalog = true, atNanos = 200L)
+
+        val presenters = mutableListOf<FakeNuxRecordPresenter>()
+        val startedExperienceIds = mutableListOf<String>()
+        val host = NuxHost(
+            sessionFactory = { plan ->
+                val isServerGated = plan.contentEquals(planServer)
+                FakeNuxMachineSession(starts = setOf("go")).apply {
+                    requiresServerGate = isServerGated
+                }
+            },
+            presenterFactory = { req ->
+                startedExperienceIds.add(req.publication.experienceId)
+                FakeNuxRecordPresenter(req).also {
+                    presenters.add(it)
+                    metrics.markScreen1Opened(atNanos = 300L)
+                    metrics.markFirstVblankPainted(atNanos = 400L)
+                }
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(person = 1L, distinctId = "user_warm")
+        syncChannel.emitSnapshot(published = syncPublishedOf(listOf(pubClient, pubServer)))
+        runCurrent()
+
+        // Offer event while /v1/sync has NOT answered yet:
+        // - Warm client-ready experience starts IMMEDIATELY (0ms wait, 0 sync round-trips before paint!).
+        // - Warm server-gated experience MUST wait behind launchAskWait!
+        clock.set(50_100L)
+        host.offer(NuxEvent("go", atMillis = 50_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+
+        assertEquals(1, host.recordsStarted)
+        assertEquals(listOf("exp_warm_client"), startedExperienceIds)
+        assertEquals(NuxRecordStatus.OPEN, presenters.single().status)
+        assertEquals(0, metrics.snapshot().syncRoundTripsBeforePaint)
+        assertFalse(metrics.snapshot().warmCacheShimmerShown)
+        assertNull("Server-gated experience must not start before launchAskWait settles", host.presenter("exp_warm_server"))
+
+        host.end()
+    }
+
+    @Test
+    fun nativeRequiresServerGateOnStartFailsClosedWhenMetadataUnavailable() {
+        var resourceStatus = NUX_MACHINE_JNI_UNAVAILABLE
+        val delegate = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+        }
+        val api = object : NuxMachineNativeApi by delegate {
+            override fun resourceInfos(handle: Long, statusOut: IntArray): Array<NativeMachineResourceInfo> {
+                statusOut[0] = resourceStatus
+                return delegate.resourceInfosResult
+            }
+        }
+        NuxMachineNativeSession.open(byteArrayOf(1), api).use { session ->
+            assertTrue("Missing resourceInfos metadata must fail closed", session.requiresServerGateOnStart())
+
+            // Affirmatively OK with zero server resources -> returns false!
+            resourceStatus = NUX_MACHINE_OK
+            delegate.resourceInfosResult = emptyArray()
+            assertFalse("Client-only starts and zero server resources should return false", session.requiresServerGateOnStart())
+
+            // Server resource declared -> returns true!
+            delegate.resourceInfosResult = arrayOf(
+                NativeMachineResourceInfo(
+                    name = "tier",
+                    valueKind = 3,
+                    optional = false,
+                    place = NUX_MACHINE_PLACE_SERVER,
+                    hostSettable = false,
+                ),
+            )
+            assertTrue("Declared server resource must require server gate", session.requiresServerGateOnStart())
+        }
+    }
+
+    @Test
+    fun syncResponseIgnoresMalformedNonObjectBlobsContainer() {
+        val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+        val rawJson = """{"taken":0,"now":"$nowIso","id":"anon_1","revision":1,"blobs":["bad"]}"""
+        val decoded = SyncResponse.fromJson(Json.parseToJsonElement(rawJson))
+        assertEquals(1L, decoded.revision)
+        assertNull("Malformed non-object blobs container must be ignored", decoded.blobs)
+    }
+
+    @Test
+    fun stateUpdatesReplayFencesBehindInFlightInlineBlobIngestion() = runBlocking {
+        val planBytes = "fenced-inline-plan".encodeToByteArray()
+        val planSha = sha256Hex(planBytes)
+        val (signedEntry, _) = signDevEntry("exp_fenced", "ver_1", planBytes)
+        val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+
+        val transport = FakeTransport().apply {
+            respond = { request ->
+                when (request.url.path) {
+                    "/v1/sync" -> {
+                        val responseJson = buildJsonObject {
+                            put("taken", 0)
+                            put("now", nowIso)
+                            put("id", "anon_fence")
+                            put("revision", 1)
+                            put(
+                                "published",
+                                buildJsonObject {
+                                    put("tag", "tag-fence")
+                                    put("experiences", JsonArray(listOf(signedEntry.toJsonObject())))
+                                    put("counted_events", JsonArray(emptyList()))
+                                },
+                            )
+                            put(
+                                "blobs",
+                                buildJsonObject {
+                                    put(
+                                        planSha,
+                                        buildJsonObject {
+                                            put("encoding", "gzip")
+                                            put("raw_size_bytes", planBytes.size)
+                                            put("data_b64", NuxBundleSignatureVerifier.encodeBase64(gzipBytes(planBytes)))
+                                        },
+                                    )
+                                },
+                            )
+                        }
+                        HttpTransport.Response(200, responseJson.toString().encodeToByteArray())
+                    }
+                    else -> HttpTransport.Response(404, ByteArray(0))
+                }
+            }
+        }
+
+        val store = SyncStore(
+            databaseFile = File(tempDir, "fence.db"),
+            initialDistinctId = "anon_fence",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        val files = NuxFiles(directory = File(tempDir, "fence-files"), transport = FakeHttpAssetTransport(failAll = true))
+        val ingestionEntered = CompletableDeferred<Unit>()
+        val releaseIngestion = CompletableDeferred<Unit>()
+        val api = NuxieSyncApi(apiKey = "pk_test_fence", baseUrl = URL("https://sdk.nuxie.test"), transport = transport)
+        val coordinator = SyncCoordinator(
+            api = api,
+            store = store,
+            inlineBlobHandler = { blobs, snapshot ->
+                ingestionEntered.complete(Unit)
+                releaseIngestion.await()
+                val pubs = snapshot.published?.verifiedCatalog?.publications.orEmpty()
+                NuxBootstrapBlobIngestor.ingest(blobs, pubs, files)
+            },
+        )
+        try {
+            val syncJob = async(Dispatchers.IO) { coordinator.sync(open = true) }
+            withTimeout(5_000) { ingestionEntered.await() }
+
+            // Subscribe while SQLite commit has finished but inline blob ingestion is still running!
+            val replayJob = async(Dispatchers.Default) {
+                val replayed = coordinator.stateUpdates(replayCurrent = true).first()
+                replayed to files.stored(planSha)
+            }
+            delay(50)
+            assertFalse("Startup replay must wait until inline blob ingestion finishes", replayJob.isCompleted)
+
+            releaseIngestion.complete(Unit)
+            val (replayedSnapshot, storedPlan) = withTimeout(5_000) { replayJob.await() }
+            syncJob.await()
+            assertEquals("tag-fence", replayedSnapshot.publishedTag)
+            assertArrayEquals("Inlined plan.bin must be on disk before replay delivers catalog", planBytes, storedPlan)
+        } finally {
+            coordinator.close()
+            files.close()
+            store.close()
+        }
+    }
+
+    @Test
+    fun sync503EdgeFallbackRunsOffSerializedLaneSoConcurrentSyncIsNotBlocked() = runBlocking {
+        val edgeStarted = CountDownLatch(1)
+        val releaseEdge = CountDownLatch(1)
+        val syncAttempts = AtomicInteger(0)
+        val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+
+        val transport = FakeTransport().apply {
+            respond = { request ->
+                when (request.url.path) {
+                    "/v1/sync" -> {
+                        if (syncAttempts.incrementAndGet() == 1) {
+                            HttpTransport.Response(503, """{"error":"origin down"}""".encodeToByteArray())
+                        } else {
+                            HttpTransport.Response(
+                                200,
+                                """{"taken":0,"now":"$nowIso","id":"anon_lane","revision":2}""".encodeToByteArray(),
+                            )
+                        }
+                    }
+                    "/v1/published" -> {
+                        edgeStarted.countDown()
+                        releaseEdge.await(5, TimeUnit.SECONDS)
+                        HttpTransport.Response(503, """{"error":"edge stalled"}""".encodeToByteArray())
+                    }
+                    else -> HttpTransport.Response(404, ByteArray(0))
+                }
+            }
+        }
+
+        val store = SyncStore(
+            databaseFile = File(tempDir, "offlane-503.db"),
+            initialDistinctId = "anon_lane",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        val api = NuxieSyncApi(apiKey = "pk_test_lane", baseUrl = URL("https://sdk.nuxie.test"), transport = transport)
+        val coordinator = SyncCoordinator(api = api, store = store)
+        try {
+            val firstSync = async(Dispatchers.IO) { runCatching { coordinator.sync(open = true) } }
+            assertTrue("503 should kick off degraded GET /v1/published fallback", edgeStarted.await(5, TimeUnit.SECONDS))
+
+            // While GET /v1/published is stalled, a second serialized sync MUST proceed immediately!
+            val secondSnap = withTimeout(3_000) { coordinator.sync(open = true) }
+            assertEquals(2L, secondSnap.revision)
+
+            releaseEdge.countDown()
+            assertTrue(firstSync.await().exceptionOrNull() is NuxieSyncApiError.ServiceUnavailable)
+        } finally {
+            releaseEdge.countDown()
+            coordinator.close()
+            store.close()
+        }
+    }
+
+    @Test
+    fun largeWarmCatalogHydratesProvisionalHeadImmediatelyAndStreamsFullCatalog() = runBlocking {
+        val dbFile = File(tempDir, "large-warm.db")
+        val devRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true)
+        val entries = (1..10).map { i ->
+            signDevEntry("exp_$i", "ver_1", "plan-$i".encodeToByteArray()).first
+        }
+
+        val writerStore = SyncStore(
+            databaseFile = dbFile,
+            initialDistinctId = "anon_large",
+            publicationTrustRoots = devRoots,
+            defaultPublicationEnvironment = "test",
+        )
+        writerStore.applyPublished(
+            published = SyncPublished(tag = "tag-large", experiences = entries),
+            etag = "\"tag-large\"",
+            installId = writerStore.installState().installId,
+        )
+        writerStore.close()
+
+        val reopened = SyncStore(
+            databaseFile = dbFile,
+            initialDistinctId = "anon_large",
+            publicationTrustRoots = devRoots,
+            defaultPublicationEnvironment = "test",
+        )
+        val api = NuxieSyncApi(apiKey = "pk_test_large", baseUrl = URL("https://sdk.nuxie.test"), transport = FakeTransport())
+        val coordinator = SyncCoordinator(api = api, store = reopened)
+        try {
+            // Frame-0 synchronous state already holds at least the verified 8-item provisional head!
+            val frame0Count = reopened.snapshotSync().published?.experiences?.size ?: 0
+            assertTrue("Frame 0 must immediately expose >= 8 verified experiences, got $frame0Count", frame0Count >= 8)
+
+            // Once tail finishes, coordinator publishes all 10 verified experiences and restores tag!
+            withTimeout(5_000) {
+                while ((coordinator.state.value.published?.experiences?.size ?: 0) < 10) {
+                    delay(10)
+                }
+            }
+            assertEquals(10, coordinator.state.value.published?.experiences?.size)
+            assertEquals("tag-large", coordinator.state.value.publishedTag)
+        } finally {
+            coordinator.close()
+            reopened.close()
+        }
+    }
+
+    @Test
+    fun unverifiedCachedVideoSkipsSynchronousHashOnRenderingLane() = runBlocking {
+        val videoBytes = ByteArray(1024) { it.toByte() }
+        val videoSha = sha256Hex(videoBytes)
+        val pub = NuxPublication(
+            schema = NuxPublication.SUPPORTED_SCHEMA,
+            experienceId = "exp_vid",
+            experienceVersionId = "ver_1",
+            versionNumber = 1,
+            environment = "live",
+            appPlatformId = "plat_android",
+            buildId = "build_1",
+            plan = NuxPublication.File("p.bin", sha256Hex(byteArrayOf(1)), 1L),
+            assets = listOf(
+                NuxPublication.Asset("assets/intro.mp4", "video", "v.mp4", videoSha, videoBytes.size.toLong(), "video/mp4"),
+            ),
+        )
+        // Simulate a pre-existing video file from a prior process (NOT yet in `verifiedInProcess`).
+        val filesDir = File(tempDir, "vid-files")
+        val shaFile = File(File(filesDir, "sha256"), videoSha)
+        shaFile.parentFile?.mkdirs()
+        shaFile.writeBytes(videoBytes)
+
+        val files = NuxFiles(directory = filesDir, transport = FakeHttpAssetTransport(failAll = true))
+        try {
+            val source = NuxByteSource(
+                publication = pub,
+                base = URI("https://cdn.nuxie.test/"),
+                files = files,
+                onAskingChanged = {},
+            )
+            assertNull(
+                "Cold-restarted unverified video must NOT hash synchronously on rendering lane",
+                source.cachedFileSync("assets/intro.mp4"),
+            )
+            // Once verified asynchronously via file(), subsequent cachedFileSync is an instant O(1) hit!
+            assertNotNull(source.file("assets/intro.mp4"))
+            assertNotNull(source.cachedFileSync("assets/intro.mp4"))
+        } finally {
+            files.close()
+        }
+    }
+
+    @Test
+    fun warmProductCacheCoalescesBoundedBackgroundRefreshAndInvalidatesDiscontinuedSku() = runTest {
+        val cacheFile = File(tempDir, "product-cache.json")
+        val cache = NuxProductDiskCache(cacheFile)
+        val cachedProduct = NuxStoreProduct(
+            id = "pro_monthly",
+            title = "Pro Monthly",
+            price = "\$9.99",
+            period = "month",
+            perMonth = "\$9.99",
+            owned = false,
+            offer = null,
+        )
+        cache.putProduct(cachedProduct)
+        cache.setOwnedIds(emptySet())
+        assertTrue(cache.hasWarmOwnershipSnapshot())
+
+        val liveQueryGate = CompletableDeferred<NuxStoreProduct?>()
+        val liveQueryCalls = AtomicInteger(0)
+        val fakeService = object : NuxStoreService {
+            override suspend fun product(id: String): NuxStoreProduct? {
+                liveQueryCalls.incrementAndGet()
+                return liveQueryGate.await()
+            }
+
+            override suspend fun purchase(id: String, person: Long, publication: NuxPublication): NuxPurchaseStatus =
+                NuxPurchaseStatus.FAILED
+
+            override suspend fun restore(person: Long): NuxPurchaseStatus = NuxPurchaseStatus.FAILED
+
+            override fun cachedProduct(id: String): NuxStoreProduct? = cache.getProduct(id)
+
+            override fun warmCachedProduct(id: String): NuxStoreProduct? = cache.getWarmProduct(id)
+
+            override fun hasWarmCache(): Boolean = cache.hasWarmOwnershipSnapshot()
+        }
+
+        val store = NuxStore(
+            service = fakeService,
+            person = 1L,
+            publication = samplePublication("exp_paywall"),
+            scope = this,
+            productReadTimeoutMillis = 500L,
+            delayMillis = { ms -> delay(ms) },
+        )
+        assertTrue(store.hasWarmCache())
+
+        val call = NuxMachineCall(
+            externName = "product",
+            arguments = listOf(NuxMachineValue.NamedField("android", NuxMachineValue.TextValue("pro_monthly"))),
+        )
+        // Multiple concurrent warm reads complete immediately AND coalesce into 1 bounded background refresh!
+        val d1 = store.perform(call)
+        val d2 = store.perform(call)
+        assertTrue(d1.isCompleted)
+        assertTrue(d2.isCompleted)
+        val reply = d1.await() as NuxMachineReply.Answer
+        assertEquals(NuxMachineValue.TextValue("pro_monthly"), reply.fields[0])
+        assertEquals(NuxMachineValue.TextValue("\$9.99"), reply.fields[2])
+
+        runCurrent()
+        assertEquals("Concurrent warm reads must coalesce into 1 background Play refresh", 1, liveQueryCalls.get())
+
+        // Hung background refresh times out cleanly after productReadTimeoutMillis!
+        advanceTimeBy(500L)
+        advanceUntilIdle()
+
+        // Authoritative absence from Play Billing removes discontinued SKU from NuxProductDiskCache!
+        val fakeIdentity = object : IdentityProvider {
+            override fun distinctId(): String = "user_1"
+            override fun anonymousId(): String = "anon_1"
+            override fun rawDistinctId(): String = "user_1"
+            override val isIdentified: Boolean = true
+            override fun distinctIdAndPerson(): Pair<String, Long?> = "user_1" to 1L
+        }
+        val emptyGateway = object : PlayBillingGateway {
+            override suspend fun launch(activity: Activity, request: CheckoutRequest): BillingResult =
+                BillingResult.newBuilder().setResponseCode(BillingClient.BillingResponseCode.OK).build()
+            override suspend fun queryActive(productType: String): ActivePurchasesResult =
+                ActivePurchasesResult.Success(emptyList())
+            override suspend fun acknowledge(purchaseToken: String): BillingResult =
+                BillingResult.newBuilder().setResponseCode(BillingClient.BillingResponseCode.OK).build()
+            override suspend fun consume(purchaseToken: String): BillingResult =
+                BillingResult.newBuilder().setResponseCode(BillingClient.BillingResponseCode.OK).build()
+        }
+        val dummyPurchases = PurchaseService(
+            billing = emptyGateway,
+            evidenceStore = FilePurchaseEvidenceStore(File(tempDir, "ev-inval")),
+            synchronizer = PurchaseSynchronizer { _, _ -> PurchaseSyncOutcome.Rejected(refused = true) },
+            distinctId = fakeIdentity::distinctId,
+            customerKind = { CustomerKind.IDENTIFIED },
+            settings = PurchaseSettings(delegate = null, handlingMode = PurchaseHandlingMode.NUXIE_MANAGED),
+            scope = this,
+            purchaseStorageScope = "test-inval",
+        )
+        val authoritativeAbsentQuery = object : ProductDetailsQuery {
+            override suspend fun query(queries: List<ProductQuery>): ProductDetailsQueryResult =
+                ProductDetailsQueryResult.Success(emptyList())
+        }
+        val liveService = NuxieStoreService(
+            productDetailsQuery = authoritativeAbsentQuery,
+            billingGateway = emptyGateway,
+            purchases = dummyPurchases,
+            identity = fakeIdentity,
+            activityProvider = { null },
+            localeProvider = { Locale.US },
+            productCache = cache,
+        )
+        assertNull("Authoritative absence must return null", liveService.product("pro_monthly"))
+        assertNull("Discontinued SKU must be evicted from warm cache", cache.getProduct("pro_monthly"))
+        assertNull("Discontinued SKU must not be returned by warmCachedProduct", cache.getWarmProduct("pro_monthly"))
+    }
+
+    @Test
+    fun diskHydratedServerRecordsAreNotAdmittedBeforeLiveSyncConfirms() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val dbFile = File(tempDir, "hydrated-records.db")
+        val devRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true)
+        val planBytes = "server-copy-plan".encodeToByteArray()
+        val planSha = sha256Hex(planBytes)
+        val (signedEntry, _) = signDevEntry("exp_srv", "ver_1", planBytes)
+
+        // 1. Prior process persists an alive server record with copy bytes via live sync.
+        val priorStore = SyncStore(
+            databaseFile = dbFile,
+            initialDistinctId = "user_srv",
+            publicationTrustRoots = devRoots,
+            defaultPublicationEnvironment = "test",
+        )
+        val priorInstallId = priorStore.installState().installId
+        val copyBytes = byteArrayOf(0x11, 0x22, 0x33, 0x44)
+        priorStore.applySyncResponseAndAcknowledge(
+            response = SyncResponse(
+                taken = 0L,
+                nowMillis = 10_000L,
+                heardMillis = 10_000L,
+                id = "user_srv",
+                revision = 1L,
+                published = SyncPublished(tag = "tag-srv", experiences = listOf(signedEntry)),
+                records = listOf(
+                    SyncRecord(
+                        experience = "exp_srv",
+                        id = 42uL,
+                        generation = 1u,
+                        alive = true,
+                        copy = SyncHex.encode(copyBytes),
+                    ),
+                ),
+                answers = mapOf(
+                    "exp_srv" to SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(byteArrayOf(0x01))),
+                ),
+            ),
+            installId = priorInstallId,
+            sentHave = emptyList(),
+            omittedHave = false,
+            sentPublishedTag = null,
+            wasOpen = true,
+        )
+        priorStore.close()
+
+        // 2. Reopen in new process: snapshot carries persisted record marked recordsFromDiskHydration=true.
+        val reopened = SyncStore(
+            databaseFile = dbFile,
+            initialDistinctId = "user_srv",
+            publicationTrustRoots = devRoots,
+            defaultPublicationEnvironment = "test",
+        )
+        try {
+            val hydrated = reopened.snapshotSync()
+            assertTrue("Disk-hydrated snapshot must be flagged recordsFromDiskHydration=true", hydrated.recordsFromDiskHydration)
+            assertEquals(1, hydrated.records.size)
+
+            val fakeSession = FakeNuxMachineSession().apply {
+                askPayload = null // Skip ask wait so launch() reaches takeCopyNow() immediately!
+            }
+            val disk = NuxDisk(File(tempDir, "nux-disk-srv"))
+            val hydratedSeq = hydrated.copy(stateSequence = 1uL).apply {
+                recordsFromDiskHydration = hydrated.recordsFromDiskHydration
+            }
+            val syncChannel = object : NuxSyncChannel by FakeNuxSyncChannel(
+                initialInstallId = priorInstallId,
+                initialDistinctId = "user_srv",
+            ) {
+                override suspend fun currentState(): SyncStateSnapshot = hydratedSeq
+            }
+            val kept = NuxDisk.Kept(person = 1L, experience = "exp_srv", plan = planSha)
+            val offeredCopies = mutableListOf<ByteArray>()
+            val device = NuxDevice(
+                kept = kept,
+                openSession = { fakeSession },
+                deviceSync = syncChannel,
+                disk = disk,
+                tracks = null,
+                refusal = NuxRefusal(),
+                askWaitMillis = 100L,
+                appHere = { true },
+                worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+                deviceInstallId = priorInstallId,
+                allowedDeviceDistinctIds = { setOf("user_srv") },
+                actorDispatcher = dispatcher,
+            ).apply {
+                onCopy = { bytes, _ ->
+                    offeredCopies.add(bytes.copyOf())
+                    true
+                }
+            }
+
+            // Neither launch()/takeCopyNow() nor direct receiveSyncSnapshot() may admit an unconfirmed disk copy!
+            device.launch()
+            device.receiveSyncSnapshot(hydratedSeq)
+            advanceUntilIdle()
+            assertEquals("Disk-hydrated server record must not be copied before live sync", 0, offeredCopies.size)
+            assertNull("Disk-hydrated server record must not populate currentQueuedCopyBytes", device.currentQueuedCopyBytes(42uL, 1u))
+
+            // A live sync response for the same identity that OMITS `records` must KEEP persisted records quarantined!
+            val omittedRecordsResult = reopened.applySyncResponseAndAcknowledge(
+                response = SyncResponse(
+                    taken = 0L,
+                    nowMillis = 15_000L,
+                    heardMillis = 15_000L,
+                    id = "user_srv",
+                    revision = 1L,
+                    records = null,
+                ),
+                installId = priorInstallId,
+                sentHave = emptyList(),
+                omittedHave = false,
+                sentPublishedTag = "tag-srv",
+                wasOpen = true,
+            )
+            assertTrue(
+                "Same-identity sync omitting records must preserve recordsFromDiskHydration quarantine",
+                omittedRecordsResult.snapshot.recordsFromDiskHydration,
+            )
+            device.receiveSyncSnapshot(omittedRecordsResult.snapshot.copy(stateSequence = 2uL).apply {
+                recordsFromDiskHydration = omittedRecordsResult.snapshot.recordsFromDiskHydration
+            })
+            advanceUntilIdle()
+            assertEquals("Unconfirmed disk record must stay quarantined when live sync omits records", 0, offeredCopies.size)
+
+            // Once a live sync response confirms the record, recordsFromDiskHydration clears -> copy IS admitted!
+            val liveResult = reopened.applySyncResponseAndAcknowledge(
+                response = SyncResponse(
+                    taken = 0L,
+                    nowMillis = 20_000L,
+                    heardMillis = 20_000L,
+                    id = "user_srv",
+                    revision = 2L,
+                    records = listOf(
+                        SyncRecord(
+                            experience = "exp_srv",
+                            id = 42uL,
+                            generation = 1u,
+                            alive = true,
+                            copy = SyncHex.encode(copyBytes),
+                        ),
+                    ),
+                    answers = mapOf(
+                        "exp_srv" to SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(byteArrayOf(0x02))),
+                    ),
+                ),
+                installId = priorInstallId,
+                sentHave = emptyList(),
+                omittedHave = false,
+                sentPublishedTag = "tag-srv",
+                wasOpen = true,
+            )
+            assertFalse("Live sync snapshot must clear recordsFromDiskHydration", liveResult.snapshot.recordsFromDiskHydration)
+            device.receiveSyncSnapshot(liveResult.snapshot.copy(stateSequence = 3uL).apply {
+                recordsFromDiskHydration = liveResult.snapshot.recordsFromDiskHydration
+            })
+            advanceUntilIdle()
+            assertEquals("Confirmed live server record must be offered to host", 1, offeredCopies.size)
+            assertArrayEquals(copyBytes, offeredCopies.single())
+
+            device.end()
+        } finally {
+            reopened.close()
+        }
+    }
+
+    @Test
+    fun askViaDeviceSyncDoesNotReuseAnswerWhenCatalogTagAdvanced() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val planSha = sha256Hex("tag-plan".encodeToByteArray())
+        val fakeSession = FakeNuxMachineSession().apply {
+            askPayload = nuxAskBytes(hasCopy = true)
+            heldCopyValue = NuxMachineHeldCopy(id = 7uL, generation = 1u, entry = 0u)
+        }
+        val staleAnswer = SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(byteArrayOf(0x0A)))
+        val freshAnswer = SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(byteArrayOf(0x0B)))
+
+        val staleSnapshot = SyncStateSnapshot(
+            distinctId = "user_tag",
+            published = SyncPublished(tag = "tag-v2", experiences = emptyList()),
+            answers = mapOf("exp_tag" to staleAnswer),
+            answersHave = mapOf("exp_tag" to HeldCopy(experience = "exp_tag", id = 7uL, generation = 1u, entry = 0u)),
+            answersOmittedHave = false,
+            answersPublishedTag = "tag-v1", // Mismatched with published.tag ("tag-v2")!
+            answersWereOpen = true,
+            answersSyncSequence = 1uL,
+            stateSequence = 1uL,
+        )
+        val freshSnapshot = staleSnapshot.copy(
+            answers = mapOf("exp_tag" to freshAnswer),
+            answersPublishedTag = "tag-v2",
+            answersSyncSequence = 2uL,
+            stateSequence = 2uL,
+        )
+
+        var syncInvocations = 0
+        var activeSnapshot = staleSnapshot
+        val baseSync = FakeNuxSyncChannel(initialDistinctId = "user_tag").apply {
+            syncHandler = { _, _, _ ->
+                syncInvocations += 1
+                activeSnapshot = freshSnapshot
+                freshSnapshot
+            }
+        }
+        val syncChannel = object : NuxSyncChannel by baseSync {
+            override suspend fun currentState(): SyncStateSnapshot = activeSnapshot
+        }
+        val device = NuxDevice(
+            kept = NuxDisk.Kept(person = 1L, experience = "exp_tag", plan = planSha),
+            openSession = { fakeSession },
+            deviceSync = syncChannel,
+            disk = NuxDisk(File(tempDir, "nux-disk-tag")),
+            tracks = null,
+            refusal = NuxRefusal(),
+            askWaitMillis = 100L,
+            appHere = { true },
+            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+            allowedDeviceDistinctIds = { setOf("user_tag") },
+            actorDispatcher = dispatcher,
+        )
+
+        // Trigger initial ask: must NOT reuse tag-v1 answer when published.tag is tag-v2!
+        device.launch()
+        advanceUntilIdle()
+        assertEquals("Mismatched answersPublishedTag must trigger exactly 1 live sync", 1, syncInvocations)
+        assertArrayEquals(byteArrayOf(0x0B), fakeSession.answersReceived.last())
+
+        // Positive control: when answersPublishedTag matches published.tag and sequence is newer, reuse takes 0 syncs!
+        val reuseSnapshot = freshSnapshot.copy(
+            answers = mapOf("exp_tag" to SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(byteArrayOf(0x0C)))),
+            answersSyncSequence = 3uL,
+            stateSequence = 3uL,
+        )
+        activeSnapshot = reuseSnapshot
+        val freshSession = FakeNuxMachineSession().apply {
+            askPayload = nuxAskBytes(hasCopy = true)
+            heldCopyValue = NuxMachineHeldCopy(id = 7uL, generation = 1u, entry = 0u)
+        }
+        val reuseDevice = NuxDevice(
+            kept = NuxDisk.Kept(person = 1L, experience = "exp_tag", plan = planSha),
+            openSession = { freshSession },
+            deviceSync = syncChannel,
+            disk = NuxDisk(File(tempDir, "nux-disk-tag-reuse")),
+            tracks = null,
+            refusal = NuxRefusal(),
+            askWaitMillis = 100L,
+            appHere = { true },
+            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+            allowedDeviceDistinctIds = { setOf("user_tag") },
+            actorDispatcher = dispatcher,
+        )
+        reuseDevice.launch()
+        advanceUntilIdle()
+        assertEquals("Matching answersPublishedTag should reuse fresh live snapshot with 0 extra syncs", 1, syncInvocations)
+        assertArrayEquals(byteArrayOf(0x0C), freshSession.answersReceived.last())
+
+        reuseDevice.end()
+        device.end()
+    }
+
+    @Test
+    fun productDiskCacheOfferEligibilityInvalidationAndOwnershipWriteSeqGuard() = runTest {
+        val cache = NuxProductDiskCache(File(tempDir, "offer-cache.json"))
+        val trialOffer = NuxStoreOffer(
+            kind = NuxStoreOffer.Kind.FREE_TRIAL,
+            price = "\$0.00",
+            period = "day",
+            units = 7.0,
+            periods = 1.0,
+            eligible = true,
+        )
+        val proWithTrial = NuxStoreProduct(
+            id = "pro_sub:monthly",
+            title = "Pro Monthly",
+            price = "\$9.99",
+            period = "month",
+            perMonth = "\$9.99",
+            owned = false,
+            offer = trialOffer,
+        )
+        cache.putProduct(proWithTrial)
+        cache.setOwnedIds(emptySet())
+        assertEquals(trialOffer, cache.getWarmProduct("pro_sub:monthly")?.offer)
+
+        // 1. Capture writeSeq before a live purchase completes during a background sweep.
+        val seqBeforePurchase = cache.currentOwnershipWriteSeq()
+        assertTrue(cache.recordOwned("pro_sub", true))
+        assertEquals(true, cache.hasEntitlement("pro_sub"))
+
+        // Stale background sweep with pre-purchase writeSeq MUST NOT erase the new purchase!
+        assertFalse(
+            "Background setOwnedIds with stale expectedWriteSeq must be rejected",
+            cache.setOwnedIds(emptySet(), expectedWriteSeq = seqBeforePurchase),
+        )
+        assertEquals(true, cache.hasEntitlement("pro_sub"))
+
+        // 2. Even after subscription later lapses, consumed free-trial offer must NOT be returned on warm OR fallback reads!
+        assertTrue(cache.setOwnedIds(emptySet()))
+        assertNull(
+            "Ownership transition must mark offer eligibility stale so consumed free trial is never re-advertised",
+            cache.getWarmProduct("pro_sub:monthly"),
+        )
+        assertNull(
+            "Fallback getProduct must also suppress invalidated introductory offers",
+            cache.getProduct("pro_sub:monthly")?.offer,
+        )
+        assertEquals("\$9.99", cache.getProduct("pro_sub:monthly")?.price)
+
+        // 3. Fresh live Play query updates product (no offer) and restores warm cache.
+        val proNoOffer = proWithTrial.copy(offer = null)
+        cache.putProduct(proNoOffer)
+        assertNotNull(cache.getWarmProduct("pro_sub:monthly"))
+        assertNull(cache.getWarmProduct("pro_sub:monthly")?.offer)
+
+        // 4. Sign-out (clearOwnership) invalidates warm offer eligibility even when previous user had offer=null,
+        //    so a newly signed-in user eligible for a free trial still queries Play live once!
+        cache.clearOwnership()
+        assertTrue(cache.setOwnedIds(emptySet()))
+        assertNull(
+            "After account switch, warm cache must wait for fresh Play offer evaluation",
+            cache.getWarmProduct("pro_sub:monthly"),
+        )
+        assertNotNull("Offline fallback getProduct still retains non-user price metadata", cache.getProduct("pro_sub:monthly"))
+
+        // 5. Legacy v1 cache files from older SDK versions treat cached offers as unverified/stale!
+        val legacyFile = File(tempDir, "legacy-v1-cache.json")
+        legacyFile.writeText(
+            """
+            {
+              "version": 1,
+              "products": {
+                "pro_sub:monthly": {
+                  "id": "pro_sub:monthly",
+                  "title": "Pro Monthly",
+                  "price": "${'$'}9.99",
+                  "period": "month",
+                  "updatedAtMillis": 1000,
+                  "offer": { "kind": "free_trial", "price": "${'$'}0.00", "period": "day", "units": 7.0, "periods": 1.0, "eligible": true }
+                }
+              },
+              "ownedIds": [],
+              "ownedById": {},
+              "ownershipKnown": true,
+              "ownershipUpdatedAtMillis": 1000
+            }
+            """.trimIndent(),
+        )
+        val migratedCache = NuxProductDiskCache(legacyFile)
+        assertNull("Legacy v1 offers must require fresh Play evaluation before warm serving", migratedCache.getWarmProduct("pro_sub:monthly"))
+        val legacyFallback = requireNotNull(migratedCache.getProduct("pro_sub:monthly"))
+        assertEquals("\$9.99", legacyFallback.price)
+        assertNull("Legacy v1 fallback must suppress unverified historical offer", legacyFallback.offer)
+    }
+
+    @Test
+    fun backgroundProductRefreshDoesNotUndoInterveningPurchaseOrRestoreStaleOffer() = runTest {
+        val cache = NuxProductDiskCache(File(tempDir, "race-purchase-cache.json"))
+        val trialOffer = NuxStoreOffer(
+            kind = NuxStoreOffer.Kind.FREE_TRIAL,
+            price = "\$0.00",
+            period = "day",
+            units = 7.0,
+            periods = 1.0,
+            eligible = true,
+        )
+        cache.putProduct(
+            NuxStoreProduct(
+                id = "pro_sub:monthly",
+                title = "Pro Monthly",
+                price = "\$9.99",
+                period = "month",
+                perMonth = "\$9.99",
+                owned = false,
+                offer = trialOffer,
+            ),
+        )
+        cache.setOwnedIds(emptySet())
+
+        val queryStarted = CompletableDeferred<Unit>()
+        val releaseQuery = CompletableDeferred<Unit>()
+        val prePurchaseDetails = PlayProductDetails(
+            productId = "pro_sub",
+            productType = BillingClient.ProductType.SUBS,
+            rawProduct = null,
+            subscriptionOffers = listOf(
+                PlaySubscriptionOffer(
+                    basePlanId = "monthly",
+                    offerId = "trial_7d",
+                    offerToken = "tok-trial",
+                    offerTags = emptyList(),
+                    pricingPhases = listOf(
+                        PlayPricingPhase(0L, "P7D", 1, PlayRecurrenceMode.FINITE),
+                        PlayPricingPhase(9_990_000L, "P1M", 0, PlayRecurrenceMode.INFINITE),
+                    ),
+                ),
+            ),
+        )
+        val fakeQuery = ProductDetailsQuery {
+            queryStarted.complete(Unit)
+            releaseQuery.await()
+            ProductDetailsQueryResult.Success(listOf(prePurchaseDetails))
+        }
+        val fakeGateway = object : PlayBillingGateway {
+            override suspend fun launch(activity: Activity, request: CheckoutRequest): BillingResult =
+                BillingResult.newBuilder().setResponseCode(BillingClient.BillingResponseCode.OK).build()
+            override suspend fun queryActive(productType: String): ActivePurchasesResult =
+                ActivePurchasesResult.Success(emptyList()) // Stale pre-purchase ownership snapshot!
+            override suspend fun acknowledge(purchaseToken: String): BillingResult =
+                BillingResult.newBuilder().setResponseCode(BillingClient.BillingResponseCode.OK).build()
+            override suspend fun consume(purchaseToken: String): BillingResult =
+                BillingResult.newBuilder().setResponseCode(BillingClient.BillingResponseCode.OK).build()
+        }
+        val fakeIdentity = object : IdentityProvider {
+            override fun distinctId(): String = "user_race"
+            override fun anonymousId(): String = "anon_race"
+            override fun rawDistinctId(): String = "user_race"
+            override val isIdentified: Boolean = true
+            override fun distinctIdAndPerson(): Pair<String, Long?> = "user_race" to 1L
+        }
+        val dummyPurchases = PurchaseService(
+            billing = fakeGateway,
+            evidenceStore = FilePurchaseEvidenceStore(File(tempDir, "ev-race")),
+            synchronizer = PurchaseSynchronizer { _, _ -> PurchaseSyncOutcome.Rejected(refused = true) },
+            distinctId = fakeIdentity::distinctId,
+            customerKind = { CustomerKind.IDENTIFIED },
+            settings = PurchaseSettings(delegate = null, handlingMode = PurchaseHandlingMode.NUXIE_MANAGED),
+            scope = this,
+            purchaseStorageScope = "test-race",
+        )
+        val service = NuxieStoreService(
+            productDetailsQuery = fakeQuery,
+            billingGateway = fakeGateway,
+            purchases = dummyPurchases,
+            identity = fakeIdentity,
+            activityProvider = { null },
+            localeProvider = { Locale.US },
+            productCache = cache,
+        )
+
+        // Launch background product refresh; pause while Play Billing query is in flight.
+        val refreshJob = async { service.product("pro_sub:monthly") }
+        queryStarted.await()
+
+        // Intervening purchase completes while background refresh is in flight!
+        assertTrue(cache.recordOwned("pro_sub:monthly", true))
+        assertTrue(cache.recordOwned("pro_sub", true))
+
+        // Stale pre-purchase background refresh now finishes.
+        releaseQuery.complete(Unit)
+        refreshJob.await()
+
+        // Purchase ownership MUST survive and consumed trial offer MUST NOT be restored!
+        assertEquals(true, cache.hasEntitlement("pro_sub"))
+        val cachedAfterRace = requireNotNull(cache.getProduct("pro_sub:monthly"))
+        assertTrue("Stale background product refresh must NOT undo intervening purchase", cachedAfterRace.owned)
+        assertNull("Stale background product refresh must NOT restore consumed trial offer", cachedAfterRace.offer)
+        assertNull("Product must remain marked offerEligibilityStale until fresh post-purchase query", cache.getWarmProduct("pro_sub:monthly"))
+    }
+
+    @Test
+    fun indeterminateUnfetchedStatusPreservesCachedProductWhileNotFoundEvicts() = runTest {
+        val cache = NuxProductDiskCache(File(tempDir, "unfetched-cache.json"))
+        val cached = NuxStoreProduct(
+            id = "pro_monthly",
+            title = "Pro Monthly",
+            price = "\$9.99",
+            period = "month",
+            perMonth = "\$9.99",
+            owned = false,
+            offer = null,
+        )
+        cache.putProduct(cached)
+        cache.setOwnedIds(emptySet())
+
+        val fakeIdentity = object : IdentityProvider {
+            override fun distinctId(): String = "user_unf"
+            override fun anonymousId(): String = "anon_unf"
+            override fun rawDistinctId(): String = "user_unf"
+            override val isIdentified: Boolean = true
+            override fun distinctIdAndPerson(): Pair<String, Long?> = "user_unf" to 1L
+        }
+        val emptyGateway = object : PlayBillingGateway {
+            override suspend fun launch(activity: Activity, request: CheckoutRequest): BillingResult =
+                BillingResult.newBuilder().setResponseCode(BillingClient.BillingResponseCode.OK).build()
+            override suspend fun queryActive(productType: String): ActivePurchasesResult =
+                ActivePurchasesResult.Success(emptyList())
+            override suspend fun acknowledge(purchaseToken: String): BillingResult =
+                BillingResult.newBuilder().setResponseCode(BillingClient.BillingResponseCode.OK).build()
+            override suspend fun consume(purchaseToken: String): BillingResult =
+                BillingResult.newBuilder().setResponseCode(BillingClient.BillingResponseCode.OK).build()
+        }
+        val dummyPurchases = PurchaseService(
+            billing = emptyGateway,
+            evidenceStore = FilePurchaseEvidenceStore(File(tempDir, "ev-unf")),
+            synchronizer = PurchaseSynchronizer { _, _ -> PurchaseSyncOutcome.Rejected(refused = true) },
+            distinctId = fakeIdentity::distinctId,
+            customerKind = { CustomerKind.IDENTIFIED },
+            settings = PurchaseSettings(delegate = null, handlingMode = PurchaseHandlingMode.NUXIE_MANAGED),
+            scope = this,
+            purchaseStorageScope = "test-unf",
+        )
+
+        var unfetchedCode = UnfetchedProduct.StatusCode.UNKNOWN
+        val query = ProductDetailsQuery { requests ->
+            ProductDetailsQueryResult.Success(
+                products = emptyList(),
+                unfetchedProducts = requests.map {
+                    PlayUnfetchedProduct(it.productId, it.productType, unfetchedCode)
+                },
+            )
+        }
+        val service = NuxieStoreService(
+            productDetailsQuery = query,
+            billingGateway = emptyGateway,
+            purchases = dummyPurchases,
+            identity = fakeIdentity,
+            activityProvider = { null },
+            localeProvider = { Locale.US },
+            productCache = cache,
+        )
+
+        // Indeterminate UNKNOWN status must preserve cached product without evicting!
+        val fallback = service.product("pro_monthly")
+        assertEquals("pro_monthly", fallback?.id)
+        assertNotNull("UNKNOWN unfetched status must NOT evict valid cached product", cache.getWarmProduct("pro_monthly"))
+
+        // Authoritative PRODUCT_NOT_FOUND status returns null AND evicts stale SKU!
+        unfetchedCode = UnfetchedProduct.StatusCode.PRODUCT_NOT_FOUND
+        assertNull(service.product("pro_monthly"))
+        assertNull("PRODUCT_NOT_FOUND must evict discontinued SKU", cache.getProduct("pro_monthly"))
+    }
+
+    @Test
+    fun oversizedVerifiedCachedAssetSkipsSynchronousReadOnRenderingLane() = runBlocking {
+        val largeBytes = ByteArray(NuxByteSource.MAX_SYNC_READ_BYTES.toInt() + 1) { (it and 0xFF).toByte() }
+        val largeSha = sha256Hex(largeBytes)
+        val pub = NuxPublication(
+            schema = NuxPublication.SUPPORTED_SCHEMA,
+            experienceId = "exp_large_asset",
+            experienceVersionId = "ver_1",
+            versionNumber = 1,
+            environment = "live",
+            appPlatformId = "plat_android",
+            buildId = "build_1",
+            plan = NuxPublication.File("p.bin", sha256Hex(byteArrayOf(1)), 1L),
+            assets = listOf(
+                NuxPublication.Asset("assets/huge.glb", "model3d", "huge.glb", largeSha, largeBytes.size.toLong(), "model/gltf-binary"),
+            ),
+        )
+        val files = NuxFiles(directory = File(tempDir, "large-files"), transport = FakeHttpAssetTransport(failAll = true))
+        try {
+            // Ingest directly so file IS already in verifiedInProcess.
+            assertNotNull(files.ingestVerifiedBlob(largeSha, largeBytes, largeBytes.size.toLong(), durable = false))
+            val source = NuxByteSource(
+                publication = pub,
+                base = URI("https://cdn.nuxie.test/"),
+                files = files,
+                onAskingChanged = {},
+            )
+            assertNull(
+                "Even verified assets > MAX_SYNC_READ_BYTES must defer off-lane instead of blocking render lane",
+                source.cachedBytesSync("assets/huge.glb"),
+            )
+            assertNull(
+                "Even verified model3d > MAX_SYNC_READ_BYTES must defer off-lane",
+                source.cachedModel3dBytesSync("assets/huge.glb"),
+            )
+            // Async model3dBytes() still serves the full cached bytes without hitting network!
+            val asyncBytes = source.model3dBytes("assets/huge.glb")
+            assertEquals(largeBytes.size, asyncBytes.size)
+        } finally {
+            files.close()
+        }
+    }
+
+    @Test
+    fun largeCatalogTailVerificationMergesAcrossUnrelatedSetHomeWrite() = runBlocking {
+        val dbFile = File(tempDir, "large-tail-merge.db")
+        val devRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true)
+        val entries = (1..10).map { i ->
+            signDevEntry("exp_merge_$i", "ver_1", "plan-merge-$i".encodeToByteArray()).first
+        }
+
+        val writerStore = SyncStore(
+            databaseFile = dbFile,
+            initialDistinctId = "anon_merge",
+            publicationTrustRoots = devRoots,
+            defaultPublicationEnvironment = "test",
+        )
+        val installId = writerStore.installState().installId
+        writerStore.applyPublished(
+            published = SyncPublished(tag = "tag-merge", experiences = entries),
+            etag = "\"tag-merge\"",
+            installId = installId,
+        )
+        writerStore.close()
+
+        val reopened = SyncStore(
+            databaseFile = dbFile,
+            initialDistinctId = "anon_merge",
+            publicationTrustRoots = devRoots,
+            defaultPublicationEnvironment = "test",
+        )
+        try {
+            // Unrelated state mutation while tail verification may be running (bumps storeCommitVersion, NOT catalog).
+            val homeUrl = URL("https://eu.nuxie.test")
+            reopened.setHome(homeUrl, installId)
+
+            withTimeout(5_000) {
+                while (reopened.hasPendingHydrationReverify) {
+                    delay(5)
+                }
+            }
+            val merged = reopened.snapshot()
+            assertEquals(homeUrl.toExternalForm(), merged.home?.toExternalForm())
+            assertEquals("Verified tail must not be discarded by unrelated setHome", 10, merged.published?.experiences?.size)
+            assertEquals("tag-merge", merged.publishedTag)
+        } finally {
+            reopened.close()
+        }
+
+        // Reopen again to confirm all 10 verified entries survived on disk (provisional 8 did not overwrite them).
+        val thirdOpen = SyncStore(
+            databaseFile = dbFile,
+            initialDistinctId = "anon_merge",
+            publicationTrustRoots = devRoots,
+            defaultPublicationEnvironment = "test",
+        )
+        try {
+            withTimeout(5_000) {
+                while (thirdOpen.hasPendingHydrationReverify) {
+                    delay(5)
+                }
+            }
+            assertEquals(10, thirdOpen.snapshot().published?.experiences?.size)
+        } finally {
+            thirdOpen.close()
+        }
+    }
+
+    @Test
+    fun inlineBootstrapBlobSatisfiesInFlightCdnEnsureImmediately() = runBlocking {
+        val planBytes = "inline-beats-slow-cdn-plan".encodeToByteArray()
+        val planSha = sha256Hex(planBytes)
+        val cdnStarted = CountDownLatch(1)
+        val releaseCdn = CountDownLatch(1)
+        val hungCdnTransport = object : HttpTransport {
+            override fun execute(request: HttpTransport.Request): HttpTransport.Response =
+                HttpTransport.Response(500, ByteArray(0))
+
+            override fun open(request: HttpTransport.Request): HttpTransport.StreamingResponse {
+                cdnStarted.countDown()
+                releaseCdn.await(5, TimeUnit.SECONDS)
+                return HttpTransport.StreamingResponse(
+                    statusCode = 504,
+                    headers = emptyMap(),
+                    body = java.io.ByteArrayInputStream(ByteArray(0)),
+                    declaredContentLength = 0L,
+                    finalUrl = request.url,
+                )
+            }
+        }
+
+        val files = NuxFiles(directory = File(tempDir, "inline-race-files"), transport = hungCdnTransport)
+        try {
+            val ensureJob = async(Dispatchers.IO) {
+                files.ensure(
+                    key = "plans/p.bin",
+                    sha256 = planSha,
+                    sizeBytes = planBytes.size.toLong(),
+                    base = URI("https://cdn.nuxie.test/"),
+                    durable = true,
+                )
+            }
+            assertTrue("CDN download must be in flight", cdnStarted.await(5, TimeUnit.SECONDS))
+
+            // Inline bootstrap blob arrives and promotes the verified file -> immediately satisfies ensureJob!
+            val promoted = files.ingestVerifiedBlob(planSha, planBytes, planBytes.size.toLong(), durable = true)
+            assertNotNull(promoted)
+
+            val resolved = withTimeout(2_000) { ensureJob.await() }
+            assertArrayEquals(planBytes, resolved.readBytes())
+        } finally {
+            releaseCdn.countDown()
+            files.close()
+        }
+    }
+
+    @Test
+    fun productCachePerSkuConcurrencySiblingInvalidationCompleteOwnershipAndFencedEviction() = runTest {
+        val cache = NuxProductDiskCache(File(tempDir, "per-sku-cache.json"))
+
+        // 1. Single-SKU recordOwned must NOT falsely mark full ownership as warm!
+        assertTrue(cache.recordOwned("sku_a", false))
+        assertFalse(
+            "Single-SKU ownership must not bypass pre-start store warming for unrelated SKUs",
+            cache.hasWarmOwnershipSnapshot(),
+        )
+        assertTrue(cache.setOwnedIds(emptySet()))
+        assertTrue("Complete active-purchases sweep enables warm ownership snapshot", cache.hasWarmOwnershipSnapshot())
+
+        // 2. Concurrent refreshes of DIFFERENT SKUs do not invalidate each other!
+        val epoch = cache.currentOwnershipEpoch()
+        val seqA = cache.currentSkuOwnershipSeq("sku_a")
+        val seqB = cache.currentSkuOwnershipSeq("sku_b")
+        val offerA = NuxStoreOffer(NuxStoreOffer.Kind.FREE_TRIAL, "\$0.00", "day", 7.0, 1.0, true)
+        val offerB = NuxStoreOffer(NuxStoreOffer.Kind.FREE_TRIAL, "\$0.00", "day", 14.0, 1.0, true)
+        val prodA = NuxStoreProduct("sku_a", "A", "\$4.99", "month", "\$4.99", owned = false, offer = offerA)
+        val prodB = NuxStoreProduct("sku_b", "B", "\$9.99", "month", "\$9.99", owned = false, offer = offerB)
+
+        cache.putProduct(prodA, expectedEpoch = epoch, expectedSkuOwnershipSeq = seqA)
+        cache.putProduct(prodB, expectedEpoch = epoch, expectedSkuOwnershipSeq = seqB)
+        assertEquals(offerA, cache.getWarmProduct("sku_a")?.offer)
+        assertEquals("Concurrent write for sku_a must NOT strip sku_b's offer", offerB, cache.getWarmProduct("sku_b")?.offer)
+
+        // 3. Sibling base-plan invalidation when live product refresh discovers ownership changed!
+        val monthly = NuxStoreProduct("pro_sub:monthly", "Pro M", "\$9.99", "month", "\$9.99", owned = false, offer = offerA)
+        val yearly = NuxStoreProduct("pro_sub:yearly", "Pro Y", "\$59.99", "year", "\$5.00", owned = false, offer = offerB)
+        cache.putProduct(monthly, expectedEpoch = epoch, expectedSkuOwnershipSeq = cache.currentSkuOwnershipSeq("pro_sub:monthly"))
+        cache.putProduct(yearly, expectedEpoch = epoch, expectedSkuOwnershipSeq = cache.currentSkuOwnershipSeq("pro_sub:yearly"))
+        assertEquals(offerB, cache.getWarmProduct("pro_sub:yearly")?.offer)
+
+        // Live refresh discovers monthly is now owned -> sibling yearly's trial offer MUST be invalidated!
+        cache.putProduct(
+            monthly.copy(owned = true, offer = null),
+            expectedEpoch = epoch,
+            expectedSkuOwnershipSeq = cache.currentSkuOwnershipSeq("pro_sub:monthly"),
+        )
+        assertNotNull("Freshly evaluated monthly stays warm", cache.getWarmProduct("pro_sub:monthly"))
+        assertTrue(cache.getWarmProduct("pro_sub:monthly")!!.owned)
+        assertNull("Sibling base plan's stale offer must be invalidated on ownership change", cache.getWarmProduct("pro_sub:yearly"))
+        assertNull("Sibling fallback must also strip invalidated trial offer", cache.getProduct("pro_sub:yearly")?.offer)
+
+        // 4. Fenced eviction: stale epoch or stale product generation cannot delete a newer snapshot!
+        val genBeforeUpdate = cache.currentProductWriteGen("sku_a")
+        cache.putProduct(prodA.copy(price = "\$5.99"), expectedEpoch = epoch, expectedSkuOwnershipSeq = cache.currentSkuOwnershipSeq("sku_a"))
+        assertFalse(
+            "Stale product generation must not evict newer product snapshot",
+            cache.removeProduct("sku_a", expectedEpoch = epoch, expectedProductGen = genBeforeUpdate),
+        )
+        assertEquals("\$5.99", cache.getProduct("sku_a")?.price)
+
+        val currentGen = cache.currentProductWriteGen("sku_a")
+        assertFalse(
+            "Stale account epoch must not evict newer account's product snapshot",
+            cache.removeProduct("sku_a", expectedEpoch = epoch - 1L, expectedProductGen = currentGen),
+        )
+        assertNotNull(cache.getProduct("sku_a"))
+        assertTrue(cache.removeProduct("sku_a", expectedEpoch = epoch, expectedProductGen = currentGen))
+        assertNull(cache.getProduct("sku_a"))
+    }
+
+    @Test
+    fun syncCoordinator413OmitsBootstrapBeforeHaveAnd502TriggersOffLaneEdgeFallback() = runBlocking {
+        val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+        val (signedEntry, _) = signDevEntry("exp_502", "ver_1", "plan-502".encodeToByteArray())
+        val syncBodies = CopyOnWriteArrayList<JsonObject>()
+        var syncCallCount = 0
+
+        // Part A: 413 PayloadTooLarge drops optional `bootstrap` first and retries with `have` preserved!
+        val transport413 = FakeTransport().apply {
+            respond = { request ->
+                if (request.url.path == "/v1/sync") {
+                    syncCallCount += 1
+                    val obj = Json.parseToJsonElement(request.body.decodeToString()).jsonObject
+                    syncBodies.add(obj)
+                    if (syncCallCount == 1) {
+                        HttpTransport.Response(413, """{"error":"payload too large"}""".encodeToByteArray())
+                    } else {
+                        HttpTransport.Response(
+                            200,
+                            """{"taken":0,"now":"$nowIso","id":"anon_413","revision":1}""".encodeToByteArray(),
+                        )
+                    }
+                } else {
+                    HttpTransport.Response(404, ByteArray(0))
+                }
+            }
+        }
+        val store413 = SyncStore(
+            databaseFile = File(tempDir, "sync-413.db"),
+            initialDistinctId = "anon_413",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        val coord413 = SyncCoordinator(
+            api = NuxieSyncApi(apiKey = "pk_test_413", baseUrl = URL("https://sdk.nuxie.test"), transport = transport413),
+            store = store413,
+        )
+        coord413.setBootstrapProvider {
+            SyncBootstrapRequest(
+                platform = "android",
+                haveBlobs = listOf("a".repeat(64)),
+                inlineBudgetBytes = 262_144,
+                acceptBlobEncodings = listOf("gzip"),
+            )
+        }
+        try {
+            val snap = coord413.sync(open = true)
+            assertEquals(1L, snap.revision)
+            assertEquals(2, syncBodies.size)
+            assertNotNull("First request should include bootstrap", syncBodies[0]["bootstrap"])
+            assertNull("413 retry must omit optional bootstrap", syncBodies[1]["bootstrap"])
+        } finally {
+            coord413.close()
+            store413.close()
+        }
+
+        // Part B: Origin HTTP 502 on cold install triggers degraded Edge GET /v1/published fallback!
+        val publishedHits = AtomicInteger(0)
+        val publishedPayload = buildJsonObject {
+            put("tag", "tag-502")
+            put("asset_base_url", "https://cdn.nuxie.test/nux/")
+            put("experiences", JsonArray(listOf(signedEntry.toJsonObject())))
+        }.toString()
+        val transport502 = FakeTransport().apply {
+            respond = { request ->
+                when (request.url.path) {
+                    "/v1/sync" -> HttpTransport.Response(502, """{"error":"bad gateway"}""".encodeToByteArray())
+                    "/v1/published" -> {
+                        publishedHits.incrementAndGet()
+                        HttpTransport.Response(200, publishedPayload.encodeToByteArray(), mapOf("ETag" to "\"tag-502\""))
+                    }
+                    else -> HttpTransport.Response(404, ByteArray(0))
+                }
+            }
+        }
+        val store502 = SyncStore(
+            databaseFile = File(tempDir, "sync-502.db"),
+            initialDistinctId = "anon_502",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        val coord502 = SyncCoordinator(
+            api = NuxieSyncApi(apiKey = "pk_test_502", baseUrl = URL("https://sdk.nuxie.test"), transport = transport502),
+            store = store502,
+        )
+        try {
+            val result = runCatching { coord502.sync(open = true) }
+            assertTrue(result.exceptionOrNull() is NuxieSyncApiError.HttpError)
+            assertEquals("Origin 502 on cold install must invoke degraded GET /v1/published", 1, publishedHits.get())
+            assertEquals(listOf("exp_502"), coord502.state.value.published?.experiences?.map { it.experience })
+        } finally {
+            coord502.close()
+            store502.close()
+        }
+    }
+
+    @Test
+    fun corruptCachedBlobAdvertisedInHaveBlobsEvictsAndRepairsFromCdn() = runBlocking {
+        val goodPlan = "healthy-plan-bytes-for-repair".encodeToByteArray()
+        val goodSha = sha256Hex(goodPlan)
+        val corruptPlan = ByteArray(goodPlan.size) { 0x00 } // Same length, corrupted digest!
+
+        val filesDir = File(tempDir, "repair-files")
+        val shaFile = File(File(filesDir, "sha256"), goodSha)
+        shaFile.parentFile?.mkdirs()
+        shaFile.writeBytes(corruptPlan)
+
+        val cdnTransport = FakeHttpAssetTransport(
+            filesByPath = mutableMapOf("/plans/repaired.bin" to goodPlan),
+        )
+        val files = NuxFiles(directory = filesDir, transport = cdnTransport)
+        try {
+            // Directory metadata advertises the filename in have_blobs (zero file reads on startup).
+            assertEquals(listOf(goodSha), files.cachedSha256Hashes())
+
+            // Synchronous read verifies SHA-256, detects corruption, evicts the corrupt file, and misses!
+            assertNull(files.cachedFileSync(goodSha, goodPlan.size.toLong()))
+            assertFalse("Corrupt file must be evicted from sha256/", shaFile.exists())
+
+            // Async ensure() seamlessly repairs by fetching verified bytes from CDN!
+            val repaired = files.ensure(
+                key = "plans/repaired.bin",
+                sha256 = goodSha,
+                sizeBytes = goodPlan.size.toLong(),
+                base = URI("https://cdn.nuxie.test/"),
+                durable = true,
+            )
+            assertEquals(listOf("/plans/repaired.bin"), cdnTransport.requestedPaths)
+            assertArrayEquals(goodPlan, repaired.readBytes())
+        } finally {
+            files.close()
+        }
+    }
+}

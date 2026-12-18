@@ -48,6 +48,7 @@ internal class NuxProductDiskCache(
         val perMonth: String? = null,
         val offer: OfferSnapshot? = null,
         val updatedAtMillis: Long = 0L,
+        val offerEligibilityStale: Boolean = false,
     )
 
     private val lock = Any()
@@ -57,6 +58,9 @@ internal class NuxProductDiskCache(
     private var ownershipKnown: Boolean = false
     private var ownershipUpdatedAtMillis: Long = 0L
     private var ownershipEpoch: Long = 0L
+    private var ownershipWriteSeq: Long = 0L
+    private val skuOwnershipSeq = HashMap<String, Long>()
+    private val productWriteGen = HashMap<String, Long>()
 
     init {
         loadFromDiskLocked()
@@ -64,6 +68,19 @@ internal class NuxProductDiskCache(
 
     /** Returns the current monotonic ownership epoch for race-safe async write-back. */
     fun currentOwnershipEpoch(): Long = synchronized(lock) { ownershipEpoch }
+
+    /** Returns the global ownership mutation counter used to guard full-sweep [setOwnedIds] writes. */
+    fun currentOwnershipWriteSeq(): Long = synchronized(lock) { ownershipWriteSeq }
+
+    /** Returns the per-SKU ownership mutation counter for [id] (canonical base SKU). */
+    fun currentSkuOwnershipSeq(id: String): Long = synchronized(lock) {
+        skuOwnershipSeq[canonicalSku(id)] ?: 0L
+    }
+
+    /** Returns the per-product write generation for [id] to fence stale removals. */
+    fun currentProductWriteGen(id: String): Long = synchronized(lock) {
+        productWriteGen[id] ?: 0L
+    }
 
     /** Returns the cached product for [id] with ownership projected from the current snapshot. */
     fun getProduct(id: String): NuxStoreProduct? = synchronized(lock) {
@@ -73,16 +90,89 @@ internal class NuxProductDiskCache(
     }
 
     /**
-     * Persists a live [product] catalog snapshot. Updates per-product ownership only when
-     * [expectedEpoch] is null or still matches [ownershipEpoch].
+     * Returns `true` ONLY when this cache holds a complete persisted active-purchases
+     * ownership snapshot (`ownershipKnown == true`) for the active user (not cleared by
+     * sign-out/reset and not a partial single-SKU lookup), ensuring every pre-start
+     * product/entitlement read has ownership coverage before skipping store warming.
      */
-    fun putProduct(product: NuxStoreProduct, expectedEpoch: Long? = null) = synchronized(lock) {
+    fun hasWarmOwnershipSnapshot(): Boolean = synchronized(lock) {
+        ownershipKnown
+    }
+
+    /**
+     * Returns a warm cached product for immediate non-blocking presentation only when
+     * both product catalog metadata and ownership state for [id] are present on disk
+     * AND any cached introductory offer eligibility has not been invalidated by an
+     * ownership change or sign-out/account switch.
+     */
+    fun getWarmProduct(id: String): NuxStoreProduct? = synchronized(lock) {
+        val snap = products[id] ?: return null
+        if (snap.offerEligibilityStale) return null
+        val owned = hasEntitlementLocked(id) ?: return null
+        snap.toModel(owned = owned)
+    }
+
+    /**
+     * Persists a live [product] catalog snapshot. Updates per-product ownership and
+     * retains live introductory offer eligibility only when [expectedEpoch] and per-SKU
+     * [expectedSkuOwnershipSeq] still match current ownership state and [updateOwnership]
+     * is `true` (so an in-flight background refresh can never undo a newer purchase or
+     * restore a consumed trial offer, while concurrent refreshes of unrelated SKUs never
+     * conflict with each other). If live ownership changed for this SKU, sibling base plans
+     * sharing the same SKU have their cached introductory offers invalidated.
+     */
+    fun putProduct(
+        product: NuxStoreProduct,
+        expectedEpoch: Long? = null,
+        expectedSkuOwnershipSeq: Long? = null,
+        updateOwnership: Boolean = true,
+    ) = synchronized(lock) {
         val now = clockMillis()
-        products[product.id] = product.toSnapshot(updatedAtMillis = now)
-        if (expectedEpoch == null || expectedEpoch == ownershipEpoch) {
-            recordOwnedLocked(product.id, product.owned, now)
+        val skuKey = canonicalSku(product.id)
+        val epochMatches = expectedEpoch == null || expectedEpoch == ownershipEpoch
+        val skuSeqMatches = expectedSkuOwnershipSeq == null ||
+            expectedSkuOwnershipSeq == (skuOwnershipSeq[skuKey] ?: 0L)
+        val freshOwnership = epochMatches && skuSeqMatches && updateOwnership
+        val prevOwned = hasEntitlementLocked(product.id)
+        val baseSnapshot = product.toSnapshot(
+            updatedAtMillis = now,
+            offerEligibilityStale = !freshOwnership,
+        )
+        products[product.id] = if (freshOwnership) baseSnapshot else baseSnapshot.copy(offer = null)
+        productWriteGen[product.id] = (productWriteGen[product.id] ?: 0L) + 1L
+        if (freshOwnership) {
+            val ownershipChanged = prevOwned != null && prevOwned != product.owned
+            recordOwnedLocked(
+                id = product.id,
+                owned = product.owned,
+                now = now,
+                invalidateOffersOnChange = ownershipChanged,
+                excludeOfferInvalidationId = product.id,
+                bumpSkuSeqOnlyOnChange = true,
+            )
         }
         persistLocked()
+    }
+
+    /**
+     * Removes a previously cached product entry (e.g. when Google Play authoritatively
+     * reports that the SKU or base plan is no longer offered) while leaving ownership intact.
+     * Ignored when [expectedEpoch] or [expectedProductGen] is stale so an old background
+     * refresh cannot delete a newer account's or newer fetch's product snapshot.
+     */
+    fun removeProduct(
+        id: String,
+        expectedEpoch: Long? = null,
+        expectedProductGen: Long? = null,
+    ): Boolean = synchronized(lock) {
+        if (expectedEpoch != null && expectedEpoch != ownershipEpoch) return false
+        if (expectedProductGen != null && expectedProductGen != (productWriteGen[id] ?: 0L)) return false
+        val removed = products.remove(id) != null
+        if (removed) {
+            productWriteGen[id] = (productWriteGen[id] ?: 0L) + 1L
+            persistLocked()
+        }
+        removed
     }
 
     /**
@@ -95,26 +185,69 @@ internal class NuxProductDiskCache(
 
     /**
      * Replaces the full active ownership / entitlement snapshot (from a complete Play Billing
-     * active-purchases sweep) and persists to disk. Ignored if [expectedEpoch] is stale.
+     * active-purchases sweep) and persists to disk. Ignored if [expectedEpoch] or
+     * [expectedWriteSeq] is stale (protecting newer purchases completed during a background sweep).
      */
-    fun setOwnedIds(activeOwnedIds: Set<String>, expectedEpoch: Long? = null): Boolean = synchronized(lock) {
+    fun setOwnedIds(
+        activeOwnedIds: Set<String>,
+        expectedEpoch: Long? = null,
+        expectedWriteSeq: Long? = null,
+    ): Boolean = synchronized(lock) {
         if (expectedEpoch != null && expectedEpoch != ownershipEpoch) return false
+        if (expectedWriteSeq != null && expectedWriteSeq != ownershipWriteSeq) return false
+        val previousOwnedByProduct = products.keys.associateWith { hasEntitlementLocked(it) }
+        val previousOwnedBySku = LinkedHashMap<String, Boolean?>()
+        for (id in ownedIds) previousOwnedBySku[canonicalSku(id)] = hasEntitlementLocked(id)
+        for (id in ownedById.keys) previousOwnedBySku[canonicalSku(id)] = hasEntitlementLocked(id)
+        for (id in activeOwnedIds) {
+            val sku = canonicalSku(id)
+            if (sku !in previousOwnedBySku) {
+                previousOwnedBySku[sku] = hasEntitlementLocked(id)
+            }
+        }
+        for (id in products.keys) {
+            val sku = canonicalSku(id)
+            if (sku !in previousOwnedBySku) {
+                previousOwnedBySku[sku] = hasEntitlementLocked(id)
+            }
+        }
+
         ownedIds.clear()
         ownedIds.addAll(activeOwnedIds)
         ownedById.clear()
         ownershipKnown = true
+        ownershipWriteSeq += 1L
         ownershipUpdatedAtMillis = clockMillis()
+        for ((skuKey, prevOwned) in previousOwnedBySku) {
+            val nextOwned = hasEntitlementLocked(skuKey)
+            if (prevOwned != nextOwned) {
+                skuOwnershipSeq[skuKey] = (skuOwnershipSeq[skuKey] ?: 0L) + 1L
+            }
+        }
+        for ((key, snap) in products.entries.toList()) {
+            val prevOwned = previousOwnedByProduct[key]
+            val nextOwned = hasEntitlementLocked(key)
+            if (prevOwned != nextOwned && (snap.offer != null || !snap.offerEligibilityStale)) {
+                products[key] = snap.copy(offer = null, offerEligibilityStale = true)
+            }
+        }
         persistLocked()
         true
     }
 
     /**
      * Updates one product / entitlement ownership flag without falsely marking unrelated
-     * SKUs as known. Ignored if [expectedEpoch] is stale.
+     * SKUs as known. Ignored if [expectedEpoch] or [expectedWriteSeq] is stale.
      */
-    fun recordOwned(id: String, owned: Boolean, expectedEpoch: Long? = null): Boolean = synchronized(lock) {
+    fun recordOwned(
+        id: String,
+        owned: Boolean,
+        expectedEpoch: Long? = null,
+        expectedWriteSeq: Long? = null,
+    ): Boolean = synchronized(lock) {
         if (expectedEpoch != null && expectedEpoch != ownershipEpoch) return false
-        recordOwnedLocked(id, owned, clockMillis())
+        if (expectedWriteSeq != null && expectedWriteSeq != ownershipWriteSeq) return false
+        recordOwnedLocked(id, owned, clockMillis(), invalidateOffersOnChange = true)
         persistLocked()
         true
     }
@@ -122,20 +255,33 @@ internal class NuxProductDiskCache(
     /**
      * Clears active ownership / entitlement snapshots (called on `reset()` / sign-out)
      * and advances [ownershipEpoch] while retaining non-user-specific catalog price metadata
-     * with `owned = false`.
+     * with `owned = false` and stripping user/account-specific introductory offer eligibility.
      */
     fun clearOwnership() = synchronized(lock) {
         ownershipEpoch += 1L
+        ownershipWriteSeq += 1L
+        skuOwnershipSeq.clear()
         ownedIds.clear()
         ownedById.clear()
         ownershipKnown = false
         ownershipUpdatedAtMillis = 0L
+        for ((key, snap) in products.entries.toList()) {
+            if (snap.offer != null || !snap.offerEligibilityStale) {
+                products[key] = snap.copy(
+                    offer = null,
+                    offerEligibilityStale = true,
+                )
+            }
+        }
         persistLocked()
     }
 
     /** Removes all cached products and ownership snapshots from memory and disk. */
     fun clearAll() = synchronized(lock) {
         ownershipEpoch += 1L
+        ownershipWriteSeq += 1L
+        skuOwnershipSeq.clear()
+        productWriteGen.clear()
         products.clear()
         ownedIds.clear()
         ownedById.clear()
@@ -148,7 +294,16 @@ internal class NuxProductDiskCache(
         }
     }
 
-    private fun recordOwnedLocked(id: String, owned: Boolean, now: Long) {
+    private fun recordOwnedLocked(
+        id: String,
+        owned: Boolean,
+        now: Long,
+        invalidateOffersOnChange: Boolean,
+        excludeOfferInvalidationId: String? = null,
+        bumpSkuSeqOnlyOnChange: Boolean = false,
+    ) {
+        val prevForId = hasEntitlementLocked(id)
+        val changed = prevForId != owned
         ownedById[id] = owned
         val sku = baseSku(id)
         if (sku != null) {
@@ -163,8 +318,26 @@ internal class NuxProductDiskCache(
                 if (sku != null) ownedIds.remove(sku)
             }
         }
+        if (!bumpSkuSeqOnlyOnChange || changed) {
+            ownershipWriteSeq += 1L
+            val skuKey = sku ?: id
+            skuOwnershipSeq[skuKey] = (skuOwnershipSeq[skuKey] ?: 0L) + 1L
+        }
         ownershipUpdatedAtMillis = now
+        if (invalidateOffersOnChange && changed) {
+            val targetSku = sku ?: id
+            for ((key, snap) in products.entries.toList()) {
+                if (key == excludeOfferInvalidationId) continue
+                if ((snap.offer != null || !snap.offerEligibilityStale) &&
+                    (key == id || key == targetSku || baseSku(key) == targetSku)
+                ) {
+                    products[key] = snap.copy(offer = null, offerEligibilityStale = true)
+                }
+            }
+        }
     }
+
+    private fun canonicalSku(id: String): String = baseSku(id) ?: id
 
     private fun hasEntitlementLocked(id: String): Boolean? {
         ownedById[id]?.let { return it }
@@ -188,7 +361,8 @@ internal class NuxProductDiskCache(
         val text = runCatching { file.readText() }.getOrNull() ?: return
         val root = runCatching { Json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return
         val version = root["version"]?.jsonPrimitive?.intOrNull ?: return
-        if (version != SCHEMA_VERSION) return
+        if (version != LEGACY_SCHEMA_VERSION && version != SCHEMA_VERSION) return
+        val isLegacyV1 = version == LEGACY_SCHEMA_VERSION
 
         val decodedProducts = LinkedHashMap<String, ProductSnapshot>()
         val productsObj = root["products"] as? JsonObject
@@ -201,7 +375,12 @@ internal class NuxProductDiskCache(
                 val period = obj["period"]?.jsonPrimitive?.contentOrNull ?: continue
                 val perMonth = obj["perMonth"]?.jsonPrimitive?.contentOrNull
                 val updatedAtMillis = obj["updatedAtMillis"]?.jsonPrimitive?.longOrNull ?: 0L
-                val offerObj = obj["offer"] as? JsonObject
+                val offerEligibilityStale = if (isLegacyV1) {
+                    true
+                } else {
+                    obj["offerEligibilityStale"]?.jsonPrimitive?.booleanOrNull ?: false
+                }
+                val offerObj = if (offerEligibilityStale) null else obj["offer"] as? JsonObject
                 val offer = offerObj?.let { o ->
                     val kind = o["kind"]?.jsonPrimitive?.contentOrNull ?: return@let null
                     OfferSnapshot(
@@ -221,6 +400,7 @@ internal class NuxProductDiskCache(
                     perMonth = perMonth,
                     offer = offer,
                     updatedAtMillis = updatedAtMillis,
+                    offerEligibilityStale = offerEligibilityStale,
                 )
             }
         }
@@ -271,6 +451,9 @@ internal class NuxProductDiskCache(
                                 put("period", snap.period)
                                 snap.perMonth?.let { put("perMonth", it) }
                                 put("updatedAtMillis", snap.updatedAtMillis)
+                                if (snap.offerEligibilityStale) {
+                                    put("offerEligibilityStale", true)
+                                }
                                 snap.offer?.let { offer ->
                                     put(
                                         "offer",
@@ -322,7 +505,10 @@ internal class NuxProductDiskCache(
         }
     }
 
-    private fun NuxStoreProduct.toSnapshot(updatedAtMillis: Long): ProductSnapshot = ProductSnapshot(
+    private fun NuxStoreProduct.toSnapshot(
+        updatedAtMillis: Long,
+        offerEligibilityStale: Boolean = false,
+    ): ProductSnapshot = ProductSnapshot(
         id = id,
         title = title,
         price = price,
@@ -339,6 +525,7 @@ internal class NuxProductDiskCache(
             )
         },
         updatedAtMillis = updatedAtMillis,
+        offerEligibilityStale = offerEligibilityStale,
     )
 
     private fun ProductSnapshot.toModel(owned: Boolean): NuxStoreProduct = NuxStoreProduct(
@@ -348,22 +535,27 @@ internal class NuxProductDiskCache(
         period = period,
         perMonth = perMonth,
         owned = owned,
-        offer = offer?.let { snap ->
-            val kind = NuxStoreOffer.Kind.entries.firstOrNull { it.wireValue == snap.kind }
-                ?: return@let null
-            NuxStoreOffer(
-                kind = kind,
-                price = snap.price,
-                period = snap.period,
-                units = snap.units,
-                periods = snap.periods,
-                eligible = snap.eligible,
-            )
+        offer = if (offerEligibilityStale) {
+            null
+        } else {
+            offer?.let { snap ->
+                val kind = NuxStoreOffer.Kind.entries.firstOrNull { it.wireValue == snap.kind }
+                    ?: return@let null
+                NuxStoreOffer(
+                    kind = kind,
+                    price = snap.price,
+                    period = snap.period,
+                    units = snap.units,
+                    periods = snap.periods,
+                    eligible = snap.eligible,
+                )
+            }
         },
     )
 
     companion object {
         private const val LOG_TAG = "Nuxie"
-        private const val SCHEMA_VERSION = 1
+        private const val LEGACY_SCHEMA_VERSION = 1
+        private const val SCHEMA_VERSION = 2
     }
 }

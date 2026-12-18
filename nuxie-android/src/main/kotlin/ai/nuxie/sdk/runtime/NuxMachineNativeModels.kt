@@ -243,7 +243,11 @@ internal class NativeMachinePresented(
 internal data class NativeMachineSceneAsset(
     val kind: Int,
     val path: String?,
-)
+    val width: Int = 0,
+    val height: Int = 0,
+) {
+    constructor(kind: Int, path: String?) : this(kind = kind, path = path, width = 0, height = 0)
+}
 
 internal data class NativeMachineRowStep(
     val style: Int,
@@ -689,7 +693,12 @@ internal data class NuxiePlayerSwipe(
 internal sealed class NuxieMachineSceneAsset {
     abstract val ordinal: Int
 
-    data class Picture(override val ordinal: Int, val path: String) : NuxieMachineSceneAsset()
+    data class Picture(
+        override val ordinal: Int,
+        val path: String,
+        val width: Int = 0,
+        val height: Int = 0,
+    ) : NuxieMachineSceneAsset()
     data class Font(override val ordinal: Int, val path: String) : NuxieMachineSceneAsset()
     data class PlatformFont(override val ordinal: Int, val italic: Boolean) : NuxieMachineSceneAsset()
     data class Video(override val ordinal: Int, val path: String) : NuxieMachineSceneAsset()

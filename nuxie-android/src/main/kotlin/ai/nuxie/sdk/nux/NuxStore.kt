@@ -3,6 +3,7 @@ package ai.nuxie.sdk.nux
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -64,6 +65,7 @@ internal sealed class NuxMachineStoreFault(message: String) : IllegalArgumentExc
 /** Seam for performing `nuxie/store` extern calls asynchronously. */
 internal interface NuxMachineStore {
     fun perform(call: NuxMachineCall): Deferred<NuxMachineReply>
+    fun hasWarmCache(): Boolean = false
     suspend fun warmForStart() {}
 }
 
@@ -123,6 +125,11 @@ internal class NuxStore(
         }
     }
 
+    private val refreshLock = Any()
+    private val inFlightBackgroundRefreshes = HashMap<String, Job>()
+
+    override fun hasWarmCache(): Boolean = service.hasWarmCache()
+
     override suspend fun warmForStart() {
         service.warmForStart()
     }
@@ -133,7 +140,15 @@ internal class NuxStore(
             if (id.isNullOrEmpty()) {
                 CompletableDeferred(NuxMachineReply.Failure(noProduct("no Google Play product is named")))
             } else {
-                scope.async { fetchProductWithTimeout(id) }
+                val warmCached = service.warmCachedProduct(id)
+                if (warmCached != null) {
+                    // Populate Screen 1 immediately from disk cache without stalling on
+                    // Play Billing IPC, then run one bounded, coalesced background refresh.
+                    scheduleBackgroundProductRefresh(id)
+                    CompletableDeferred(reply(warmCached))
+                } else {
+                    scope.async { fetchProductWithTimeout(id) }
+                }
             }
         }
         "purchase" -> {
@@ -151,6 +166,32 @@ internal class NuxStore(
         else -> CompletableDeferred<NuxMachineReply>().apply {
             completeExceptionally(NuxMachineStoreFault.UnknownExtern(call.externName))
         }
+    }
+
+    private fun scheduleBackgroundProductRefresh(id: String) {
+        val launched: Job = synchronized(refreshLock) {
+            val existing = inFlightBackgroundRefreshes[id]
+            if (existing != null && existing.isActive) return
+            val job = scope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    // Bounded by the same productReadTimeoutMillis race as live reads so a hung
+                    // Play Billing IPC cannot leak detached refresh jobs or billing waiters.
+                    fetchProductWithTimeout(id)
+                } catch (_: Throwable) {
+                    // Best-effort background refresh.
+                }
+            }
+            inFlightBackgroundRefreshes[id] = job
+            job
+        }
+        launched.invokeOnCompletion {
+            synchronized(refreshLock) {
+                if (inFlightBackgroundRefreshes[id] === launched) {
+                    inFlightBackgroundRefreshes.remove(id)
+                }
+            }
+        }
+        launched.start()
     }
 
     private suspend fun fetchProductWithTimeout(id: String): NuxMachineReply {
