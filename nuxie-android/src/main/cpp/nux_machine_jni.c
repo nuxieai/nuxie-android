@@ -28,6 +28,8 @@ typedef struct {
                           uint32_t *out_place);
   uint32_t (*start_entry_client_reads)(const NuxMachineSession *session, size_t start_index,
                                        uint32_t *out_read_ids, size_t capacity, size_t *out_count);
+  uint32_t (*start_entry_surface)(const NuxMachineSession *session, size_t start_index,
+                                  uint32_t *out_surface);
   uint32_t (*resume)(NuxMachineSession *session, int64_t now, bool *out_resumed);
   uint32_t (*start_with)(NuxMachineSession *session, NuxMachineStr event,
                          const NuxMachineNamedValue *values, size_t value_count, int64_t now,
@@ -100,12 +102,30 @@ typedef struct {
                                       size_t *out_count);
   uint32_t (*effect_save_value)(const NuxMachineSession *session, size_t index, size_t node,
                                 NuxMachineArgument *out_value);
+  uint32_t (*effect_open_web_surface_route)(const NuxMachineSession *session, size_t index,
+                                            NuxMachineStr *out_route);
+  uint32_t (*effect_open_web_surface_query)(const NuxMachineSession *session, size_t index,
+                                            NuxMachineStr *out_query);
+  uint32_t (*effect_open_web_surface_param_count)(const NuxMachineSession *session, size_t index,
+                                                  size_t *out_count);
+  uint32_t (*effect_open_web_surface_param)(const NuxMachineSession *session, size_t index,
+                                            size_t param_index, NuxMachineStr *out_name,
+                                            NuxMachineStr *out_value);
+  uint32_t (*effect_open_web_surface_state_count)(const NuxMachineSession *session, size_t index,
+                                                  size_t *out_count);
+  uint32_t (*effect_open_web_surface_state_value)(const NuxMachineSession *session, size_t index,
+                                                  size_t node, NuxMachineArgument *out_value);
+  uint32_t (*web_surface_resume)(NuxMachineSession *session, NuxMachineStr route,
+                                 const NuxMachineStr *params, size_t param_count,
+                                 NuxMachineStr state_json, uint32_t mode, int64_t now);
+  uint32_t (*web_surface_cancel)(NuxMachineSession *session, int64_t now);
   uint32_t (*effect_wake_at)(const NuxMachineSession *session, size_t index, bool *out_has_moment,
                              int64_t *out_moment);
   uint32_t (*effect_end)(const NuxMachineSession *session, size_t index, uint32_t *out_reason,
                          bool *out_has_fault, NuxMachineStr *out_fault);
   uint32_t (*effect_note)(const NuxMachineSession *session, size_t index, uint32_t *out_kind);
   uint32_t (*record_open)(const NuxMachineSession *session, bool *out_open);
+  uint32_t (*is_waiting_web_surface)(const NuxMachineSession *session, bool *out_waiting);
   uint32_t (*presented_count)(const NuxMachineSession *session, size_t *out_count);
   uint32_t (*presented)(const NuxMachineSession *session, size_t index, uint64_t *out_journey,
                         uint64_t *out_instance, NuxMachineStr *out_route,
@@ -245,6 +265,7 @@ static bool populate_machine_api_locked(void *handle) {
   RESOLVE_REQ(handle, api.start_count, "nux_machine_start_count");
   RESOLVE_REQ(handle, api.start_event, "nux_machine_start_event");
   RESOLVE_OPT(handle, api.start_entry_client_reads, "nux_machine_start_entry_client_reads");
+  RESOLVE_OPT(handle, api.start_entry_surface, "nux_machine_start_entry_surface");
   RESOLVE_OPT(handle, api.resume, "nux_machine_resume");
   RESOLVE_REQ(handle, api.start_with, "nux_machine_start_with");
   RESOLVE_REQ(handle, api.declined_reason, "nux_machine_declined_reason");
@@ -290,10 +311,19 @@ static bool populate_machine_api_locked(void *handle) {
   RESOLVE_REQ(handle, api.effect_call_argument, "nux_machine_effect_call_argument");
   RESOLVE_REQ(handle, api.effect_save_value_count, "nux_machine_effect_save_value_count");
   RESOLVE_REQ(handle, api.effect_save_value, "nux_machine_effect_save_value");
+  RESOLVE_OPT(handle, api.effect_open_web_surface_route, "nux_machine_effect_open_web_surface_route");
+  RESOLVE_OPT(handle, api.effect_open_web_surface_query, "nux_machine_effect_open_web_surface_query");
+  RESOLVE_OPT(handle, api.effect_open_web_surface_param_count, "nux_machine_effect_open_web_surface_param_count");
+  RESOLVE_OPT(handle, api.effect_open_web_surface_param, "nux_machine_effect_open_web_surface_param");
+  RESOLVE_OPT(handle, api.effect_open_web_surface_state_count, "nux_machine_effect_open_web_surface_state_count");
+  RESOLVE_OPT(handle, api.effect_open_web_surface_state_value, "nux_machine_effect_open_web_surface_state_value");
+  RESOLVE_OPT(handle, api.web_surface_resume, "nux_machine_web_surface_resume");
+  RESOLVE_OPT(handle, api.web_surface_cancel, "nux_machine_web_surface_cancel");
   RESOLVE_REQ(handle, api.effect_wake_at, "nux_machine_effect_wake_at");
   RESOLVE_REQ(handle, api.effect_end, "nux_machine_effect_end");
   RESOLVE_REQ(handle, api.effect_note, "nux_machine_effect_note");
   RESOLVE_REQ(handle, api.record_open, "nux_machine_record_open");
+  RESOLVE_OPT(handle, api.is_waiting_web_surface, "nux_machine_is_waiting_web_surface");
   RESOLVE_REQ(handle, api.presented_count, "nux_machine_presented_count");
   RESOLVE_REQ(handle, api.presented, "nux_machine_presented");
   RESOLVE_REQ(handle, api.presented_detent_count, "nux_machine_presented_detent_count");
@@ -984,7 +1014,7 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeStartEvents(
     set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
     return NULL;
   }
-  jmethodID ctor = (*env)->GetMethodID(env, cls, "<init>", "(Ljava/lang/String;I)V");
+  jmethodID ctor = (*env)->GetMethodID(env, cls, "<init>", "(Ljava/lang/String;II)V");
   jobjectArray out = (ctor != NULL) ? (*env)->NewObjectArray(env, (jsize)count, cls, NULL) : NULL;
   if (clear_jni_exception(env) || out == NULL) {
     (*env)->DeleteLocalRef(env, cls);
@@ -1001,8 +1031,22 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeStartEvents(
       set_status_out(env, status_out, status);
       return NULL;
     }
+    uint32_t entry_surface =
+        (place == NUX_MACHINE_PLACE_SERVER) ? NUX_MACHINE_ENTRY_SURFACE_SERVER
+                                            : NUX_MACHINE_ENTRY_SURFACE_CLIENT;
+    if (api->start_entry_surface != NULL) {
+      status = api->start_entry_surface(box->session, i, &entry_surface);
+      if (status != NUX_MACHINE_OK) {
+        (*env)->DeleteLocalRef(env, out);
+        (*env)->DeleteLocalRef(env, cls);
+        set_status_out(env, status_out, status);
+        return NULL;
+      }
+    }
     jstring jname = copy_utf8_string(env, ev);
-    jobject item = (jname != NULL) ? (*env)->NewObject(env, cls, ctor, jname, (jint)place) : NULL;
+    jobject item = (jname != NULL)
+                       ? (*env)->NewObject(env, cls, ctor, jname, (jint)place, (jint)entry_surface)
+                       : NULL;
     if (jname != NULL) (*env)->DeleteLocalRef(env, jname);
     if (clear_jni_exception(env) || item == NULL) {
       if (item != NULL) (*env)->DeleteLocalRef(env, item);
@@ -2088,13 +2132,30 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeTracks(
 // Effects & Presented stack
 // ============================================================================
 
+typedef enum {
+  ARG_SOURCE_CALL = 0,
+  ARG_SOURCE_SAVE = 1,
+  ARG_SOURCE_OPEN_WEB_SURFACE = 2,
+} ArgNodeSource;
+
 static jobjectArray read_argument_nodes(JNIEnv *env, const MachineApi *api,
                                         const NuxMachineSession *session, size_t row_index,
-                                        bool is_save, jclass arg_cls, jmethodID arg_ctor,
+                                        ArgNodeSource source, jclass arg_cls, jmethodID arg_ctor,
                                         uint32_t *out_status) {
   size_t count = 0;
-  uint32_t status = is_save ? api->effect_save_value_count(session, row_index, &count)
-                            : api->effect_call_argument_count(session, row_index, &count);
+  uint32_t status = NUX_MACHINE_OK;
+  if (source == ARG_SOURCE_SAVE) {
+    status = api->effect_save_value_count(session, row_index, &count);
+  } else if (source == ARG_SOURCE_OPEN_WEB_SURFACE) {
+    if (api->effect_open_web_surface_state_count == NULL ||
+        api->effect_open_web_surface_state_value == NULL) {
+      *out_status = NUX_MACHINE_JNI_UNAVAILABLE;
+      return NULL;
+    }
+    status = api->effect_open_web_surface_state_count(session, row_index, &count);
+  } else {
+    status = api->effect_call_argument_count(session, row_index, &count);
+  }
   if (status != NUX_MACHINE_OK || count > (size_t)INT32_MAX) {
     *out_status = status != NUX_MACHINE_OK ? status : NUX_MACHINE_OUT_OF_RANGE;
     return NULL;
@@ -2107,8 +2168,13 @@ static jobjectArray read_argument_nodes(JNIEnv *env, const MachineApi *api,
   for (size_t n = 0; n < count; n++) {
     NuxMachineArgument arg;
     memset(&arg, 0, sizeof(arg));
-    status = is_save ? api->effect_save_value(session, row_index, n, &arg)
-                     : api->effect_call_argument(session, row_index, n, &arg);
+    if (source == ARG_SOURCE_SAVE) {
+      status = api->effect_save_value(session, row_index, n, &arg);
+    } else if (source == ARG_SOURCE_OPEN_WEB_SURFACE) {
+      status = api->effect_open_web_surface_state_value(session, row_index, n, &arg);
+    } else {
+      status = api->effect_call_argument(session, row_index, n, &arg);
+    }
     if (status != NUX_MACHINE_OK || arg.children > (size_t)INT32_MAX) {
       (*env)->DeleteLocalRef(env, out);
       *out_status = status != NUX_MACHINE_OK ? status : NUX_MACHINE_OUT_OF_RANGE;
@@ -2159,7 +2225,9 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReadEffects(
 
   jclass effect_cls = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativeMachineEffect");
   jclass arg_cls = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativeMachineArgument");
-  if (clear_jni_exception(env) || effect_cls == NULL || arg_cls == NULL) {
+  jclass str_cls = (*env)->FindClass(env, "java/lang/String");
+  if (clear_jni_exception(env) || effect_cls == NULL || arg_cls == NULL || str_cls == NULL) {
+    if (str_cls != NULL) (*env)->DeleteLocalRef(env, str_cls);
     if (arg_cls != NULL) (*env)->DeleteLocalRef(env, arg_cls);
     if (effect_cls != NULL) (*env)->DeleteLocalRef(env, effect_cls);
     set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
@@ -2170,11 +2238,13 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReadEffects(
   jmethodID effect_ctor = (*env)->GetMethodID(
       env, effect_cls, "<init>",
       "(ILjava/lang/String;JIZLjava/lang/String;JIJLjava/lang/String;ZIZJI"
-      "[Lai/nuxie/sdk/runtime/NativeMachineArgument;Ljava/lang/String;)V");
+      "[Lai/nuxie/sdk/runtime/NativeMachineArgument;Ljava/lang/String;"
+      "Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)V");
   jobjectArray out = (arg_ctor != NULL && effect_ctor != NULL)
                          ? (*env)->NewObjectArray(env, (jsize)count, effect_cls, NULL)
                          : NULL;
   if (clear_jni_exception(env) || out == NULL) {
+    (*env)->DeleteLocalRef(env, str_cls);
     (*env)->DeleteLocalRef(env, arg_cls);
     (*env)->DeleteLocalRef(env, effect_cls);
     set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
@@ -2202,6 +2272,9 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReadEffects(
     jint code = 0;
     jobjectArray args = NULL;
     jstring call_library = NULL;
+    jstring web_query = NULL;
+    jobjectArray web_param_names = NULL;
+    jobjectArray web_param_values = NULL;
 
     switch (kind) {
       case NUX_MACHINE_ROW_PRESENT: {
@@ -2256,7 +2329,8 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReadEffects(
             call_library = copy_utf8_string(env, lib);
           }
         }
-        args = read_argument_nodes(env, api, box->session, i, false, arg_cls, arg_ctor, &status);
+        args = read_argument_nodes(env, api, box->session, i, ARG_SOURCE_CALL, arg_cls, arg_ctor,
+                                   &status);
         if (status != NUX_MACHINE_OK) {
           if (call_library != NULL) (*env)->DeleteLocalRef(env, call_library);
           if (extern_name != NULL) (*env)->DeleteLocalRef(env, extern_name);
@@ -2265,8 +2339,97 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReadEffects(
         break;
       }
       case NUX_MACHINE_ROW_SAVE: {
-        args = read_argument_nodes(env, api, box->session, i, true, arg_cls, arg_ctor, &status);
+        args = read_argument_nodes(env, api, box->session, i, ARG_SOURCE_SAVE, arg_cls, arg_ctor,
+                                   &status);
         if (status != NUX_MACHINE_OK) goto fail_effects;
+        break;
+      }
+      case NUX_MACHINE_ROW_OPEN_WEB_SURFACE: {
+        if (api->effect_open_web_surface_route == NULL ||
+            api->effect_open_web_surface_query == NULL ||
+            api->effect_open_web_surface_param_count == NULL ||
+            api->effect_open_web_surface_param == NULL ||
+            api->effect_open_web_surface_state_count == NULL ||
+            api->effect_open_web_surface_state_value == NULL) {
+          status = NUX_MACHINE_JNI_UNAVAILABLE;
+          goto fail_effects;
+        }
+        NuxMachineStr r = {NULL, 0};
+        status = api->effect_open_web_surface_route(box->session, i, &r);
+        if (status != NUX_MACHINE_OK) goto fail_effects;
+        route = copy_utf8_string(env, r);
+
+        NuxMachineStr q = {NULL, 0};
+        status = api->effect_open_web_surface_query(box->session, i, &q);
+        if (status != NUX_MACHINE_OK) {
+          if (route != NULL) (*env)->DeleteLocalRef(env, route);
+          goto fail_effects;
+        }
+        web_query = copy_utf8_string(env, q);
+
+        size_t pcount = 0;
+        status = api->effect_open_web_surface_param_count(box->session, i, &pcount);
+        if (status != NUX_MACHINE_OK || pcount > (size_t)INT32_MAX) {
+          if (web_query != NULL) (*env)->DeleteLocalRef(env, web_query);
+          if (route != NULL) (*env)->DeleteLocalRef(env, route);
+          status = status != NUX_MACHINE_OK ? status : NUX_MACHINE_OUT_OF_RANGE;
+          goto fail_effects;
+        }
+        web_param_names = (*env)->NewObjectArray(env, (jsize)pcount, str_cls, NULL);
+        web_param_values = (*env)->NewObjectArray(env, (jsize)pcount, str_cls, NULL);
+        if (clear_jni_exception(env) || web_param_names == NULL || web_param_values == NULL) {
+          if (web_param_values != NULL) (*env)->DeleteLocalRef(env, web_param_values);
+          if (web_param_names != NULL) (*env)->DeleteLocalRef(env, web_param_names);
+          if (web_query != NULL) (*env)->DeleteLocalRef(env, web_query);
+          if (route != NULL) (*env)->DeleteLocalRef(env, route);
+          status = NUX_MACHINE_NULL_ARGUMENT;
+          goto fail_effects;
+        }
+        for (size_t p = 0; p < pcount; p++) {
+          NuxMachineStr pname = {NULL, 0};
+          NuxMachineStr pval = {NULL, 0};
+          status = api->effect_open_web_surface_param(box->session, i, p, &pname, &pval);
+          if (status != NUX_MACHINE_OK) {
+            (*env)->DeleteLocalRef(env, web_param_values);
+            (*env)->DeleteLocalRef(env, web_param_names);
+            if (web_query != NULL) (*env)->DeleteLocalRef(env, web_query);
+            if (route != NULL) (*env)->DeleteLocalRef(env, route);
+            goto fail_effects;
+          }
+          jstring jpn = copy_utf8_string(env, pname);
+          jstring jpv = copy_utf8_string(env, pval);
+          if (jpn == NULL || jpv == NULL) {
+            if (jpv != NULL) (*env)->DeleteLocalRef(env, jpv);
+            if (jpn != NULL) (*env)->DeleteLocalRef(env, jpn);
+            (*env)->DeleteLocalRef(env, web_param_values);
+            (*env)->DeleteLocalRef(env, web_param_names);
+            if (web_query != NULL) (*env)->DeleteLocalRef(env, web_query);
+            if (route != NULL) (*env)->DeleteLocalRef(env, route);
+            status = NUX_MACHINE_NULL_ARGUMENT;
+            goto fail_effects;
+          }
+          (*env)->SetObjectArrayElement(env, web_param_names, (jsize)p, jpn);
+          (*env)->SetObjectArrayElement(env, web_param_values, (jsize)p, jpv);
+          (*env)->DeleteLocalRef(env, jpv);
+          (*env)->DeleteLocalRef(env, jpn);
+          if (clear_jni_exception(env)) {
+            (*env)->DeleteLocalRef(env, web_param_values);
+            (*env)->DeleteLocalRef(env, web_param_names);
+            if (web_query != NULL) (*env)->DeleteLocalRef(env, web_query);
+            if (route != NULL) (*env)->DeleteLocalRef(env, route);
+            status = NUX_MACHINE_NULL_ARGUMENT;
+            goto fail_effects;
+          }
+        }
+        args = read_argument_nodes(env, api, box->session, i, ARG_SOURCE_OPEN_WEB_SURFACE, arg_cls,
+                                   arg_ctor, &status);
+        if (status != NUX_MACHINE_OK) {
+          (*env)->DeleteLocalRef(env, web_param_values);
+          (*env)->DeleteLocalRef(env, web_param_names);
+          if (web_query != NULL) (*env)->DeleteLocalRef(env, web_query);
+          if (route != NULL) (*env)->DeleteLocalRef(env, route);
+          goto fail_effects;
+        }
         break;
       }
       case NUX_MACHINE_ROW_WAKE_AT: {
@@ -2304,13 +2467,23 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReadEffects(
     if (args == NULL) {
       args = (*env)->NewObjectArray(env, 0, arg_cls, NULL);
     }
-    jobject row_obj = (args != NULL)
+    if (web_param_names == NULL) {
+      web_param_names = (*env)->NewObjectArray(env, 0, str_cls, NULL);
+    }
+    if (web_param_values == NULL) {
+      web_param_values = (*env)->NewObjectArray(env, 0, str_cls, NULL);
+    }
+    jobject row_obj = (args != NULL && web_param_names != NULL && web_param_values != NULL)
                           ? (*env)->NewObject(env, effect_cls, effect_ctor, (jint)kind, route,
                                               instance, presentation, has_reason, reason,
                                               call_record, call_gen, call_counter, extern_name,
                                               awaited, place, has_moment, moment_ms, code, args,
-                                              call_library)
+                                              call_library, web_query, web_param_names,
+                                              web_param_values)
                           : NULL;
+    if (web_param_values != NULL) (*env)->DeleteLocalRef(env, web_param_values);
+    if (web_param_names != NULL) (*env)->DeleteLocalRef(env, web_param_names);
+    if (web_query != NULL) (*env)->DeleteLocalRef(env, web_query);
     if (call_library != NULL) (*env)->DeleteLocalRef(env, call_library);
     if (args != NULL) (*env)->DeleteLocalRef(env, args);
     if (extern_name != NULL) (*env)->DeleteLocalRef(env, extern_name);
@@ -2325,6 +2498,7 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReadEffects(
     (*env)->DeleteLocalRef(env, row_obj);
   }
 
+  (*env)->DeleteLocalRef(env, str_cls);
   (*env)->DeleteLocalRef(env, arg_cls);
   (*env)->DeleteLocalRef(env, effect_cls);
   set_status_out(env, status_out, NUX_MACHINE_OK);
@@ -2332,6 +2506,7 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReadEffects(
 
 fail_effects:
   (*env)->DeleteLocalRef(env, out);
+  (*env)->DeleteLocalRef(env, str_cls);
   (*env)->DeleteLocalRef(env, arg_cls);
   (*env)->DeleteLocalRef(env, effect_cls);
   set_status_out(env, status_out, status);
@@ -3558,4 +3733,157 @@ cleanup_manifest_sig:
     (*env)->ReleaseByteArrayElements(env, manifest_bytes, man_ptr, JNI_ABORT);
   }
   return (jint)status;
+}
+
+// ============================================================================
+// Web surface cross-surface handoff
+// ============================================================================
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeStartEntrySurface(
+    JNIEnv *env, jobject self, jlong handle, jint start_index, jintArray status_out) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->start_entry_surface == NULL) {
+    set_status_out(env, status_out, NUX_MACHINE_JNI_UNAVAILABLE);
+    return NUX_MACHINE_ENTRY_SURFACE_CLIENT;
+  }
+  if (handle == 0) {
+    set_status_out(env, status_out, NUX_MACHINE_NOT_A_SESSION);
+    return NUX_MACHINE_ENTRY_SURFACE_CLIENT;
+  }
+  if (start_index < 0) {
+    set_status_out(env, status_out, NUX_MACHINE_OUT_OF_RANGE);
+    return NUX_MACHINE_ENTRY_SURFACE_CLIENT;
+  }
+  SessionBox *box = from_box_handle(handle);
+  uint32_t surface = NUX_MACHINE_ENTRY_SURFACE_CLIENT;
+  uint32_t status = api->start_entry_surface(box->session, (size_t)start_index, &surface);
+  set_status_out(env, status_out, status);
+  return (jint)surface;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeIsWaitingWebSurface(
+    JNIEnv *env, jobject self, jlong handle, jintArray status_out) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->is_waiting_web_surface == NULL) {
+    set_status_out(env, status_out, NUX_MACHINE_JNI_UNAVAILABLE);
+    return JNI_FALSE;
+  }
+  if (handle == 0) {
+    set_status_out(env, status_out, NUX_MACHINE_NOT_A_SESSION);
+    return JNI_FALSE;
+  }
+  SessionBox *box = from_box_handle(handle);
+  bool waiting = false;
+  uint32_t status = api->is_waiting_web_surface(box->session, &waiting);
+  set_status_out(env, status_out, status);
+  return (status == NUX_MACHINE_OK && waiting) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeWebSurfaceResume(
+    JNIEnv *env, jobject self, jlong handle, jbyteArray route_utf8, jobjectArray params_utf8,
+    jbyteArray state_json_utf8, jint mode, jlong now_millis) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->web_surface_resume == NULL) {
+    return (jint)NUX_MACHINE_JNI_UNAVAILABLE;
+  }
+  if (handle == 0) return (jint)NUX_MACHINE_NOT_A_SESSION;
+  if (route_utf8 == NULL || state_json_utf8 == NULL) return (jint)NUX_MACHINE_NULL_ARGUMENT;
+
+  jsize route_len = (*env)->GetArrayLength(env, route_utf8);
+  jbyte *route_ptr = route_len > 0 ? (*env)->GetByteArrayElements(env, route_utf8, NULL) : NULL;
+  if (route_len > 0 && route_ptr == NULL) return (jint)NUX_MACHINE_NULL_ARGUMENT;
+
+  jsize state_len = (*env)->GetArrayLength(env, state_json_utf8);
+  jbyte *state_ptr =
+      state_len > 0 ? (*env)->GetByteArrayElements(env, state_json_utf8, NULL) : NULL;
+  if (state_len > 0 && state_ptr == NULL) {
+    if (route_ptr != NULL) (*env)->ReleaseByteArrayElements(env, route_utf8, route_ptr, JNI_ABORT);
+    return (jint)NUX_MACHINE_NULL_ARGUMENT;
+  }
+
+  jsize param_count = (params_utf8 != NULL) ? (*env)->GetArrayLength(env, params_utf8) : 0;
+  NuxMachineStr *c_params = NULL;
+  jbyteArray *param_arrs = NULL;
+  jbyte **param_ptrs = NULL;
+  bool ok = true;
+
+  if (param_count > 0) {
+    c_params = calloc((size_t)param_count, sizeof(NuxMachineStr));
+    param_arrs = calloc((size_t)param_count, sizeof(jbyteArray));
+    param_ptrs = calloc((size_t)param_count, sizeof(jbyte *));
+    if (c_params == NULL || param_arrs == NULL || param_ptrs == NULL) {
+      ok = false;
+    } else {
+      for (jsize i = 0; i < param_count; i++) {
+        jbyteArray elem = (jbyteArray)(*env)->GetObjectArrayElement(env, params_utf8, i);
+        if (clear_jni_exception(env) || elem == NULL) {
+          if (elem != NULL) (*env)->DeleteLocalRef(env, elem);
+          ok = false;
+          break;
+        }
+        param_arrs[i] = elem;
+        jsize plen = (*env)->GetArrayLength(env, elem);
+        if (plen > 0) {
+          jbyte *pptr = (*env)->GetByteArrayElements(env, elem, NULL);
+          if (pptr == NULL) {
+            ok = false;
+            break;
+          }
+          param_ptrs[i] = pptr;
+          c_params[i].ptr = (const uint8_t *)pptr;
+          c_params[i].len = (size_t)plen;
+        }
+      }
+    }
+  }
+
+  uint32_t status = NUX_MACHINE_NULL_ARGUMENT;
+  if (ok) {
+    SessionBox *box = from_box_handle(handle);
+    NuxMachineStr c_route = {(const uint8_t *)route_ptr, (size_t)route_len};
+    NuxMachineStr c_state = {(const uint8_t *)state_ptr, (size_t)state_len};
+    status = api->web_surface_resume(box->session, c_route, c_params, (size_t)param_count, c_state,
+                                     (uint32_t)mode, (int64_t)now_millis);
+  }
+
+  if (param_arrs != NULL && param_ptrs != NULL) {
+    for (jsize i = 0; i < param_count; i++) {
+      if (param_ptrs[i] != NULL) {
+        (*env)->ReleaseByteArrayElements(env, param_arrs[i], param_ptrs[i], JNI_ABORT);
+      }
+      if (param_arrs[i] != NULL) {
+        (*env)->DeleteLocalRef(env, param_arrs[i]);
+      }
+    }
+  }
+  free(param_ptrs);
+  free(param_arrs);
+  free(c_params);
+  if (state_ptr != NULL) {
+    (*env)->ReleaseByteArrayElements(env, state_json_utf8, state_ptr, JNI_ABORT);
+  }
+  if (route_ptr != NULL) {
+    (*env)->ReleaseByteArrayElements(env, route_utf8, route_ptr, JNI_ABORT);
+  }
+  return (jint)status;
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeWebSurfaceCancel(
+    JNIEnv *env, jobject self, jlong handle, jlong now_millis) {
+  (void)env;
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->web_surface_cancel == NULL) {
+    return (jint)NUX_MACHINE_JNI_UNAVAILABLE;
+  }
+  if (handle == 0) return (jint)NUX_MACHINE_NOT_A_SESSION;
+  SessionBox *box = from_box_handle(handle);
+  return (jint)api->web_surface_cancel(box->session, (int64_t)now_millis);
 }

@@ -1,6 +1,5 @@
 package ai.nuxie.sdk.nux
 
-import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -124,8 +123,6 @@ internal class NuxStore(
         }
     }
 
-    private val webProductIds = ConcurrentHashMap<String, String>()
-
     override suspend fun warmForStart() {
         service.warmForStart()
     }
@@ -136,14 +133,6 @@ internal class NuxStore(
             if (id.isNullOrEmpty()) {
                 CompletableDeferred(NuxMachineReply.Failure(noProduct("no Google Play product is named")))
             } else {
-                val webId = (call.arguments.firstOrNull { it.name == "web" }?.value as? NuxMachineValue.TextValue)
-                    ?.value
-                    ?.trim()
-                if (!webId.isNullOrEmpty()) {
-                    webProductIds[id] = webId
-                } else {
-                    webProductIds.remove(id)
-                }
                 scope.async { fetchProductWithTimeout(id) }
             }
         }
@@ -153,18 +142,7 @@ internal class NuxStore(
             if (id.isNullOrEmpty()) {
                 CompletableDeferred(NuxMachineReply.Failure(noProduct("the purchase names no product")))
             } else {
-                val explicitCheckout = extractCheckoutMode(call.arguments)
-                val mappedWebId = webProductIds[id]
-                val breakoutProductId = when (explicitCheckout) {
-                    "web_breakout" -> mappedWebId ?: id
-                    "native" -> null
-                    else -> if (service.prefersWebBreakout) mappedWebId else null
-                }
-                if (breakoutProductId != null) {
-                    scope.async { purchaseViaWebBreakout(nativeProductId = id, webProductId = breakoutProductId) }
-                } else {
-                    scope.async { purchaseWithTimeout(id) }
-                }
+                scope.async { purchaseWithTimeout(id) }
             }
         }
         "restore" -> scope.async {
@@ -172,35 +150,6 @@ internal class NuxStore(
         }
         else -> CompletableDeferred<NuxMachineReply>().apply {
             completeExceptionally(NuxMachineStoreFault.UnknownExtern(call.externName))
-        }
-    }
-
-    private fun extractCheckoutMode(arguments: List<NuxMachineValue.NamedField>): String? {
-        val value = arguments.firstOrNull { it.name == "checkout" }?.value ?: return null
-        val raw = when (value) {
-            is NuxMachineValue.EnumValue -> value.name
-            is NuxMachineValue.TextValue -> value.value
-            else -> return null
-        }.trim()
-        return raw.ifEmpty { null }
-    }
-
-    private suspend fun purchaseViaWebBreakout(
-        nativeProductId: String,
-        webProductId: String,
-    ): NuxMachineReply {
-        return try {
-            val status = service.purchaseViaWebBreakout(
-                nativeProductId = nativeProductId,
-                webProductId = webProductId,
-                person = person,
-                publication = publication,
-            )
-            NuxMachineReply.Purchase(status)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Throwable) {
-            NuxMachineReply.Failure(failure(error))
         }
     }
 

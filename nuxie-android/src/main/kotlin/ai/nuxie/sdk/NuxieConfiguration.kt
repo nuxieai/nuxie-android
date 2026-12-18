@@ -25,9 +25,6 @@ class NuxieConfiguration(val apiKey: String) {
 
     var purchaseHandlingMode: PurchaseHandlingMode = PurchaseHandlingMode.NUXIE_MANAGED
 
-    /** Controls how native Experience `purchase()` actions route when a product defines a `web` ID. */
-    var webCheckoutRouting: WebCheckoutRouting = WebCheckoutRouting.EXPERIENCE_CONTROLLED
-
     var purchaseDelegate: NuxiePurchaseDelegate? = null
 
     /**
@@ -78,20 +75,6 @@ enum class NuxieEnvironment {
             PRODUCTION -> WebFunnelEndpoints.PRODUCTION
             DEVELOPMENT -> WebFunnelEndpoints.STAGING
         }
-}
-
-enum class WebCheckoutRouting {
-    /**
-     * Native Experience `purchase()` actions use Google Play Billing unless the Experience
-     * explicitly requests `checkout = "web_breakout"` (default).
-     */
-    EXPERIENCE_CONTROLLED,
-
-    /**
-     * Native Experience `purchase()` actions route through Web Breakout whenever the product
-     * declares a `web` identifier, unless the Experience explicitly requests `checkout = "native"`.
-     */
-    PREFER_WEB_BREAKOUT,
 }
 
 enum class LogLevel {

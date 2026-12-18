@@ -19,12 +19,16 @@ import ai.nuxie.sdk.runtime.NUX_MACHINE_PLACE_SERVER
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ROW_CALL
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ROW_DISMISS
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ROW_END
+import ai.nuxie.sdk.runtime.NUX_MACHINE_ROW_OPEN_WEB_SURFACE
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ROW_WAKE_AT
 import ai.nuxie.sdk.runtime.NUX_MACHINE_UNKNOWN_CALL
+import ai.nuxie.sdk.runtime.NUX_MACHINE_VALUE_NUMBER
+import ai.nuxie.sdk.runtime.NUX_MACHINE_VALUE_TEXT
 import ai.nuxie.sdk.runtime.NUX_PLAYER_PRESS_CHANGE
 import ai.nuxie.sdk.runtime.NUX_PLAYER_PRESS_TAP
 import ai.nuxie.sdk.runtime.NativeCallResult
 import ai.nuxie.sdk.runtime.NativeFocusInput
+import ai.nuxie.sdk.runtime.NativeMachineArgument
 import ai.nuxie.sdk.runtime.NativeMachineDetent
 import ai.nuxie.sdk.runtime.NativeMachineEffect
 import ai.nuxie.sdk.runtime.NativeMachinePresented
@@ -57,6 +61,7 @@ import ai.nuxie.sdk.runtime.RecordingMachineNativeApi
 import ai.nuxie.sdk.runtime.VideoViewport
 import ai.nuxie.sdk.runtime.activeMachineVideoDecoder
 import ai.nuxie.sdk.runtime.inertMachineVideoDecoder
+import ai.nuxie.sdk.webfunnel.WebReturnMode
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
@@ -2674,6 +2679,118 @@ class NuxMachineEdgeTest {
         assertEquals(2, attempts)
         assertEquals(1, edge.openPageCount)
         assertArrayEquals(shaderBytes, runtimeNative.registeredTrustedShaderBytes["assets/recover.shader"])
+        edge.close()
+    }
+
+    @Test
+    fun openWebSurfaceRowDispatchesOpenerResumesAndRollsBackOnFailure() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val openedRequests = mutableListOf<NuxWebSurfaceOpenRequest>()
+        var openerShouldSucceed = true
+        val machineApi = RecordingMachineNativeApi().apply {
+            effectsResult = arrayOf(
+                NativeMachineEffect(
+                    kind = NUX_MACHINE_ROW_OPEN_WEB_SURFACE,
+                    route = "checkout",
+                    instance = 0L,
+                    presentation = 0,
+                    hasReason = false,
+                    reason = null,
+                    callRecord = 0L,
+                    callGeneration = 0,
+                    callCounter = 0L,
+                    externName = null,
+                    awaited = false,
+                    place = 0,
+                    hasMoment = false,
+                    momentMillis = 0L,
+                    endOrNoteCode = 0,
+                    arguments = arrayOf(
+                        NativeMachineArgument("step", NUX_MACHINE_VALUE_NUMBER, false, 2.0, 0L, "", 0),
+                        NativeMachineArgument("goal", NUX_MACHINE_VALUE_TEXT, false, 0.0, 0L, "sleep", 0),
+                    ),
+                    webQuery = "promo=SPRING",
+                    webParamNames = arrayOf("plan"),
+                    webParamValues = arrayOf("annual"),
+                ),
+            )
+            isWaitingWebSurfaceResult = true
+        }
+        val runtimeNative = FakeTypedRuntimeNative()
+        val edge = NuxMachineEdge(
+            session = NuxMachineNativeSession.open(byteArrayOf(1), machineApi),
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = { _ -> },
+            onReport = {},
+            runtime = NuxieRuntime(runtimeNative),
+            dispatcher = dispatcher,
+            onOpenWebSurface = { request ->
+                openedRequests.add(request)
+                openerShouldSucceed
+            },
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1_000L)
+        advanceUntilIdle()
+
+        assertEquals(1, openedRequests.size)
+        val req = openedRequests.single()
+        assertEquals("checkout", req.targetRoute)
+        assertEquals(mapOf("plan" to "annual"), req.targetParams)
+        assertEquals("promo=SPRING", req.targetQuery)
+        assertEquals(mapOf("step" to 2.0, "goal" to "sleep"), req.persistedState)
+        assertEquals(0, machineApi.webSurfaceCancelCount)
+        assertTrue(edge.isWaitingWebSurface())
+
+        // Resume delivers route/params/state/mode to the native session.
+        machineApi.effectsResult = emptyArray()
+        assertTrue(
+            edge.webSurfaceResume(
+                route = "done",
+                params = listOf("ord_42"),
+                stateJson = """{"paid":true}""",
+                returnMode = WebReturnMode.REPLACE,
+                nowMillis = 2_000L,
+            ),
+        )
+        assertEquals("done", machineApi.lastWebSurfaceResumeRoute)
+        assertEquals(listOf("ord_42"), machineApi.lastWebSurfaceResumeParams)
+
+        // When the opener fails, the edge automatically cancels the waiting web surface handoff.
+        openerShouldSucceed = false
+        machineApi.onWebSurfaceCancel = { machineApi.effectsResult = emptyArray() }
+        machineApi.effectsResult = arrayOf(
+            NativeMachineEffect(
+                kind = NUX_MACHINE_ROW_OPEN_WEB_SURFACE,
+                route = "checkout_retry",
+                instance = 0L,
+                presentation = 0,
+                hasReason = false,
+                reason = null,
+                callRecord = 0L,
+                callGeneration = 0,
+                callCounter = 0L,
+                externName = null,
+                awaited = false,
+                place = 0,
+                hasMoment = false,
+                momentMillis = 0L,
+                endOrNoteCode = 0,
+                arguments = emptyArray(),
+            ),
+        )
+        edge.wake(nowMillis = 3_000L)
+        advanceUntilIdle()
+        assertEquals(2, openedRequests.size)
+        assertEquals(1, machineApi.webSurfaceCancelCount)
         edge.close()
     }
 }

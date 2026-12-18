@@ -111,7 +111,18 @@ internal object NuxMachineNativeBridge {
 
     external fun nativeStartEvents(handle: Long, statusOut: IntArray): Array<NativeMachineStartEvent>?
     external fun nativeStartEntryClientReads(handle: Long, startIndex: Int, statusOut: IntArray): IntArray?
+    external fun nativeStartEntrySurface(handle: Long, startIndex: Int, statusOut: IntArray): Int
     external fun nativeRecordOpen(handle: Long, statusOut: IntArray): Boolean
+    external fun nativeIsWaitingWebSurface(handle: Long, statusOut: IntArray): Boolean
+    external fun nativeWebSurfaceResume(
+        handle: Long,
+        routeUtf8: ByteArray,
+        paramsUtf8: Array<ByteArray>,
+        stateJsonUtf8: ByteArray,
+        mode: Int,
+        nowMillis: Long,
+    ): Int
+    external fun nativeWebSurfaceCancel(handle: Long, nowMillis: Long): Int
 
     external fun nativeSetClock(
         handle: Long,

@@ -5,7 +5,8 @@ import java.net.URLDecoder
 import java.util.Locale
 
 /**
- * Parses and validates Web2App claim handoff URLs, base64url claim tokens, and Breakout entry URLs.
+ * Parses and validates Web-to-App claim handoff URLs (`/r/<token>`), base64url claim tokens,
+ * and hosted web session URLs.
  *
  * Raw tokens are never logged by helpers in this object.
  */

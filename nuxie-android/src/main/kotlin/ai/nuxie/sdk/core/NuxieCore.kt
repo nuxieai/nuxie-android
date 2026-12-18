@@ -2,7 +2,6 @@ package ai.nuxie.sdk.core
 
 import ai.nuxie.sdk.LogLevel
 import ai.nuxie.sdk.NuxieEnvironment
-import ai.nuxie.sdk.WebCheckoutRouting
 import ai.nuxie.sdk.billing.AndroidTestStoreChoices
 import ai.nuxie.sdk.billing.BillingClientAdapterFactory
 import ai.nuxie.sdk.billing.FilePurchaseEvidenceStore
@@ -39,6 +38,7 @@ import ai.nuxie.sdk.nux.NuxMachineAddressRouter
 import ai.nuxie.sdk.nux.NuxProductDiskCache
 import ai.nuxie.sdk.nux.NuxPublication
 import ai.nuxie.sdk.nux.NuxTrustRoots
+import ai.nuxie.sdk.nux.NuxWebSurfaceOpener
 import ai.nuxie.sdk.nux.NuxWithdrawal
 import ai.nuxie.sdk.nux.NuxieStoreService
 import ai.nuxie.sdk.nux.NuxieTrackService
@@ -90,7 +90,6 @@ internal class NuxieCore(
     val featureInfo: FeatureInfo = FeatureInfo(),
     purchaseDelegate: NuxiePurchaseDelegate? = null,
     purchaseHandlingMode: PurchaseHandlingMode = PurchaseHandlingMode.NUXIE_MANAGED,
-    val webCheckoutRouting: WebCheckoutRouting = WebCheckoutRouting.EXPERIENCE_CONTROLLED,
     val testStoreEnabled: Boolean = false,
     val experiencesEnabled: Boolean = true,
     apiEndpointOverride: URL? = null,
@@ -117,7 +116,7 @@ internal class NuxieCore(
     internal class Overrides(
         val syncApi: NuxieSyncApiClient? = null,
         val webFunnelApi: WebFunnelApiClient? = null,
-        val openBreakoutUrl: ((Activity, String) -> Boolean)? = null,
+        val openWebSessionUrl: ((Activity, String) -> Boolean)? = null,
         val webFunnelSleepMillis: (suspend (Long) -> Unit)? = null,
         val syncCoordinatorConfiguration: SyncCoordinatorConfiguration? = null,
         val nowMillis: (() -> Long)? = null,
@@ -298,8 +297,13 @@ internal class NuxieCore(
         scope = producerScope,
         nowMillis = nowMillis,
         sleepMillis = overrides.webFunnelSleepMillis ?: ::delay,
-        openBreakoutUrl = overrides.openBreakoutUrl ?: WebFunnelService::defaultOpenBreakoutUrl,
+        openWebSessionUrl = overrides.openWebSessionUrl ?: WebFunnelService::defaultOpenWebSessionUrl,
         onClaimRedeemed = onWebClaimRedeemed,
+        onWebSurfaceReturn = { webReturn ->
+            val runner = nuxExperiences ?: return@WebFunnelService
+            awaitNuxReady()
+            runner.handleWebSurfaceReturn(webReturn)
+        },
     )
 
     val purchases: PurchaseService = PurchaseService(
@@ -369,7 +373,7 @@ internal class NuxieCore(
             }
         },
         onActivityResumedAfterPause = {
-            if (!effectiveSuppressBackgroundWork && webFunnel.hasActivePurchaseWaiter()) {
+            if (!effectiveSuppressBackgroundWork && webFunnel.hasPendingWebSession()) {
                 webFunnel.scheduleForegroundReconciliation()
             }
         },
@@ -480,8 +484,6 @@ internal class NuxieCore(
                     activityProvider = { lifecycleCoordinator.purchaseActivity() },
                     testStore = testStore,
                     productCache = productCache,
-                    webFunnel = webFunnel,
-                    webCheckoutRouting = webCheckoutRouting,
                 ),
                 tracks = NuxieTrackService(
                     syncCoordinator = syncCoordinator,
@@ -494,6 +496,15 @@ internal class NuxieCore(
                     fallbackAssetBaseUrl = apiEndpoint,
                     publicationTrustRoots = NuxTrustRoots.keys(environment, allowDebugKeys = isDebuggableApp),
                 ),
+                webSurfaceOpener = NuxWebSurfaceOpener { publication, person, request, onSessionReady ->
+                    webFunnel.openWebSurfaceForExperience(
+                        activityProvider = { lifecycleCoordinator.purchaseActivity() },
+                        publication = publication,
+                        person = person,
+                        request = request,
+                        onSessionReady = onSessionReady,
+                    )
+                },
             )
             // Serialize initial identity + runner.begin on the FIFO facade lane before
             // SdkLifecycle publishes `graph` so an immediate post-setup `identify()` or

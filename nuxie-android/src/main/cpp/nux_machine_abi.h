@@ -216,6 +216,17 @@ enum {
   NUX_MACHINE_ROW_NOTE = 8,
   NUX_MACHINE_ROW_HAND_OVER = 9,
   NUX_MACHINE_ROW_SAVE = 10,
+  NUX_MACHINE_ROW_OPEN_WEB_SURFACE = 11,
+};
+enum {
+  NUX_MACHINE_ENTRY_SURFACE_CLIENT = 0,
+  NUX_MACHINE_ENTRY_SURFACE_SERVER = 1,
+  NUX_MACHINE_ENTRY_SURFACE_WEB = 2,
+};
+enum {
+  NUX_MACHINE_WEB_RETURN_PUSH = 0,
+  NUX_MACHINE_WEB_RETURN_REPLACE = 1,
+  NUX_MACHINE_WEB_RETURN_GO = 2,
 };
 enum {
   NUX_MACHINE_PRESENTATION_PUSH = 0,
@@ -299,6 +310,8 @@ uint32_t nux_machine_start_event(const NuxMachineSession *session, size_t index,
                                  NuxMachineStr *out_event, uint32_t *out_place);
 uint32_t nux_machine_start_entry_client_reads(const NuxMachineSession *session, size_t start_index,
                                                  uint32_t *out_read_ids, size_t capacity, size_t *out_count);
+uint32_t nux_machine_start_entry_surface(const NuxMachineSession *session, size_t start_index,
+                                         uint32_t *out_surface);
 uint32_t nux_machine_start(NuxMachineSession *session, NuxMachineStr event, int64_t now,
                            NuxMachineStr *out_declined);
 uint32_t nux_machine_resume(NuxMachineSession *session, int64_t now, bool *out_resumed);
@@ -422,12 +435,31 @@ uint32_t nux_machine_effect_save_value_count(const NuxMachineSession *session, s
                                              size_t *out_count);
 uint32_t nux_machine_effect_save_value(const NuxMachineSession *session, size_t index, size_t node,
                                        NuxMachineArgument *out_value);
+uint32_t nux_machine_effect_open_web_surface_route(const NuxMachineSession *session, size_t index,
+                                                   NuxMachineStr *out_route);
+uint32_t nux_machine_effect_open_web_surface_query(const NuxMachineSession *session, size_t index,
+                                                   NuxMachineStr *out_query);
+uint32_t nux_machine_effect_open_web_surface_param_count(const NuxMachineSession *session,
+                                                         size_t index, size_t *out_count);
+uint32_t nux_machine_effect_open_web_surface_param(const NuxMachineSession *session, size_t index,
+                                                   size_t param_index, NuxMachineStr *out_name,
+                                                   NuxMachineStr *out_value);
+uint32_t nux_machine_effect_open_web_surface_state_count(const NuxMachineSession *session,
+                                                         size_t index, size_t *out_count);
+uint32_t nux_machine_effect_open_web_surface_state_value(const NuxMachineSession *session,
+                                                         size_t index, size_t node,
+                                                         NuxMachineArgument *out_value);
+uint32_t nux_machine_web_surface_resume(NuxMachineSession *session, NuxMachineStr route,
+                                        const NuxMachineStr *params, size_t param_count,
+                                        NuxMachineStr state_json, uint32_t mode, int64_t now);
+uint32_t nux_machine_web_surface_cancel(NuxMachineSession *session, int64_t now);
 uint32_t nux_machine_effect_wake_at(const NuxMachineSession *session, size_t index,
                                     bool *out_has_moment, int64_t *out_moment);
 uint32_t nux_machine_effect_end(const NuxMachineSession *session, size_t index, uint32_t *out_reason,
                                 bool *out_has_fault, NuxMachineStr *out_fault);
 uint32_t nux_machine_effect_note(const NuxMachineSession *session, size_t index, uint32_t *out_kind);
 uint32_t nux_machine_record_open(const NuxMachineSession *session, bool *out_open);
+uint32_t nux_machine_is_waiting_web_surface(const NuxMachineSession *session, bool *out_waiting);
 uint32_t nux_machine_top_route(const NuxMachineSession *session, bool *out_has_route,
                                NuxMachineStr *out_route, uint64_t *out_instance);
 uint32_t nux_machine_presented_count(const NuxMachineSession *session, size_t *out_count);

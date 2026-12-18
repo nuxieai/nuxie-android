@@ -1,5 +1,6 @@
 package ai.nuxie.sdk.nux
 
+import ai.nuxie.sdk.webfunnel.WebReturnMode
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
@@ -120,6 +121,7 @@ class NuxMachineSheetPresenterTest {
         val closings = mutableListOf<Pair<NuxMachineShown, Long>>()
         val navigations = mutableListOf<Pair<String, Long>>()
         val hostFaults = mutableListOf<Pair<NuxMachineHostFault, Long>>()
+        val webSurfaceResumes = mutableListOf<Triple<String, List<String>, String>>()
         var refreshCount = 0
         var closeCount = 0
         var currentPlan: String? = null
@@ -208,6 +210,17 @@ class NuxMachineSheetPresenterTest {
             log.add("hostFault:$fault@$nowMillis")
             hostFaults.add(fault to nowMillis)
             onHostFault(fault, nowMillis)
+        }
+
+        override suspend fun webSurfaceResume(
+            route: String,
+            params: List<String>,
+            stateJson: String,
+            returnMode: WebReturnMode,
+            nowMillis: Long,
+        ): Boolean {
+            webSurfaceResumes.add(Triple(route, params, stateJson))
+            return true
         }
 
         override suspend fun readPlan(): String? = currentPlan
@@ -994,6 +1007,52 @@ class NuxMachineSheetPresenterTest {
         assertTrue("Host dismiss must not dispatch swipe(DOWN)", edge.swipes.isEmpty())
         assertEquals(listOf(root.shown to 5_000L), edge.closings)
         assertEquals(NuxRecordStatus.ENDED, presenter.status)
+        presenter.closeScope()
+    }
+
+    @Test
+    fun resumeWebSurfaceSortsNamedReturnParamsByKeyBeforePassingToEdge() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val root = page(
+            journey = 1L,
+            instance = 10L,
+            route = "root",
+            presentation = NuxMachinePresentation.SHEET,
+        )
+        val host = RecordingSegmentHost()
+        val session = FakeNuxMachineSession()
+        lateinit var edge: FakePresenterEdge
+
+        val presenter = NuxMachineSheetPresenter(
+            segmentHost = host,
+            edgeBuilder = { s, report ->
+                FakePresenterEdge(s, report).also { created ->
+                    edge = created
+                    created.onStart = { _, _, _ ->
+                        report(NuxMachineEdgeReport.Delivered(listOf(root), emptyList()))
+                    }
+                }
+            },
+            mainDispatcher = dispatcher,
+            clockMillis = { 5_000L },
+        )
+
+        presenter.blocked = false
+        presenter.start(NuxRecordStart.Event("launch", emptyMap())) { makeEdge -> makeEdge(session) }
+        advanceUntilIdle()
+
+        val resumed = presenter.resumeWebSurface(
+            returnRoute = "summary",
+            returnParams = linkedMapOf("z" to "last", "a" to "first", "m" to "middle"),
+            persistedState = mapOf("step" to 4),
+            returnMode = WebReturnMode.PUSH,
+        )
+        assertTrue(resumed)
+        assertEquals(1, edge.webSurfaceResumes.size)
+        val (route, params, stateJson) = edge.webSurfaceResumes.single()
+        assertEquals("summary", route)
+        assertEquals(listOf("first", "middle", "last"), params)
+        assertTrue(stateJson.contains("\"step\":4"))
         presenter.closeScope()
     }
 }

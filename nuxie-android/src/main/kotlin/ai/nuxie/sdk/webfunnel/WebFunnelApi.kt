@@ -3,6 +3,7 @@ package ai.nuxie.sdk.webfunnel
 import ai.nuxie.sdk.AppActionValue
 import ai.nuxie.sdk.AppActionValueResolver
 import ai.nuxie.sdk.SdkVersion
+import ai.nuxie.sdk.events.JsonValueConverter
 import ai.nuxie.sdk.logging.NuxieLog as Log
 import ai.nuxie.sdk.network.HttpCancellation
 import ai.nuxie.sdk.network.HttpTransport
@@ -12,6 +13,7 @@ import ai.nuxie.sdk.util.IsoDates
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.URLEncoder
 import java.text.ParsePosition
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -56,22 +58,27 @@ internal interface WebFunnelApiClient {
         distinctId: String,
     ): WebClaimRedemptionResult
 
-    suspend fun prepareBreakout(
-        request: WebBreakoutRequest,
+    suspend fun prepareWebSession(
+        request: WebSessionRequest,
         installId: UUID,
         distinctId: String,
-    ): WebBreakoutSession
+    ): WebSession
+
+    suspend fun getWebSessionStatus(
+        sessionId: String,
+        distinctId: String? = null,
+    ): WebSessionStatus
 }
 
 // MARK: - HTTP Client
 
 /**
- * Low-level HTTP transport for mobile-authenticated `/v1/web/claims/redeem` and
- * `/v1/web/breakouts/prepare` routes hosted on `apps/nuxie-api`.
+ * Low-level HTTP transport for mobile-authenticated `/v1/web/claims/redeem`,
+ * `/v1/web/sessions/prepare`, and `/v1/web/sessions/:id/status` routes hosted on `apps/nuxie-api`.
  *
  * - Sends `Authorization: Bearer <pk_*>` with strict JSON payloads (no `"key"` field in body).
  * - Disables automatic redirects (`followRedirects = false`) so credentials are never leaked.
- * - Never logs raw claim tokens or Breakout entry URLs.
+ * - Never logs raw claim tokens or web session entry URLs.
  */
 internal class WebFunnelApi(
     override val apiKey: String,
@@ -94,57 +101,98 @@ internal class WebFunnelApi(
                 "distinct_id" to JsonPrimitive(distinctId),
             ),
         )
-        val response = performPost(path = "/v1/web/claims/redeem", body = body)
+        val response = performRequest(method = "POST", path = "/v1/web/claims/redeem", body = body)
         validateStatus(response)
         val obj = decodeObject(response)
         return decodeClaimRedemptionResult(obj, response.statusCode)
     }
 
-    override suspend fun prepareBreakout(
-        request: WebBreakoutRequest,
+    override suspend fun prepareWebSession(
+        request: WebSessionRequest,
         installId: UUID,
         distinctId: String,
-    ): WebBreakoutSession {
+    ): WebSession {
         val fields = LinkedHashMap<String, JsonElement>()
         fields["distinct_id"] = JsonPrimitive(distinctId)
         fields["install_id"] = JsonPrimitive(SyncUuid.wire(installId))
-        fields["experience_id"] = JsonPrimitive(request.experienceId)
-        fields["product_id"] = JsonPrimitive(request.productId)
-        request.variantId?.let { fields["variant_id"] = JsonPrimitive(it) }
-        request.locale?.let { fields["locale"] = JsonPrimitive(it) }
-        if (request.screenState.isNotEmpty()) {
-            fields["screen_state"] = JsonObject(
-                request.screenState.mapValues { (_, value) -> encodeActionValue(value) },
-            )
+        request.authoredExperienceId?.let { fields["authored_experience_id"] = JsonPrimitive(it) }
+        request.experienceId?.let { fields["experience_id"] = JsonPrimitive(it) }
+        request.experienceVersionId?.let { fields["experience_version_id"] = JsonPrimitive(it) }
+        request.targetRoute?.let { fields["target_route"] = JsonPrimitive(it) }
+        request.targetParams?.takeIf { it.isNotEmpty() }?.let { params ->
+            fields["target_params"] = JsonObject(params.mapValues { (_, value) -> JsonPrimitive(value) })
         }
+        request.targetQuery?.let { fields["target_query"] = JsonPrimitive(it) }
+        request.persistedState?.takeIf { it.isNotEmpty() }?.let { state ->
+            fields["persisted_state"] = encodePersistedState(state)
+        }
+        request.productId?.let { fields["product_id"] = JsonPrimitive(it) }
+        request.locale?.let { fields["locale"] = JsonPrimitive(it) }
         request.customerEmail?.let { fields["customer_email"] = JsonPrimitive(it) }
 
-        val response = performPost(path = "/v1/web/breakouts/prepare", body = JsonObject(fields))
+        val response = performRequest(
+            method = "POST",
+            path = "/v1/web/sessions/prepare",
+            body = JsonObject(fields),
+        )
         validateStatus(response)
         val obj = decodeObject(response)
-        return decodeBreakoutSession(obj, response.statusCode)
+        return decodeWebSession(obj, response.statusCode)
+    }
+
+    override suspend fun getWebSessionStatus(
+        sessionId: String,
+        distinctId: String?,
+    ): WebSessionStatus {
+        val trimmedId = sessionId.trim()
+        if (!WebClaimUrlParser.isSafeSegment(trimmedId)) {
+            throw WebFunnelException(
+                code = "invalid_request",
+                message = "sessionId must be 1 to 128 ASCII letters, digits, hyphens, or underscores.",
+                isRetryable = false,
+            )
+        }
+        val querySuffix = distinctId?.trim()?.takeIf { it.isNotEmpty() }?.let { id ->
+            val encoded = URLEncoder.encode(id, "UTF-8").replace("+", "%20")
+            "?distinct_id=$encoded"
+        }.orEmpty()
+        val response = performRequest(
+            method = "GET",
+            path = "/v1/web/sessions/$trimmedId/status$querySuffix",
+            body = null,
+        )
+        validateStatus(response)
+        val obj = decodeObject(response)
+        return decodeWebSessionStatus(obj, response.statusCode)
     }
 
     // MARK: - HTTP Mechanics
 
-    private suspend fun performPost(
+    private suspend fun performRequest(
+        method: String,
         path: String,
-        body: JsonObject,
+        body: JsonObject?,
     ): HttpTransport.Response {
         val url = buildUrl(path)
-        val payloadBytes = try {
-            json.encodeToString(JsonObject.serializer(), body).toByteArray(Charsets.UTF_8)
-        } catch (error: Throwable) {
-            throw WebFunnelException(
-                code = "invalid_request",
-                message = "Failed to encode web funnel request body.",
-                isRetryable = false,
-                cause = error,
-            )
+        val payloadBytes = if (body != null) {
+            try {
+                json.encodeToString(JsonObject.serializer(), body).toByteArray(Charsets.UTF_8)
+            } catch (error: Throwable) {
+                throw WebFunnelException(
+                    code = "invalid_request",
+                    message = "Failed to encode web funnel request body.",
+                    isRetryable = false,
+                    cause = error,
+                )
+            }
+        } else {
+            ByteArray(0)
         }
         val headers = LinkedHashMap<String, String>().apply {
             put("Authorization", "Bearer $apiKey")
-            put("Content-Type", "application/json")
+            if (body != null) {
+                put("Content-Type", "application/json")
+            }
             put("Accept", "application/json")
             put("Accept-Encoding", "gzip")
             put("User-Agent", "Nuxie-Android-SDK/${SdkVersion.VALUE}")
@@ -154,7 +202,7 @@ internal class WebFunnelApi(
             url = url,
             headers = headers,
             body = payloadBytes,
-            method = "POST",
+            method = method,
             followRedirects = false,
             cancellation = cancellation,
             connectTimeoutMillis = requestTimeoutMillis,
@@ -293,7 +341,13 @@ internal class WebFunnelApi(
         val personId = obj.stringOrNull("person_id")
         val verifiedEmail = obj.stringOrNull("verified_email")
         val stripeCustomerId = obj.stringOrNull("stripe_customer_id")
-        val breakoutId = obj.stringOrNull("breakout_id")
+        val authoredExperienceId = obj.trimmedStringOrNull("authored_experience_id")
+        val returnRoute = obj.trimmedStringOrNull("return_route")
+        val returnParams = decodeStringMapOrNull(obj["return_params"])
+        val returnMode = obj.trimmedStringOrNull("return_mode")?.let(WebReturnMode::fromWireValue)
+        val persistedState = (obj["persisted_state"] as? JsonObject)?.let(::safeDecodeNativeMap)
+        val sessionId = obj.trimmedStringOrNull("session_id")
+        val cancelled = (obj["cancelled"] as? JsonPrimitive)?.booleanOrNull ?: false
 
         val entitlements = LinkedHashMap<String, Boolean>()
         (obj["entitlements"] as? JsonObject)?.forEach { (key, value) ->
@@ -318,6 +372,9 @@ internal class WebFunnelApi(
             )
         }
 
+        val customerProperties = (obj["customer_properties"] as? JsonObject)
+            ?.let(::safeDecodeNativeMap)
+            ?: emptyMap()
         val webContext = (obj["web_context"] as? JsonObject)?.let(::parseWebContext)
         return WebClaimRedemptionResult(
             status = status,
@@ -328,30 +385,79 @@ internal class WebFunnelApi(
             stripeCustomerId = stripeCustomerId,
             entitlements = entitlements,
             features = features,
+            customerProperties = customerProperties,
             webContext = webContext,
-            breakoutId = breakoutId,
+            authoredExperienceId = authoredExperienceId,
+            returnRoute = returnRoute,
+            returnParams = returnParams,
+            returnMode = returnMode,
+            persistedState = persistedState,
+            sessionId = sessionId,
+            cancelled = cancelled,
         )
     }
 
-    private fun decodeBreakoutSession(obj: JsonObject, statusCode: Int): WebBreakoutSession {
-        val breakoutId = obj.stringOrNull("breakout_id")?.trim()?.takeIf { it.isNotEmpty() }
-            ?: throw decodingFailure("Missing breakout_id field", statusCode)
-        val entryUrl = obj.stringOrNull("entry_url")?.trim()
+    private fun decodeWebSession(obj: JsonObject, statusCode: Int): WebSession {
+        val sessionId = obj.trimmedStringOrNull("session_id")
+            ?: throw decodingFailure("Missing session_id field", statusCode)
+        val sessionUrl = obj.trimmedStringOrNull("session_url")
             ?.takeIf { WebClaimUrlParser.isSafeWebDestination(it) }
-            ?: throw decodingFailure("Invalid or missing entry_url field", statusCode)
+            ?: throw decodingFailure("Invalid or missing session_url field", statusCode)
         val expiresAtMillis = obj.stringOrNull("expires_at")?.let(IsoDates::parseMillis)
             ?: throw decodingFailure("Invalid or missing expires_at field", statusCode)
-        return WebBreakoutSession(
-            breakoutId = breakoutId,
-            entryUrl = entryUrl,
+        val precreatedStripeSessionId = obj.trimmedStringOrNull("precreated_stripe_session_id")
+        return WebSession(
+            sessionId = sessionId,
+            sessionUrl = sessionUrl,
+            expiresAtMillis = expiresAtMillis,
+            precreatedStripeSessionId = precreatedStripeSessionId,
+        )
+    }
+
+    private fun decodeWebSessionStatus(obj: JsonObject, statusCode: Int): WebSessionStatus {
+        val sessionId = obj.trimmedStringOrNull("session_id")
+            ?: throw decodingFailure("Missing session_id field", statusCode)
+        val statusRaw = obj.trimmedStringOrNull("status")
+            ?: throw decodingFailure("Missing status field", statusCode)
+        val status = WebSessionLifecycleStatus.fromWireValue(statusRaw)
+            ?: throw decodingFailure("Unknown web session status: $statusRaw", statusCode)
+        val expiresAtMillis = obj.stringOrNull("expires_at")?.let(IsoDates::parseMillis)
+            ?: throw decodingFailure("Invalid or missing expires_at field", statusCode)
+        val completedAtMillis = obj.stringOrNull("completed_at")?.let(IsoDates::parseMillis)
+        return WebSessionStatus(
+            sessionId = sessionId,
+            status = status,
+            authoredExperienceId = obj.trimmedStringOrNull("authored_experience_id"),
+            targetRoute = obj.trimmedStringOrNull("target_route"),
+            returnRoute = obj.trimmedStringOrNull("return_route"),
+            returnParams = decodeStringMapOrNull(obj["return_params"]),
+            returnMode = obj.trimmedStringOrNull("return_mode")?.let(WebReturnMode::fromWireValue),
+            persistedState = (obj["persisted_state"] as? JsonObject)?.let(::safeDecodeNativeMap),
+            claimToken = obj.trimmedStringOrNull("claim_token"),
+            completedAtMillis = completedAtMillis,
             expiresAtMillis = expiresAtMillis,
         )
     }
 
+    private fun decodeStringMapOrNull(element: JsonElement?): Map<String, String>? {
+        val obj = element as? JsonObject ?: return null
+        val out = LinkedHashMap<String, String>(obj.size)
+        for ((key, value) in obj) {
+            val primitive = value as? JsonPrimitive ?: continue
+            if (primitive.isString) {
+                out[key] = primitive.content
+            }
+        }
+        return out
+    }
+
+    private fun safeDecodeNativeMap(obj: JsonObject): Map<String, Any?> =
+        runCatching { JsonValueConverter.toNativeMap(obj) }.getOrElse { emptyMap() }
+
     private fun parseWebContext(raw: JsonObject): WebClaimContext {
-        val experienceId = raw.stringOrNull("experience_id")?.trim()?.takeIf { it.isNotEmpty() }
-        val productId = raw.stringOrNull("product_id")?.trim()?.takeIf { it.isNotEmpty() }
-        val returnScreen = raw.stringOrNull("return_screen")?.trim()?.takeIf { it.isNotEmpty() }
+        val experienceId = raw.trimmedStringOrNull("experience_id")
+        val productId = raw.trimmedStringOrNull("product_id")
+        val returnScreen = raw.trimmedStringOrNull("return_screen")
 
         val quizAnswers = LinkedHashMap<String, AppActionValue>()
         (raw["quiz_answers"] as? JsonObject)?.forEach { (key, value) ->
@@ -395,20 +501,116 @@ internal class WebFunnelApi(
         is JsonObject, is JsonArray -> AppActionValueResolver.resolved(element)
     }
 
-    private fun encodeActionValue(value: AppActionValue): JsonPrimitive = when (value) {
-        is AppActionValue.String -> JsonPrimitive(value.value)
-        is AppActionValue.Int -> JsonPrimitive(value.value)
-        is AppActionValue.Double -> {
-            if (!value.value.isFinite()) {
-                throw WebFunnelException(
-                    code = "invalid_request",
-                    message = "screenState numbers must be finite.",
-                    isRetryable = false,
-                )
-            }
-            JsonPrimitive(value.value)
+    private fun encodePersistedState(state: Map<String, Any?>): JsonObject {
+        val out = LinkedHashMap<String, JsonElement>(state.size)
+        for ((key, value) in state) {
+            out[key] = encodeStateValue(value, depth = 0)
         }
-        is AppActionValue.Bool -> JsonPrimitive(value.value)
+        return JsonObject(out)
+    }
+
+    private fun encodeStateValue(value: Any?, depth: Int): JsonElement {
+        if (depth > MAX_STATE_DEPTH) {
+            throw WebFunnelException(
+                code = "invalid_request",
+                message = "persistedState exceeds maximum nesting depth of $MAX_STATE_DEPTH.",
+                isRetryable = false,
+            )
+        }
+        return when (value) {
+            null -> JsonNull
+            is Boolean -> JsonPrimitive(value)
+            is String -> JsonPrimitive(value)
+            is Char -> JsonPrimitive(value.toString())
+            is Byte -> JsonPrimitive(value)
+            is Short -> JsonPrimitive(value)
+            is Int -> JsonPrimitive(value)
+            is Long -> JsonPrimitive(value)
+            is Float -> {
+                if (!value.isFinite()) {
+                    throw WebFunnelException(
+                        code = "invalid_request",
+                        message = "persistedState numbers must be finite.",
+                        isRetryable = false,
+                    )
+                }
+                JsonPrimitive(value)
+            }
+            is Double -> {
+                if (!value.isFinite()) {
+                    throw WebFunnelException(
+                        code = "invalid_request",
+                        message = "persistedState numbers must be finite.",
+                        isRetryable = false,
+                    )
+                }
+                JsonPrimitive(value)
+            }
+            is AppActionValue.String -> JsonPrimitive(value.value)
+            is AppActionValue.Int -> JsonPrimitive(value.value)
+            is AppActionValue.Bool -> JsonPrimitive(value.value)
+            is AppActionValue.Double -> {
+                if (!value.value.isFinite()) {
+                    throw WebFunnelException(
+                        code = "invalid_request",
+                        message = "persistedState numbers must be finite.",
+                        isRetryable = false,
+                    )
+                }
+                JsonPrimitive(value.value)
+            }
+            is JsonElement -> validateJsonElement(value, depth)
+            is Iterable<*> -> JsonArray(value.map { encodeStateValue(it, depth + 1) })
+            is Array<*> -> JsonArray(value.map { encodeStateValue(it, depth + 1) })
+            is Map<*, *> -> {
+                val mapped = LinkedHashMap<String, JsonElement>(value.size)
+                for ((k, v) in value) {
+                    if (k !is String) {
+                        throw WebFunnelException(
+                            code = "invalid_request",
+                            message = "persistedState object keys must be strings.",
+                            isRetryable = false,
+                        )
+                    }
+                    mapped[k] = encodeStateValue(v, depth + 1)
+                }
+                JsonObject(mapped)
+            }
+            else -> throw WebFunnelException(
+                code = "invalid_request",
+                message = "Unsupported persistedState value type: ${value::class.simpleName}",
+                isRetryable = false,
+            )
+        }
+    }
+
+    private fun validateJsonElement(element: JsonElement, depth: Int): JsonElement {
+        if (depth > MAX_STATE_DEPTH) {
+            throw WebFunnelException(
+                code = "invalid_request",
+                message = "persistedState exceeds maximum nesting depth of $MAX_STATE_DEPTH.",
+                isRetryable = false,
+            )
+        }
+        return when (element) {
+            JsonNull -> element
+            is JsonObject -> JsonObject(element.mapValues { (_, v) -> validateJsonElement(v, depth + 1) })
+            is JsonArray -> JsonArray(element.map { validateJsonElement(it, depth + 1) })
+            is JsonPrimitive -> {
+                if (!element.isString) {
+                    val text = element.content
+                    val valid = text == "true" || text == "false" || text == "null" || STRICT_NUMBER.matches(text)
+                    if (!valid) {
+                        throw WebFunnelException(
+                            code = "invalid_request",
+                            message = "persistedState JSON primitives must be strict finite JSON values.",
+                            isRetryable = false,
+                        )
+                    }
+                }
+                element
+            }
+        }
     }
 
     private fun decodingFailure(detail: String, statusCode: Int): WebFunnelException =
@@ -425,9 +627,14 @@ internal class WebFunnelApi(
         return primitive.content
     }
 
+    private fun JsonObject.trimmedStringOrNull(key: String): String? =
+        stringOrNull(key)?.trim()?.takeIf { it.isNotEmpty() }
+
     private companion object {
         const val LOG_TAG = "Nuxie"
         const val DEFAULT_REQUEST_TIMEOUT_MILLIS = 15_000
+        const val MAX_STATE_DEPTH = 64
+        val STRICT_NUMBER = Regex("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?")
         val json = Json { ignoreUnknownKeys = true }
 
         fun parseRetryAfterMillis(header: String?, nowMillis: Long): Long? {

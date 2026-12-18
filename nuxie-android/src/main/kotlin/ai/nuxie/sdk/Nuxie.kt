@@ -20,10 +20,11 @@ import ai.nuxie.sdk.nux.ExperienceAddresses
 import ai.nuxie.sdk.nux.NuxEvent
 import ai.nuxie.sdk.nux.NuxWithdrawal
 import ai.nuxie.sdk.sync.SyncUuid
-import ai.nuxie.sdk.webfunnel.WebBreakoutRequest
-import ai.nuxie.sdk.webfunnel.WebBreakoutSession
 import ai.nuxie.sdk.webfunnel.WebClaimRedemptionResult
 import ai.nuxie.sdk.webfunnel.WebClaimUrlParser
+import ai.nuxie.sdk.webfunnel.WebSession
+import ai.nuxie.sdk.webfunnel.WebSessionRequest
+import ai.nuxie.sdk.webfunnel.WebSessionStatus
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -124,7 +125,6 @@ object Nuxie {
                     featureInfo = featureInfoInstance,
                     purchaseDelegate = configuration.purchaseDelegate,
                     purchaseHandlingMode = configuration.purchaseHandlingMode,
-                    webCheckoutRouting = configuration.webCheckoutRouting,
                     testStoreEnabled = configuration.testStoreEnabled,
                     experiencesEnabled = configuration.experiencesEnabled,
                     apiEndpointOverride = configuration.testingOverrides.apiEndpoint,
@@ -457,25 +457,25 @@ object Nuxie {
         }
     }
 
-    // MARK: - Web Funnels & Breakout Checkout
+    // MARK: - Web Funnels & Web Surface Sessions
 
     /**
-     * Returns `true` when [uri] carries a Web2App or Breakout return claim token (`/r/<token>`,
-     * `/funnels/<platformId>/r/<token>`, `?nuxie_claim=<token>`, `?deep_link_sub1=<token>`, or
-     * the optional [claimQueryParameter]).
+     * Returns `true` when [uri] carries a Web-to-App or web session return claim token
+     * (`/r/<token>`, `/funnels/<platformId>/r/<token>`, `?nuxie_claim=<token>`,
+     * `?deep_link_sub1=<token>`, or the optional [claimQueryParameter]).
      */
     fun canHandleWebClaimUri(uri: Uri, claimQueryParameter: String? = null): Boolean =
         canHandleWebClaimUrl(uri.toString(), claimQueryParameter)
 
     /**
-     * Returns `true` when [url] carries a Web2App or Breakout return claim token.
+     * Returns `true` when [url] carries a Web-to-App or web session return claim token.
      */
     fun canHandleWebClaimUrl(url: String, claimQueryParameter: String? = null): Boolean =
         WebClaimUrlParser.extractToken(url, claimQueryParameter) != null
 
     /**
      * Inspects an incoming Android App Link or MMP deep link [uri] and redeems any embedded
-     * Web2App or Breakout return claim token.
+     * Web-to-App or web session return claim token.
      *
      * Returns `null` when [uri] does not carry a web claim token so callers can fall through to
      * other deep-link handlers or [navigate].
@@ -486,8 +486,8 @@ object Nuxie {
     ): WebClaimRedemptionResult? = handleDeepLink(uri.toString(), claimQueryParameter)
 
     /**
-     * Inspects an incoming App Link or MMP deep link [url] and redeems any embedded Web2App or
-     * Breakout return claim token.
+     * Inspects an incoming App Link or MMP deep link [url] and redeems any embedded Web-to-App or
+     * web session return claim token.
      */
     suspend fun handleDeepLink(
         url: String,
@@ -498,8 +498,8 @@ object Nuxie {
     }
 
     /**
-     * Inspects an Activity [intent]'s `data` URI and redeems any embedded Web2App or Breakout
-     * return claim token.
+     * Inspects an Activity [intent]'s `data` URI and redeems any embedded Web-to-App or web
+     * session return claim token.
      */
     suspend fun handleIntent(
         intent: Intent?,
@@ -510,8 +510,18 @@ object Nuxie {
     }
 
     /**
-     * Redeems a raw Web2App or Breakout return claim token (for example, forwarded from an MMP
-     * deferred deep-link callback), refreshes entitlements via `/v1/sync`, and notifies [listener].
+     * Extracts and redeems any Web-to-App or web session return claim token from [uri], returning
+     * `null` when [uri] does not carry a claim token.
+     */
+    suspend fun redeemWebClaim(
+        uri: Uri,
+        claimQueryParameter: String? = null,
+    ): WebClaimRedemptionResult? = handleDeepLink(uri, claimQueryParameter)
+
+    /**
+     * Redeems a raw Web-to-App or web session return claim token (for example, forwarded from an
+     * MMP deferred deep-link callback), refreshes entitlements via `/v1/sync`, dispatches any
+     * matching web surface resume/cancel to a waiting Experience, and notifies [listener].
      */
     suspend fun redeemWebClaim(token: String): WebClaimRedemptionResult =
         lifecycle.withOperation { core ->
@@ -526,32 +536,32 @@ object Nuxie {
         }
 
     /**
-     * Pre-stages an App2Web Breakout checkout session (`POST /v1/web/breakouts/prepare`) for the
-     * active customer and synced install.
+     * Pre-stages an App-to-Web surface session (`POST /v1/web/sessions/prepare`) for the active
+     * customer and synced install.
      */
-    suspend fun prepareWebBreakout(request: WebBreakoutRequest): WebBreakoutSession =
+    suspend fun prepareWebSession(request: WebSessionRequest): WebSession =
         lifecycle.withOperation { core ->
             var initiatingGeneration = 0L
             core.runFacadeOperation {
                 initiatingGeneration = core.identity.snapshot().personGeneration
             }
-            core.webFunnel.prepareBreakout(
+            core.webFunnel.prepareWebSession(
                 request = request,
                 expectedPersonGeneration = initiatingGeneration,
             )
         }
 
     /**
-     * Opens a prepared App2Web Breakout session in Chrome Custom Tabs (falling back to the system
-     * browser) and arms foreground entitlement reconciliation upon return.
+     * Opens a prepared App-to-Web surface session in Chrome Custom Tabs (falling back to the
+     * system browser) and arms foreground session reconciliation upon return.
      */
-    suspend fun openWebBreakout(activity: Activity, session: WebBreakoutSession) =
+    suspend fun openWebSession(activity: Activity, session: WebSession) =
         lifecycle.withOperation { core ->
             var initiatingGeneration = 0L
             core.runFacadeOperation {
                 initiatingGeneration = core.identity.snapshot().personGeneration
             }
-            core.webFunnel.openBreakout(
+            core.webFunnel.openWebSession(
                 activity = activity,
                 session = session,
                 expectedPersonGeneration = initiatingGeneration,
@@ -559,22 +569,55 @@ object Nuxie {
         }
 
     /**
-     * Prepares an App2Web Breakout session and opens it in Chrome Custom Tabs (or the system browser).
+     * Prepares an App-to-Web surface session and opens it in Chrome Custom Tabs (or the system
+     * browser).
      */
-    suspend fun startWebBreakout(
+    suspend fun openWebSession(
         activity: Activity,
-        request: WebBreakoutRequest,
-    ): WebBreakoutSession = lifecycle.withOperation { core ->
+        request: WebSessionRequest,
+    ): WebSession = lifecycle.withOperation { core ->
         var initiatingGeneration = 0L
         core.runFacadeOperation {
             initiatingGeneration = core.identity.snapshot().personGeneration
         }
-        core.webFunnel.startBreakout(
+        core.webFunnel.openWebSession(
             activity = activity,
             request = request,
             expectedPersonGeneration = initiatingGeneration,
         )
     }
+
+    /**
+     * Queries the authoritative server status of an App-to-Web surface session
+     * (`GET /v1/web/sessions/:id/status`).
+     */
+    suspend fun getWebSessionStatus(sessionId: String): WebSessionStatus =
+        lifecycle.withOperation { core ->
+            var initiatingGeneration = 0L
+            core.runFacadeOperation {
+                initiatingGeneration = core.identity.snapshot().personGeneration
+            }
+            core.webFunnel.getWebSessionStatus(
+                sessionId = sessionId,
+                expectedPersonGeneration = initiatingGeneration,
+            )
+        }
+
+    /**
+     * Reconciles any pending App-to-Web surface session by polling
+     * `GET /v1/web/sessions/:id/status`, redeeming any returned claim token, refreshing
+     * entitlements, and resuming or cancelling any waiting Experience session.
+     *
+     * Returns the polled [WebSessionStatus], or `null` when no pending web session is active.
+     */
+    suspend fun reconcilePendingWebSession(): WebSessionStatus? =
+        lifecycle.withOperation { core ->
+            core.runFacadeOperation {}
+            core.webFunnel.reconcilePendingWebSession(
+                waitForGrace = false,
+                throwOnError = true,
+            )
+        }
 
     /** Last-mile App Action delivery on the main thread through the weak listener seam. */
     internal suspend fun deliverAppAction(action: AppAction) {
@@ -740,18 +783,6 @@ object Nuxie {
     internal suspend fun flushEventsForTesting(): Int = lifecycle.withOperation { core ->
         core.runFacadeOperation {}
         core.syncCoordinator.flushEvents()
-    }
-
-    internal suspend fun reconcilePendingBreakoutForTesting() = lifecycle.withOperation { core ->
-        core.webFunnel.reconcilePendingBreakoutOnForeground()
-    }
-
-    internal suspend fun purchaseViaBreakoutForTesting(
-        activity: Activity,
-        request: WebBreakoutRequest,
-    ): ai.nuxie.sdk.webfunnel.WebBreakoutPurchaseOutcome = lifecycle.withOperation { core ->
-        val generation = core.identity.snapshot().personGeneration
-        core.webFunnel.purchaseViaBreakout(activity, request, expectedPersonGeneration = generation)
     }
 
     internal fun resetForTesting() {
