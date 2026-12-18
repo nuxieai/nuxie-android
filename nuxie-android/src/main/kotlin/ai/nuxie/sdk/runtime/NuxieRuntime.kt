@@ -825,6 +825,11 @@ internal class NuxieRuntimePlayer internal constructor(
         native.setPlayerReduceMotion(requireHandle(), reduceMotion)
     }
 
+    /** Updates engine-level reduced transparency flag (`nux_player_set_reduce_transparency`). */
+    fun setReduceTransparency(reduceTransparency: Boolean) {
+        native.setPlayerReduceTransparency(requireHandle(), reduceTransparency)
+    }
+
     /** Installs a one-shot driver applying an NXCB command buffer on the next player step. */
     fun installOneShotSceneCommands(commands: ByteArray) {
         require(commands.isNotEmpty()) { "Scene command buffer must not be empty" }

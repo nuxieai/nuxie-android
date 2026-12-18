@@ -245,6 +245,7 @@ internal class NuxMachineEdge(
     private val reportedNaturalSizes = LinkedHashMap<Pair<NuxMachineShown, String>, Pair<Float?, Float?>>()
     private val knownPlaces = LinkedHashMap<NuxMachineShown, NuxMachineScreenPlace>()
     private var lastReduceMotion: Boolean? = null
+    private var lastReduceTransparency: Boolean? = null
     private var activeEngineDragShown: NuxMachineShown? = null
     private val unansweredCalls = LinkedHashSet<NuxMachineCallID>()
     private val inFlightServerCalls = LinkedHashMap<NuxMachineCallID, Job>()
@@ -463,8 +464,10 @@ internal class NuxMachineEdge(
     override suspend fun environment(environment: NuxMachineEnvironment, nowMillis: Long) = inTurn {
         try {
             lastReduceMotion = environment.reduceMotion
+            lastReduceTransparency = environment.reduceTransparency
             for (page in pages.values) {
                 runCatching { page.player.setReduceMotion(environment.reduceMotion) }
+                runCatching { page.player.setReduceTransparency(environment.reduceTransparency) }
             }
             val rows = session.setEnvironment(environment, nowMillis)
             finishDelivery(rows, nowMillis)
@@ -2575,6 +2578,9 @@ internal class NuxMachineEdge(
             runCatching { player.trustPointerTimes() }
             lastReduceMotion?.let { reduced ->
                 runCatching { player.setReduceMotion(reduced) }
+            }
+            lastReduceTransparency?.let { reduced ->
+                runCatching { player.setReduceTransparency(reduced) }
             }
 
             if (knownPlace != null && knownPlace.width > 0f && knownPlace.height > 0f) {
