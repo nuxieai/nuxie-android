@@ -1,8 +1,10 @@
 package ai.nuxie.sdk.nux
 
+import ai.nuxie.sdk.events.JsonValueConverter
 import ai.nuxie.sdk.logging.NuxieLog
 import ai.nuxie.sdk.runtime.NuxiePlayerTextEdit
 import ai.nuxie.sdk.runtime.NuxieSceneObject
+import ai.nuxie.sdk.webfunnel.WebReturnMode
 import java.math.BigDecimal
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
@@ -22,6 +24,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 
 /** Result of delivering a swipe gesture to a [NuxMachinePresenterEdge]. */
 internal sealed class NuxMachineSwipeDid {
@@ -138,6 +142,18 @@ internal interface NuxMachinePresenterEdge : NuxRecordEdge {
     suspend fun presentationBeginNativeInteractive(shown: NuxMachineShown) {}
 
     suspend fun presentationEndNativeInteractive(shown: NuxMachineShown) {}
+
+    fun isWaitingWebSurface(): Boolean = false
+
+    suspend fun webSurfaceResume(
+        route: String,
+        params: List<String>,
+        stateJson: String,
+        returnMode: WebReturnMode,
+        nowMillis: Long,
+    ): Boolean = false
+
+    suspend fun webSurfaceCancel(nowMillis: Long): Boolean = false
 }
 
 /**
@@ -926,6 +942,49 @@ internal class NuxMachineSheetPresenter(
         }
         if (!posted) {
             finishOnce(Result.failure(NuxMachineError.Ended("Nux machine presenter lane closed")))
+        }
+    }
+
+    override fun isWaitingWebSurface(): Boolean = activeEdge()?.isWaitingWebSurface() ?: false
+
+    override suspend fun resumeWebSurface(
+        returnRoute: String,
+        returnParams: Map<String, String>?,
+        persistedState: Map<String, Any?>?,
+        returnMode: WebReturnMode,
+    ): Boolean {
+        if (isEnded() || isLaneStopped() || !scope.isActive) return false
+        val stateJson = if (persistedState.isNullOrEmpty()) {
+            ""
+        } else {
+            runCatching {
+                Json.encodeToString(JsonObject.serializer(), JsonValueConverter.fromMap(persistedState))
+            }.getOrElse { return false }
+        }
+        val positionalParams = returnParams
+            ?.entries
+            ?.sortedBy { it.key }
+            ?.map { it.value }
+            .orEmpty()
+        return runInLane(fallback = { false }) {
+            runDelivery { currentEdge, now ->
+                currentEdge.webSurfaceResume(
+                    route = returnRoute,
+                    params = positionalParams,
+                    stateJson = stateJson,
+                    returnMode = returnMode,
+                    nowMillis = now,
+                )
+            } ?: false
+        }
+    }
+
+    override suspend fun cancelWebSurface(): Boolean {
+        if (isEnded() || isLaneStopped() || !scope.isActive) return false
+        return runInLane(fallback = { false }) {
+            runDelivery { currentEdge, now ->
+                currentEdge.webSurfaceCancel(now)
+            } ?: false
         }
     }
 

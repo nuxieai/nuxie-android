@@ -61,6 +61,17 @@ internal const val NUX_MACHINE_ROW_END = 7
 internal const val NUX_MACHINE_ROW_NOTE = 8
 internal const val NUX_MACHINE_ROW_HAND_OVER = 9
 internal const val NUX_MACHINE_ROW_SAVE = 10
+internal const val NUX_MACHINE_ROW_OPEN_WEB_SURFACE = 11
+
+// Entry surfaces matching NUX_MACHINE_ENTRY_SURFACE_*.
+internal const val NUX_MACHINE_ENTRY_SURFACE_CLIENT = 0
+internal const val NUX_MACHINE_ENTRY_SURFACE_SERVER = 1
+internal const val NUX_MACHINE_ENTRY_SURFACE_WEB = 2
+
+// Web surface return modes matching NUX_MACHINE_WEB_RETURN_*.
+internal const val NUX_MACHINE_WEB_RETURN_PUSH = 0
+internal const val NUX_MACHINE_WEB_RETURN_REPLACE = 1
+internal const val NUX_MACHINE_WEB_RETURN_GO = 2
 
 // Value kinds.
 internal const val NUX_MACHINE_VALUE_BOOLEAN = 1
@@ -145,6 +156,11 @@ internal interface NativeMachineClockCallback {
 internal data class NativeMachineStartEvent(
     val event: String,
     val place: Int,
+    val entrySurface: Int = if (place == NUX_MACHINE_PLACE_SERVER) {
+        NUX_MACHINE_ENTRY_SURFACE_SERVER
+    } else {
+        NUX_MACHINE_ENTRY_SURFACE_CLIENT
+    },
 )
 
 internal data class NativeMachineResourceInfo(
@@ -200,6 +216,9 @@ internal class NativeMachineEffect(
     val endOrNoteCode: Int,
     val arguments: Array<NativeMachineArgument>,
     val library: String? = null,
+    val webQuery: String? = null,
+    val webParamNames: Array<String> = emptyArray(),
+    val webParamValues: Array<String> = emptyArray(),
 )
 
 internal data class NativeMachineDetent(
@@ -712,6 +731,13 @@ internal sealed class NuxieMachineEffectRow {
     data object HandOver : NuxieMachineEffectRow()
 
     data class Save(val values: List<NuxMachineValue.NamedField>) : NuxieMachineEffectRow()
+
+    data class OpenWebSurface(
+        val route: String,
+        val query: String,
+        val params: Map<String, String>,
+        val persistedState: List<NuxMachineValue.NamedField>,
+    ) : NuxieMachineEffectRow()
 }
 
 internal fun NativeMachineSceneObject.toSceneObject(): NuxieSceneObject = NuxieSceneObject(
@@ -859,5 +885,18 @@ internal fun NativeMachineEffect.toEffectRow(): NuxieMachineEffectRow? = when (k
     NUX_MACHINE_ROW_NOTE -> NuxieMachineEffectRow.Note(kind = endOrNoteCode)
     NUX_MACHINE_ROW_HAND_OVER -> NuxieMachineEffectRow.HandOver
     NUX_MACHINE_ROW_SAVE -> NuxieMachineEffectRow.Save(values = decodeMachineArguments(arguments))
+    NUX_MACHINE_ROW_OPEN_WEB_SURFACE -> {
+        val paramCount = minOf(webParamNames.size, webParamValues.size)
+        val params = LinkedHashMap<String, String>(paramCount)
+        for (idx in 0 until paramCount) {
+            params[webParamNames[idx]] = webParamValues[idx]
+        }
+        NuxieMachineEffectRow.OpenWebSurface(
+            route = route.orEmpty(),
+            query = webQuery.orEmpty(),
+            params = params,
+            persistedState = decodeMachineArguments(arguments),
+        )
+    }
     else -> null
 }

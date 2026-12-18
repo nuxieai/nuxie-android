@@ -5,6 +5,7 @@ import ai.nuxie.sdk.sync.SyncHex
 import ai.nuxie.sdk.sync.SyncPlanAnswer
 import ai.nuxie.sdk.sync.SyncRecord
 import ai.nuxie.sdk.sync.SyncStateSnapshot
+import ai.nuxie.sdk.webfunnel.WebReturnMode
 import java.io.File
 import java.nio.file.Files
 import java.util.UUID
@@ -762,5 +763,93 @@ class NuxHostTest {
         assertTrue("Device session must receive updated NuxClock", sessions.last().clockLog.contains(tokyo))
         host.end()
         assertTrue("TimeZone watcher handle must stop on host.end()", stopped)
+    }
+
+    @Test
+    fun webSurfaceReturnCorrelatesSessionIdAndFallsBackToCancelOnRejectedResume() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val plan = "plan-web-surface-correlation".encodeToByteArray()
+        val pub = samplePublication("exp_hybrid", plan)
+        val httpTransport = FakeHttpAssetTransport().apply { register(pub, plan) }
+        val baseServices = testServices(tempDir, httpTransport = httpTransport, ioDispatcher = dispatcher)
+        val services = baseServices.copy(
+            webSurfaceOpener = NuxWebSurfaceOpener { _, _, _, onSessionReady ->
+                onSessionReady("wss_live")
+                true
+            },
+        )
+        var capturedRequest: NuxRecordPresenterRequest? = null
+        var waiting = true
+        val resumeRoutes = mutableListOf<String>()
+        var cancelCalls = 0
+
+        val host = NuxHost(
+            sessionFactory = { _ -> FakeNuxMachineSession(starts = setOf("go")) },
+            presenterFactory = { req ->
+                capturedRequest = req
+                val delegate = FakeNuxRecordPresenter(req)
+                object : NuxRecordPresenter by delegate {
+                    override fun isWaitingWebSurface(): Boolean = waiting
+                    override suspend fun resumeWebSurface(
+                        returnRoute: String,
+                        returnParams: Map<String, String>?,
+                        persistedState: Map<String, Any?>?,
+                        returnMode: WebReturnMode,
+                    ): Boolean {
+                        resumeRoutes.add(returnRoute)
+                        return false
+                    }
+
+                    override suspend fun cancelWebSurface(): Boolean {
+                        cancelCalls += 1
+                        waiting = false
+                        return true
+                    }
+                }
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { 1_000L },
+        )
+
+        host.begin(services)
+        host.profile(listOf(pub), TEST_ASSET_BASE, person = 1L, admission = 1L)
+        advanceUntilIdle()
+        host.offer(NuxEvent("go", 1_000L, emptyMap(), person = 1L))
+        advanceUntilIdle()
+
+        val opener = requireNotNull(capturedRequest?.onOpenWebSurface)
+        assertTrue(opener(NuxWebSurfaceOpenRequest(targetRoute = "checkout")))
+
+        // Delayed return for a different session ID must NOT touch the active waiting record.
+        host.handleWebSurfaceReturn(
+            NuxWebSurfaceReturn(
+                sessionId = "wss_stale_previous",
+                authoredExperienceId = "exp_hybrid",
+                returnRoute = "stale_route",
+                cancelled = false,
+                person = 1L,
+            ),
+        )
+        assertTrue(resumeRoutes.isEmpty())
+        assertEquals(0, cancelCalls)
+        assertTrue(waiting)
+
+        // Matching session ID whose resume is rejected (returns false while still waiting) falls back to cancel.
+        host.handleWebSurfaceReturn(
+            NuxWebSurfaceReturn(
+                sessionId = "wss_live",
+                authoredExperienceId = "exp_hybrid",
+                returnRoute = "rejected_route",
+                returnMode = WebReturnMode.REPLACE,
+                cancelled = false,
+                person = 1L,
+            ),
+        )
+        assertEquals(listOf("rejected_route"), resumeRoutes)
+        assertEquals(1, cancelCalls)
+        assertFalse(waiting)
+        host.end()
     }
 }

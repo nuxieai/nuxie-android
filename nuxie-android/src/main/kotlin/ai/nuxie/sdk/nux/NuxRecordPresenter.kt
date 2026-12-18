@@ -1,5 +1,6 @@
 package ai.nuxie.sdk.nux
 
+import ai.nuxie.sdk.webfunnel.WebReturnMode
 import java.net.URI
 
 /** Lifecycle state of a record driven by a [NuxRecordPresenter]. */
@@ -136,6 +137,20 @@ internal interface NuxRecordPresenter {
      */
     suspend fun dismissPresented() {}
 
+    /** Whether this presenter's session is currently waiting on a hosted `surface="web"` session. */
+    fun isWaitingWebSurface(): Boolean = false
+
+    /** Resumes a waiting hosted `surface="web"` handoff onto [returnRoute]. */
+    suspend fun resumeWebSurface(
+        returnRoute: String,
+        returnParams: Map<String, String>?,
+        persistedState: Map<String, Any?>?,
+        returnMode: WebReturnMode,
+    ): Boolean = false
+
+    /** Cancels a waiting hosted `surface="web"` handoff, rolling back onto the held native route. */
+    suspend fun cancelWebSurface(): Boolean = false
+
     /** Immediately ends the record and dismisses any showing page. */
     fun end()
 }
@@ -153,6 +168,7 @@ internal data class NuxRecordPresenterRequest(
     val serverCall: suspend (NuxMachineCallID) -> Unit,
     val onDownloadChanged: (Boolean) -> Unit,
     val onIslandUnplaced: (NuxMachineUnplacedIsland) -> Unit = {},
+    val onOpenWebSurface: (suspend (NuxWebSurfaceOpenRequest) -> Boolean)? = null,
 )
 
 /** Creates a [NuxRecordPresenter] for a record, or returns `null` if no host UI is available. */

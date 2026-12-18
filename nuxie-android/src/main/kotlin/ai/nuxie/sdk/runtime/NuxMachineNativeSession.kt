@@ -25,6 +25,7 @@ import ai.nuxie.sdk.nux.NuxMachineSwipeWould
 import ai.nuxie.sdk.nux.NuxMachineTold
 import ai.nuxie.sdk.nux.NuxMachineTrack
 import ai.nuxie.sdk.nux.NuxMachineValue
+import ai.nuxie.sdk.webfunnel.WebReturnMode
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -84,7 +85,20 @@ internal interface NuxMachineNativeApi {
     fun startEvents(handle: Long, statusOut: IntArray): Array<NativeMachineStartEvent>?
     fun startEntryClientReads(handle: Long, startIndex: Int, statusOut: IntArray): IntArray? =
         IntArray(0).also { statusOut[0] = NUX_MACHINE_OK }
+    fun startEntrySurface(handle: Long, startIndex: Int, statusOut: IntArray): Int =
+        NUX_MACHINE_ENTRY_SURFACE_CLIENT.also { statusOut[0] = NUX_MACHINE_JNI_UNAVAILABLE }
     fun recordOpen(handle: Long, statusOut: IntArray): Boolean
+    fun isWaitingWebSurface(handle: Long, statusOut: IntArray): Boolean =
+        false.also { statusOut[0] = NUX_MACHINE_JNI_UNAVAILABLE }
+    fun webSurfaceResume(
+        handle: Long,
+        routeUtf8: ByteArray,
+        paramsUtf8: Array<ByteArray>,
+        stateJsonUtf8: ByteArray,
+        mode: Int,
+        nowMillis: Long,
+    ): Int = NUX_MACHINE_JNI_UNAVAILABLE
+    fun webSurfaceCancel(handle: Long, nowMillis: Long): Int = NUX_MACHINE_JNI_UNAVAILABLE
     fun setClock(handle: Long, callback: NativeMachineClockCallback, nowMillis: Long): Int
     fun setOnline(handle: Long, online: Boolean, nowMillis: Long): Int
     fun setClear(handle: Long, clear: Boolean, nowMillis: Long): Int
@@ -387,8 +401,33 @@ internal object JniNuxMachineNativeApi : NuxMachineNativeApi {
     override fun startEntryClientReads(handle: Long, startIndex: Int, statusOut: IntArray): IntArray? =
         NuxMachineNativeBridge.nativeStartEntryClientReads(handle, startIndex, statusOut)
 
+    override fun startEntrySurface(handle: Long, startIndex: Int, statusOut: IntArray): Int =
+        NuxMachineNativeBridge.nativeStartEntrySurface(handle, startIndex, statusOut)
+
     override fun recordOpen(handle: Long, statusOut: IntArray): Boolean =
         NuxMachineNativeBridge.nativeRecordOpen(handle, statusOut)
+
+    override fun isWaitingWebSurface(handle: Long, statusOut: IntArray): Boolean =
+        NuxMachineNativeBridge.nativeIsWaitingWebSurface(handle, statusOut)
+
+    override fun webSurfaceResume(
+        handle: Long,
+        routeUtf8: ByteArray,
+        paramsUtf8: Array<ByteArray>,
+        stateJsonUtf8: ByteArray,
+        mode: Int,
+        nowMillis: Long,
+    ): Int = NuxMachineNativeBridge.nativeWebSurfaceResume(
+        handle,
+        routeUtf8,
+        paramsUtf8,
+        stateJsonUtf8,
+        mode,
+        nowMillis,
+    )
+
+    override fun webSurfaceCancel(handle: Long, nowMillis: Long): Int =
+        NuxMachineNativeBridge.nativeWebSurfaceCancel(handle, nowMillis)
 
     override fun setClock(handle: Long, callback: NativeMachineClockCallback, nowMillis: Long): Int =
         NuxMachineNativeBridge.nativeSetClock(handle, callback, nowMillis)
@@ -1002,7 +1041,10 @@ internal class NuxMachineNativeSession internal constructor(
         val raw = api.startEvents(requireHandle(), status)
         checkStatus(status[0], "startEvents")
         return raw.orEmpty()
-            .filter { it.place == NUX_MACHINE_PLACE_CLIENT }
+            .filter {
+                it.place == NUX_MACHINE_PLACE_CLIENT &&
+                    it.entrySurface == NUX_MACHINE_ENTRY_SURFACE_CLIENT
+            }
             .mapTo(LinkedHashSet()) { it.event }
     }
 
@@ -1014,6 +1056,19 @@ internal class NuxMachineNativeSession internal constructor(
         val raw = api.startEntryClientReads(requireHandle(), startIndex, status)
         checkStatus(status[0], "startEntryClientReads")
         return raw?.copyOf() ?: IntArray(0)
+    }
+
+    fun startEntrySurface(startIndex: Int): Int {
+        if (startIndex < 0) {
+            throw NuxMachineError.Fault("Nux machine startEntrySurface failed with status=$NUX_MACHINE_OUT_OF_RANGE")
+        }
+        val status = intArrayOf(NUX_MACHINE_OK)
+        val surface = api.startEntrySurface(requireHandle(), startIndex, status)
+        if (status[0] == NUX_MACHINE_JNI_UNAVAILABLE) {
+            return NUX_MACHINE_ENTRY_SURFACE_CLIENT
+        }
+        checkStatus(status[0], "startEntrySurface")
+        return surface
     }
 
     /**
@@ -1028,7 +1083,10 @@ internal class NuxMachineNativeSession internal constructor(
         val collected = LinkedHashSet<Int>()
         for (index in entries.indices) {
             val entry = entries[index]
-            if (entry.place == NUX_MACHINE_PLACE_CLIENT && entry.event == event) {
+            if (entry.place == NUX_MACHINE_PLACE_CLIENT &&
+                entry.entrySurface == NUX_MACHINE_ENTRY_SURFACE_CLIENT &&
+                entry.event == event
+            ) {
                 for (readId in startEntryClientReads(index)) {
                     collected.add(readId)
                 }
@@ -1042,6 +1100,64 @@ internal class NuxMachineNativeSession internal constructor(
         val open = api.recordOpen(requireHandle(), status)
         checkStatus(status[0], "recordOpen")
         return open
+    }
+
+    /** Whether this session is currently waiting for a hosted `surface="web"` session to return. */
+    fun isWaitingWebSurface(): Boolean {
+        val status = intArrayOf(NUX_MACHINE_OK)
+        val waiting = api.isWaitingWebSurface(requireHandle(), status)
+        if (status[0] == NUX_MACHINE_JNI_UNAVAILABLE) return false
+        checkStatus(status[0], "isWaitingWebSurface")
+        return waiting
+    }
+
+    /**
+     * Delivers a completed web surface return to the waiting native session. Returns `null`
+     * without faulting the session when rejected (`VALUE_NOT_CARRIED`, `NO_RECORD`, or
+     * unavailable in the linked native library).
+     */
+    fun webSurfaceResume(
+        route: String,
+        params: List<String>,
+        stateJson: String,
+        returnMode: WebReturnMode,
+        nowMillis: Long,
+    ): List<NuxieMachineEffectRow>? {
+        val modeCode = when (returnMode) {
+            WebReturnMode.PUSH -> NUX_MACHINE_WEB_RETURN_PUSH
+            WebReturnMode.REPLACE -> NUX_MACHINE_WEB_RETURN_REPLACE
+            WebReturnMode.GO -> NUX_MACHINE_WEB_RETURN_GO
+        }
+        val status = api.webSurfaceResume(
+            handle = requireHandle(),
+            routeUtf8 = route.encodeToByteArray(),
+            paramsUtf8 = Array(params.size) { params[it].encodeToByteArray() },
+            stateJsonUtf8 = stateJson.encodeToByteArray(),
+            mode = modeCode,
+            nowMillis = nowMillis,
+        )
+        if (status == NUX_MACHINE_JNI_UNAVAILABLE ||
+            status == NUX_MACHINE_NO_RECORD ||
+            status == NUX_MACHINE_VALUE_NOT_CARRIED
+        ) {
+            return null
+        }
+        return finishDeliveryStatus(status, "webSurfaceResume")
+    }
+
+    /**
+     * Cancels a waiting hosted `surface="web"` handoff and rolls back the transition step.
+     * Returns `null` when not waiting or unavailable in the linked native library.
+     */
+    fun webSurfaceCancel(nowMillis: Long): List<NuxieMachineEffectRow>? {
+        val status = api.webSurfaceCancel(requireHandle(), nowMillis)
+        if (status == NUX_MACHINE_JNI_UNAVAILABLE ||
+            status == NUX_MACHINE_NO_RECORD ||
+            status == NUX_MACHINE_VALUE_NOT_CARRIED
+        ) {
+            return null
+        }
+        return finishDeliveryStatus(status, "webSurfaceCancel")
     }
 
     override fun restore(bytes: ByteArray) {

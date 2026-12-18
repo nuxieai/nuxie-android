@@ -3,6 +3,58 @@ package ai.nuxie.sdk.webfunnel
 import ai.nuxie.sdk.AppActionValue
 import java.util.UUID
 
+// MARK: - Web Surface Session Enums
+
+/**
+ * Navigation stack mode used when a hosted web surface returns control to a native route.
+ */
+enum class WebReturnMode(val wireValue: String) {
+    /** Push the target native route onto the active navigation stack. */
+    PUSH("push"),
+
+    /** Replace the top navigation entry with the target native route. */
+    REPLACE("replace"),
+
+    /** Navigate directly to the target native route. */
+    GO("go"),
+    ;
+
+    companion object {
+        fun fromWireValue(value: String?): WebReturnMode? {
+            val normalized = value?.trim() ?: return null
+            return entries.firstOrNull { it.wireValue == normalized }
+        }
+    }
+}
+
+/**
+ * Server lifecycle state of an App-to-Web surface session returned by `GET /v1/web/sessions/:id/status`.
+ */
+enum class WebSessionLifecycleStatus(val wireValue: String) {
+    /** Session was prepared via `POST /v1/web/sessions/prepare` and has not been opened yet. */
+    PREPARED("prepared"),
+
+    /** Hosted `/s/<token>` page was opened in the browser. */
+    OPENED("opened"),
+
+    /** Hosted web surface completed and committed its return state. */
+    COMPLETED("completed"),
+
+    /** Hosted web surface was cancelled. */
+    CANCELLED("cancelled"),
+
+    /** Session expired before completion. */
+    EXPIRED("expired"),
+    ;
+
+    companion object {
+        fun fromWireValue(value: String?): WebSessionLifecycleStatus? {
+            val normalized = value?.trim() ?: return null
+            return entries.firstOrNull { it.wireValue == normalized }
+        }
+    }
+}
+
 // MARK: - Claim Redemption Models
 
 /**
@@ -20,7 +72,7 @@ data class WebClaimFeatureAccess(
 )
 
 /**
- * Sanitized web funnel context carried from web checkout into the native app.
+ * Sanitized web funnel context carried from hosted web into the native app.
  */
 data class WebClaimContext(
     /** Originating web Experience ID, if recorded. */
@@ -38,14 +90,14 @@ data class WebClaimContext(
 )
 
 /**
- * Authoritative server outcome for redeeming a Web2App or Breakout return claim token.
+ * Authoritative server outcome for redeeming a Web-to-App or Web Session return claim token.
  */
 data class WebClaimRedemptionResult(
     /** Redemption status returned by the server (for example, `"redeemed"`). */
     val status: String,
     /** Identity reconciliation outcome (for example, `"merged"`, `"purchase_moved"`, `"same_person"`). */
     val outcome: String,
-    /** Claim kind (for example, `"web_claim"` or `"breakout_return"`). */
+    /** Claim kind (for example, `"web_claim"` or `"web_session_return"`). */
     val kind: String,
     /** Surviving person UUID on the Nuxie backend, when resolved. */
     val personId: String? = null,
@@ -57,38 +109,63 @@ data class WebClaimRedemptionResult(
     val entitlements: Map<String, Boolean> = emptyMap(),
     /** Feature access details scoped to the claimed web purchase. */
     val features: Map<String, WebClaimFeatureAccess> = emptyMap(),
+    /** Customer properties merged or returned with the redeemed claim. */
+    val customerProperties: Map<String, Any?> = emptyMap(),
     /** Originating web funnel context (quiz answers, attribution, experience metadata), when present. */
     val webContext: WebClaimContext? = null,
-    /** Associated Breakout session ID when returning from an App2Web Breakout checkout. */
-    val breakoutId: String? = null,
+    /** Authored Experience ID associated with the web return payload, when present. */
+    val authoredExperienceId: String? = null,
+    /** Target native return route committed by the web surface, when present. */
+    val returnRoute: String? = null,
+    /** Named path parameters for [returnRoute], when present. */
+    val returnParams: Map<String, String>? = null,
+    /** Navigation mode for transitioning to [returnRoute], when present. */
+    val returnMode: WebReturnMode? = null,
+    /** Persisted Experience state returned from the hosted web surface, when present. */
+    val persistedState: Map<String, Any?>? = null,
+    /** Associated Web Surface Session ID (`wss_*`) when returning from an App-to-Web session. */
+    val sessionId: String? = null,
+    /** Whether the hosted web surface completed with cancellation. */
+    val cancelled: Boolean = false,
 ) {
-    /** Convenience flag indicating whether this claim returned from an App2Web Breakout checkout. */
-    val isBreakoutReturn: Boolean
-        get() = kind == "breakout_return"
+    /** Convenience flag indicating whether this claim returned from an App-to-Web surface session. */
+    val isWebSessionReturn: Boolean
+        get() = kind == "web_session_return"
 }
 
-// MARK: - Breakout Checkout Models
+// MARK: - Web Surface Session Models
 
 /**
- * Parameters for preparing a pre-staged App2Web Breakout checkout session.
+ * Parameters for preparing a pre-staged App-to-Web surface session (`POST /v1/web/sessions/prepare`).
+ *
+ * Callers must supply [targetRoute] or [productId]. When [targetRoute] is set, either
+ * [authoredExperienceId] or [experienceId] is required.
  */
-data class WebBreakoutRequest(
-    /** Experience identifier rendered on the web checkout mirror (`[A-Za-z0-9_-]{1,128}`). */
-    val experienceId: String,
-    /** Product identifier or Stripe price alias from the App's web catalog. */
-    val productId: String,
-    /** Optional experiment variant identifier to mirror on the web page. */
-    val variantId: String? = null,
-    /** Optional BCP-47 locale tag for the web checkout mirror. */
+data class WebSessionRequest(
+    /** Authored Experience identifier (`[A-Za-z0-9_-]{1,128}`). */
+    val authoredExperienceId: String? = null,
+    /** Published Experience identifier (`[A-Za-z0-9_-]{1,128}`). */
+    val experienceId: String? = null,
+    /** Optional Experience version identifier (`[A-Za-z0-9_-]{1,128}`). */
+    val experienceVersionId: String? = null,
+    /** Target `surface="web"` route name inside the hosted Experience. */
+    val targetRoute: String? = null,
+    /** Optional named path parameters for [targetRoute]. */
+    val targetParams: Map<String, String>? = null,
+    /** Optional raw query string (without leading `?`) forwarded to the hosted route. */
+    val targetQuery: String? = null,
+    /** Optional JSON-compatible persisted Experience state pre-staged for the web session. */
+    val persistedState: Map<String, Any?>? = null,
+    /** Optional product identifier or Stripe price alias from the App's web catalog. */
+    val productId: String? = null,
+    /** Optional BCP-47 locale tag for the hosted web screen. */
     val locale: String? = null,
-    /** Optional serializable screen state mirrored onto the Breakout web experience. */
-    val screenState: Map<String, AppActionValue> = emptyMap(),
     /** Optional customer email prefilled into Stripe Embedded Checkout. */
     val customerEmail: String? = null,
 )
 
-/** Internal identity scope captured when the SDK prepares a [WebBreakoutSession]. */
-internal data class WebBreakoutScope(
+/** Internal identity scope captured when the SDK prepares a [WebSession]. */
+internal data class WebSessionScope(
     val coreInstanceId: UUID,
     val installId: UUID,
     val distinctId: String,
@@ -96,51 +173,94 @@ internal data class WebBreakoutScope(
 )
 
 /**
- * Pre-staged App2Web Breakout session returned by `POST /v1/web/breakouts/prepare`.
+ * Pre-staged App-to-Web surface session returned by `POST /v1/web/sessions/prepare`.
  */
-class WebBreakoutSession internal constructor(
-    /** Server-assigned Breakout session identifier. */
-    val breakoutId: String,
-    /** Short-lived entry URL (`https://<slug>.nuxie.app/b/<entry_token>`) to open in the browser. */
-    val entryUrl: String,
-    /** Epoch millis after which the Breakout entry URL can no longer start a new checkout. */
+class WebSession internal constructor(
+    /** Server-assigned Web Surface Session identifier (`wss_*`). */
+    val sessionId: String,
+    /** Short-lived entry URL (`https://<slug>.nuxie.app/s/<token>`) to open in the browser. */
+    val sessionUrl: String,
+    /** Epoch millis after which the session URL can no longer start a new web session. */
     val expiresAtMillis: Long,
-    internal val preparedScope: WebBreakoutScope?,
+    /** Pre-created Stripe Checkout Session ID (`cs_*`), when pre-staged by the server. */
+    val precreatedStripeSessionId: String? = null,
+    internal val preparedScope: WebSessionScope?,
+    internal val preparedRequest: WebSessionRequest? = null,
 ) {
     constructor(
-        breakoutId: String,
-        entryUrl: String,
+        sessionId: String,
+        sessionUrl: String,
         expiresAtMillis: Long,
+        precreatedStripeSessionId: String? = null,
     ) : this(
-        breakoutId = breakoutId,
-        entryUrl = entryUrl,
+        sessionId = sessionId,
+        sessionUrl = sessionUrl,
         expiresAtMillis = expiresAtMillis,
+        precreatedStripeSessionId = precreatedStripeSessionId,
         preparedScope = null,
+        preparedRequest = null,
     )
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
-        if (other !is WebBreakoutSession) return false
-        return breakoutId == other.breakoutId &&
-            entryUrl == other.entryUrl &&
-            expiresAtMillis == other.expiresAtMillis
+        if (other !is WebSession) return false
+        return sessionId == other.sessionId &&
+            sessionUrl == other.sessionUrl &&
+            expiresAtMillis == other.expiresAtMillis &&
+            precreatedStripeSessionId == other.precreatedStripeSessionId
     }
 
     override fun hashCode(): Int {
-        var result = breakoutId.hashCode()
-        result = 31 * result + entryUrl.hashCode()
+        var result = sessionId.hashCode()
+        result = 31 * result + sessionUrl.hashCode()
         result = 31 * result + expiresAtMillis.hashCode()
+        result = 31 * result + (precreatedStripeSessionId?.hashCode() ?: 0)
         return result
     }
 
     override fun toString(): String =
-        "WebBreakoutSession(breakoutId=$breakoutId, expiresAtMillis=$expiresAtMillis)"
+        "WebSession(sessionId=$sessionId, expiresAtMillis=$expiresAtMillis, " +
+            "precreatedStripeSessionId=$precreatedStripeSessionId)"
+}
+
+/**
+ * Authoritative status snapshot returned by `GET /v1/web/sessions/:id/status`.
+ */
+data class WebSessionStatus(
+    /** Web Surface Session identifier (`wss_*`). */
+    val sessionId: String,
+    /** Current server-side lifecycle status. */
+    val status: WebSessionLifecycleStatus,
+    /** Authored Experience identifier bound to the session, when present. */
+    val authoredExperienceId: String? = null,
+    /** Target `surface="web"` route originally requested, when present. */
+    val targetRoute: String? = null,
+    /** Target native return route committed on completion, when present. */
+    val returnRoute: String? = null,
+    /** Named path parameters committed for [returnRoute], when present. */
+    val returnParams: Map<String, String>? = null,
+    /** Stack return mode committed on completion, when present. */
+    val returnMode: WebReturnMode? = null,
+    /** Persisted Experience state committed on completion, when present. */
+    val persistedState: Map<String, Any?>? = null,
+    /** Short-lived claim token minted for reconciliation when a claim exists for this session. */
+    val claimToken: String? = null,
+    /** Epoch millis when the session completed or cancelled, or `null` if not terminal. */
+    val completedAtMillis: Long? = null,
+    /** Epoch millis when the session expires. */
+    val expiresAtMillis: Long,
+) {
+    override fun toString(): String =
+        "WebSessionStatus(sessionId=$sessionId, status=$status, " +
+            "authoredExperienceId=$authoredExperienceId, targetRoute=$targetRoute, " +
+            "returnRoute=$returnRoute, returnMode=$returnMode, hasClaimToken=${claimToken != null}, " +
+            "completedAtMillis=$completedAtMillis, expiresAtMillis=$expiresAtMillis)"
 }
 
 // MARK: - Exceptions
 
 /**
- * Structured error surfaced by Web2App claim redemption and App2Web Breakout APIs.
+ * Structured error surfaced by Web-to-App claim redemption and Web Surface Session APIs.
  */
 class WebFunnelException(
     /** Stable machine-readable error code (server error code or client validation/transport code). */

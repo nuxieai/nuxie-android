@@ -1,10 +1,12 @@
 package ai.nuxie.sdk.webfunnel
 
-import ai.nuxie.sdk.features.FeatureAccess
 import ai.nuxie.sdk.features.FeatureService
 import ai.nuxie.sdk.identity.IdentityService
 import ai.nuxie.sdk.identity.IdentitySnapshot
 import ai.nuxie.sdk.logging.NuxieLog as Log
+import ai.nuxie.sdk.nux.NuxPublication
+import ai.nuxie.sdk.nux.NuxWebSurfaceOpenRequest
+import ai.nuxie.sdk.nux.NuxWebSurfaceReturn
 import ai.nuxie.sdk.sync.NuxieSyncApiError
 import ai.nuxie.sdk.sync.SyncCoordinator
 import ai.nuxie.sdk.sync.SyncCoordinatorError
@@ -15,6 +17,7 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import androidx.browser.customtabs.CustomTabsIntent
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
@@ -27,19 +30,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.coroutineContext
 
-/** Outcome of an in-place App2Web Breakout purchase triggered by a native Experience `purchase()` action. */
-internal enum class WebBreakoutPurchaseOutcome {
-    COMPLETED,
-    CANCELED,
-    FAILED,
-}
-
 /**
- * Coordinates Web2App `/r/<token>` claim redemption and App2Web `/b/<entryToken>` Breakout
- * checkout with [SyncCoordinator], [FeatureService], and Chrome Custom Tabs / external browser.
+ * Coordinates Web-to-App `/r/<token>` claim redemption and App-to-Web `/s/<token>` surface
+ * sessions with [SyncCoordinator], [FeatureService], waiting Nux Experience sessions, and Chrome
+ * Custom Tabs / external browser.
  */
 internal class WebFunnelService(
     private val coreInstanceId: UUID = UUID.randomUUID(),
@@ -51,40 +47,52 @@ internal class WebFunnelService(
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val nowMillis: () -> Long = System::currentTimeMillis,
     private val sleepMillis: suspend (Long) -> Unit = ::delay,
-    private val foregroundBreakoutGraceMillis: Long = DEFAULT_FOREGROUND_BREAKOUT_GRACE_MILLIS,
-    private val foregroundBreakoutRetryMillis: Long = DEFAULT_FOREGROUND_BREAKOUT_RETRY_MILLIS,
-    private val breakoutWaiterTimeoutMillisOverride: Long? = null,
-    private val openBreakoutUrl: (Activity, String) -> Boolean = ::defaultOpenBreakoutUrl,
+    private val foregroundReconcileGraceMillis: Long = DEFAULT_FOREGROUND_RECONCILE_GRACE_MILLIS,
+    private val foregroundStatusRetryDelayMillis: Long = DEFAULT_FOREGROUND_STATUS_RETRY_DELAY_MILLIS,
+    private val openWebSessionUrl: (Activity, String) -> Boolean = ::defaultOpenWebSessionUrl,
     private val onClaimRedeemed: suspend (WebClaimRedemptionResult, Long) -> Unit = { _, _ -> },
+    private val onWebSurfaceReturn: suspend (NuxWebSurfaceReturn) -> Unit = {},
 ) {
-    private class BreakoutPurchaseWaiter(
-        val id: UUID = UUID.randomUUID(),
-        val breakoutId: String,
-    ) {
-        val outcome = CompletableDeferred<WebBreakoutPurchaseOutcome>()
-    }
-
-    private data class PendingBreakout(
-        val breakoutId: String,
+    private data class PendingWebSession(
+        val sessionId: String,
+        val authoredExperienceId: String?,
+        val experienceId: String?,
         val reconcileUntilMillis: Long,
         val installId: UUID,
         val personGeneration: Long,
-        val baselineFeatures: Map<String, FeatureAccess>,
-        val purchaseWaiter: BreakoutPurchaseWaiter? = null,
+        val hasWaitingExperience: Boolean,
+    )
+
+    private data class PrestageEntry(
+        val request: WebSessionRequest,
+        val scope: WebSessionScope,
+        val session: WebSession,
     )
 
     private val stateLock = Any()
     private val stopped = AtomicBoolean(false)
-    private var pendingBreakout: PendingBreakout? = null
+    private var pendingSession: PendingWebSession? = null
+    private val preStagedSessions = ArrayList<PrestageEntry>()
     private var reconciliationJob: Job? = null
+    private var reconcilingSessionId: String? = null
     private var activeRedemptionCount: Int = 0
     private val redemptionIdleWaiters = ArrayList<CompletableDeferred<Unit>>()
 
-    // MARK: - Web2App Claim Redemption
+    // MARK: - Web-to-App & Web Session Claim Redemption
 
     suspend fun redeemClaim(
         rawToken: String,
         expectedPersonGeneration: Long? = null,
+    ): WebClaimRedemptionResult = redeemClaimInternal(
+        rawToken = rawToken,
+        expectedPersonGeneration = expectedPersonGeneration,
+        reconcilingSessionId = null,
+    )
+
+    private suspend fun redeemClaimInternal(
+        rawToken: String,
+        expectedPersonGeneration: Long?,
+        reconcilingSessionId: String?,
     ): WebClaimRedemptionResult {
         ensureNotStopped()
         val token = WebClaimUrlParser.validateToken(rawToken) ?: throw WebFunnelException(
@@ -94,7 +102,6 @@ internal class WebFunnelService(
         )
 
         beginActiveRedemption()
-        var matchedBreakoutWaiter: BreakoutPurchaseWaiter? = null
         try {
             // Pin the initiating identity & install BEFORE suspending on `/v1/sync`.
             val startIdentity = identity.snapshot()
@@ -183,89 +190,110 @@ internal class WebFunnelService(
             }
             val redeemed = result
 
-            // Only clear the pending Breakout when both the return kind and breakout ID match.
-            // Capture any awaiting native purchase waiter immediately so concurrent foreground
-            // reconciliation cannot race it to CANCELED while post-commit feature refresh runs.
-            if (redeemed.isBreakoutReturn && redeemed.breakoutId != null) {
-                synchronized(stateLock) {
-                    val currentPending = pendingBreakout
-                    if (currentPending != null && currentPending.breakoutId == redeemed.breakoutId) {
-                        matchedBreakoutWaiter = currentPending.purchaseWaiter
-                        pendingBreakout = null
-                    }
+            // An explicit session ID is strictly authoritative: never clear a newer pending session
+            // via experience-ID fallback when a delayed return names an older session.
+            val explicitSessionId = redeemed.sessionId ?: reconcilingSessionId
+            val matchedPending = synchronized(stateLock) {
+                val currentPending = pendingSession
+                val match = when {
+                    currentPending == null -> null
+                    explicitSessionId != null ->
+                        if (currentPending.sessionId == explicitSessionId) currentPending else null
+                    currentPending.hasWaitingExperience &&
+                        currentPending.personGeneration == startIdentity.personGeneration &&
+                        currentPending.installId == startInstallId &&
+                        redeemed.authoredExperienceId != null &&
+                        (currentPending.authoredExperienceId == redeemed.authoredExperienceId ||
+                            currentPending.experienceId == redeemed.authoredExperienceId) -> currentPending
+                    else -> null
                 }
+                if (match != null && pendingSession?.sessionId == match.sessionId) {
+                    pendingSession = null
+                }
+                match
             }
 
-            // Non-coalescing post-commit refresh so full account facts and `$web_handoff` hydrate
-            // immediately; transient refresh failure never discards an already-redeemed claim.
-            val postCommitInstall = syncCoordinator.installState()
-            val stillSameCustomer = !stopped.get() &&
-                identity.snapshot().personGeneration == startIdentity.personGeneration &&
-                postCommitInstall.installId == startInstallId &&
-                !postCommitInstall.isTombstoned
+            // Run post-commit refresh and runner handoff on SDK-owned `scope` so caller
+            // cancellation after the single-use claim succeeds server-side never strands a
+            // waiting native Experience. Deliver `onClaimRedeemed` on the caller context when
+            // still active so main-thread callers never deadlock waiting on the main looper.
+            val settlementJob = scope.launch {
+                if (isSameCustomer(startIdentity.personGeneration, startInstallId)) {
+                    refreshFeaturesBestEffort()
 
-            if (stillSameCustomer) {
-                var refreshedAfterClaim: Map<String, FeatureAccess>? = null
-                try {
-                    refreshedAfterClaim = features.refreshFeatures(forceFullSync = true)
-                } catch (_: CancellationException) {
-                    // Keep post-commit refresh cancellation non-fatal for the already-redeemed result.
-                } catch (error: Throwable) {
-                    Log.w(LOG_TAG, "Post-claim feature refresh failed; background sync will reconcile", error)
-                }
-
-                // If a different claim redeemed while another Breakout purchase is awaiting manual
-                // foreground confirmation, fold its updated features into that Breakout's baseline
-                // so unrelated grants cannot falsely mark the waiting Breakout completed.
-                if (matchedBreakoutWaiter == null && refreshedAfterClaim != null) {
-                    synchronized(stateLock) {
-                        val currentPending = pendingBreakout
-                        if (currentPending != null &&
-                            currentPending.personGeneration == startIdentity.personGeneration &&
-                            currentPending.installId == startInstallId
-                        ) {
-                            pendingBreakout = currentPending.copy(baselineFeatures = refreshedAfterClaim)
+                    if (isSameCustomer(startIdentity.personGeneration, startInstallId)) {
+                        val effectiveSessionId = redeemed.sessionId ?: reconcilingSessionId ?: matchedPending?.sessionId
+                        val hasReturnRoute = !redeemed.returnRoute.isNullOrEmpty()
+                        val shouldDispatchRunner = redeemed.cancelled ||
+                            hasReturnRoute ||
+                            matchedPending?.hasWaitingExperience == true
+                        if (shouldDispatchRunner) {
+                            dispatchWebSurfaceReturnBestEffort(
+                                NuxWebSurfaceReturn(
+                                    sessionId = effectiveSessionId,
+                                    authoredExperienceId = redeemed.authoredExperienceId ?: matchedPending?.authoredExperienceId,
+                                    experienceId = redeemed.webContext?.experienceId ?: matchedPending?.experienceId,
+                                    returnRoute = if (hasReturnRoute) redeemed.returnRoute else null,
+                                    returnParams = if (hasReturnRoute) redeemed.returnParams.orEmpty() else emptyMap(),
+                                    returnMode = redeemed.returnMode ?: WebReturnMode.REPLACE,
+                                    persistedState = if (hasReturnRoute) redeemed.persistedState.orEmpty() else emptyMap(),
+                                    cancelled = redeemed.cancelled || !hasReturnRoute,
+                                    person = startIdentity.personGeneration,
+                                ),
+                            )
                         }
                     }
                 }
-
-                matchedBreakoutWaiter?.outcome?.complete(WebBreakoutPurchaseOutcome.COMPLETED)
-
-                val postRefreshInstall = syncCoordinator.installState()
-                if (!stopped.get() &&
-                    identity.snapshot().personGeneration == startIdentity.personGeneration &&
-                    postRefreshInstall.installId == startInstallId &&
-                    !postRefreshInstall.isTombstoned
-                ) {
-                    onClaimRedeemed(redeemed, startIdentity.personGeneration)
+            }
+            try {
+                settlementJob.join()
+            } catch (cancelled: CancellationException) {
+                scope.launch {
+                    settlementJob.join()
+                    if (isSameCustomer(startIdentity.personGeneration, startInstallId)) {
+                        runCatching { onClaimRedeemed(redeemed, startIdentity.personGeneration) }
+                    }
                 }
+                throw cancelled
+            }
+            if (isSameCustomer(startIdentity.personGeneration, startInstallId)) {
+                onClaimRedeemed(redeemed, startIdentity.personGeneration)
             }
 
             return redeemed
         } finally {
-            matchedBreakoutWaiter?.outcome?.complete(WebBreakoutPurchaseOutcome.COMPLETED)
             finishActiveRedemption()
         }
     }
 
-    // MARK: - App2Web Breakout Checkout
+    // MARK: - App-to-Web Surface Sessions
 
-    suspend fun prepareBreakout(
-        request: WebBreakoutRequest,
+    suspend fun prepareWebSession(
+        request: WebSessionRequest,
         expectedPersonGeneration: Long? = null,
-    ): WebBreakoutSession {
+    ): WebSession = prepareWebSessionInternal(
+        request = request,
+        expectedPersonGeneration = expectedPersonGeneration,
+        cachePrestaged = true,
+    )
+
+    private suspend fun prepareWebSessionInternal(
+        request: WebSessionRequest,
+        expectedPersonGeneration: Long?,
+        cachePrestaged: Boolean,
+    ): WebSession {
         ensureNotStopped()
-        val normalized = validateBreakoutRequest(request)
+        val normalized = validateWebSessionRequest(request)
 
         val startIdentity = identity.snapshot()
         if (expectedPersonGeneration != null && startIdentity.personGeneration != expectedPersonGeneration) {
-            throw CancellationException("Identity changed before Breakout preparation started.")
+            throw CancellationException("Identity changed before web session preparation started.")
         }
         val startDistinctId = startIdentity.distinctId
         if (startDistinctId.isEmpty() || startDistinctId.length > 200) {
             throw WebFunnelException(
                 code = "invalid_request",
-                message = "Breakout checkout requires a distinctId between 1 and 200 characters.",
+                message = "Web session requires a distinctId between 1 and 200 characters.",
                 isRetryable = false,
             )
         }
@@ -273,7 +301,7 @@ internal class WebFunnelService(
         if (initialInstall.isTombstoned) {
             throw WebFunnelException(
                 code = "install_tombstoned",
-                message = "Install has been reset or erased; call reset() before starting Breakout checkout.",
+                message = "Install has been reset or erased; call reset() before starting a web session.",
                 statusCode = 410,
                 isRetryable = false,
             )
@@ -292,7 +320,7 @@ internal class WebFunnelService(
             currentInstall = syncCoordinator.installState(),
         )
 
-        val rawSession = api.prepareBreakout(
+        val rawSession = api.prepareWebSession(
             request = normalized,
             installId = startInstallId,
             distinctId = startDistinctId,
@@ -304,43 +332,242 @@ internal class WebFunnelService(
             currentInstall = syncCoordinator.installState(),
         )
 
-        return WebBreakoutSession(
-            breakoutId = rawSession.breakoutId,
-            entryUrl = rawSession.entryUrl,
-            expiresAtMillis = rawSession.expiresAtMillis,
-            preparedScope = WebBreakoutScope(
-                coreInstanceId = coreInstanceId,
-                installId = startInstallId,
-                distinctId = startDistinctId,
-                personGeneration = startIdentity.personGeneration,
-            ),
+        val sessionScope = WebSessionScope(
+            coreInstanceId = coreInstanceId,
+            installId = startInstallId,
+            distinctId = startDistinctId,
+            personGeneration = startIdentity.personGeneration,
         )
+        val session = WebSession(
+            sessionId = rawSession.sessionId,
+            sessionUrl = rawSession.sessionUrl,
+            expiresAtMillis = rawSession.expiresAtMillis,
+            precreatedStripeSessionId = rawSession.precreatedStripeSessionId,
+            preparedScope = sessionScope,
+            preparedRequest = normalized,
+        )
+
+        if (cachePrestaged) {
+            storePrestagedSession(normalized, sessionScope, session)
+        }
+
+        return session
     }
 
-    suspend fun openBreakout(
+    suspend fun openWebSession(
         activity: Activity,
-        session: WebBreakoutSession,
+        session: WebSession,
         expectedPersonGeneration: Long? = null,
     ) {
-        openBreakoutInternal(
+        openWebSessionInternal(
             activity = activity,
             session = session,
             expectedPersonGeneration = expectedPersonGeneration,
-            purchaseWaiter = null,
+            requestContext = session.preparedRequest,
+            fromExperience = false,
+            onSessionReady = null,
         )
     }
 
-    private suspend fun openBreakoutInternal(
+    suspend fun openWebSession(
         activity: Activity,
-        session: WebBreakoutSession,
+        request: WebSessionRequest,
+        expectedPersonGeneration: Long? = null,
+    ): WebSession {
+        ensureNotStopped()
+        val normalized = validateWebSessionRequest(request)
+
+        val currentInstall = syncCoordinator.installState()
+        val snapshot = syncCoordinator.currentState()
+        val liveIdentity = identity.snapshot()
+        if (expectedPersonGeneration != null && liveIdentity.personGeneration != expectedPersonGeneration) {
+            throw CancellationException("Identity changed before web session opened.")
+        }
+
+        val currentScope = WebSessionScope(
+            coreInstanceId = coreInstanceId,
+            installId = currentInstall.installId,
+            distinctId = liveIdentity.distinctId,
+            personGeneration = liveIdentity.personGeneration,
+        )
+        val adjustedNowMillis = snapshot.adjustedNowMillis(nowMillis())
+        val cached = if (!currentInstall.isTombstoned) {
+            takePrestagedSession(
+                matching = normalized,
+                scope = currentScope,
+                adjustedNowMillis = adjustedNowMillis,
+            )
+        } else {
+            null
+        }
+
+        val session = cached ?: prepareWebSessionInternal(
+            request = normalized,
+            expectedPersonGeneration = expectedPersonGeneration ?: liveIdentity.personGeneration,
+            cachePrestaged = false,
+        )
+        openWebSessionInternal(
+            activity = activity,
+            session = session,
+            expectedPersonGeneration = session.preparedScope?.personGeneration ?: expectedPersonGeneration,
+            requestContext = normalized,
+            fromExperience = false,
+            onSessionReady = null,
+        )
+        return session
+    }
+
+    /**
+     * Prepares and opens a hosted `surface="web"` session requested by a running `NuxMachine`
+     * record (`NUX_MACHINE_ROW_OPEN_WEB_SURFACE`). Returns `true` when the browser launched,
+     * or `false` if preparation or browser launch failed so the caller rolls back cleanly.
+     */
+    suspend fun openWebSurfaceForExperience(
+        activityProvider: () -> Activity?,
+        publication: NuxPublication,
+        person: Long,
+        request: NuxWebSurfaceOpenRequest,
+        onSessionReady: suspend (String) -> Unit = {},
+        locale: String = Locale.getDefault().toLanguageTag(),
+    ): Boolean {
+        if (stopped.get()) return false
+        if (identity.snapshot().personGeneration != person) {
+            Log.i(LOG_TAG, "Nux web surface launch refused because its person is no longer on this device")
+            return false
+        }
+
+        // Send only `experienceId` (published delivery ID) when the canonical authored ID is not
+        // carried in `NuxPublication`, allowing the server to resolve `authored_experience_id`.
+        val sessionRequest = WebSessionRequest(
+            authoredExperienceId = null,
+            experienceId = publication.experienceId,
+            experienceVersionId = publication.experienceVersionId,
+            targetRoute = request.targetRoute,
+            targetParams = request.targetParams.takeIf { it.isNotEmpty() },
+            targetQuery = request.targetQuery?.takeIf { it.isNotEmpty() },
+            persistedState = request.persistedState.takeIf { it.isNotEmpty() },
+            locale = locale.takeIf { it.isNotBlank() },
+        )
+
+        val normalized = try {
+            validateWebSessionRequest(sessionRequest)
+        } catch (error: Throwable) {
+            Log.w(LOG_TAG, "Nux web surface session request validation failed", error)
+            return false
+        }
+
+        val session = try {
+            val currentInstall = syncCoordinator.installState()
+            val snapshot = syncCoordinator.currentState()
+            val liveIdentity = identity.snapshot()
+            if (liveIdentity.personGeneration != person) {
+                return false
+            }
+            val currentScope = WebSessionScope(
+                coreInstanceId = coreInstanceId,
+                installId = currentInstall.installId,
+                distinctId = liveIdentity.distinctId,
+                personGeneration = liveIdentity.personGeneration,
+            )
+            val cached = if (!currentInstall.isTombstoned) {
+                takePrestagedSession(
+                    matching = normalized,
+                    scope = currentScope,
+                    adjustedNowMillis = snapshot.adjustedNowMillis(nowMillis()),
+                )
+            } else {
+                null
+            }
+            cached ?: prepareWebSessionInternal(
+                request = normalized,
+                expectedPersonGeneration = person,
+                cachePrestaged = false,
+            )
+        } catch (cancelled: CancellationException) {
+            coroutineContext.ensureActive()
+            return false
+        } catch (error: Throwable) {
+            Log.w(LOG_TAG, "Nux web surface session prepare failed", error)
+            return false
+        }
+
+        coroutineContext.ensureActive()
+        val activity = withContext(mainDispatcher) { activityProvider() }
+        if (activity == null) {
+            Log.w(LOG_TAG, "Nux web surface session failed because no foreground Activity is available")
+            return false
+        }
+
+        return try {
+            openWebSessionInternal(
+                activity = activity,
+                session = session,
+                expectedPersonGeneration = session.preparedScope?.personGeneration ?: person,
+                requestContext = normalized,
+                fromExperience = true,
+                onSessionReady = onSessionReady,
+            )
+            true
+        } catch (cancelled: CancellationException) {
+            coroutineContext.ensureActive()
+            false
+        } catch (error: Throwable) {
+            Log.w(LOG_TAG, "Nux web surface session open failed", error)
+            false
+        }
+    }
+
+    suspend fun getWebSessionStatus(
+        sessionId: String,
+        expectedPersonGeneration: Long? = null,
+    ): WebSessionStatus {
+        ensureNotStopped()
+        val trimmedId = sessionId.trim()
+        if (!WebClaimUrlParser.isSafeSegment(trimmedId)) {
+            throw WebFunnelException(
+                code = "invalid_request",
+                message = "sessionId must be 1 to 128 ASCII letters, digits, hyphens, or underscores.",
+                isRetryable = false,
+            )
+        }
+        val startIdentity = identity.snapshot()
+        if (expectedPersonGeneration != null && startIdentity.personGeneration != expectedPersonGeneration) {
+            throw CancellationException("Identity changed before web session status check started.")
+        }
+        val initialInstall = syncCoordinator.installState()
+        if (initialInstall.isTombstoned) {
+            throw WebFunnelException(
+                code = "install_tombstoned",
+                message = "Install has been reset or erased; call reset() before checking a web session.",
+                statusCode = 410,
+                isRetryable = false,
+            )
+        }
+        val status = api.getWebSessionStatus(
+            sessionId = trimmedId,
+            distinctId = startIdentity.distinctId,
+        )
+        verifyPinnedIdentity(
+            expectedIdentity = startIdentity,
+            expectedInstallId = initialInstall.installId,
+            currentInstall = syncCoordinator.installState(),
+        )
+        return status
+    }
+
+    private suspend fun openWebSessionInternal(
+        activity: Activity,
+        session: WebSession,
         expectedPersonGeneration: Long?,
-        purchaseWaiter: BreakoutPurchaseWaiter?,
+        requestContext: WebSessionRequest?,
+        fromExperience: Boolean,
+        onSessionReady: (suspend (String) -> Unit)?,
     ) {
         ensureNotStopped()
-        if (!WebClaimUrlParser.isSafeWebDestination(session.entryUrl)) {
+        if (!WebClaimUrlParser.isSafeWebDestination(session.sessionUrl)) {
             throw WebFunnelException(
                 code = "invalid_url",
-                message = "Breakout entry URL must use https.",
+                message = "Web session URL must use https.",
                 isRetryable = false,
             )
         }
@@ -351,17 +578,17 @@ internal class WebFunnelService(
         if (currentInstall.isTombstoned) {
             throw WebFunnelException(
                 code = "install_tombstoned",
-                message = "Install has been reset or erased; call reset() before opening Breakout checkout.",
+                message = "Install has been reset or erased; call reset() before opening a web session.",
                 statusCode = 410,
                 isRetryable = false,
             )
         }
 
         // Re-read live identity AFTER asynchronous store reads so an account switch during
-        // suspension can never launch the previous customer's checkout URL.
+        // suspension can never launch the previous customer's session URL.
         val liveIdentity = identity.snapshot()
         if (expectedPersonGeneration != null && liveIdentity.personGeneration != expectedPersonGeneration) {
-            throw CancellationException("Identity changed before Breakout checkout opened.")
+            throw CancellationException("Identity changed before web session opened.")
         }
         session.preparedScope?.let { prepared ->
             val scopeMatches = prepared.coreInstanceId == coreInstanceId &&
@@ -370,8 +597,8 @@ internal class WebFunnelService(
                 prepared.distinctId == liveIdentity.distinctId
             if (!scopeMatches) {
                 throw WebFunnelException(
-                    code = "breakout_identity_mismatch",
-                    message = "Breakout checkout session belongs to a different account or install; prepare a fresh session.",
+                    code = "web_session_identity_mismatch",
+                    message = "Web session belongs to a different account or install; prepare a fresh session.",
                     isRetryable = false,
                 )
             }
@@ -380,207 +607,166 @@ internal class WebFunnelService(
         val adjustedNowMillis = snapshot.adjustedNowMillis(nowMillis())
         if (session.expiresAtMillis <= adjustedNowMillis) {
             throw WebFunnelException(
-                code = "breakout_expired",
-                message = "Breakout checkout session has expired; prepare a fresh session.",
+                code = "web_session_expired",
+                message = "Web session has expired; prepare a fresh session.",
                 statusCode = 410,
                 isRetryable = false,
             )
         }
 
-        val baselineFeatures = evaluateFeatures(snapshot, adjustedNowMillis)
         val reconcileUntilMillis = maxOf(
             session.expiresAtMillis,
-            adjustedNowMillis + CHECKOUT_RECONCILIATION_LIFETIME_MILLIS,
+            adjustedNowMillis + SESSION_RECONCILIATION_LIFETIME_MILLIS,
         )
-        val supersededWaiter = synchronized(stateLock) {
-            val previous = pendingBreakout?.purchaseWaiter
-            pendingBreakout = PendingBreakout(
-                breakoutId = session.breakoutId,
+        val supersededPending = synchronized(stateLock) {
+            preStagedSessions.removeAll { it.session.sessionId == session.sessionId }
+            val previous = pendingSession
+            pendingSession = PendingWebSession(
+                sessionId = session.sessionId,
+                authoredExperienceId = requestContext?.authoredExperienceId,
+                experienceId = requestContext?.experienceId,
                 reconcileUntilMillis = reconcileUntilMillis,
                 installId = currentInstall.installId,
                 personGeneration = liveIdentity.personGeneration,
-                baselineFeatures = baselineFeatures,
-                purchaseWaiter = purchaseWaiter,
+                hasWaitingExperience = fromExperience,
             )
             previous
         }
-        supersededWaiter?.outcome?.complete(WebBreakoutPurchaseOutcome.CANCELED)
+
+        if (supersededPending != null &&
+            supersededPending.hasWaitingExperience &&
+            supersededPending.sessionId != session.sessionId &&
+            supersededPending.personGeneration == liveIdentity.personGeneration
+        ) {
+            dispatchWebSurfaceReturnBestEffort(
+                NuxWebSurfaceReturn(
+                    sessionId = supersededPending.sessionId,
+                    authoredExperienceId = supersededPending.authoredExperienceId,
+                    experienceId = supersededPending.experienceId,
+                    cancelled = true,
+                    person = supersededPending.personGeneration,
+                ),
+            )
+            ensureStillOwnsPendingSession(
+                sessionId = session.sessionId,
+                expectedInstallId = currentInstall.installId,
+                expectedIdentity = liveIdentity,
+            )
+        }
+
+        if (onSessionReady != null) {
+            onSessionReady(session.sessionId)
+            ensureStillOwnsPendingSession(
+                sessionId = session.sessionId,
+                expectedInstallId = currentInstall.installId,
+                expectedIdentity = liveIdentity,
+            )
+        }
 
         val opened = withContext(mainDispatcher) {
             ensureNotStopped()
             val launchIdentity = identity.snapshot()
-            if (launchIdentity.personGeneration != liveIdentity.personGeneration ||
+            val stillOwns = synchronized(stateLock) {
+                pendingSession?.sessionId == session.sessionId
+            }
+            if (!stillOwns ||
+                launchIdentity.personGeneration != liveIdentity.personGeneration ||
                 launchIdentity.distinctId != liveIdentity.distinctId
             ) {
-                synchronized(stateLock) {
-                    if (pendingBreakout?.breakoutId == session.breakoutId) {
-                        pendingBreakout = null
-                    }
-                }
-                purchaseWaiter?.outcome?.complete(WebBreakoutPurchaseOutcome.CANCELED)
-                throw CancellationException("Identity changed before Breakout browser launch.")
+                clearPendingMatching(session.sessionId)
+                throw CancellationException("Session ownership or identity changed before browser launch.")
             }
             if (activity.isFinishing || activity.isDestroyed) {
                 false
             } else {
-                runCatching { openBreakoutUrl(activity, session.entryUrl) }.getOrDefault(false)
+                runCatching { openWebSessionUrl(activity, session.sessionUrl) }.getOrDefault(false)
             }
         }
         if (!opened) {
-            synchronized(stateLock) {
-                if (pendingBreakout?.breakoutId == session.breakoutId) {
-                    pendingBreakout = null
-                }
-            }
-            purchaseWaiter?.outcome?.complete(WebBreakoutPurchaseOutcome.FAILED)
+            clearPendingMatching(session.sessionId)
             throw WebFunnelException(
                 code = "browser_launch_failed",
-                message = "Unable to open the Breakout checkout URL in Chrome Custom Tabs or the system browser.",
+                message = "Unable to open the web session URL in Chrome Custom Tabs or the system browser.",
                 isRetryable = false,
             )
         }
     }
 
-    /**
-     * Prepares and opens a Breakout checkout session for an in-place native Experience `purchase()`
-     * action, suspending until matching `breakout_return` redemption or confirmed foreground
-     * reconciliation settles without dismissing the paywall.
-     */
-    suspend fun purchaseViaBreakout(
-        activity: Activity,
-        request: WebBreakoutRequest,
-        expectedPersonGeneration: Long,
-    ): WebBreakoutPurchaseOutcome = purchaseViaBreakout(
-        activityProvider = { activity },
-        request = request,
-        expectedPersonGeneration = expectedPersonGeneration,
-    )
-
-    suspend fun purchaseViaBreakout(
-        activityProvider: () -> Activity?,
-        request: WebBreakoutRequest,
-        expectedPersonGeneration: Long,
-    ): WebBreakoutPurchaseOutcome {
-        if (stopped.get()) return WebBreakoutPurchaseOutcome.FAILED
-        if (identity.snapshot().personGeneration != expectedPersonGeneration) {
-            Log.i(LOG_TAG, "Nux Web Breakout purchase refused because its person is no longer on this device")
-            return WebBreakoutPurchaseOutcome.FAILED
-        }
-
-        val session = try {
-            prepareBreakout(
-                request = request,
-                expectedPersonGeneration = expectedPersonGeneration,
-            )
-        } catch (cancelled: CancellationException) {
-            coroutineContext.ensureActive()
-            return WebBreakoutPurchaseOutcome.FAILED
-        } catch (error: Throwable) {
-            Log.w(LOG_TAG, "Nux Web Breakout prepare failed", error)
-            return WebBreakoutPurchaseOutcome.FAILED
-        }
-
+    private suspend fun ensureStillOwnsPendingSession(
+        sessionId: String,
+        expectedInstallId: UUID,
+        expectedIdentity: IdentitySnapshot,
+    ) {
         coroutineContext.ensureActive()
-        val activity = withContext(mainDispatcher) { activityProvider() }
-        if (activity == null) {
-            Log.w(LOG_TAG, "Nux Web Breakout purchase failed because no foreground Activity is available")
-            return WebBreakoutPurchaseOutcome.FAILED
-        }
-
-        val waiter = BreakoutPurchaseWaiter(breakoutId = session.breakoutId)
-        try {
-            openBreakoutInternal(
-                activity = activity,
-                session = session,
-                expectedPersonGeneration = session.preparedScope?.personGeneration ?: expectedPersonGeneration,
-                purchaseWaiter = waiter,
-            )
-        } catch (cancelled: CancellationException) {
-            waiter.outcome.complete(WebBreakoutPurchaseOutcome.CANCELED)
-            coroutineContext.ensureActive()
-            return WebBreakoutPurchaseOutcome.FAILED
-        } catch (error: Throwable) {
-            waiter.outcome.complete(WebBreakoutPurchaseOutcome.FAILED)
-            Log.w(LOG_TAG, "Nux Web Breakout open failed", error)
-            return WebBreakoutPurchaseOutcome.FAILED
-        }
-
-        val adjustedNowMillis = syncCoordinator.currentState().adjustedNowMillis(nowMillis())
-        val timeoutMillis = breakoutWaiterTimeoutMillisOverride
-            ?: (session.expiresAtMillis - adjustedNowMillis + WAITER_EXPIRY_GRACE_MILLIS)
-                .coerceIn(MIN_WAITER_TIMEOUT_MILLIS, MAX_WAITER_TIMEOUT_MILLIS)
-
-        return try {
-            val settled = withTimeoutOrNull(timeoutMillis) {
-                waiter.outcome.await()
-            }
-            if (settled != null) {
-                settled
-            } else {
-                detachAndResolveWaiter(
-                    waiterId = waiter.id,
-                    breakoutId = session.breakoutId,
-                    outcome = WebBreakoutPurchaseOutcome.CANCELED,
-                )
-                waiter.outcome.await()
-            }
-        } catch (cancelled: CancellationException) {
-            detachBreakoutWaiter(waiter.id, session.breakoutId)
-            waiter.outcome.complete(WebBreakoutPurchaseOutcome.CANCELED)
-            throw cancelled
+        val postInstall = syncCoordinator.installState()
+        val postIdentity = identity.snapshot()
+        val stillOwns = synchronized(stateLock) { pendingSession?.sessionId == sessionId }
+        val valid = !stopped.get() &&
+            !postInstall.isTombstoned &&
+            postInstall.installId == expectedInstallId &&
+            postIdentity.personGeneration == expectedIdentity.personGeneration &&
+            postIdentity.distinctId == expectedIdentity.distinctId &&
+            stillOwns
+        if (!valid) {
+            clearPendingMatching(sessionId)
+            throw CancellationException("Web session ownership or identity changed before browser launch.")
         }
     }
 
-    fun hasActivePurchaseWaiter(): Boolean = synchronized(stateLock) {
-        pendingBreakout?.purchaseWaiter != null
-    }
-
-    suspend fun startBreakout(
-        activity: Activity,
-        request: WebBreakoutRequest,
-        expectedPersonGeneration: Long? = null,
-    ): WebBreakoutSession {
-        val session = prepareBreakout(
-            request = request,
-            expectedPersonGeneration = expectedPersonGeneration,
-        )
-        openBreakout(
-            activity = activity,
-            session = session,
-            expectedPersonGeneration = session.preparedScope?.personGeneration ?: expectedPersonGeneration,
-        )
-        return session
+    fun hasPendingWebSession(): Boolean = synchronized(stateLock) {
+        pendingSession != null
     }
 
     fun scheduleForegroundReconciliation() {
         if (stopped.get()) return
         synchronized(stateLock) {
-            if (pendingBreakout == null) return
+            val current = pendingSession ?: return
+            if (reconciliationJob?.isActive == true && reconcilingSessionId == current.sessionId) {
+                return
+            }
             reconciliationJob?.cancel()
+            reconcilingSessionId = current.sessionId
+            val targetSessionId = current.sessionId
             reconciliationJob = scope.launch {
-                reconcilePendingBreakoutOnForeground()
+                try {
+                    reconcilePendingWebSession(waitForGrace = true, throwOnError = false)
+                } finally {
+                    synchronized(stateLock) {
+                        if (reconcilingSessionId == targetSessionId) {
+                            reconcilingSessionId = null
+                        }
+                    }
+                }
             }
         }
     }
 
-    suspend fun reconcilePendingBreakoutOnForeground() {
-        if (stopped.get()) return
-        val initialPending = synchronized(stateLock) { pendingBreakout } ?: return
+    /**
+     * Polls `GET /v1/web/sessions/:id/status` for any active pending web session, redeems any
+     * minted `claimToken`, refreshes entitlements, and resumes or cancels any waiting native
+     * `NuxMachine` session.
+     */
+    suspend fun reconcilePendingWebSession(
+        waitForGrace: Boolean = false,
+        throwOnError: Boolean = true,
+    ): WebSessionStatus? {
+        if (stopped.get()) return null
+        val initialPending = synchronized(stateLock) { pendingSession } ?: return null
 
-        if (initialPending.purchaseWaiter != null) {
+        if (waitForGrace) {
             val hasRedemption = synchronized(stateLock) { activeRedemptionCount > 0 }
-            if (!hasRedemption && foregroundBreakoutGraceMillis > 0L) {
-                sleepMillis(foregroundBreakoutGraceMillis)
+            if (!hasRedemption && foregroundReconcileGraceMillis > 0L) {
+                sleepMillis(foregroundReconcileGraceMillis)
             }
-            waitForActiveRedemptions()
-            coroutineContext.ensureActive()
-            if (stopped.get()) return
         }
+        waitForActiveRedemptions()
+        coroutineContext.ensureActive()
+        if (stopped.get()) return null
 
         val pending = synchronized(stateLock) {
-            val current = pendingBreakout
-            if (current != null && current.breakoutId == initialPending.breakoutId) current else null
-        } ?: return
+            val current = pendingSession
+            if (current != null && current.sessionId == initialPending.sessionId) current else null
+        } ?: return null
 
         val currentInstall = syncCoordinator.installState()
         val currentSnapshot = syncCoordinator.currentState()
@@ -590,173 +776,431 @@ internal class WebFunnelService(
         if (stopped.get() ||
             currentInstall.isTombstoned ||
             pending.installId != currentInstall.installId ||
-            pending.personGeneration != currentIdentity.personGeneration ||
-            pending.reconcileUntilMillis <= adjustedNowMillis
+            pending.personGeneration != currentIdentity.personGeneration
         ) {
-            val expiredWaiter = synchronized(stateLock) {
-                if (pendingBreakout?.breakoutId == pending.breakoutId) {
-                    val waiter = pendingBreakout?.purchaseWaiter
-                    pendingBreakout = null
-                    waiter
-                } else {
-                    null
-                }
+            clearPendingMatching(pending.sessionId)
+            return null
+        }
+
+        if (pending.reconcileUntilMillis <= adjustedNowMillis) {
+            val cleared = clearPendingMatching(pending.sessionId)
+            if (cleared?.hasWaitingExperience == true) {
+                dispatchWebSurfaceReturnBestEffort(
+                    NuxWebSurfaceReturn(
+                        sessionId = cleared.sessionId,
+                        authoredExperienceId = cleared.authoredExperienceId,
+                        experienceId = cleared.experienceId,
+                        cancelled = true,
+                        person = cleared.personGeneration,
+                    ),
+                )
             }
-            expiredWaiter?.outcome?.complete(WebBreakoutPurchaseOutcome.CANCELED)
-            return
+            return null
         }
 
-        if (refreshAndConfirmBreakoutAccess(pending)) {
-            return
+        val status = try {
+            fetchStatusWithBoundedRetry(pending = pending, distinctId = currentIdentity.distinctId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: WebFunnelException) {
+            if (error.statusCode == 404 || error.statusCode == 410) {
+                waitForActiveRedemptions()
+                coroutineContext.ensureActive()
+                val cleared = clearPendingMatching(pending.sessionId)
+                if (cleared?.hasWaitingExperience == true &&
+                    isSameCustomer(pending.personGeneration, pending.installId)
+                ) {
+                    dispatchWebSurfaceReturnBestEffort(
+                        NuxWebSurfaceReturn(
+                            sessionId = cleared.sessionId,
+                            authoredExperienceId = cleared.authoredExperienceId,
+                            experienceId = cleared.experienceId,
+                            cancelled = true,
+                            person = cleared.personGeneration,
+                        ),
+                    )
+                }
+            } else {
+                releaseWaitingExperiencePreservingPending(
+                    pending = pending,
+                    authoredExperienceIdOverride = null,
+                )
+            }
+            if (throwOnError) throw error
+            Log.d(LOG_TAG, "Foreground web session status check failed", error)
+            return null
+        } catch (error: Throwable) {
+            releaseWaitingExperiencePreservingPending(
+                pending = pending,
+                authoredExperienceIdOverride = null,
+            )
+            if (throwOnError) throw error
+            Log.d(LOG_TAG, "Foreground web session status check failed", error)
+            return null
         }
-        coroutineContext.ensureActive()
-        if (stopped.get()) return
 
-        val activeWaiter = synchronized(stateLock) {
-            val current = pendingBreakout
-            if (current != null && current.breakoutId == pending.breakoutId) current.purchaseWaiter else null
-        } ?: return
-
-        val hasRedemptionBeforeRetry = synchronized(stateLock) { activeRedemptionCount > 0 }
-        if (!hasRedemptionBeforeRetry && foregroundBreakoutRetryMillis > 0L) {
-            sleepMillis(foregroundBreakoutRetryMillis)
-        }
+        // Wait if an incoming `/r/<token>` redemption started while status polling was in flight.
         waitForActiveRedemptions()
         coroutineContext.ensureActive()
-        if (stopped.get()) return
-
-        val rechecked = synchronized(stateLock) {
-            val current = pendingBreakout
-            if (current != null && current.breakoutId == pending.breakoutId) current else null
-        } ?: return
-
-        if (refreshAndConfirmBreakoutAccess(rechecked)) {
-            return
+        if (!isSameCustomer(pending.personGeneration, pending.installId)) {
+            clearPendingMatching(pending.sessionId)
+            return null
         }
-        coroutineContext.ensureActive()
-        if (stopped.get()) return
 
-        // Atomically recheck active redemptions before detaching the waiter as CANCELED so a
-        // matching return claim that started during the second feature refresh can finish first.
-        var redemptionRewaits = 0
-        while (true) {
-            val outcome = synchronized(stateLock) {
-                val current = pendingBreakout
-                if (current == null || current.breakoutId != pending.breakoutId || current.purchaseWaiter?.id != activeWaiter.id) {
-                    "already_settled"
-                } else if (activeRedemptionCount > 0 && redemptionRewaits < MAX_REDEMPTION_REWAITS) {
-                    "wait_redemption"
-                } else {
-                    pendingBreakout = current.copy(purchaseWaiter = null)
-                    "detached"
+        val stillPending = synchronized(stateLock) {
+            val current = pendingSession
+            if (current != null && current.sessionId == pending.sessionId) current else null
+        } ?: return status
+
+        // Redeem any minted claim token first (covers COMPLETED, CANCELLED with claim,
+        // and EXPIRED/active within the server's paid-recovery window).
+        val claimToken = status.claimToken?.trim()?.takeIf { it.isNotEmpty() }
+        if (claimToken != null) {
+            try {
+                redeemClaimInternal(
+                    rawToken = claimToken,
+                    expectedPersonGeneration = pending.personGeneration,
+                    reconcilingSessionId = pending.sessionId,
+                )
+                return status
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: WebFunnelException) {
+                if (error.isRetryable) {
+                    Log.d(LOG_TAG, "Web session claim redemption deferred; retaining recovery tracking", error)
+                    releaseWaitingExperiencePreservingPending(
+                        pending = pending,
+                        authoredExperienceIdOverride = status.authoredExperienceId,
+                    )
+                    if (throwOnError) throw error
+                    return status
                 }
-            }
-            when (outcome) {
-                "already_settled" -> return
-                "detached" -> {
-                    activeWaiter.outcome.complete(WebBreakoutPurchaseOutcome.CANCELED)
-                    return
-                }
-                else -> {
-                    redemptionRewaits += 1
-                    waitForActiveRedemptions()
-                    coroutineContext.ensureActive()
-                    if (stopped.get()) return
-                    val afterRedemption = synchronized(stateLock) {
-                        val current = pendingBreakout
-                        if (current != null && current.breakoutId == pending.breakoutId) current else null
-                    } ?: return
-                    if (refreshAndConfirmBreakoutAccess(afterRedemption)) {
-                        return
+                // Permanent claim failure (e.g., 409 claim_already_redeemed, 410 claim_expired):
+                // settle any still-owned wait using the authoritative status payload on SDK-owned `scope`.
+                waitForActiveRedemptions()
+                coroutineContext.ensureActive()
+                val ownedAfterError = clearPendingMatching(pending.sessionId) ?: return status
+                val settlementJob = scope.launch {
+                    if (status.status == WebSessionLifecycleStatus.COMPLETED) {
+                        refreshFeaturesBestEffort()
+                        if (isSameCustomer(pending.personGeneration, pending.installId)) {
+                            val hasRoute = !status.returnRoute.isNullOrEmpty()
+                            if (hasRoute || ownedAfterError.hasWaitingExperience) {
+                                dispatchWebSurfaceReturnBestEffort(
+                                    NuxWebSurfaceReturn(
+                                        sessionId = pending.sessionId,
+                                        authoredExperienceId = status.authoredExperienceId ?: ownedAfterError.authoredExperienceId,
+                                        experienceId = ownedAfterError.experienceId,
+                                        returnRoute = if (hasRoute) status.returnRoute else null,
+                                        returnParams = if (hasRoute) status.returnParams.orEmpty() else emptyMap(),
+                                        returnMode = status.returnMode ?: WebReturnMode.REPLACE,
+                                        persistedState = if (hasRoute) status.persistedState.orEmpty() else emptyMap(),
+                                        cancelled = !hasRoute,
+                                        person = pending.personGeneration,
+                                    ),
+                                )
+                            }
+                        }
+                    } else if (ownedAfterError.hasWaitingExperience &&
+                        isSameCustomer(pending.personGeneration, pending.installId)
+                    ) {
+                        dispatchWebSurfaceReturnBestEffort(
+                            NuxWebSurfaceReturn(
+                                sessionId = pending.sessionId,
+                                authoredExperienceId = status.authoredExperienceId ?: ownedAfterError.authoredExperienceId,
+                                experienceId = ownedAfterError.experienceId,
+                                cancelled = true,
+                                person = pending.personGeneration,
+                            ),
+                        )
                     }
-                    coroutineContext.ensureActive()
-                    if (stopped.get()) return
+                }
+                settlementJob.join()
+                return status
+            } catch (error: Throwable) {
+                Log.d(LOG_TAG, "Web session claim redemption failed transiently; retaining recovery tracking", error)
+                releaseWaitingExperiencePreservingPending(
+                    pending = pending,
+                    authoredExperienceIdOverride = status.authoredExperienceId,
+                )
+                if (throwOnError) throw error
+                return status
+            }
+        }
+
+        when (status.status) {
+            WebSessionLifecycleStatus.COMPLETED -> {
+                clearPendingMatching(pending.sessionId)
+                val settlementJob = scope.launch {
+                    refreshFeaturesBestEffort()
+                    if (isSameCustomer(pending.personGeneration, pending.installId)) {
+                        val hasRoute = !status.returnRoute.isNullOrEmpty()
+                        if (hasRoute || stillPending.hasWaitingExperience) {
+                            dispatchWebSurfaceReturnBestEffort(
+                                NuxWebSurfaceReturn(
+                                    sessionId = pending.sessionId,
+                                    authoredExperienceId = status.authoredExperienceId ?: stillPending.authoredExperienceId,
+                                    experienceId = stillPending.experienceId,
+                                    returnRoute = if (hasRoute) status.returnRoute else null,
+                                    returnParams = if (hasRoute) status.returnParams.orEmpty() else emptyMap(),
+                                    returnMode = status.returnMode ?: WebReturnMode.REPLACE,
+                                    persistedState = if (hasRoute) status.persistedState.orEmpty() else emptyMap(),
+                                    cancelled = !hasRoute,
+                                    person = pending.personGeneration,
+                                ),
+                            )
+                        }
+                    }
+                }
+                settlementJob.join()
+            }
+
+            WebSessionLifecycleStatus.CANCELLED,
+            WebSessionLifecycleStatus.EXPIRED,
+            -> {
+                clearPendingMatching(pending.sessionId)
+                if (stillPending.hasWaitingExperience) {
+                    val settlementJob = scope.launch {
+                        if (isSameCustomer(pending.personGeneration, pending.installId)) {
+                            dispatchWebSurfaceReturnBestEffort(
+                                NuxWebSurfaceReturn(
+                                    sessionId = pending.sessionId,
+                                    authoredExperienceId = status.authoredExperienceId ?: stillPending.authoredExperienceId,
+                                    experienceId = stillPending.experienceId,
+                                    cancelled = true,
+                                    person = pending.personGeneration,
+                                ),
+                            )
+                        }
+                    }
+                    settlementJob.join()
                 }
             }
+
+            WebSessionLifecycleStatus.PREPARED,
+            WebSessionLifecycleStatus.OPENED,
+            -> {
+                // Release any waiting native Experience on manual foreground return while retaining
+                // passive pending tracking until `reconcileUntilMillis` or a terminal server status
+                // (entry URL expiry does not preclude paid-recovery claim minting).
+                val shouldCancelMachine = synchronized(stateLock) {
+                    val current = pendingSession
+                    if (current != null && current.sessionId == pending.sessionId && current.hasWaitingExperience) {
+                        pendingSession = current.copy(hasWaitingExperience = false)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldCancelMachine) {
+                    val settlementJob = scope.launch {
+                        if (isSameCustomer(pending.personGeneration, pending.installId)) {
+                            dispatchWebSurfaceReturnBestEffort(
+                                NuxWebSurfaceReturn(
+                                    sessionId = pending.sessionId,
+                                    authoredExperienceId = status.authoredExperienceId ?: stillPending.authoredExperienceId,
+                                    experienceId = stillPending.experienceId,
+                                    cancelled = true,
+                                    person = pending.personGeneration,
+                                ),
+                            )
+                        }
+                    }
+                    settlementJob.join()
+                }
+            }
+        }
+
+        return status
+    }
+
+    private suspend fun fetchStatusWithBoundedRetry(
+        pending: PendingWebSession,
+        distinctId: String,
+    ): WebSessionStatus {
+        return try {
+            api.getWebSessionStatus(
+                sessionId = pending.sessionId,
+                distinctId = distinctId,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: WebFunnelException) {
+            if (error.statusCode == 404 || error.statusCode == 410 || !pending.hasWaitingExperience) {
+                throw error
+            }
+            retryStatusOnce(pending, distinctId)
+        } catch (error: Throwable) {
+            if (!pending.hasWaitingExperience) throw error
+            retryStatusOnce(pending, distinctId)
         }
     }
 
-    fun handleIdentityChanged() {
-        val waiter: BreakoutPurchaseWaiter?
+    private suspend fun retryStatusOnce(
+        pending: PendingWebSession,
+        distinctId: String,
+    ): WebSessionStatus {
+        val hasRedemption = synchronized(stateLock) { activeRedemptionCount > 0 }
+        if (!hasRedemption && foregroundStatusRetryDelayMillis > 0L) {
+            sleepMillis(foregroundStatusRetryDelayMillis)
+        }
+        waitForActiveRedemptions()
+        coroutineContext.ensureActive()
+        if (stopped.get()) throw CancellationException("Nuxie SDK is shutting down.")
+        val stillOwned = synchronized(stateLock) { pendingSession?.sessionId == pending.sessionId }
+        if (!stillOwned) throw CancellationException("Pending web session replaced during status retry.")
+        return api.getWebSessionStatus(
+            sessionId = pending.sessionId,
+            distinctId = distinctId,
+        )
+    }
+
+    private suspend fun releaseWaitingExperiencePreservingPending(
+        pending: PendingWebSession,
+        authoredExperienceIdOverride: String?,
+    ) {
+        waitForActiveRedemptions()
+        coroutineContext.ensureActive()
+        if (!isSameCustomer(pending.personGeneration, pending.installId)) return
+        val released = synchronized(stateLock) {
+            val current = pendingSession
+            if (current != null && current.sessionId == pending.sessionId && current.hasWaitingExperience) {
+                pendingSession = current.copy(hasWaitingExperience = false)
+                current
+            } else {
+                null
+            }
+        } ?: return
+        dispatchWebSurfaceReturnBestEffort(
+            NuxWebSurfaceReturn(
+                sessionId = released.sessionId,
+                authoredExperienceId = authoredExperienceIdOverride ?: released.authoredExperienceId,
+                experienceId = released.experienceId,
+                cancelled = true,
+                person = released.personGeneration,
+            ),
+        )
+    }
+
+    suspend fun handleIdentityChanged() {
+        val pendingToCancel: PendingWebSession?
         val idleWaiters: List<CompletableDeferred<Unit>>
         synchronized(stateLock) {
-            waiter = pendingBreakout?.purchaseWaiter
-            pendingBreakout = null
+            pendingToCancel = pendingSession
+            pendingSession = null
+            preStagedSessions.clear()
             reconciliationJob?.cancel()
             reconciliationJob = null
+            reconcilingSessionId = null
             idleWaiters = ArrayList(redemptionIdleWaiters)
             redemptionIdleWaiters.clear()
         }
-        waiter?.outcome?.complete(WebBreakoutPurchaseOutcome.CANCELED)
         idleWaiters.forEach { it.complete(Unit) }
+
+        // Release any active native web wait (for example when an anonymous user signs in while
+        // preserving `personGeneration` so `NuxHost` keeps existing records mounted).
+        if (pendingToCancel != null && pendingToCancel.hasWaitingExperience) {
+            dispatchWebSurfaceReturnBestEffort(
+                NuxWebSurfaceReturn(
+                    sessionId = pendingToCancel.sessionId,
+                    authoredExperienceId = pendingToCancel.authoredExperienceId,
+                    experienceId = pendingToCancel.experienceId,
+                    cancelled = true,
+                    person = pendingToCancel.personGeneration,
+                ),
+            )
+        }
     }
 
     fun stop() {
         stopped.set(true)
-        val waiter: BreakoutPurchaseWaiter?
         val idleWaiters: List<CompletableDeferred<Unit>>
         synchronized(stateLock) {
-            waiter = pendingBreakout?.purchaseWaiter
-            pendingBreakout = null
+            pendingSession = null
+            preStagedSessions.clear()
             reconciliationJob?.cancel()
             reconciliationJob = null
+            reconcilingSessionId = null
             idleWaiters = ArrayList(redemptionIdleWaiters)
             redemptionIdleWaiters.clear()
         }
-        waiter?.outcome?.complete(WebBreakoutPurchaseOutcome.CANCELED)
         idleWaiters.forEach { it.complete(Unit) }
     }
 
-    private suspend fun refreshAndConfirmBreakoutAccess(pending: PendingBreakout): Boolean {
-        return try {
-            val refreshed = features.refreshFeatures(forceFullSync = true)
-            if (hasNewOrExtendedAccess(pending.baselineFeatures, refreshed)) {
-                val matchedWaiter = synchronized(stateLock) {
-                    if (pendingBreakout?.breakoutId == pending.breakoutId) {
-                        val waiter = pendingBreakout?.purchaseWaiter
-                        pendingBreakout = null
-                        waiter
-                    } else {
-                        null
-                    }
-                }
-                matchedWaiter?.outcome?.complete(WebBreakoutPurchaseOutcome.COMPLETED)
-                true
-            } else {
-                false
+    // MARK: - Pre-stage Cache
+
+    private fun storePrestagedSession(
+        request: WebSessionRequest,
+        scope: WebSessionScope,
+        session: WebSession,
+    ) {
+        synchronized(stateLock) {
+            preStagedSessions.removeAll { entry ->
+                (entry.request == request && entry.scope == scope) ||
+                    entry.session.sessionId == session.sessionId
             }
+            preStagedSessions.add(PrestageEntry(request = request, scope = scope, session = session))
+            if (preStagedSessions.size > MAX_PRESTAGE_CACHE_SIZE) {
+                val excess = preStagedSessions.size - MAX_PRESTAGE_CACHE_SIZE
+                repeat(excess) { preStagedSessions.removeAt(0) }
+            }
+        }
+    }
+
+    private fun takePrestagedSession(
+        matching: WebSessionRequest,
+        scope: WebSessionScope,
+        adjustedNowMillis: Long,
+    ): WebSession? {
+        val minExpiryMillis = adjustedNowMillis + MIN_PRESTAGE_REMAINING_LIFETIME_MILLIS
+        return synchronized(stateLock) {
+            preStagedSessions.removeAll { it.session.expiresAtMillis <= adjustedNowMillis }
+            val index = preStagedSessions.indexOfFirst { entry ->
+                entry.request == matching &&
+                    entry.scope == scope &&
+                    entry.session.expiresAtMillis > minExpiryMillis
+            }
+            if (index >= 0) preStagedSessions.removeAt(index).session else null
+        }
+    }
+
+    private fun clearPendingMatching(sessionId: String): PendingWebSession? = synchronized(stateLock) {
+        val current = pendingSession
+        if (current != null && current.sessionId == sessionId) {
+            pendingSession = null
+            current
+        } else {
+            null
+        }
+    }
+
+    private suspend fun isSameCustomer(expectedPersonGeneration: Long, expectedInstallId: UUID): Boolean {
+        if (stopped.get()) return false
+        val install = syncCoordinator.installState()
+        return !stopped.get() &&
+            identity.snapshot().personGeneration == expectedPersonGeneration &&
+            install.installId == expectedInstallId &&
+            !install.isTombstoned
+    }
+
+    private suspend fun refreshFeaturesBestEffort() {
+        try {
+            features.refreshFeatures(forceFullSync = true)
+        } catch (_: CancellationException) {
+            // Non-fatal for already settled sessions.
+        } catch (error: Throwable) {
+            Log.w(LOG_TAG, "Web session reconciliation feature refresh failed", error)
+        }
+    }
+
+    private suspend fun dispatchWebSurfaceReturnBestEffort(webReturn: NuxWebSurfaceReturn) {
+        try {
+            onWebSurfaceReturn(webReturn)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
-            Log.d(LOG_TAG, "Foreground Breakout reconciliation refresh failed", error)
-            false
+            Log.w(LOG_TAG, "Web surface return dispatch failed", error)
         }
-    }
-
-    private fun detachBreakoutWaiter(waiterId: UUID, breakoutId: String) {
-        synchronized(stateLock) {
-            val current = pendingBreakout
-            if (current != null && current.breakoutId == breakoutId && current.purchaseWaiter?.id == waiterId) {
-                pendingBreakout = current.copy(purchaseWaiter = null)
-            }
-        }
-    }
-
-    private fun detachAndResolveWaiter(
-        waiterId: UUID,
-        breakoutId: String,
-        outcome: WebBreakoutPurchaseOutcome,
-    ) {
-        val waiter = synchronized(stateLock) {
-            val current = pendingBreakout
-            if (current != null && current.breakoutId == breakoutId && current.purchaseWaiter?.id == waiterId) {
-                pendingBreakout = current.copy(purchaseWaiter = null)
-                current.purchaseWaiter
-            } else {
-                null
-            }
-        }
-        waiter?.outcome?.complete(outcome)
     }
 
     private fun beginActiveRedemption() {
@@ -882,33 +1326,99 @@ internal class WebFunnelService(
         }
     }
 
-    private fun validateBreakoutRequest(request: WebBreakoutRequest): WebBreakoutRequest {
-        val experienceId = request.experienceId.trim()
-        if (!WebClaimUrlParser.isSafeSegment(experienceId)) {
-            throw WebFunnelException(
-                code = "invalid_request",
-                message = "experienceId must be 1 to 128 ASCII letters, digits, hyphens, or underscores.",
-                isRetryable = false,
-            )
-        }
-        val productId = request.productId.trim()
-        if (productId.isEmpty() || productId.length > 256) {
-            throw WebFunnelException(
-                code = "invalid_request",
-                message = "productId must be 1 to 256 characters.",
-                isRetryable = false,
-            )
-        }
-        val variantId = request.variantId?.let { raw ->
+    private fun validateWebSessionRequest(request: WebSessionRequest): WebSessionRequest {
+        val authoredExperienceId = request.authoredExperienceId?.let { raw ->
             val trimmed = raw.trim()
-            if (trimmed.isEmpty() || trimmed.length > 128) {
+            if (!WebClaimUrlParser.isSafeSegment(trimmed)) {
                 throw WebFunnelException(
                     code = "invalid_request",
-                    message = "variantId must be 1 to 128 characters when provided.",
+                    message = "authoredExperienceId must be 1 to 128 ASCII letters, digits, hyphens, or underscores.",
                     isRetryable = false,
                 )
             }
             trimmed
+        }
+        val experienceId = request.experienceId?.let { raw ->
+            val trimmed = raw.trim()
+            if (!WebClaimUrlParser.isSafeSegment(trimmed)) {
+                throw WebFunnelException(
+                    code = "invalid_request",
+                    message = "experienceId must be 1 to 128 ASCII letters, digits, hyphens, or underscores.",
+                    isRetryable = false,
+                )
+            }
+            trimmed
+        }
+        val experienceVersionId = request.experienceVersionId?.let { raw ->
+            val trimmed = raw.trim()
+            if (!WebClaimUrlParser.isSafeSegment(trimmed)) {
+                throw WebFunnelException(
+                    code = "invalid_request",
+                    message = "experienceVersionId must be 1 to 128 ASCII letters, digits, hyphens, or underscores.",
+                    isRetryable = false,
+                )
+            }
+            trimmed
+        }
+        val targetRoute = request.targetRoute?.let { raw ->
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.length > 256) {
+                throw WebFunnelException(
+                    code = "invalid_request",
+                    message = "targetRoute must be 1 to 256 characters when provided.",
+                    isRetryable = false,
+                )
+            }
+            trimmed
+        }
+        val targetParams = request.targetParams?.let { params ->
+            val normalized = LinkedHashMap<String, String>(params.size)
+            for ((key, value) in params) {
+                if (key.isEmpty() || value.length > 500) {
+                    throw WebFunnelException(
+                        code = "invalid_request",
+                        message = "targetParams keys must be non-empty and values at most 500 characters.",
+                        isRetryable = false,
+                    )
+                }
+                normalized[key] = value
+            }
+            normalized
+        }
+        val targetQuery = request.targetQuery?.let { raw ->
+            if (raw.length > 2048) {
+                throw WebFunnelException(
+                    code = "invalid_request",
+                    message = "targetQuery must be at most 2048 characters when provided.",
+                    isRetryable = false,
+                )
+            }
+            raw
+        }
+        val productId = request.productId?.let { raw ->
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.length > 256) {
+                throw WebFunnelException(
+                    code = "invalid_request",
+                    message = "productId must be 1 to 256 characters when provided.",
+                    isRetryable = false,
+                )
+            }
+            trimmed
+        }
+        if (targetRoute == null && productId == null) {
+            throw WebFunnelException(
+                code = "invalid_request",
+                message = "Either targetRoute or productId is required to prepare a web session.",
+                isRetryable = false,
+            )
+        }
+        if (targetRoute != null && authoredExperienceId == null && experienceId == null) {
+            throw WebFunnelException(
+                code = "invalid_request",
+                message = "authoredExperienceId or experienceId is required when targetRoute is specified.",
+                isRetryable = false,
+            )
         }
         val locale = request.locale?.let { raw ->
             val trimmed = raw.trim()
@@ -932,14 +1442,68 @@ internal class WebFunnelService(
             }
             trimmed
         }
-        return WebBreakoutRequest(
+        val persistedState = request.persistedState?.let { snapshotPersistedStateMap(it, depth = 0) }
+        return WebSessionRequest(
+            authoredExperienceId = authoredExperienceId,
             experienceId = experienceId,
+            experienceVersionId = experienceVersionId,
+            targetRoute = targetRoute,
+            targetParams = targetParams,
+            targetQuery = targetQuery,
+            persistedState = persistedState,
             productId = productId,
-            variantId = variantId,
             locale = locale,
-            screenState = request.screenState,
             customerEmail = customerEmail,
         )
+    }
+
+    private fun snapshotPersistedStateMap(
+        source: Map<String, Any?>,
+        depth: Int,
+    ): Map<String, Any?> {
+        if (depth > MAX_PERSISTED_STATE_DEPTH) {
+            throw WebFunnelException(
+                code = "invalid_request",
+                message = "persistedState exceeds maximum nesting depth.",
+                isRetryable = false,
+            )
+        }
+        val copy = LinkedHashMap<String, Any?>(source.size)
+        for ((key, value) in source) {
+            copy[key] = snapshotPersistedStateValue(value, depth + 1)
+        }
+        return copy
+    }
+
+    private fun snapshotPersistedStateValue(
+        value: Any?,
+        depth: Int,
+    ): Any? {
+        if (depth > MAX_PERSISTED_STATE_DEPTH) {
+            throw WebFunnelException(
+                code = "invalid_request",
+                message = "persistedState exceeds maximum nesting depth.",
+                isRetryable = false,
+            )
+        }
+        return when (value) {
+            null, is Boolean, is String, is Number -> value
+            is Collection<*> -> value.map { snapshotPersistedStateValue(it, depth + 1) }
+            is Array<*> -> value.map { snapshotPersistedStateValue(it, depth + 1) }
+            is Map<*, *> -> {
+                val nested = LinkedHashMap<String, Any?>(value.size)
+                for ((k, v) in value) {
+                    val key = k as? String ?: throw WebFunnelException(
+                        code = "invalid_request",
+                        message = "persistedState map keys must be strings.",
+                        isRetryable = false,
+                    )
+                    nested[key] = snapshotPersistedStateValue(v, depth + 1)
+                }
+                nested
+            }
+            else -> value
+        }
     }
 
     internal companion object {
@@ -947,13 +1511,12 @@ internal class WebFunnelService(
         const val MAX_CLAIM_RETRIES = 2
         const val MIN_RETRY_DELAY_MILLIS = 100L
         const val MAX_RETRY_DELAY_MILLIS = 30_000L
-        const val CHECKOUT_RECONCILIATION_LIFETIME_MILLIS = 45L * 60L * 1_000L
-        const val DEFAULT_FOREGROUND_BREAKOUT_GRACE_MILLIS = 500L
-        const val DEFAULT_FOREGROUND_BREAKOUT_RETRY_MILLIS = 1_500L
-        const val WAITER_EXPIRY_GRACE_MILLIS = 30_000L
-        const val MIN_WAITER_TIMEOUT_MILLIS = 60_000L
-        const val MAX_WAITER_TIMEOUT_MILLIS = 15L * 60L * 1_000L
-        const val MAX_REDEMPTION_REWAITS = 3
+        const val SESSION_RECONCILIATION_LIFETIME_MILLIS = 45L * 60L * 1_000L
+        const val DEFAULT_FOREGROUND_RECONCILE_GRACE_MILLIS = 500L
+        const val DEFAULT_FOREGROUND_STATUS_RETRY_DELAY_MILLIS = 1_000L
+        const val MIN_PRESTAGE_REMAINING_LIFETIME_MILLIS = 30_000L
+        const val MAX_PRESTAGE_CACHE_SIZE = 8
+        const val MAX_PERSISTED_STATE_DEPTH = 64
 
         fun mapSyncApiError(error: NuxieSyncApiError): WebFunnelException = when (error) {
             is NuxieSyncApiError.Gone -> WebFunnelException(
@@ -1036,41 +1599,6 @@ internal class WebFunnelService(
             )
         }
 
-        fun evaluateFeatures(
-            snapshot: SyncStateSnapshot,
-            nowMillis: Long,
-        ): Map<String, FeatureAccess> {
-            val facts = snapshot.facts ?: return emptyMap()
-            val result = LinkedHashMap<String, FeatureAccess>(facts.access.size)
-            for ((key, entry) in facts.access) {
-                result[key] = FeatureAccess.evaluate(
-                    featureId = key,
-                    entry = entry,
-                    requiredBalance = 1,
-                    nowMillis = nowMillis,
-                )
-            }
-            return result
-        }
-
-        fun hasNewOrExtendedAccess(
-            baseline: Map<String, FeatureAccess>,
-            refreshed: Map<String, FeatureAccess>,
-        ): Boolean {
-            for ((featureId, next) in refreshed) {
-                if (!next.allowed) continue
-                val prev = baseline[featureId]
-                if (prev == null || !prev.allowed) return true
-                if (next.unlimited && !prev.unlimited) return true
-                val nextBalance = next.balance
-                if (nextBalance != null && nextBalance > (prev.balance ?: 0)) return true
-                val prevEnds = prev.endsAtMillis
-                val nextEnds = next.endsAtMillis
-                if (prevEnds != null && (nextEnds == null || nextEnds > prevEnds)) return true
-            }
-            return false
-        }
-
         fun isPlausibleEmail(email: String): Boolean {
             if (email.length < 3 || email.length > 320) return false
             for (ch in email) {
@@ -1082,7 +1610,7 @@ internal class WebFunnelService(
             return domain.contains('.') && !domain.startsWith('.') && !domain.endsWith('.')
         }
 
-        fun defaultOpenBreakoutUrl(activity: Activity, url: String): Boolean {
+        fun defaultOpenWebSessionUrl(activity: Activity, url: String): Boolean {
             val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
             return try {
                 CustomTabsIntent.Builder().build().launchUrl(activity, uri)
@@ -1092,7 +1620,7 @@ internal class WebFunnelService(
             } catch (_: SecurityException) {
                 launchExternalBrowserFallback(activity, uri)
             } catch (error: Throwable) {
-                Log.w(LOG_TAG, "Custom Tabs launch failed for Breakout checkout", error)
+                Log.w(LOG_TAG, "Custom Tabs launch failed for web session", error)
                 launchExternalBrowserFallback(activity, uri)
             }
         }
@@ -1105,7 +1633,7 @@ internal class WebFunnelService(
                 activity.startActivity(intent)
                 true
             } catch (error: Throwable) {
-                Log.w(LOG_TAG, "Failed to launch external browser for Breakout checkout", error)
+                Log.w(LOG_TAG, "Failed to launch external browser for web session", error)
                 false
             }
         }

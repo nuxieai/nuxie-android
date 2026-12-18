@@ -36,6 +36,7 @@ import ai.nuxie.sdk.runtime.NuxMachineIsland
 import ai.nuxie.sdk.runtime.NuxMachineIslandControlKind
 import ai.nuxie.sdk.runtime.NuxMachineIslandState
 import ai.nuxie.sdk.runtime.VideoViewport
+import ai.nuxie.sdk.webfunnel.WebReturnMode
 import android.app.Activity
 import android.content.Context
 import android.graphics.Typeface
@@ -156,6 +157,7 @@ internal class NuxMachineEdge(
     private val scene3dAudio: Scene3dAudioPlayer = Scene3dAudioPlayer(cacheDirectory = videoCacheDirectory),
     private val callHandler: (suspend (NuxMachineCall) -> NuxMachineReply?)? = null,
     private val renderPages: Boolean = true,
+    private val onOpenWebSurface: (suspend (NuxWebSurfaceOpenRequest) -> Boolean)? = null,
 ) : NuxMachinePresenterEdge {
 
     internal class PageRuntime(
@@ -688,6 +690,49 @@ internal class NuxMachineEdge(
             } catch (error: Throwable) {
                 handleDeliveryError(error, "presentationEndNativeInteractive(${shown.instance})", clockMillis())
             }
+        }
+    }
+
+    override fun isWaitingWebSurface(): Boolean = synchronized(sessionLock) {
+        if (closed || faulted != null) return false
+        runCatching { session.isWaitingWebSurface() }.getOrDefault(false)
+    }
+
+    override suspend fun webSurfaceResume(
+        route: String,
+        params: List<String>,
+        stateJson: String,
+        returnMode: WebReturnMode,
+        nowMillis: Long,
+    ): Boolean = inTurnResult(false) {
+        try {
+            val rows = session.webSurfaceResume(
+                route = route,
+                params = params,
+                stateJson = stateJson,
+                returnMode = returnMode,
+                nowMillis = nowMillis,
+            ) ?: return@inTurnResult false
+            finishDelivery(rows, nowMillis)
+            true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "webSurfaceResume($route)", nowMillis)
+            false
+        }
+    }
+
+    override suspend fun webSurfaceCancel(nowMillis: Long): Boolean = inTurnResult(false) {
+        try {
+            val rows = session.webSurfaceCancel(nowMillis) ?: return@inTurnResult false
+            finishDelivery(rows, nowMillis)
+            true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            handleDeliveryError(error, "webSurfaceCancel", nowMillis)
+            false
         }
     }
 
@@ -1795,11 +1840,72 @@ internal class NuxMachineEdge(
                     }
                 }
                 is NuxieMachineEffectRow.Call -> dispatchExternCall(row, nowMillis)
+                is NuxieMachineEffectRow.OpenWebSurface -> dispatchOpenWebSurface(row, nowMillis)
                 is NuxieMachineEffectRow.Present,
                 is NuxieMachineEffectRow.Pop,
                 is NuxieMachineEffectRow.Note,
                 is NuxieMachineEffectRow.HandOver,
                 is NuxieMachineEffectRow.Save -> Unit
+            }
+        }
+    }
+
+    private fun dispatchOpenWebSurface(
+        row: NuxieMachineEffectRow.OpenWebSurface,
+        nowMillis: Long,
+    ) {
+        val opener = onOpenWebSurface
+        if (opener == null) {
+            pendingAsyncDispatches.add {
+                dispatchOnPresenter {
+                    webSurfaceCancel(maxOf(nowMillis, clockMillis()))
+                }
+            }
+            return
+        }
+        val stateMap = LinkedHashMap<String, Any?>(row.persistedState.size)
+        for (field in row.persistedState) {
+            stateMap[field.name] = machineValueToNative(field.value)
+        }
+        val request = NuxWebSurfaceOpenRequest(
+            targetRoute = row.route,
+            targetParams = row.params,
+            targetQuery = row.query.takeIf { it.isNotEmpty() },
+            persistedState = stateMap,
+        )
+        pendingAsyncDispatches.add {
+            workScope.launch {
+                val opened = try {
+                    opener(request)
+                } catch (cancelled: CancellationException) {
+                    if (!currentCoroutineContext().isActive) {
+                        return@launch
+                    }
+                    false
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!opened) {
+                    dispatchOnPresenter {
+                        webSurfaceCancel(maxOf(nowMillis, clockMillis()))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun machineValueToNative(value: NuxMachineValue): Any? = when (value) {
+        NuxMachineValue.NothingValue -> null
+        is NuxMachineValue.BoolValue -> value.value
+        is NuxMachineValue.NumberValue -> value.value.takeIf(Double::isFinite)
+        is NuxMachineValue.TextValue -> value.value
+        is NuxMachineValue.EnumValue -> value.name
+        is NuxMachineValue.DurationValue -> value.milliseconds
+        is NuxMachineValue.MomentValue -> value.milliseconds
+        is NuxMachineValue.ListValue -> value.items.map(::machineValueToNative)
+        is NuxMachineValue.ShapeValue -> LinkedHashMap<String, Any?>(value.fields.size).apply {
+            for (field in value.fields) {
+                put(field.name, machineValueToNative(field.value))
             }
         }
     }
@@ -3452,6 +3558,7 @@ internal object NuxDefaultRunnerFactory {
                         // pinned trust roots before JSON parsing (`shaderBytes(path)`
                         // additionally enforces kind, media type, byte size, and SHA-256).
                         trustsNativeShaders = request.publication.hasVerifiedEd25519Signature,
+                        onOpenWebSurface = request.onOpenWebSurface,
                     )
                     activeEdge = created
                     onEdgeCreated?.invoke(created)

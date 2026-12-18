@@ -8,8 +8,14 @@ import ai.nuxie.sdk.NuxieConfiguration
 import ai.nuxie.sdk.NuxieEnvironment
 import ai.nuxie.sdk.NuxieListener
 import ai.nuxie.sdk.core.NuxieCore
-import ai.nuxie.sdk.features.FeatureAccess
 import ai.nuxie.sdk.network.HttpTransport
+import ai.nuxie.sdk.nux.NuxEvent
+import ai.nuxie.sdk.nux.NuxExperienceRunner
+import ai.nuxie.sdk.nux.NuxExperienceServices
+import ai.nuxie.sdk.nux.NuxPublication
+import ai.nuxie.sdk.nux.NuxWebSurfaceOpenRequest
+import ai.nuxie.sdk.nux.NuxWebSurfaceReturn
+import ai.nuxie.sdk.nux.NuxWithdrawal
 import ai.nuxie.sdk.sync.NuxieSyncApiClient
 import ai.nuxie.sdk.sync.NuxieSyncApiError
 import ai.nuxie.sdk.sync.SyncCallRequest
@@ -32,6 +38,8 @@ import ai.nuxie.sdk.testsupport.InertBillingClientAdapter
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import java.io.IOException
+import java.net.URI
 import java.net.URL
 import java.util.Collections
 import java.util.UUID
@@ -39,10 +47,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.After
@@ -65,6 +76,9 @@ import org.robolectric.shadows.ShadowLooper
 class WebFunnelTest {
     @get:Rule
     val temporary = TemporaryFolder()
+
+    // Strong listener anchor because `Nuxie.listener` holds only a WeakReference.
+    private var retainedListener: NuxieListener? = null
 
     private class MockSyncApi(
         private val nowProvider: () -> Long,
@@ -125,13 +139,16 @@ class WebFunnelTest {
 
     private class MockWebFunnelApi(
         var redeemHandler: (suspend (String, UUID, String, Int) -> WebClaimRedemptionResult)? = null,
-        var prepareHandler: (suspend (WebBreakoutRequest, UUID, String, Int) -> WebBreakoutSession)? = null,
+        var prepareHandler: (suspend (WebSessionRequest, UUID, String, Int) -> WebSession)? = null,
+        var statusHandler: (suspend (String, String?, Int) -> WebSessionStatus)? = null,
     ) : WebFunnelApiClient {
         override val apiKey: String = "pk_test_webfunnel"
         override val baseUrl: URL = WebFunnelEndpoints.STAGING
 
         val redeemCount = AtomicInteger(0)
         val prepareCount = AtomicInteger(0)
+        val statusCount = AtomicInteger(0)
+        val capturedPrepareRequests = Collections.synchronizedList(mutableListOf<WebSessionRequest>())
 
         override suspend fun redeemClaim(
             token: String,
@@ -151,18 +168,62 @@ class WebFunnelTest {
             )
         }
 
-        override suspend fun prepareBreakout(
-            request: WebBreakoutRequest,
+        override suspend fun prepareWebSession(
+            request: WebSessionRequest,
             installId: UUID,
             distinctId: String,
-        ): WebBreakoutSession {
+        ): WebSession {
+            capturedPrepareRequests.add(request)
             val idx = prepareCount.getAndIncrement()
             prepareHandler?.let { return it(request, installId, distinctId, idx) }
-            return WebBreakoutSession(
-                breakoutId = "brk_default",
-                entryUrl = "https://calm.nuxie.app/b/entry_token_0123456789abcdef",
+            return WebSession(
+                sessionId = "wss_default_$idx",
+                sessionUrl = "https://calm.nuxie.app/s/ws_token_0123456789abcdef_$idx",
                 expiresAtMillis = System.currentTimeMillis() + 900_000L,
             )
+        }
+
+        override suspend fun getWebSessionStatus(
+            sessionId: String,
+            distinctId: String?,
+        ): WebSessionStatus {
+            val idx = statusCount.getAndIncrement()
+            statusHandler?.let { return it(sessionId, distinctId, idx) }
+            return WebSessionStatus(
+                sessionId = sessionId,
+                status = WebSessionLifecycleStatus.OPENED,
+                expiresAtMillis = System.currentTimeMillis() + 900_000L,
+            )
+        }
+    }
+
+    private class RecordingWebSurfaceRunner : NuxExperienceRunner {
+        var services: NuxExperienceServices? = null
+        var currentPerson: Long = 0L
+        val returns = Collections.synchronizedList(mutableListOf<NuxWebSurfaceReturn>())
+
+        override suspend fun begin(services: NuxExperienceServices) {
+            this.services = services
+        }
+
+        override fun personIs(person: Long) {
+            currentPerson = person
+        }
+
+        override suspend fun profile(
+            publications: List<NuxPublication>,
+            assetBase: URI,
+            person: Long,
+            admission: Long,
+        ) = Unit
+
+        override suspend fun withdraw(admission: Long, reason: NuxWithdrawal) = Unit
+        override fun presence(here: Boolean) = Unit
+        override suspend fun offer(event: NuxEvent) = Unit
+        override suspend fun end() = Unit
+
+        override suspend fun handleWebSurfaceReturn(webReturn: NuxWebSurfaceReturn) {
+            returns.add(webReturn)
         }
     }
 
@@ -171,18 +232,37 @@ class WebFunnelTest {
         Nuxie.resetForTesting()
         Nuxie.overridesForTesting = null
         Nuxie.listener = null
+        retainedListener = null
+    }
+
+    private fun installListener(listener: NuxieListener) {
+        retainedListener = listener
+        Nuxie.listener = listener
     }
 
     private fun makeConfig(
         apiKey: String = "pk_test_webfunnel",
         env: NuxieEnvironment = NuxieEnvironment.DEVELOPMENT,
+        experiencesEnabled: Boolean = false,
     ): NuxieConfiguration = NuxieConfiguration(apiKey).apply {
         environment = env
         logLevel = LogLevel.NONE
-        experiencesEnabled = false
+        this.experiencesEnabled = experiencesEnabled
         testingOverrides.customStoragePath = temporary.newFolder()
         testingOverrides.suppressBackgroundWork = true
     }
+
+    private fun samplePublication(experienceId: String = "exp_machine"): NuxPublication = NuxPublication(
+        schema = NuxPublication.SUPPORTED_SCHEMA,
+        experienceId = experienceId,
+        experienceVersionId = "ver_machine_1",
+        versionNumber = 1,
+        environment = "live",
+        appPlatformId = "plat_android",
+        buildId = "build_1",
+        plan = NuxPublication.File("plans/p.bin", "a".repeat(64), 10L),
+        assets = emptyList(),
+    )
 
     // MARK: - URL Parsing
 
@@ -221,10 +301,10 @@ class WebFunnelTest {
         assertNull(WebClaimUrlParser.extractToken("file:///tmp/x?nuxie_claim=$token"))
         assertNull(WebClaimUrlParser.validateToken("a".repeat(257)))
 
-        assertTrue(WebClaimUrlParser.isSafeWebDestination("https://calm.nuxie.app/b/abc"))
-        assertTrue(WebClaimUrlParser.isSafeWebDestination("http://localhost:8083/b/abc"))
-        assertFalse(WebClaimUrlParser.isSafeWebDestination("http://example.com/b/abc"))
-        assertFalse(WebClaimUrlParser.isSafeWebDestination("https://user:pass@calm.nuxie.app/b/abc"))
+        assertTrue(WebClaimUrlParser.isSafeWebDestination("https://calm.nuxie.app/s/ws_abc"))
+        assertTrue(WebClaimUrlParser.isSafeWebDestination("http://localhost:8083/s/ws_abc"))
+        assertFalse(WebClaimUrlParser.isSafeWebDestination("http://example.com/s/ws_abc"))
+        assertFalse(WebClaimUrlParser.isSafeWebDestination("https://user:pass@calm.nuxie.app/s/ws_abc"))
     }
 
     // MARK: - Endpoint Configuration
@@ -295,11 +375,12 @@ class WebFunnelTest {
     // MARK: - Wire Serialization & Error Mapping
 
     @Test
-    fun webFunnelApiSendsStrictJsonWithoutBodyKeyAndDecodesResponsesAndErrors() = runBlocking {
+    fun webFunnelApiSendsStrictJsonWithoutBodyKeyAndDecodesSessionResponsesAndErrors() = runBlocking {
         val installId = UUID.randomUUID()
         val token = "ClaimToken_0123456789abcdef_XYZ"
         var capturedRedeemRequest: HttpTransport.Request? = null
-        var capturedBreakoutRequest: HttpTransport.Request? = null
+        var capturedPrepareRequest: HttpTransport.Request? = null
+        var capturedStatusRequest: HttpTransport.Request? = null
 
         val transport = HttpTransport { request ->
             when (request.url.path) {
@@ -310,7 +391,7 @@ class WebFunnelTest {
                           "object": "web_claim_redemption",
                           "status": "redeemed",
                           "outcome": "merged",
-                          "kind": "breakout_return",
+                          "kind": "web_session_return",
                           "person_id": "11111111-2222-3333-4444-555555555555",
                           "verified_email": "alex@example.com",
                           "stripe_customer_id": "cus_live_999",
@@ -319,6 +400,7 @@ class WebFunnelTest {
                             "pro": { "active": true, "unlimited": true, "ends_at": "2027-01-15T12:00:00.000Z" },
                             "credits": { "active": true, "unlimited": false, "balance": 250, "ends_at": null }
                           },
+                          "customer_properties": { "plan": "annual", "seats": 3 },
                           "web_context": {
                             "experience_id": "exp_onboarding",
                             "product_id": "prod_annual",
@@ -326,22 +408,49 @@ class WebFunnelTest {
                             "quiz_answers": { "goal": "sleep", "streak": 7, "coach": true },
                             "attribution": { "utm_source": "tiktok", "utm_campaign": "q4" }
                           },
-                          "breakout_id": "brk_abc123"
+                          "authored_experience_id": "exp_hybrid_1",
+                          "return_route": "done",
+                          "return_params": { "tier": "pro", "source": "web" },
+                          "return_mode": "push",
+                          "persisted_state": { "goal": "sleep", "step": 4, "tags": ["a", "b"], "note": null },
+                          "session_id": "wss_abc123",
+                          "cancelled": false
                         }
                     """.trimIndent()
                     HttpTransport.Response(200, body.toByteArray(Charsets.UTF_8))
                 }
-                "/v1/web/breakouts/prepare" -> {
-                    capturedBreakoutRequest = request
+                "/v1/web/sessions/prepare" -> {
+                    capturedPrepareRequest = request
                     val body = """
                         {
-                          "object": "web_breakout",
-                          "breakout_id": "brk_987",
-                          "entry_url": "https://calm.nuxie.app/b/entryToken_0123456789abcdef",
-                          "expires_at": "2027-01-15T12:15:00.000Z"
+                          "object": "web_surface_session",
+                          "session_id": "wss_987",
+                          "session_url": "https://calm.nuxie.app/s/ws_secret_token_0123456789",
+                          "expires_at": "2027-01-15T12:15:00.000Z",
+                          "precreated_stripe_session_id": "cs_test_123"
                         }
                     """.trimIndent()
                     HttpTransport.Response(201, body.toByteArray(Charsets.UTF_8))
+                }
+                "/v1/web/sessions/wss_987/status" -> {
+                    capturedStatusRequest = request
+                    val body = """
+                        {
+                          "object": "web_surface_session_status",
+                          "session_id": "wss_987",
+                          "status": "completed",
+                          "authored_experience_id": "exp_hybrid_1",
+                          "target_route": "checkout",
+                          "return_route": "thank_you",
+                          "return_params": { "order": "ord_1" },
+                          "return_mode": "go",
+                          "persisted_state": { "paid": true, "amount": 49.99 },
+                          "claim_token": "SecretClaimToken_0123456789abcdef",
+                          "completed_at": "2027-01-15T12:05:00.000Z",
+                          "expires_at": "2027-01-15T12:15:00.000Z"
+                        }
+                    """.trimIndent()
+                    HttpTransport.Response(200, body.toByteArray(Charsets.UTF_8))
                 }
                 else -> HttpTransport.Response(404, """{"error":{"code":"not_found","message":"Missing"}}""".toByteArray())
             }
@@ -366,43 +475,98 @@ class WebFunnelTest {
 
         assertEquals("redeemed", claim.status)
         assertEquals("merged", claim.outcome)
-        assertTrue(claim.isBreakoutReturn)
+        assertTrue(claim.isWebSessionReturn)
         assertEquals("alex@example.com", claim.verifiedEmail)
         assertEquals("cus_live_999", claim.stripeCustomerId)
         assertEquals(mapOf("pro" to true), claim.entitlements)
         assertEquals(true, claim.features["pro"]?.unlimited)
         assertNotNull(claim.features["pro"]?.endsAtMillis)
         assertEquals(250, claim.features["credits"]?.balance)
+        assertEquals("annual", claim.customerProperties["plan"])
+        assertEquals(3L, claim.customerProperties["seats"])
         assertEquals("exp_onboarding", claim.webContext?.experienceId)
         assertEquals("welcome", claim.webContext?.returnScreen)
         assertEquals(AppActionValue.String("sleep"), claim.webContext?.quizAnswers?.get("goal"))
         assertEquals(AppActionValue.Int(7L), claim.webContext?.quizAnswers?.get("streak"))
         assertEquals(AppActionValue.Bool(true), claim.webContext?.quizAnswers?.get("coach"))
         assertEquals("tiktok", claim.webContext?.attribution?.get("utm_source"))
-        assertEquals("brk_abc123", claim.breakoutId)
+        assertEquals("exp_hybrid_1", claim.authoredExperienceId)
+        assertEquals("done", claim.returnRoute)
+        assertEquals(mapOf("tier" to "pro", "source" to "web"), claim.returnParams)
+        assertEquals(WebReturnMode.PUSH, claim.returnMode)
+        assertEquals("sleep", claim.persistedState?.get("goal"))
+        assertEquals(4L, claim.persistedState?.get("step"))
+        assertEquals(listOf("a", "b"), claim.persistedState?.get("tags"))
+        assertTrue(claim.persistedState!!.containsKey("note"))
+        assertNull(claim.persistedState?.get("note"))
+        assertEquals("wss_abc123", claim.sessionId)
+        assertFalse(claim.cancelled)
 
-        val breakout = api.prepareBreakout(
-            request = WebBreakoutRequest(
-                experienceId = "exp_paywall",
+        val session = api.prepareWebSession(
+            request = WebSessionRequest(
+                authoredExperienceId = "exp_hybrid_1",
+                experienceId = "exp_hybrid_1",
+                experienceVersionId = "ver_2",
+                targetRoute = "checkout",
+                targetParams = mapOf("plan" to "annual"),
+                targetQuery = "coupon=SAVE20",
+                persistedState = mapOf(
+                    "step" to 2,
+                    "annual" to true,
+                    "choices" to listOf("sleep", "focus"),
+                    "nested" to mapOf("flag" to null),
+                ),
                 productId = "prod_pro_yearly",
-                variantId = "var_b",
                 locale = "en-US",
-                screenState = mapOf("step" to AppActionValue.Int(2L), "annual" to AppActionValue.Bool(true)),
                 customerEmail = "buyer@example.com",
             ),
             installId = installId,
             distinctId = "user_42",
         )
-        val breakoutReq = requireNotNull(capturedBreakoutRequest)
-        assertFalse(breakoutReq.followRedirects)
-        val breakoutJson = Json.parseToJsonElement(breakoutReq.body.toString(Charsets.UTF_8)).jsonObject
-        assertFalse(breakoutJson.containsKey("key"))
-        assertEquals("exp_paywall", breakoutJson.getValue("experience_id").jsonPrimitive.content)
-        assertEquals("prod_pro_yearly", breakoutJson.getValue("product_id").jsonPrimitive.content)
-        assertEquals("brk_987", breakout.breakoutId)
-        assertEquals("https://calm.nuxie.app/b/entryToken_0123456789abcdef", breakout.entryUrl)
+        val prepareReq = requireNotNull(capturedPrepareRequest)
+        assertFalse(prepareReq.followRedirects)
+        val prepareJson = Json.parseToJsonElement(prepareReq.body.toString(Charsets.UTF_8)).jsonObject
+        assertFalse(prepareJson.containsKey("key"))
+        assertEquals("exp_hybrid_1", prepareJson.getValue("authored_experience_id").jsonPrimitive.content)
+        assertEquals("exp_hybrid_1", prepareJson.getValue("experience_id").jsonPrimitive.content)
+        assertEquals("ver_2", prepareJson.getValue("experience_version_id").jsonPrimitive.content)
+        assertEquals("user_42", prepareJson.getValue("distinct_id").jsonPrimitive.content)
+        assertEquals(SyncUuid.wire(installId), prepareJson.getValue("install_id").jsonPrimitive.content)
+        assertEquals("checkout", prepareJson.getValue("target_route").jsonPrimitive.content)
+        assertEquals("annual", prepareJson.getValue("target_params").jsonObject.getValue("plan").jsonPrimitive.content)
+        assertEquals("coupon=SAVE20", prepareJson.getValue("target_query").jsonPrimitive.content)
+        val persistedJson = prepareJson.getValue("persisted_state").jsonObject
+        assertEquals(true, persistedJson.getValue("annual").jsonPrimitive.boolean)
+        assertEquals(
+            listOf("sleep", "focus"),
+            persistedJson.getValue("choices").jsonArray.map { it.jsonPrimitive.content },
+        )
+        assertEquals(JsonNull, persistedJson.getValue("nested").jsonObject.getValue("flag"))
+        assertEquals("prod_pro_yearly", prepareJson.getValue("product_id").jsonPrimitive.content)
+        assertEquals("wss_987", session.sessionId)
+        assertEquals("https://calm.nuxie.app/s/ws_secret_token_0123456789", session.sessionUrl)
+        assertEquals("cs_test_123", session.precreatedStripeSessionId)
+        assertFalse(session.toString().contains("ws_secret_token"))
 
-        // Error mapping: 410 claim_expired with manage_url vs 403 claim_recipient_unverified retryable.
+        val status = api.getWebSessionStatus(sessionId = "wss_987", distinctId = "user_42")
+        val statusReq = requireNotNull(capturedStatusRequest)
+        assertEquals("GET", statusReq.method)
+        assertFalse(statusReq.followRedirects)
+        assertEquals("distinct_id=user_42", statusReq.url.query)
+        assertEquals("wss_987", status.sessionId)
+        assertEquals(WebSessionLifecycleStatus.COMPLETED, status.status)
+        assertEquals("exp_hybrid_1", status.authoredExperienceId)
+        assertEquals("checkout", status.targetRoute)
+        assertEquals("thank_you", status.returnRoute)
+        assertEquals(mapOf("order" to "ord_1"), status.returnParams)
+        assertEquals(WebReturnMode.GO, status.returnMode)
+        assertEquals(true, status.persistedState?.get("paid"))
+        assertEquals(49.99, status.persistedState?.get("amount"))
+        assertEquals("SecretClaimToken_0123456789abcdef", status.claimToken)
+        assertNotNull(status.completedAtMillis)
+        assertFalse(status.toString().contains("SecretClaimToken"))
+
+        // Error mapping: 410 claim_expired with manage_url.
         val errorApi = WebFunnelApi(
             apiKey = "pk_test_secret_key",
             baseUrl = URL("https://api.nuxie.test"),
@@ -424,18 +588,27 @@ class WebFunnelTest {
             assertFalse(error.isRetryable)
         }
 
-        // Non-finite screenState numbers fail fast with structured invalid_request error.
+        // Non-finite persistedState numbers fail fast with structured invalid_request error.
         try {
-            api.prepareBreakout(
-                request = WebBreakoutRequest(
-                    experienceId = "exp_paywall",
-                    productId = "prod_pro_yearly",
-                    screenState = mapOf("bad" to AppActionValue.Double(Double.NaN)),
+            api.prepareWebSession(
+                request = WebSessionRequest(
+                    authoredExperienceId = "exp_paywall",
+                    targetRoute = "checkout",
+                    persistedState = mapOf("bad" to Double.NaN),
                 ),
                 installId = installId,
                 distinctId = "user_42",
             )
-            fail("Expected invalid_request for NaN screenState value")
+            fail("Expected invalid_request for NaN persistedState value")
+        } catch (error: WebFunnelException) {
+            assertEquals("invalid_request", error.code)
+            assertFalse(error.isRetryable)
+        }
+
+        // Reject unsafe sessionId before issuing a request.
+        try {
+            api.getWebSessionStatus(sessionId = "../escape", distinctId = "user_42")
+            fail("Expected invalid_request for unsafe sessionId")
         } catch (error: WebFunnelException) {
             assertEquals("invalid_request", error.code)
             assertFalse(error.isRetryable)
@@ -460,10 +633,11 @@ class WebFunnelTest {
     // MARK: - SDK End-to-End Flows
 
     @Test
-    fun handleIntentSyncsFirstRedeemsRefreshesFeaturesAndNotifiesListener() = runBlocking {
+    fun handleIntentAndRedeemUriSyncRedeemRefreshDispatchWebSurfaceAndNotifyListener() = runBlocking {
         val nowMillis = AtomicLong(1_760_000_000_000L)
         val callOrder = Collections.synchronizedList(mutableListOf<String>())
-        val redeemedYet = java.util.concurrent.atomic.AtomicBoolean(false)
+        val redeemedYet = AtomicBoolean(false)
+        val runner = RecordingWebSurfaceRunner()
         val syncApi = MockSyncApi(nowProvider = nowMillis::get) { request, idx, resolvedId ->
             callOrder.add("sync:$idx")
             val access = if (redeemedYet.get()) {
@@ -486,40 +660,60 @@ class WebFunnelTest {
             )
         }
         val webApi = MockWebFunnelApi(
-            redeemHandler = { _, _, distinctId, _ ->
-                callOrder.add("redeem:$distinctId")
+            redeemHandler = { token, _, distinctId, _ ->
+                callOrder.add("redeem:$distinctId:$token")
                 redeemedYet.set(true)
-                WebClaimRedemptionResult(
-                    status = "redeemed",
-                    outcome = "merged",
-                    kind = "web_claim",
-                    verifiedEmail = "pro@example.com",
-                    stripeCustomerId = "cus_pro",
-                    entitlements = mapOf("pro" to true),
-                    webContext = WebClaimContext(
-                        experienceId = "exp_quiz",
-                        quizAnswers = mapOf("goal" to AppActionValue.String("focus")),
-                    ),
-                )
+                if (token.startsWith("Cancel")) {
+                    WebClaimRedemptionResult(
+                        status = "redeemed",
+                        outcome = "same_person",
+                        kind = "web_session_return",
+                        authoredExperienceId = "exp_hybrid",
+                        sessionId = "wss_cancel_1",
+                        cancelled = true,
+                    )
+                } else {
+                    WebClaimRedemptionResult(
+                        status = "redeemed",
+                        outcome = "merged",
+                        kind = "web_session_return",
+                        verifiedEmail = "pro@example.com",
+                        stripeCustomerId = "cus_pro",
+                        entitlements = mapOf("pro" to true),
+                        webContext = WebClaimContext(
+                            experienceId = "exp_quiz",
+                            quizAnswers = mapOf("goal" to AppActionValue.String("focus")),
+                        ),
+                        authoredExperienceId = "exp_hybrid",
+                        returnRoute = "complete",
+                        returnParams = mapOf("plan" to "annual"),
+                        returnMode = WebReturnMode.PUSH,
+                        persistedState = mapOf("goal" to "focus"),
+                        sessionId = "wss_resume_1",
+                        cancelled = false,
+                    )
+                }
             },
         )
 
         val redeemedCallbacks = Collections.synchronizedList(mutableListOf<WebClaimRedemptionResult>())
-        Nuxie.listener = object : NuxieListener {
-            override fun onAppActionRequested(sdk: Nuxie, action: AppAction) = Unit
-            override fun onWebClaimRedeemed(sdk: Nuxie, result: WebClaimRedemptionResult) {
-                redeemedCallbacks.add(result)
-            }
-        }
+        installListener(
+            object : NuxieListener {
+                override fun onAppActionRequested(sdk: Nuxie, action: AppAction) = Unit
+                override fun onWebClaimRedeemed(sdk: Nuxie, result: WebClaimRedemptionResult) {
+                    redeemedCallbacks.add(result)
+                }
+            },
+        )
         Nuxie.overridesForTesting = NuxieCore.Overrides(
             syncApi = syncApi,
             webFunnelApi = webApi,
+            nuxExperiences = runner,
             nowMillis = nowMillis::get,
             registerLifecycle = false,
-            disableDefaultNuxRunner = true,
             billingClientFactory = InertBillingClientAdapter.factory,
         )
-        Nuxie.setup(RuntimeEnvironment.getApplication(), makeConfig())
+        Nuxie.setup(RuntimeEnvironment.getApplication(), makeConfig(experiencesEnabled = true))
         Nuxie.identify("user_alice")
 
         // Non-claim intent returns null without syncing.
@@ -537,7 +731,7 @@ class WebFunnelTest {
         assertEquals("redeemed", result?.status)
         assertEquals("pro@example.com", result?.verifiedEmail)
         assertEquals(AppActionValue.String("focus"), result?.webContext?.quizAnswers?.get("goal"))
-        val redeemIdx = callOrder.indexOf("redeem:user_alice")
+        val redeemIdx = callOrder.indexOf("redeem:user_alice:ClaimToken_0123456789abcdef_Alice")
         assertTrue("Expected prerequisite sync before redeem, got $callOrder", redeemIdx >= 1)
         assertTrue(
             "Expected only sync rounds before redeem, got $callOrder",
@@ -549,7 +743,25 @@ class WebFunnelTest {
         )
         assertTrue(Nuxie.hasFeature("pro").allowed)
         assertEquals(1, redeemedCallbacks.size)
-        assertEquals("pro@example.com", redeemedCallbacks.first().verifiedEmail)
+        assertEquals(1, runner.returns.size)
+        val firstReturn = runner.returns.single()
+        assertEquals("wss_resume_1", firstReturn.sessionId)
+        assertEquals("exp_hybrid", firstReturn.authoredExperienceId)
+        assertEquals("complete", firstReturn.returnRoute)
+        assertEquals(mapOf("plan" to "annual"), firstReturn.returnParams)
+        assertEquals(mapOf("goal" to "focus"), firstReturn.persistedState)
+        assertEquals(WebReturnMode.PUSH, firstReturn.returnMode)
+        assertFalse(firstReturn.cancelled)
+
+        // Cancelled web session return dispatches cancel via redeemWebClaim(Uri).
+        val cancelResult = Nuxie.redeemWebClaim(
+            Uri.parse("https://calm.nuxie.app/r/CancelToken_0123456789abcdef"),
+        )
+        ShadowLooper.idleMainLooper()
+        assertEquals(true, cancelResult?.cancelled)
+        assertEquals(2, runner.returns.size)
+        assertTrue(runner.returns.last().cancelled)
+        assertEquals("wss_cancel_1", runner.returns.last().sessionId)
     }
 
     @Test
@@ -615,47 +827,39 @@ class WebFunnelTest {
     }
 
     @Test
-    fun breakoutUsesServerClockRejectsStaleIdentityReconcilesAndDisarmsOnUnlock() = runBlocking {
+    fun webSessionUsesServerClockPrestagesSingleUseValidatesRequestsAndRejectsStaleIdentity() = runBlocking {
         val serverNowMillis = 1_760_000_000_000L
         // Device clock is 30 minutes fast relative to server clock.
         val skewedDeviceClockMillis = AtomicLong(serverNowMillis + 1_800_000L)
-        val unlockOnSync = AtomicInteger(0)
         val syncApi = MockSyncApi(nowProvider = skewedDeviceClockMillis::get) { request, idx, resolvedId ->
-            val access = if (unlockOnSync.get() > 0) {
-                mapOf(
-                    "pro" to SyncFactAccess(
-                        endsMillis = serverNowMillis + 3_600_000L,
-                        changedMillis = serverNowMillis,
-                    ),
-                )
-            } else {
-                emptyMap()
-            }
             SyncResponse(
                 taken = request.items.lastOrNull()?.n ?: 0L,
                 nowMillis = serverNowMillis,
                 id = resolvedId,
                 heardMillis = serverNowMillis,
                 revision = (idx + 1).toLong(),
-                facts = SyncFacts(revision = (idx + 1).toLong(), access = access),
+                facts = SyncFacts(revision = (idx + 1).toLong()),
             )
         }
-        val entryUrl = "https://calm.nuxie.app/b/breakoutEntry_0123456789abcdef"
+        val prepareSeq = AtomicInteger(0)
         val webApi = MockWebFunnelApi(
             prepareHandler = { _, _, _, _ ->
-                WebBreakoutSession(
-                    breakoutId = "brk_current",
-                    entryUrl = entryUrl,
+                val idx = prepareSeq.incrementAndGet()
+                WebSession(
+                    sessionId = "wss_current_$idx",
+                    sessionUrl = "https://calm.nuxie.app/s/ws_entry_$idx",
                     // 15 minutes after serverNowMillis (which is 15 minutes BEFORE skewedDeviceClockMillis!).
                     expiresAtMillis = serverNowMillis + 900_000L,
+                    precreatedStripeSessionId = "cs_test_$idx",
                 )
             },
-            redeemHandler = { _, _, _, _ ->
-                WebClaimRedemptionResult(
-                    status = "redeemed",
-                    outcome = "same_person",
-                    kind = "breakout_return",
-                    breakoutId = "brk_older_unrelated",
+            statusHandler = { sessionId, distinctId, _ ->
+                assertEquals("user_alice", distinctId)
+                WebSessionStatus(
+                    sessionId = sessionId,
+                    status = WebSessionLifecycleStatus.PREPARED,
+                    targetRoute = "checkout",
+                    expiresAtMillis = serverNowMillis + 900_000L,
                 )
             },
         )
@@ -666,7 +870,7 @@ class WebFunnelTest {
             syncApi = syncApi,
             webFunnelApi = webApi,
             nowMillis = skewedDeviceClockMillis::get,
-            openBreakoutUrl = { _, url ->
+            openWebSessionUrl = { _, url ->
                 openedUrls.add(url)
                 allowBrowserOpen
             },
@@ -677,181 +881,93 @@ class WebFunnelTest {
         Nuxie.setup(RuntimeEnvironment.getApplication(), makeConfig())
         Nuxie.identify("user_alice")
 
+        // Validation: requires targetRoute or productId.
+        try {
+            Nuxie.prepareWebSession(WebSessionRequest())
+            fail("Expected invalid_request when both targetRoute and productId are omitted")
+        } catch (error: WebFunnelException) {
+            assertEquals("invalid_request", error.code)
+        }
+
+        // Validation: targetRoute requires authoredExperienceId or experienceId.
+        try {
+            Nuxie.prepareWebSession(WebSessionRequest(targetRoute = "checkout"))
+            fail("Expected invalid_request when targetRoute lacks experience ID")
+        } catch (error: WebFunnelException) {
+            assertEquals("invalid_request", error.code)
+        }
+
         val activity = Robolectric.buildActivity(Activity::class.java).create().get()
-        val aliceSession = Nuxie.startWebBreakout(
-            activity = activity,
-            request = WebBreakoutRequest(
-                experienceId = "exp_paywall",
-                productId = "prod_annual",
-                variantId = "v1",
-                locale = "en-US",
-                screenState = mapOf("plan" to AppActionValue.String("annual")),
-                customerEmail = "alice@example.com",
-            ),
+        val mutableState = mutableMapOf<String, Any?>("plan" to "annual")
+        val request = WebSessionRequest(
+            authoredExperienceId = "exp_paywall",
+            targetRoute = "checkout",
+            targetParams = mapOf("plan" to "annual"),
+            productId = "prod_annual",
+            locale = "en-US",
+            persistedState = mutableState,
+            customerEmail = "alice@example.com",
         )
-        assertEquals("brk_current", aliceSession.breakoutId)
-        assertEquals(listOf(entryUrl), openedUrls)
 
-        // Delayed return for a DIFFERENT breakout ID does NOT disarm `brk_current` foreground reconciliation.
-        Nuxie.redeemWebClaim("OlderBreakoutToken_0123456789abc")
-        unlockOnSync.set(1)
-        val syncsBeforeForeground = syncApi.syncCalls.get()
-        Nuxie.reconcilePendingBreakoutForTesting()
-        assertEquals(syncsBeforeForeground + 1, syncApi.syncCalls.get())
-        assertTrue(Nuxie.hasFeature("pro").allowed)
+        // Pre-staged session is reused single-use by openWebSession(activity, request).
+        val prestaged = Nuxie.prepareWebSession(request)
+        assertEquals("wss_current_1", prestaged.sessionId)
+        assertEquals(1, webApi.prepareCount.get())
 
-        // Confirmed unlock disarms pending Breakout so subsequent foregrounds do not re-sync.
-        Nuxie.reconcilePendingBreakoutForTesting()
-        assertEquals(syncsBeforeForeground + 1, syncApi.syncCalls.get())
+        // Mutating the caller's persistedState map must NOT match the snapshotted pre-staged entry.
+        mutableState["plan"] = "monthly"
+        val openedMutated = Nuxie.openWebSession(activity, request)
+        assertEquals("wss_current_2", openedMutated.sessionId)
+        assertEquals(2, webApi.prepareCount.get())
+
+        // Opening with the original snapshotted state consumes the pre-staged session single-use.
+        mutableState["plan"] = "annual"
+        val openedFirst = Nuxie.openWebSession(activity, request)
+        assertEquals("wss_current_1", openedFirst.sessionId)
+        assertEquals(2, webApi.prepareCount.get())
+        assertEquals(
+            listOf("https://calm.nuxie.app/s/ws_entry_2", "https://calm.nuxie.app/s/ws_entry_1"),
+            openedUrls,
+        )
+
+        // Subsequent open prepares a fresh session (single-use consumption).
+        val openedSecond = Nuxie.openWebSession(activity, request)
+        assertEquals("wss_current_3", openedSecond.sessionId)
+        assertEquals("cs_test_3", openedSecond.precreatedStripeSessionId)
+        assertEquals(3, webApi.prepareCount.get())
+
+        val status = Nuxie.getWebSessionStatus("wss_current_3")
+        assertEquals(WebSessionLifecycleStatus.PREPARED, status.status)
+        assertEquals("checkout", status.targetRoute)
 
         // Browser launch failure surfaces browser_launch_failed.
         allowBrowserOpen = false
         try {
-            Nuxie.openWebBreakout(activity, aliceSession)
+            Nuxie.openWebSession(activity, openedSecond)
             fail("Expected browser_launch_failed")
         } catch (error: WebFunnelException) {
             assertEquals("browser_launch_failed", error.code)
         }
         allowBrowserOpen = true
 
-        // Switching accounts rejects opening Alice's prepared session.
+        // Switching accounts rejects opening Alice's prepared session and clears pending before reconcile.
         Nuxie.identify("user_bob")
+        assertNull(Nuxie.reconcilePendingWebSession())
         try {
-            Nuxie.openWebBreakout(activity, aliceSession)
-            fail("Expected breakout_identity_mismatch")
+            Nuxie.openWebSession(activity, openedSecond)
+            fail("Expected web_session_identity_mismatch")
         } catch (error: WebFunnelException) {
-            assertEquals("breakout_identity_mismatch", error.code)
+            assertEquals("web_session_identity_mismatch", error.code)
             assertFalse(error.isRetryable)
         }
     }
 
     @Test
-    fun redeemSuppressesListenerAfterMidFlightIdentitySwitchAndMapsGoneSync() = runBlocking {
-        val nowMillis = AtomicLong(1_760_000_000_000L)
-        val syncApi = MockSyncApi(nowProvider = nowMillis::get)
-        val webApi = MockWebFunnelApi(
-            redeemHandler = { _, _, _, _ ->
-                Nuxie.identify("user_bob")
-                // Drain Bob's identity transition so personGeneration advances before redeem returns.
-                Nuxie.core?.awaitPendingIdentityTransitions()
-                WebClaimRedemptionResult(
-                    status = "redeemed",
-                    outcome = "merged",
-                    kind = "web_claim",
-                    verifiedEmail = "alice@example.com",
-                    entitlements = mapOf("pro" to true),
-                )
-            },
-        )
-        val redeemedCallbacks = Collections.synchronizedList(mutableListOf<WebClaimRedemptionResult>())
-        Nuxie.listener = object : NuxieListener {
-            override fun onAppActionRequested(sdk: Nuxie, action: AppAction) = Unit
-            override fun onWebClaimRedeemed(sdk: Nuxie, result: WebClaimRedemptionResult) {
-                redeemedCallbacks.add(result)
-            }
-        }
-        Nuxie.overridesForTesting = NuxieCore.Overrides(
-            syncApi = syncApi,
-            webFunnelApi = webApi,
-            nowMillis = nowMillis::get,
-            registerLifecycle = false,
-            disableDefaultNuxRunner = true,
-            billingClientFactory = InertBillingClientAdapter.factory,
-        )
-        Nuxie.setup(RuntimeEnvironment.getApplication(), makeConfig())
-        Nuxie.identify("user_alice")
-
-        val result = Nuxie.redeemWebClaim("MidFlightSwitch_0123456789abcdef")
-        ShadowLooper.idleMainLooper()
-        assertEquals("alice@example.com", result.verifiedEmail)
-        assertTrue(redeemedCallbacks.isEmpty())
-
-        // Prerequisite 410 Gone maps to non-retryable install_tombstoned immediately.
-        syncApi.handler = { _, _, _ ->
-            throw NuxieSyncApiError.Gone("Install erased")
-        }
-        try {
-            Nuxie.prepareWebBreakout(WebBreakoutRequest(experienceId = "exp_paywall", productId = "prod_annual"))
-            fail("Expected install_tombstoned")
-        } catch (error: WebFunnelException) {
-            assertEquals("install_tombstoned", error.code)
-            assertEquals(410, error.statusCode)
-            assertFalse(error.isRetryable)
-        }
-    }
-
-    @Test
-    fun purchaseViaBreakoutResolvesCompletedOnMatchingBreakoutReturnAndIgnoresMismatchedClaims() = runBlocking {
-        val nowMillis = AtomicLong(1_760_000_000_000L)
-        val syncApi = MockSyncApi(nowProvider = nowMillis::get)
-        val webApi = MockWebFunnelApi(
-            prepareHandler = { _, _, _, _ ->
-                WebBreakoutSession(
-                    breakoutId = "brk_in_place_1",
-                    entryUrl = "https://calm.nuxie.app/b/brk_in_place_entry",
-                    expiresAtMillis = nowMillis.get() + 600_000L,
-                )
-            },
-        )
-        val openedSignal = CompletableDeferred<String>()
-        val activity = Robolectric.buildActivity(Activity::class.java).create().resume().get()
-
-        Nuxie.overridesForTesting = NuxieCore.Overrides(
-            syncApi = syncApi,
-            webFunnelApi = webApi,
-            openBreakoutUrl = { _, url ->
-                openedSignal.complete(url)
-                true
-            },
-            webFunnelSleepMillis = {},
-            nowMillis = nowMillis::get,
-            registerLifecycle = false,
-            disableDefaultNuxRunner = true,
-            billingClientFactory = InertBillingClientAdapter.factory,
-        )
-        Nuxie.setup(RuntimeEnvironment.getApplication(), makeConfig())
-        Nuxie.identify("user_alice")
-        Nuxie.syncForTesting()
-
-        val purchaseDeferred = async {
-            Nuxie.purchaseViaBreakoutForTesting(
-                activity = activity,
-                request = WebBreakoutRequest(experienceId = "exp_paywall", productId = "price_web_yearly"),
-            )
-        }
-        assertEquals("https://calm.nuxie.app/b/brk_in_place_entry", openedSignal.await())
-
-        webApi.redeemHandler = { token, _, _, _ ->
-            if (token == "WrongBreakout_0123456789abcdef") {
-                WebClaimRedemptionResult(
-                    status = "redeemed",
-                    outcome = "same_person",
-                    kind = "breakout_return",
-                    breakoutId = "brk_other_session",
-                )
-            } else {
-                WebClaimRedemptionResult(
-                    status = "redeemed",
-                    outcome = "same_person",
-                    kind = "breakout_return",
-                    entitlements = mapOf("pro" to true),
-                    breakoutId = "brk_in_place_1",
-                )
-            }
-        }
-
-        Nuxie.redeemWebClaim("WrongBreakout_0123456789abcdef")
-        assertFalse(purchaseDeferred.isCompleted)
-
-        Nuxie.redeemWebClaim("MatchBreakout_0123456789abcdef")
-        assertEquals(WebBreakoutPurchaseOutcome.COMPLETED, purchaseDeferred.await())
-    }
-
-    @Test
-    fun purchaseViaBreakoutManualForegroundReturnConfirmsAccessOrUnblocksCanceled() = runBlocking {
+    fun reconcilePendingWebSessionHandlesStatusesPermanentErrorsTransientRecoveryOfflineAndAnonymousSignIn() = runBlocking {
         val nowMillis = AtomicLong(1_760_000_000_000L)
         val grantAccess = AtomicBoolean(false)
-        val syncApi = MockSyncApi(nowProvider = nowMillis::get) { request, index, resolvedId ->
+        val runner = RecordingWebSurfaceRunner()
+        val syncApi = MockSyncApi(nowProvider = nowMillis::get) { request, idx, resolvedId ->
             val access = if (grantAccess.get()) {
                 mapOf(
                     "pro" to SyncFactAccess(
@@ -867,164 +983,364 @@ class WebFunnelTest {
                 nowMillis = nowMillis.get(),
                 id = resolvedId,
                 heardMillis = nowMillis.get(),
-                revision = (index + 1).toLong(),
-                facts = SyncFacts(revision = (index + 1).toLong(), access = access),
+                revision = (idx + 1).toLong(),
+                facts = SyncFacts(revision = (idx + 1).toLong(), access = access),
             )
         }
-        val breakoutSeq = AtomicInteger(0)
+
+        val sessionSeq = AtomicInteger(0)
+        var statusResponder: (suspend (String) -> WebSessionStatus)? = null
+        var redeemResponder: (suspend (String) -> WebClaimRedemptionResult)? = null
         val webApi = MockWebFunnelApi(
             prepareHandler = { _, _, _, _ ->
-                val idx = breakoutSeq.incrementAndGet()
-                WebBreakoutSession(
-                    breakoutId = "brk_manual_$idx",
-                    entryUrl = "https://calm.nuxie.app/b/brk_manual_$idx",
+                val idx = sessionSeq.incrementAndGet()
+                WebSession(
+                    sessionId = "wss_rec_$idx",
+                    sessionUrl = "https://calm.nuxie.app/s/ws_rec_$idx",
                     expiresAtMillis = nowMillis.get() + 600_000L,
                 )
             },
+            statusHandler = { sessionId, _, _ ->
+                requireNotNull(statusResponder) { "Configure statusResponder for $sessionId" }(sessionId)
+            },
+            redeemHandler = { token, _, _, _ ->
+                requireNotNull(redeemResponder) { "Configure redeemResponder for $token" }(token)
+            },
         )
-        val activity = Robolectric.buildActivity(Activity::class.java).create().resume().get()
-        var openedSignal = CompletableDeferred<String>()
 
+        val activity = Robolectric.buildActivity(Activity::class.java).create().resume().get()
         Nuxie.overridesForTesting = NuxieCore.Overrides(
             syncApi = syncApi,
             webFunnelApi = webApi,
-            openBreakoutUrl = { _, url ->
-                openedSignal.complete(url)
-                true
-            },
+            nuxExperiences = runner,
+            openWebSessionUrl = { _, _ -> true },
             webFunnelSleepMillis = {},
             nowMillis = nowMillis::get,
             registerLifecycle = false,
-            disableDefaultNuxRunner = true,
             billingClientFactory = InertBillingClientAdapter.factory,
         )
-        Nuxie.setup(RuntimeEnvironment.getApplication(), makeConfig())
-        Nuxie.identify("user_alice")
+        Nuxie.setup(RuntimeEnvironment.getApplication(), makeConfig(experiencesEnabled = true))
         Nuxie.syncForTesting()
 
-        // Case 1: Manual return without paying unblocks paywall with CANCELED,
-        // while retaining passive pendingBreakout for delayed settlement.
-        val canceledDeferred = async {
-            Nuxie.purchaseViaBreakoutForTesting(
-                activity = activity,
-                request = WebBreakoutRequest(experienceId = "exp_paywall", productId = "price_web_yearly"),
+        val opener = requireNotNull(runner.services?.webSurfaceOpener)
+        Nuxie.core?.lifecycleCoordinator?.onActivityStarted(activity)
+        Nuxie.core?.lifecycleCoordinator?.onActivityResumed(activity)
+
+        // Case 1: Machine launch sends only published `experienceId` (not `authoredExperienceId`),
+        // fires `onSessionReady`, and anonymous sign-in cancels the waiting native handoff.
+        val readySessions = mutableListOf<String>()
+        assertTrue(
+            opener.openWebSurface(
+                publication = samplePublication("exp_delivery_1"),
+                person = runner.currentPerson,
+                request = NuxWebSurfaceOpenRequest(targetRoute = "web_checkout"),
+                onSessionReady = { readySessions.add(it) },
+            ),
+        )
+        assertEquals(listOf("wss_rec_1"), readySessions)
+        assertNull(webApi.capturedPrepareRequests.last().authoredExperienceId)
+        assertEquals("exp_delivery_1", webApi.capturedPrepareRequests.last().experienceId)
+
+        // Anonymous first `identify()` preserves `personGeneration` and must still cancel the native wait.
+        Nuxie.identify("user_alice")
+        assertNull(Nuxie.reconcilePendingWebSession())
+        assertEquals(1, runner.returns.size)
+        assertTrue(runner.returns.last().cancelled)
+        assertEquals("wss_rec_1", runner.returns.last().sessionId)
+
+        // Case 2: COMPLETED with permanent 409 claim_already_redeemed settles from status payload.
+        assertTrue(
+            opener.openWebSurface(
+                publication = samplePublication("exp_delivery_2"),
+                person = runner.currentPerson,
+                request = NuxWebSurfaceOpenRequest(targetRoute = "web_checkout"),
+                onSessionReady = {},
+            ),
+        )
+        statusResponder = { sid ->
+            WebSessionStatus(
+                sessionId = sid,
+                status = WebSessionLifecycleStatus.COMPLETED,
+                authoredExperienceId = "exp_authored_2",
+                returnRoute = "thank_you",
+                returnParams = mapOf("order" to "ord_9"),
+                returnMode = WebReturnMode.GO,
+                persistedState = mapOf("paid" to true),
+                claimToken = "AlreadyRedeemed_0123456789abcdef",
+                completedAtMillis = nowMillis.get(),
+                expiresAtMillis = nowMillis.get() + 600_000L,
             )
         }
-        openedSignal.await()
-        Nuxie.reconcilePendingBreakoutForTesting()
-        assertEquals(WebBreakoutPurchaseOutcome.CANCELED, canceledDeferred.await())
+        redeemResponder = {
+            throw WebFunnelException(
+                code = "claim_already_redeemed",
+                message = "Already redeemed",
+                statusCode = 409,
+                isRetryable = false,
+            )
+        }
+        val status2 = Nuxie.reconcilePendingWebSession()
+        assertEquals(WebSessionLifecycleStatus.COMPLETED, status2?.status)
+        assertEquals(2, runner.returns.size)
+        assertFalse(runner.returns.last().cancelled)
+        assertEquals("thank_you", runner.returns.last().returnRoute)
+        assertEquals("wss_rec_2", runner.returns.last().sessionId)
+        assertNull(Nuxie.reconcilePendingWebSession())
 
-        grantAccess.set(true)
-        Nuxie.reconcilePendingBreakoutForTesting()
+        // Case 3: EXPIRED with recovery claimToken + retryable 429 error releases waiting machine
+        // while keeping passive pending session alive for recovery on subsequent reconcile!
+        assertTrue(
+            opener.openWebSurface(
+                publication = samplePublication("exp_delivery_3"),
+                person = runner.currentPerson,
+                request = NuxWebSurfaceOpenRequest(targetRoute = "web_checkout"),
+                onSessionReady = {},
+            ),
+        )
+        statusResponder = { sid ->
+            WebSessionStatus(
+                sessionId = sid,
+                status = WebSessionLifecycleStatus.EXPIRED,
+                authoredExperienceId = "exp_authored_3",
+                claimToken = "RecoveryClaim_0123456789abcdef",
+                expiresAtMillis = nowMillis.get() - 1_000L,
+            )
+        }
+        var failRecovery = true
+        redeemResponder = {
+            if (failRecovery) {
+                throw WebFunnelException(
+                    code = "rate_limited",
+                    message = "Slow down",
+                    statusCode = 429,
+                    isRetryable = true,
+                )
+            }
+            grantAccess.set(true)
+            WebClaimRedemptionResult(
+                status = "redeemed",
+                outcome = "merged",
+                kind = "web_session_return",
+                authoredExperienceId = "exp_authored_3",
+                sessionId = "wss_rec_3",
+                entitlements = mapOf("pro" to true),
+            )
+        }
+        try {
+            Nuxie.reconcilePendingWebSession()
+            fail("Expected retryable rate_limited exception")
+        } catch (error: WebFunnelException) {
+            assertEquals("rate_limited", error.code)
+        }
+        // Waiting native machine was released cleanly while passive pending session stays armed.
+        assertEquals(3, runner.returns.size)
+        assertTrue(runner.returns.last().cancelled)
+        assertTrue(Nuxie.core!!.webFunnel.hasPendingWebSession())
+
+        // Next reconcile recovers the paid claim and clears pending tracking.
+        failRecovery = false
+        val recovered = Nuxie.reconcilePendingWebSession()
+        assertEquals(WebSessionLifecycleStatus.EXPIRED, recovered?.status)
         assertTrue(Nuxie.hasFeature("pro").allowed)
+        assertFalse(Nuxie.core!!.webFunnel.hasPendingWebSession())
 
-        // Case 2: Manual return after newly granted access resolves in place as COMPLETED.
-        grantAccess.set(false)
-        Nuxie.refreshFeatures()
-        openedSignal = CompletableDeferred()
-        val completedDeferred = async {
-            Nuxie.purchaseViaBreakoutForTesting(
-                activity = activity,
-                request = WebBreakoutRequest(experienceId = "exp_paywall", productId = "price_web_yearly"),
+        // Case 4: Offline status check retries once, releases waiting machine, and preserves passive tracking.
+        assertTrue(
+            opener.openWebSurface(
+                publication = samplePublication("exp_delivery_4"),
+                person = runner.currentPerson,
+                request = NuxWebSurfaceOpenRequest(targetRoute = "web_checkout"),
+                onSessionReady = {},
+            ),
+        )
+        val offlinePolls = AtomicInteger(0)
+        statusResponder = {
+            offlinePolls.incrementAndGet()
+            throw IOException("offline")
+        }
+        val statusBeforeOffline = Nuxie.core!!.webFunnel.reconcilePendingWebSession(
+            waitForGrace = false,
+            throwOnError = false,
+        )
+        assertNull(statusBeforeOffline)
+        assertEquals(2, offlinePolls.get()) // initial + 1 bounded retry
+        assertEquals(4, runner.returns.size)
+        assertTrue(runner.returns.last().cancelled)
+        assertEquals("wss_rec_4", runner.returns.last().sessionId)
+        assertTrue(Nuxie.core!!.webFunnel.hasPendingWebSession())
+
+        // Later online poll: OPENED past entry expiry releases waiting machine while retaining
+        // passive tracking until a terminal status arrives.
+        statusResponder = { sid ->
+            WebSessionStatus(
+                sessionId = sid,
+                status = WebSessionLifecycleStatus.OPENED,
+                authoredExperienceId = "exp_authored_4",
+                expiresAtMillis = nowMillis.get() - 5_000L,
             )
         }
-        openedSignal.await()
-        grantAccess.set(true)
-        Nuxie.reconcilePendingBreakoutForTesting()
-        assertEquals(WebBreakoutPurchaseOutcome.COMPLETED, completedDeferred.await())
+        val stillActive = Nuxie.reconcilePendingWebSession()
+        assertEquals(WebSessionLifecycleStatus.OPENED, stillActive?.status)
+        assertTrue(Nuxie.core!!.webFunnel.hasPendingWebSession())
 
-        // Case 3: Identity switch mid-Breakout cancels waiting purchase cleanly.
-        grantAccess.set(false)
-        openedSignal = CompletableDeferred()
-        val switchedDeferred = async {
-            Nuxie.purchaseViaBreakoutForTesting(
-                activity = activity,
-                request = WebBreakoutRequest(experienceId = "exp_paywall", productId = "price_web_yearly"),
+        statusResponder = { sid ->
+            WebSessionStatus(
+                sessionId = sid,
+                status = WebSessionLifecycleStatus.CANCELLED,
+                authoredExperienceId = "exp_authored_4",
+                expiresAtMillis = nowMillis.get() + 600_000L,
             )
         }
-        openedSignal.await()
-        Nuxie.identify("user_bob")
-        assertEquals(WebBreakoutPurchaseOutcome.CANCELED, switchedDeferred.await())
+        val settled = Nuxie.reconcilePendingWebSession()
+        assertEquals(WebSessionLifecycleStatus.CANCELLED, settled?.status)
+        assertFalse(Nuxie.core!!.webFunnel.hasPendingWebSession())
+
+        // Case 5: Experience-initiated open reuses matching pre-staged session single-use.
+        val prepareCountBeforePrestage = webApi.prepareCount.get()
+        val prestagedForExp = Nuxie.prepareWebSession(
+            WebSessionRequest(
+                experienceId = "exp_delivery_5",
+                experienceVersionId = "ver_machine_1",
+                targetRoute = "web_checkout",
+                locale = java.util.Locale.getDefault().toLanguageTag(),
+            ),
+        )
+        assertEquals(prepareCountBeforePrestage + 1, webApi.prepareCount.get())
+        val consumedIds = mutableListOf<String>()
+        assertTrue(
+            opener.openWebSurface(
+                publication = samplePublication("exp_delivery_5"),
+                person = runner.currentPerson,
+                request = NuxWebSurfaceOpenRequest(targetRoute = "web_checkout"),
+                onSessionReady = { consumedIds.add(it) },
+            ),
+        )
+        assertEquals(listOf(prestagedForExp.sessionId), consumedIds)
+        assertEquals(prepareCountBeforePrestage + 1, webApi.prepareCount.get())
     }
 
     @Test
-    fun unrelatedClaimGrantDoesNotFalselyCompleteWaitingBreakoutOnForegroundReturn() = runBlocking {
+    fun callerCancellationDuringPostRedeemRefreshStillDeliversWebSurfaceReturn() = runBlocking {
         val nowMillis = AtomicLong(1_760_000_000_000L)
-        val grantUnrelated = AtomicBoolean(false)
-        val syncApi = MockSyncApi(nowProvider = nowMillis::get) { request, index, resolvedId ->
-            val access = if (grantUnrelated.get()) {
-                mapOf(
-                    "unrelated_addon" to SyncFactAccess(
-                        endsMillis = nowMillis.get() + 3_600_000L,
-                        changedMillis = nowMillis.get(),
-                    ),
-                )
-            } else {
-                emptyMap()
+        val redeemDone = AtomicBoolean(false)
+        val refreshEntered = CompletableDeferred<Unit>()
+        val releaseRefresh = CompletableDeferred<Unit>()
+        val runner = RecordingWebSurfaceRunner()
+        val syncApi = MockSyncApi(nowProvider = nowMillis::get) { request, idx, resolvedId ->
+            if (redeemDone.get()) {
+                refreshEntered.complete(Unit)
+                releaseRefresh.await()
             }
             SyncResponse(
                 taken = request.items.lastOrNull()?.n ?: 0L,
                 nowMillis = nowMillis.get(),
                 id = resolvedId,
                 heardMillis = nowMillis.get(),
-                revision = (index + 1).toLong(),
-                facts = SyncFacts(revision = (index + 1).toLong(), access = access),
+                revision = (idx + 1).toLong(),
+                facts = SyncFacts(revision = (idx + 1).toLong()),
             )
         }
         val webApi = MockWebFunnelApi(
-            prepareHandler = { _, _, _, _ ->
-                WebBreakoutSession(
-                    breakoutId = "brk_waiting_for_pro",
-                    entryUrl = "https://calm.nuxie.app/b/brk_waiting_for_pro",
-                    expiresAtMillis = nowMillis.get() + 600_000L,
-                )
-            },
             redeemHandler = { _, _, _, _ ->
-                grantUnrelated.set(true)
+                redeemDone.set(true)
                 WebClaimRedemptionResult(
                     status = "redeemed",
-                    outcome = "same_person",
-                    kind = "breakout_return",
-                    entitlements = mapOf("unrelated_addon" to true),
-                    breakoutId = "brk_different_session",
+                    outcome = "merged",
+                    kind = "web_session_return",
+                    authoredExperienceId = "exp_cancel_safe",
+                    returnRoute = "complete",
+                    sessionId = "wss_cancel_safe",
                 )
             },
         )
-        val activity = Robolectric.buildActivity(Activity::class.java).create().resume().get()
-        val openedSignal = CompletableDeferred<String>()
-
         Nuxie.overridesForTesting = NuxieCore.Overrides(
             syncApi = syncApi,
             webFunnelApi = webApi,
-            openBreakoutUrl = { _, url ->
-                openedSignal.complete(url)
-                true
-            },
-            webFunnelSleepMillis = {},
+            nuxExperiences = runner,
             nowMillis = nowMillis::get,
             registerLifecycle = false,
-            disableDefaultNuxRunner = true,
             billingClientFactory = InertBillingClientAdapter.factory,
         )
-        Nuxie.setup(RuntimeEnvironment.getApplication(), makeConfig())
-        Nuxie.identify("user_alice")
-        Nuxie.syncForTesting()
+        Nuxie.setup(RuntimeEnvironment.getApplication(), makeConfig(experiencesEnabled = true))
 
-        val waitingPurchase = async {
-            Nuxie.purchaseViaBreakoutForTesting(
-                activity = activity,
-                request = WebBreakoutRequest(experienceId = "exp_paywall", productId = "price_pro_yearly"),
-            )
+        val callerJob = launch {
+            Nuxie.redeemWebClaim("CancelSafeToken_0123456789abcdef")
         }
-        openedSignal.await()
+        refreshEntered.await()
+        callerJob.cancelAndJoin()
+        releaseRefresh.complete(Unit)
 
-        // Redeem a DIFFERENT breakout session that grants an unrelated feature.
-        Nuxie.redeemWebClaim("OtherBreakout_0123456789abcdef")
-        assertTrue(Nuxie.hasFeature("unrelated_addon").allowed)
-        assertFalse(waitingPurchase.isCompleted)
+        // Wait briefly for SDK-owned settlement coroutine to deliver the runner return.
+        var waitedMs = 0
+        while (runner.returns.isEmpty() && waitedMs < 2_000) {
+            kotlinx.coroutines.delay(10L)
+            waitedMs += 10
+        }
+        assertEquals(1, runner.returns.size)
+        assertEquals("complete", runner.returns.single().returnRoute)
+        assertEquals("wss_cancel_safe", runner.returns.single().sessionId)
+    }
 
-        // Manual foreground return must NOT mistake the unrelated claim's grant for the waiting Breakout.
-        Nuxie.reconcilePendingBreakoutForTesting()
-        assertEquals(WebBreakoutPurchaseOutcome.CANCELED, waitingPurchase.await())
+    @Test
+    fun redeemSuppressesListenerAfterMidFlightIdentitySwitchAndMapsGoneSync() = runBlocking {
+        val nowMillis = AtomicLong(1_760_000_000_000L)
+        val syncApi = MockSyncApi(nowProvider = nowMillis::get)
+        val runner = RecordingWebSurfaceRunner()
+        val webApi = MockWebFunnelApi(
+            redeemHandler = { _, _, _, _ ->
+                Nuxie.identify("user_bob")
+                // Drain Bob's identity transition so personGeneration advances before redeem returns.
+                Nuxie.core?.awaitPendingIdentityTransitions()
+                WebClaimRedemptionResult(
+                    status = "redeemed",
+                    outcome = "merged",
+                    kind = "web_session_return",
+                    verifiedEmail = "alice@example.com",
+                    entitlements = mapOf("pro" to true),
+                    authoredExperienceId = "exp_hybrid",
+                    returnRoute = "done",
+                )
+            },
+        )
+        val redeemedCallbacks = Collections.synchronizedList(mutableListOf<WebClaimRedemptionResult>())
+        installListener(
+            object : NuxieListener {
+                override fun onAppActionRequested(sdk: Nuxie, action: AppAction) = Unit
+                override fun onWebClaimRedeemed(sdk: Nuxie, result: WebClaimRedemptionResult) {
+                    redeemedCallbacks.add(result)
+                }
+            },
+        )
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            syncApi = syncApi,
+            webFunnelApi = webApi,
+            nuxExperiences = runner,
+            nowMillis = nowMillis::get,
+            registerLifecycle = false,
+            billingClientFactory = InertBillingClientAdapter.factory,
+        )
+        Nuxie.setup(RuntimeEnvironment.getApplication(), makeConfig(experiencesEnabled = true))
+        Nuxie.identify("user_alice")
+
+        val result = Nuxie.redeemWebClaim("MidFlightSwitch_0123456789abcdef")
+        ShadowLooper.idleMainLooper()
+        assertEquals("alice@example.com", result.verifiedEmail)
+        assertTrue(redeemedCallbacks.isEmpty())
+        assertTrue(runner.returns.isEmpty())
+
+        // Prerequisite 410 Gone maps to non-retryable install_tombstoned immediately.
+        syncApi.handler = { _, _, _ ->
+            throw NuxieSyncApiError.Gone("Install erased")
+        }
+        try {
+            Nuxie.prepareWebSession(
+                WebSessionRequest(authoredExperienceId = "exp_paywall", productId = "prod_annual"),
+            )
+            fail("Expected install_tombstoned")
+        } catch (error: WebFunnelException) {
+            assertEquals("install_tombstoned", error.code)
+            assertEquals(410, error.statusCode)
+            assertFalse(error.isRetryable)
+        }
     }
 }

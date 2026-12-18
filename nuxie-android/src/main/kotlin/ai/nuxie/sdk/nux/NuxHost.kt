@@ -16,8 +16,10 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
@@ -109,6 +111,9 @@ internal class NuxHost(
         var startReturned: Boolean = false
         var downloads: Int = 0
         var closing: Boolean = false
+        var waitingForWebSurface: Boolean = false
+        var pendingWebSessionId: String? = null
+        var activeWebOpenJob: Job? = null
         val ending: CompletableDeferred<Unit> = CompletableDeferred()
 
         val id: String
@@ -422,6 +427,53 @@ internal class NuxHost(
         }
     }
 
+    override suspend fun handleWebSurfaceReturn(webReturn: NuxWebSurfaceReturn) = withContext(actorDispatcher) {
+        val candidates = records.filter { record ->
+            !record.closing &&
+                record.person == webReturn.person &&
+                record.presenter?.status?.isFinal == false
+        }
+        val target = when {
+            webReturn.sessionId != null -> {
+                // Explicit session IDs are strictly authoritative: `pendingWebSessionId` is bound
+                // via `onSessionReady` before browser launch so delayed returns from older sessions
+                // can never steal or cancel a newer web handoff.
+                candidates.firstOrNull { it.pendingWebSessionId == webReturn.sessionId }
+            }
+            webReturn.authoredExperienceId != null || webReturn.experienceId != null -> {
+                candidates.firstOrNull { record ->
+                    record.waitingForWebSurface &&
+                        record.pendingWebSessionId == null &&
+                        ((webReturn.authoredExperienceId != null && record.id == webReturn.authoredExperienceId) ||
+                            (webReturn.experienceId != null && record.id == webReturn.experienceId))
+                }
+            }
+            else -> null
+        } ?: return@withContext
+
+        if (target.closing) return@withContext
+        target.activeWebOpenJob?.cancel()
+        target.activeWebOpenJob = null
+        target.waitingForWebSurface = false
+        target.pendingWebSessionId = null
+
+        val presenter = target.presenter ?: return@withContext
+        if (webReturn.cancelled || webReturn.returnRoute.isNullOrEmpty()) {
+            presenter.cancelWebSurface()
+        } else {
+            val resumed = presenter.resumeWebSurface(
+                returnRoute = webReturn.returnRoute,
+                returnParams = webReturn.returnParams,
+                persistedState = webReturn.persistedState,
+                returnMode = webReturn.returnMode,
+            )
+            if (!resumed && !target.closing && presenter.isWaitingWebSurface()) {
+                presenter.cancelWebSurface()
+            }
+        }
+        settle()
+    }
+
     override suspend fun end() = withContext(actorDispatcher) {
         val activeFiles = services?.files ?: return@withContext
         val deviceSync = services?.syncChannel
@@ -670,6 +722,10 @@ internal class NuxHost(
 
     private fun close(record: NuxRecord) {
         record.closing = true
+        record.activeWebOpenJob?.cancel()
+        record.activeWebOpenJob = null
+        record.waitingForWebSurface = false
+        record.pendingWebSessionId = null
         record.presenter?.end()
         record.device?.recordOver(record.presenter)
     }
@@ -861,6 +917,64 @@ internal class NuxHost(
                 onIslandUnplaced = { event ->
                     actorScope.launch {
                         emitNonFatalIslandUnplaced(record, event)
+                    }
+                },
+                onOpenWebSurface = activeServices.webSurfaceOpener?.let { opener ->
+                    { req ->
+                        val openJob = currentCoroutineContext()[Job]
+                        val began = withContext(actorDispatcher) {
+                            if (record.closing) {
+                                false
+                            } else {
+                                record.activeWebOpenJob?.cancel()
+                                record.activeWebOpenJob = openJob
+                                record.waitingForWebSurface = true
+                                record.pendingWebSessionId = null
+                                true
+                            }
+                        }
+                        if (!began) {
+                            false
+                        } else {
+                            val opened = try {
+                                opener.openWebSurface(
+                                    publication = record.experience.publication,
+                                    person = record.person,
+                                    request = req,
+                                    onSessionReady = { sessionId ->
+                                        withContext(actorDispatcher) {
+                                            if (record.closing || !record.waitingForWebSurface || record.activeWebOpenJob != openJob) {
+                                                throw CancellationException("Web surface handoff already settled before browser launch.")
+                                            }
+                                            record.pendingWebSessionId = sessionId
+                                        }
+                                    },
+                                )
+                            } catch (cancelled: CancellationException) {
+                                withContext(NonCancellable + actorDispatcher) {
+                                    if (record.activeWebOpenJob == openJob) {
+                                        record.activeWebOpenJob = null
+                                        if (record.waitingForWebSurface) {
+                                            record.waitingForWebSurface = false
+                                            record.pendingWebSessionId = null
+                                        }
+                                    }
+                                }
+                                throw cancelled
+                            } catch (_: Throwable) {
+                                false
+                            }
+                            withContext(NonCancellable + actorDispatcher) {
+                                if (record.activeWebOpenJob == openJob) {
+                                    record.activeWebOpenJob = null
+                                    if (!opened && record.waitingForWebSurface) {
+                                        record.waitingForWebSurface = false
+                                        record.pendingWebSessionId = null
+                                    }
+                                }
+                            }
+                            opened
+                        }
                     }
                 },
             ),

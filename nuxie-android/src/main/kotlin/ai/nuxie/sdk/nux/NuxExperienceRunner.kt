@@ -2,6 +2,7 @@ package ai.nuxie.sdk.nux
 
 import ai.nuxie.sdk.events.JsonValueConverter
 import ai.nuxie.sdk.logging.NuxieLog
+import ai.nuxie.sdk.webfunnel.WebReturnMode
 import java.io.File
 import java.net.URI
 import java.util.UUID
@@ -103,6 +104,37 @@ internal interface NuxTrackService {
     suspend fun capture(track: NuxTrack): Boolean
 }
 
+/** Request emitted by `NUX_MACHINE_ROW_OPEN_WEB_SURFACE` when native navigation crosses onto a web route. */
+internal data class NuxWebSurfaceOpenRequest(
+    val targetRoute: String,
+    val targetParams: Map<String, String> = emptyMap(),
+    val targetQuery: String? = null,
+    val persistedState: Map<String, Any?> = emptyMap(),
+)
+
+/** Payload delivered back to a waiting Experience when a hosted `surface="web"` session settles. */
+internal data class NuxWebSurfaceReturn(
+    val sessionId: String? = null,
+    val authoredExperienceId: String? = null,
+    val experienceId: String? = null,
+    val returnRoute: String? = null,
+    val returnParams: Map<String, String> = emptyMap(),
+    val returnMode: WebReturnMode = WebReturnMode.REPLACE,
+    val persistedState: Map<String, Any?> = emptyMap(),
+    val cancelled: Boolean = false,
+    val person: Long,
+)
+
+/** Host-side opener preparing and launching a hosted `surface="web"` session for a running Experience. */
+internal fun interface NuxWebSurfaceOpener {
+    suspend fun openWebSurface(
+        publication: NuxPublication,
+        person: Long,
+        request: NuxWebSurfaceOpenRequest,
+        onSessionReady: suspend (String) -> Unit,
+    ): Boolean
+}
+
 /**
  * Services handed to a [NuxExperienceRunner] when the SDK begins.
  * Mirrors iOS `NuxExperienceServices`.
@@ -114,6 +146,7 @@ internal data class NuxExperienceServices(
     val store: NuxStoreService = NuxNoStore,
     val tracks: NuxTrackService? = null,
     val syncChannel: NuxSyncChannel? = null,
+    val webSurfaceOpener: NuxWebSurfaceOpener? = null,
 )
 
 /**
@@ -138,4 +171,5 @@ internal interface NuxExperienceRunner {
     suspend fun offer(event: NuxEvent)
     suspend fun end()
     suspend fun dismiss() {}
+    suspend fun handleWebSurfaceReturn(webReturn: NuxWebSurfaceReturn) {}
 }

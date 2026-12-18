@@ -47,22 +47,11 @@ internal enum class NuxPurchaseStatus(val wireValue: String) {
  * Mirrors iOS `NuxStoreService`.
  */
 internal interface NuxStoreService {
-    /** Whether native `purchase()` calls with a declared `web` product ID default to Web Breakout. */
-    val prefersWebBreakout: Boolean get() = false
-
     /** The store product [id], or `null` when unavailable. Throws [NuxStoreFailure] on store errors. */
     suspend fun product(id: String): NuxStoreProduct?
 
     /** Buy product [id] for [person], attributed to [publication]. */
     suspend fun purchase(id: String, person: Long, publication: NuxPublication): NuxPurchaseStatus
-
-    /** Buy [webProductId] via App2Web Breakout checkout in place for [person], attributed to [publication]. */
-    suspend fun purchaseViaWebBreakout(
-        nativeProductId: String,
-        webProductId: String,
-        person: Long,
-        publication: NuxPublication,
-    ): NuxPurchaseStatus = NuxPurchaseStatus.FAILED
 
     /** Restore purchases for [person]. */
     suspend fun restore(person: Long): NuxPurchaseStatus

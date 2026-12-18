@@ -18,6 +18,7 @@ import ai.nuxie.sdk.nux.NuxMachineSaidKind
 import ai.nuxie.sdk.nux.NuxMachineShown
 import ai.nuxie.sdk.nux.NuxMachineSwipeWould
 import ai.nuxie.sdk.nux.NuxMachineValue
+import ai.nuxie.sdk.webfunnel.WebReturnMode
 import java.util.TimeZone
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -711,6 +712,130 @@ class NuxMachineNativeSessionTest {
         )
         session.close()
     }
+
+    @Test
+    fun webSurfaceEntryFilteringOpenEffectAndResumeCancelMarshaling() {
+        val api = RecordingMachineNativeApi()
+        api.startEventsResult = arrayOf(
+            NativeMachineStartEvent("native_ev", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            NativeMachineStartEvent("web_ev", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_WEB),
+            NativeMachineStartEvent("server_ev", NUX_MACHINE_PLACE_SERVER, NUX_MACHINE_ENTRY_SURFACE_SERVER),
+        )
+        api.startEntrySurfaceByIndex[0] = NUX_MACHINE_ENTRY_SURFACE_CLIENT
+        api.startEntrySurfaceByIndex[1] = NUX_MACHINE_ENTRY_SURFACE_WEB
+        api.startEntrySurfaceByIndex[2] = NUX_MACHINE_ENTRY_SURFACE_SERVER
+        api.startEntryClientReadsByIndex[0] = intArrayOf(1)
+        api.startEntryClientReadsByIndex[1] = intArrayOf(2)
+
+        api.effectsResult = arrayOf(
+            NativeMachineEffect(
+                kind = NUX_MACHINE_ROW_OPEN_WEB_SURFACE,
+                route = "checkout",
+                instance = 0L,
+                presentation = 0,
+                hasReason = false,
+                reason = null,
+                callRecord = 0L,
+                callGeneration = 0,
+                callCounter = 0L,
+                externName = null,
+                awaited = false,
+                place = 0,
+                hasMoment = false,
+                momentMillis = 0L,
+                endOrNoteCode = 0,
+                arguments = arrayOf(
+                    NativeMachineArgument("step", NUX_MACHINE_VALUE_NUMBER, false, 3.0, 0L, "", 0),
+                    NativeMachineArgument("tags", NUX_MACHINE_VALUE_LIST, false, 0.0, 0L, "", 2),
+                    NativeMachineArgument("", NUX_MACHINE_VALUE_TEXT, false, 0.0, 0L, "sleep", 0),
+                    NativeMachineArgument("", NUX_MACHINE_VALUE_TEXT, false, 0.0, 0L, "focus", 0),
+                ),
+                webQuery = "coupon=SAVE20",
+                webParamNames = arrayOf("plan", "cycle"),
+                webParamValues = arrayOf("pro", "annual"),
+            ),
+        )
+
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), api)
+        assertEquals(setOf("native_ev"), session.startEvents())
+        assertArrayEquals(intArrayOf(1), session.startClientReadIdsForEvent("native_ev"))
+        assertArrayEquals(IntArray(0), session.startClientReadIdsForEvent("web_ev"))
+        assertEquals(NUX_MACHINE_ENTRY_SURFACE_CLIENT, session.startEntrySurface(0))
+        assertEquals(NUX_MACHINE_ENTRY_SURFACE_WEB, session.startEntrySurface(1))
+
+        val started = session.startWith("native_ev", emptyMap(), 1_000L) as NuxMachineStartOutcome.Started
+        val openRow = started.rows.single() as NuxieMachineEffectRow.OpenWebSurface
+        assertEquals("checkout", openRow.route)
+        assertEquals("coupon=SAVE20", openRow.query)
+        assertEquals(mapOf("plan" to "pro", "cycle" to "annual"), openRow.params)
+        assertEquals(
+            listOf(
+                NuxMachineValue.NamedField("step", NuxMachineValue.NumberValue(3.0)),
+                NuxMachineValue.NamedField(
+                    "tags",
+                    NuxMachineValue.ListValue(
+                        listOf(NuxMachineValue.TextValue("sleep"), NuxMachineValue.TextValue("focus")),
+                    ),
+                ),
+            ),
+            openRow.persistedState,
+        )
+
+        api.isWaitingWebSurfaceResult = true
+        assertTrue(session.isWaitingWebSurface())
+
+        api.effectsResult = arrayOf(
+            NativeMachineEffect(
+                kind = NUX_MACHINE_ROW_PRESENT,
+                route = "done",
+                instance = 12L,
+                presentation = 1,
+                hasReason = false,
+                reason = null,
+                callRecord = 0L,
+                callGeneration = 0,
+                callCounter = 0L,
+                externName = null,
+                awaited = false,
+                place = 0,
+                hasMoment = false,
+                momentMillis = 0L,
+                endOrNoteCode = 0,
+                arguments = emptyArray(),
+            ),
+        )
+        val resumeRows = session.webSurfaceResume(
+            route = "done",
+            params = listOf("ord_1", "pro"),
+            stateJson = """{"paid":true}""",
+            returnMode = WebReturnMode.GO,
+            nowMillis = 2_000L,
+        )
+        assertNotNull(resumeRows)
+        assertEquals(1, resumeRows!!.size)
+        assertEquals("done", api.lastWebSurfaceResumeRoute)
+        assertEquals(listOf("ord_1", "pro"), api.lastWebSurfaceResumeParams)
+        assertEquals("""{"paid":true}""", api.lastWebSurfaceResumeStateJson)
+        assertEquals(NUX_MACHINE_WEB_RETURN_GO, api.lastWebSurfaceResumeMode)
+
+        // Non-faulting refusals return null cleanly without throwing Fault.
+        api.nextWebSurfaceResumeStatus = NUX_MACHINE_VALUE_NOT_CARRIED
+        assertNull(session.webSurfaceResume("bad", emptyList(), "", WebReturnMode.REPLACE, 2_100L))
+        api.nextWebSurfaceResumeStatus = NUX_MACHINE_JNI_UNAVAILABLE
+        assertNull(session.webSurfaceResume("bad", emptyList(), "", WebReturnMode.PUSH, 2_200L))
+
+        api.nextWebSurfaceCancelStatus = NUX_MACHINE_OK
+        api.effectsResult = emptyArray()
+        assertEquals(emptyList<NuxieMachineEffectRow>(), session.webSurfaceCancel(2_300L))
+        assertEquals(1, api.webSurfaceCancelCount)
+
+        api.nextWebSurfaceCancelStatus = NUX_MACHINE_NO_RECORD
+        assertNull(session.webSurfaceCancel(2_400L))
+
+        api.isWaitingWebSurfaceStatus = NUX_MACHINE_JNI_UNAVAILABLE
+        assertFalse(session.isWaitingWebSurface())
+        session.close()
+    }
 }
 
 internal class RecordingMachineNativeApi : NuxMachineNativeApi {
@@ -730,6 +855,18 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
     var startEventsResult: Array<NativeMachineStartEvent> = emptyArray()
     var startEntryClientReadsByIndex: MutableMap<Int, IntArray> = LinkedHashMap()
     var startEntryClientReadsStatus: Int = NUX_MACHINE_OK
+    var startEntrySurfaceByIndex: MutableMap<Int, Int> = LinkedHashMap()
+    var startEntrySurfaceStatus: Int = NUX_MACHINE_OK
+    var isWaitingWebSurfaceResult: Boolean = false
+    var isWaitingWebSurfaceStatus: Int = NUX_MACHINE_OK
+    var nextWebSurfaceResumeStatus: Int = NUX_MACHINE_OK
+    var nextWebSurfaceCancelStatus: Int = NUX_MACHINE_OK
+    var lastWebSurfaceResumeRoute: String? = null
+    var lastWebSurfaceResumeParams: List<String>? = null
+    var lastWebSurfaceResumeStateJson: String? = null
+    var lastWebSurfaceResumeMode: Int = -1
+    var webSurfaceCancelCount: Int = 0
+    var onWebSurfaceCancel: (() -> Unit)? = null
     var effectsResult: Array<NativeMachineEffect> = emptyArray()
     var presentedResult: Array<NativeMachinePresented> = emptyArray()
     var sceneAssetsResult: Array<NativeMachineSceneAsset> = emptyArray()
@@ -825,6 +962,37 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
     override fun startEntryClientReads(handle: Long, startIndex: Int, statusOut: IntArray): IntArray {
         statusOut[0] = startEntryClientReadsStatus
         return startEntryClientReadsByIndex[startIndex] ?: IntArray(0)
+    }
+
+    override fun startEntrySurface(handle: Long, startIndex: Int, statusOut: IntArray): Int {
+        statusOut[0] = startEntrySurfaceStatus
+        return startEntrySurfaceByIndex[startIndex] ?: NUX_MACHINE_ENTRY_SURFACE_CLIENT
+    }
+
+    override fun isWaitingWebSurface(handle: Long, statusOut: IntArray): Boolean {
+        statusOut[0] = isWaitingWebSurfaceStatus
+        return if (isWaitingWebSurfaceStatus == NUX_MACHINE_OK) isWaitingWebSurfaceResult else false
+    }
+
+    override fun webSurfaceResume(
+        handle: Long,
+        routeUtf8: ByteArray,
+        paramsUtf8: Array<ByteArray>,
+        stateJsonUtf8: ByteArray,
+        mode: Int,
+        nowMillis: Long,
+    ): Int {
+        lastWebSurfaceResumeRoute = routeUtf8.decodeToString()
+        lastWebSurfaceResumeParams = paramsUtf8.map { it.decodeToString() }
+        lastWebSurfaceResumeStateJson = stateJsonUtf8.decodeToString()
+        lastWebSurfaceResumeMode = mode
+        return nextWebSurfaceResumeStatus
+    }
+
+    override fun webSurfaceCancel(handle: Long, nowMillis: Long): Int {
+        webSurfaceCancelCount++
+        onWebSurfaceCancel?.invoke()
+        return nextWebSurfaceCancelStatus
     }
 
     override fun recordOpen(handle: Long, statusOut: IntArray): Boolean {

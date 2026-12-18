@@ -15,7 +15,7 @@ fun interface NuxieListener {
         newAccess: FeatureAccess,
     ) = Unit
 
-    /** Called on the main thread when a Web2App or Breakout return claim token finishes redeeming. */
+    /** Called on the main thread when a Web-to-App or web session return claim token finishes redeeming. */
     fun onWebClaimRedeemed(
         sdk: Nuxie,
         result: WebClaimRedemptionResult,
