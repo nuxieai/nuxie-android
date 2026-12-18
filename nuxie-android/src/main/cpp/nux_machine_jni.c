@@ -153,6 +153,8 @@ typedef struct {
   uint32_t (*scene_asset_count)(const NuxMachineSession *session, size_t *out_count);
   uint32_t (*scene_asset)(const NuxMachineSession *session, size_t position, uint32_t *out_kind,
                           NuxMachineStr *out_path);
+  uint32_t (*scene_asset_dimensions)(const NuxMachineSession *session, size_t position,
+                                     uint32_t *out_width, uint32_t *out_height);
   uint32_t (*set_now)(NuxMachineSession *session, int64_t now);
   uint32_t (*scene_holds_writes)(const NuxMachineSession *session, uint64_t journey,
                                  uint64_t instance, bool *out_holds);
@@ -338,6 +340,7 @@ static bool populate_machine_api_locked(void *handle) {
   RESOLVE_REQ(handle, api.scene_canvas, "nux_machine_scene_canvas");
   RESOLVE_REQ(handle, api.scene_asset_count, "nux_machine_scene_asset_count");
   RESOLVE_REQ(handle, api.scene_asset, "nux_machine_scene_asset");
+  RESOLVE_OPT(handle, api.scene_asset_dimensions, "nux_machine_scene_asset_dimensions");
   RESOLVE_REQ(handle, api.set_now, "nux_machine_set_now");
   RESOLVE_REQ(handle, api.scene_holds_writes, "nux_machine_scene_holds_writes");
   RESOLVE_REQ(handle, api.scene_driver, "nux_machine_scene_driver");
@@ -2735,7 +2738,7 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSceneAssets(
     set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
     return NULL;
   }
-  jmethodID ctor = (*env)->GetMethodID(env, cls, "<init>", "(ILjava/lang/String;)V");
+  jmethodID ctor = (*env)->GetMethodID(env, cls, "<init>", "(ILjava/lang/String;II)V");
   jobjectArray out = (ctor != NULL) ? (*env)->NewObjectArray(env, (jsize)count, cls, NULL) : NULL;
   if (clear_jni_exception(env) || out == NULL) {
     (*env)->DeleteLocalRef(env, cls);
@@ -2752,8 +2755,27 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSceneAssets(
       set_status_out(env, status_out, status);
       return NULL;
     }
+    // Copy borrowed NuxMachineStr immediately before making any further session calls
+    // (ownership rule 3 in nux_machine.h: borrowed pointers are valid only until the next call).
     jstring jpath = (path.ptr != NULL && path.len > 0) ? copy_utf8_string(env, path) : NULL;
-    jobject item = (*env)->NewObject(env, cls, ctor, (jint)kind, jpath);
+    if (clear_jni_exception(env)) {
+      if (jpath != NULL) (*env)->DeleteLocalRef(env, jpath);
+      (*env)->DeleteLocalRef(env, out);
+      (*env)->DeleteLocalRef(env, cls);
+      set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+      return NULL;
+    }
+    uint32_t width = 0;
+    uint32_t height = 0;
+    if (api->scene_asset_dimensions != NULL) {
+      if (api->scene_asset_dimensions(box->session, i, &width, &height) != NUX_MACHINE_OK) {
+        width = 0;
+        height = 0;
+      }
+    }
+    jint jwidth = width > (uint32_t)INT32_MAX ? (jint)INT32_MAX : (jint)width;
+    jint jheight = height > (uint32_t)INT32_MAX ? (jint)INT32_MAX : (jint)height;
+    jobject item = (*env)->NewObject(env, cls, ctor, (jint)kind, jpath, jwidth, jheight);
     if (jpath != NULL) (*env)->DeleteLocalRef(env, jpath);
     if (clear_jni_exception(env) || item == NULL) {
       if (item != NULL) (*env)->DeleteLocalRef(env, item);

@@ -756,6 +756,59 @@ internal data class SyncItem(
     }
 }
 
+internal data class SyncBootstrapRequest(
+    val platform: String = "android",
+    val haveBlobs: List<String> = emptyList(),
+    val inlineBudgetBytes: Int = DEFAULT_INLINE_BUDGET_BYTES,
+    val acceptBlobEncodings: List<String> = listOf("gzip"),
+) {
+    fun toJsonObject(): JsonObject = JsonObject(
+        buildMap {
+            put("platform", JsonPrimitive(platform))
+            put("have_blobs", JsonArray(haveBlobs.take(MAX_HAVE_BLOBS).map(::JsonPrimitive)))
+            put("inline_budget_bytes", JsonPrimitive(inlineBudgetBytes.coerceIn(0, MAX_INLINE_BUDGET_BYTES)))
+            put("accept_blob_encodings", JsonArray(acceptBlobEncodings.map(::JsonPrimitive)))
+        },
+    )
+
+    companion object {
+        const val MAX_HAVE_BLOBS = 512
+        const val DEFAULT_INLINE_BUDGET_BYTES = 262_144
+        const val MAX_INLINE_BUDGET_BYTES = 524_288
+    }
+}
+
+internal data class SyncInlineBlob(
+    val encoding: String,
+    val rawSizeBytes: Long,
+    val dataBase64: String,
+) {
+    fun toJsonObject(): JsonObject = JsonObject(
+        mapOf(
+            "encoding" to JsonPrimitive(encoding),
+            "raw_size_bytes" to JsonPrimitive(rawSizeBytes),
+            "data_b64" to JsonPrimitive(dataBase64),
+        ),
+    )
+
+    companion object {
+        fun fromJson(element: JsonElement): SyncInlineBlob {
+            val obj = SyncJsonCodec.requireObject(element, "blob")
+            val encoding = SyncJsonCodec.requireString(obj, "encoding")
+            val rawSizeBytes = SyncJsonCodec.requireLong(obj, "raw_size_bytes")
+            if (rawSizeBytes < 0L) {
+                throw SyncJsonDecodeException("Inline blob raw_size_bytes must be non-negative")
+            }
+            val dataBase64 = SyncJsonCodec.requireString(obj, "data_b64")
+            return SyncInlineBlob(
+                encoding = encoding,
+                rawSizeBytes = rawSizeBytes,
+                dataBase64 = dataBase64,
+            )
+        }
+    }
+}
+
 internal data class SyncRequest(
     val key: String,
     val install: UUID,
@@ -766,6 +819,7 @@ internal data class SyncRequest(
     val published: String? = null,
     val facts: Long? = null,
     val revision: Long? = null,
+    val bootstrap: SyncBootstrapRequest? = null,
 ) {
     constructor(
         key: String,
@@ -777,6 +831,7 @@ internal data class SyncRequest(
         published: String? = null,
         facts: Long? = null,
         revision: Long? = null,
+        bootstrap: SyncBootstrapRequest? = null,
     ) : this(
         key = key,
         install = install,
@@ -787,6 +842,7 @@ internal data class SyncRequest(
         published = published,
         facts = facts,
         revision = revision,
+        bootstrap = bootstrap,
     )
 
     fun toJsonObject(): JsonObject = JsonObject(
@@ -807,6 +863,9 @@ internal data class SyncRequest(
             }
             if (revision != null) {
                 put("revision", JsonPrimitive(revision))
+            }
+            if (bootstrap != null) {
+                put("bootstrap", bootstrap.toJsonObject())
             }
         },
     )
@@ -1272,6 +1331,7 @@ internal data class SyncResponse(
     val facts: SyncFacts? = null,
     val home: String? = null,
     val assetBaseUrl: String? = null,
+    val blobs: Map<String, SyncInlineBlob>? = null,
 ) {
     val homeUrl: URL?
         get() = home?.let(SyncEndpoints::validatedOrigin)
@@ -1293,6 +1353,28 @@ internal data class SyncResponse(
                 ?.mapValues { (_, v) -> SyncPlanAnswer.fromJson(v) }
             val published = SyncJsonCodec.optionalObject(obj, "published")?.let(SyncPublished::fromJson)
             val facts = SyncJsonCodec.optionalObject(obj, "facts")?.let(SyncFacts::fromJson)
+            val blobs = when (val rawBlobs = obj["blobs"]) {
+                null, JsonNull -> null
+                is JsonObject -> buildMap<String, SyncInlineBlob>(rawBlobs.size) {
+                    for ((sha, rawValue) in rawBlobs) {
+                        val parsed = runCatching { SyncInlineBlob.fromJson(rawValue) }.getOrNull()
+                        if (parsed != null) {
+                            put(sha, parsed)
+                        } else {
+                            NuxieLog.w(
+                                "NuxieSync",
+                                "Skipped malformed inline bootstrap blob entry",
+                                null,
+                                NuxieLog.sensitive("sha256", sha),
+                            )
+                        }
+                    }
+                }
+                else -> {
+                    NuxieLog.w("NuxieSync", "Ignoring malformed non-object inline bootstrap blobs container")
+                    null
+                }
+            }
             return SyncResponse(
                 taken = SyncJsonCodec.requireLong(obj, "taken"),
                 nowMillis = SyncJsonCodec.requireTimestamp(obj, "now"),
@@ -1305,6 +1387,7 @@ internal data class SyncResponse(
                 facts = facts,
                 home = SyncJsonCodec.optionalString(obj, "home"),
                 assetBaseUrl = SyncJsonCodec.optionalString(obj, "asset_base_url"),
+                blobs = blobs,
             )
         }
     }
@@ -1649,6 +1732,7 @@ internal data class SyncStateSnapshot(
     val pendingRegionFactsReset: Boolean = false,
     val publishedETag: String? = null,
     val preserveCachedDisksUntilSync: Boolean = false,
+    val verifiedTrustRootFingerprint: String? = null,
 ) {
     /**
      * In-memory monotonic commit version stamped by [SyncStore] on every state write
@@ -1656,6 +1740,13 @@ internal data class SyncStateSnapshot(
      * publishers cannot roll back a newer `/v1/sync` snapshot in [SyncCoordinator.publish].
      */
     internal var storeCommitVersion: ULong = 0uL
+
+    /**
+     * In-memory flag (excluded from `equals`/`hashCode`/`toJsonObject`) marking that
+     * `records` were hydrated from persisted disk state and have not yet been confirmed
+     * by a live `POST /v1/sync` response in this process.
+     */
+    internal var recordsFromDiskHydration: Boolean = false
 
     val isGone: Boolean
         get() = isTombstoned
@@ -1715,6 +1806,9 @@ internal data class SyncStateSnapshot(
             put("pendingRegionFactsReset", JsonPrimitive(pendingRegionFactsReset))
             if (publishedETag != null) put("publishedETag", JsonPrimitive(publishedETag))
             if (preserveCachedDisksUntilSync) put("preserveCachedDisksUntilSync", JsonPrimitive(true))
+            if (verifiedTrustRootFingerprint != null) {
+                put("verifiedTrustRootFingerprint", JsonPrimitive(verifiedTrustRootFingerprint))
+            }
         },
     )
 
@@ -1748,6 +1842,7 @@ internal data class SyncStateSnapshot(
                 pendingRegionFactsReset = SyncJsonCodec.optionalBoolean(obj, "pendingRegionFactsReset") ?: false,
                 publishedETag = SyncJsonCodec.optionalString(obj, "publishedETag"),
                 preserveCachedDisksUntilSync = SyncJsonCodec.optionalBoolean(obj, "preserveCachedDisksUntilSync") ?: false,
+                verifiedTrustRootFingerprint = SyncJsonCodec.optionalString(obj, "verifiedTrustRootFingerprint"),
             )
         }
     }

@@ -75,7 +75,24 @@ internal class NuxHost(
         val plan: ByteArray,
         val atMillis: Long,
         val starts: Set<String>,
-    )
+        val fromWarmCache: Boolean = false,
+        val requiresServerGate: Boolean = false,
+        private var reusableSession: NuxMachineSession? = null,
+    ) {
+        fun takeReusableSession(): NuxMachineSession? {
+            val existing = reusableSession
+            reusableSession = null
+            return existing
+        }
+
+        fun closeReusableSession() {
+            val existing = reusableSession
+            reusableSession = null
+            if (existing != null) {
+                runCatching { existing.close() }
+            }
+        }
+    }
 
     private class Listed(
         val publication: NuxPublication,
@@ -197,6 +214,7 @@ internal class NuxHost(
     private var online: Boolean? = null
     private var tracks: NuxTracks? = null
     private var activeDisk: NuxDisk? = null
+    private var mediaScheduler: NuxMediaScheduler? = null
 
     @Volatile
     var recordsStarted: Int = 0
@@ -206,6 +224,7 @@ internal class NuxHost(
         if (this@NuxHost.services != null) return@withContext
         this@NuxHost.services = services
         activeDisk = NuxDisk(File(services.directory, "disk"))
+        mediaScheduler = NuxMediaScheduler(dispatcher = ioDispatcher)
         tracks = services.tracks?.let {
             NuxTracks(
                 service = it,
@@ -519,8 +538,11 @@ internal class NuxHost(
         for (listing in openListings()) {
             listing.closing = true
             listing.fetching.forEach { it.cancel() }
+            listing.opened?.closeReusableSession()
         }
         services = null
+        mediaScheduler?.close()
+        mediaScheduler = null
         activeFiles.close()
         settle()
         for (record in records.toList()) {
@@ -559,7 +581,7 @@ internal class NuxHost(
         }
         for (experience in openListings()) {
             if (experience.unfetched) {
-                refetch(experience, activeServices)
+                refetch(experience, activeServices, fromList = false)
             }
         }
     }
@@ -722,7 +744,7 @@ internal class NuxHost(
         val openRecords = records.filter { !it.closing }
         if (openRecords.none { it.phase is RecordPhase.Starting }) {
             val next = openRecords.firstOrNull { it.phase is RecordPhase.Queued }
-            if (next != null && devices[next.kept]?.asked != false) {
+            if (next != null && canStartQueuedRecord(next)) {
                 if (!start(next, activeServices)) {
                     if (next.fromCopy) {
                         devices[next.kept]?.clearLastOfferedCopy()
@@ -735,6 +757,20 @@ internal class NuxHost(
 
         giveTheScreen()
         watchConnection()
+    }
+
+    private fun canStartQueuedRecord(record: NuxRecord): Boolean {
+        val device = devices[record.kept] ?: return true
+        if (device.asked) return true
+        val opened = record.experience.opened ?: return false
+        val queued = record.phase as? RecordPhase.Queued ?: return false
+        // Warm-cached client-triggered experiences without an unresolved server gate or
+        // persisted server-held copy start immediately on Frame 0 instead of stalling up to
+        // `launchAskWait`; server currency reconciles reactively when `/v1/sync` lands.
+        return queued.beginning is NuxRecordStart.Event &&
+            opened.fromWarmCache &&
+            !opened.requiresServerGate &&
+            !device.hasPersistedHeldCopyOnLaunch
     }
 
     private fun close(record: NuxRecord) {
@@ -760,12 +796,15 @@ internal class NuxHost(
                 plan = experience.publication.plan.sha256,
             )
             wantedKeys.add(kept)
-            if (devices[kept] != null) continue
+            if (devices[kept] != null) {
+                opened.closeReusableSession()
+                continue
+            }
             val refusal = refusals.getOrPut(person) { NuxRefusal() }
             try {
                 val device = NuxDevice(
                     kept = kept,
-                    openSession = { sessionFactory.open(opened.plan) },
+                    openSession = { opened.takeReusableSession() ?: sessionFactory.open(opened.plan) },
                     deviceSync = activeServices.syncChannel,
                     disk = disk(activeServices),
                     tracks = tracks,
@@ -796,6 +835,7 @@ internal class NuxHost(
                     NuxieLog.sensitive("experienceId", experience.id),
                 )
             } catch (error: Throwable) {
+                opened.closeReusableSession()
                 if (error is CancellationException) throw error
                 NuxieLog.e(
                     LOG_TAG,
@@ -905,6 +945,7 @@ internal class NuxHost(
             person = record.person,
             publication = record.experience.publication,
         )
+        promotePresentingAssets(record.experience.publication)
         val boundServerCall = AtomicReference<(suspend (NuxMachineCallID) -> Unit)?>(null)
         val presenter = presenterFactory.create(
             NuxRecordPresenterRequest(
@@ -995,6 +1036,7 @@ internal class NuxHost(
                     }
                 },
                 diskPersistLane = disk(activeServices).durableLane,
+                mediaScheduler = mediaScheduler,
             ),
         )
         if (presenter == null) {
@@ -1151,11 +1193,11 @@ internal class NuxHost(
                     it.publication == publication && it.base == currentWanted.base
                 }
                 if (existing != null) {
-                    if (existing.unfetched) refetch(existing, activeServices)
+                    if (existing.unfetched) refetch(existing, activeServices, fromList = true)
                     next.add(existing)
                 } else {
                     val created = Listed(publication = publication, base = currentWanted.base)
-                    fetch(created, activeServices)
+                    fetch(created, activeServices, fromList = true)
                     next.add(created)
                 }
             }
@@ -1174,6 +1216,7 @@ internal class NuxHost(
                 }
                 gone.closing = true
                 gone.fetching.forEach { it.cancel() }
+                gone.opened?.closeReusableSession()
             }
         }
         for (experience in next) {
@@ -1517,54 +1560,104 @@ internal class NuxHost(
         }
     }
 
-    private fun fetch(experience: Listed, activeServices: NuxExperienceServices) {
+    private fun isExperiencePresenting(experienceId: String): Boolean =
+        records.any { !it.closing && it.id == experienceId }
+
+    private fun promotePresentingAssets(publication: NuxPublication) {
+        val scheduler = mediaScheduler ?: return
+        for (asset in publication.assets) {
+            val priority = NuxMediaScheduler.priorityForAsset(asset, isPresenting = true)
+            scheduler.promote(asset.sha256, priority)
+        }
+    }
+
+    private fun fetch(
+        experience: Listed,
+        activeServices: NuxExperienceServices,
+        fromList: Boolean = false,
+    ) {
         val publication = experience.publication
         val base = experience.base
         val files = activeServices.files
-        experience.running += 1 + publication.assets.size
+        val scheduler = mediaScheduler ?: NuxMediaScheduler(dispatcher = ioDispatcher).also {
+            mediaScheduler = it
+        }
 
-        val planJob = actorScope.launch {
-            try {
-                val planBytes = withContext(ioDispatcher) {
-                    val planFile = files.ensure(
-                        key = publication.plan.key,
-                        sha256 = publication.plan.sha256,
-                        sizeBytes = publication.plan.sizeBytes,
-                        base = base,
-                        durable = true,
+        // Fast synchronous disk-hit path: if `plan.bin` is already cached and verified on disk
+        // (warm launch or inline bootstrap blob ingested before `publish`), open it immediately
+        // on the actor lane with zero extra coroutine hop and zero CDN fetch.
+        val cachedPlanFile = files.cachedFileSync(
+            sha256 = publication.plan.sha256,
+            expectedSize = publication.plan.sizeBytes,
+        )
+        val cachedPlanBytes = cachedPlanFile?.let { file ->
+            runCatching { file.readBytes() }.getOrNull()?.takeIf { it.size.toLong() == publication.plan.sizeBytes }
+        }
+        if (cachedPlanBytes != null && !experience.closing) {
+            open(
+                experience = experience,
+                plan = cachedPlanBytes,
+                fromWarmCache = true,
+                triggerSettle = !fromList,
+            )
+        } else {
+            experience.running += 1
+            val planJob = actorScope.launch {
+                try {
+                    val planBytes = scheduler.run(
+                        priority = NuxMediaPriority.CRITICAL,
+                        key = publication.plan.sha256,
+                    ) {
+                        val planFile = files.ensure(
+                            key = publication.plan.key,
+                            sha256 = publication.plan.sha256,
+                            sizeBytes = publication.plan.sizeBytes,
+                            base = base,
+                            durable = true,
+                        )
+                        planFile.readBytes()
+                    }
+                    if (!experience.closing) {
+                        open(
+                            experience = experience,
+                            plan = planBytes,
+                            fromWarmCache = false,
+                            triggerSettle = true,
+                        )
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    NuxieLog.e(
+                        LOG_TAG,
+                        "Failed to fetch Nux plan",
+                        error,
+                        NuxieLog.sensitive("experienceId", publication.experienceId),
                     )
-                    planFile.readBytes()
+                    experience.unfetched = true
+                    watchConnection()
                 }
-                if (!experience.closing) {
-                    open(experience, planBytes)
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Throwable) {
-                NuxieLog.e(
-                    LOG_TAG,
-                    "Failed to fetch Nux plan",
-                    error,
-                    NuxieLog.sensitive("experienceId", publication.experienceId),
-                )
-                experience.unfetched = true
-                watchConnection()
             }
+            planJob.invokeOnCompletion {
+                actorScope.launch { fetchEnded(experience) }
+            }
+            experience.fetching.add(planJob)
         }
-        planJob.invokeOnCompletion {
-            actorScope.launch { fetchEnded(experience) }
-        }
-        experience.fetching.add(planJob)
 
+        val presenting = isExperiencePresenting(publication.experienceId)
         for (asset in publication.assets) {
+            val priority = NuxMediaScheduler.priorityForAsset(asset, isPresenting = presenting)
+            experience.running += 1
             val assetJob = actorScope.launch {
                 try {
-                    files.ensure(
-                        key = asset.key,
-                        sha256 = asset.sha256,
-                        sizeBytes = asset.sizeBytes,
-                        base = base,
-                    )
+                    scheduler.runCoalesced(priority = priority, key = asset.sha256) {
+                        files.ensure(
+                            key = asset.key,
+                            sha256 = asset.sha256,
+                            sizeBytes = asset.sizeBytes,
+                            base = base,
+                        )
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Throwable) {
@@ -1584,32 +1677,47 @@ internal class NuxHost(
         }
     }
 
-    private fun refetch(experience: Listed, activeServices: NuxExperienceServices) {
+    private fun refetch(
+        experience: Listed,
+        activeServices: NuxExperienceServices,
+        fromList: Boolean = false,
+    ) {
         experience.unfetched = false
         experience.fetching.forEach { it.cancel() }
         experience.fetching.clear()
-        fetch(experience, activeServices)
+        fetch(experience, activeServices, fromList = fromList)
     }
 
-    private fun open(experience: Listed, plan: ByteArray) {
+    private fun open(
+        experience: Listed,
+        plan: ByteArray,
+        fromWarmCache: Boolean = false,
+        triggerSettle: Boolean = true,
+    ) {
+        var session: NuxMachineSession? = null
         try {
-            sessionFactory.open(plan).use { session ->
-                val starts = session.startEvents()
-                experience.opened = Opened(
-                    plan = plan,
-                    atMillis = clockMillis(),
-                    starts = starts,
-                )
-                NuxieLog.i(
-                    LOG_TAG,
-                    "Opened Nux publication plan",
-                    null,
-                    NuxieLog.sensitive("experienceId", experience.id),
-                    NuxieLog.status("startEventCount", starts.size),
-                )
-                handKeptTracks(experience, session)
-            }
+            session = sessionFactory.open(plan)
+            val starts = session.startEvents()
+            val requiresServerGate = runCatching { session.requiresServerGateOnStart() }.getOrDefault(true)
+            experience.opened?.closeReusableSession()
+            experience.opened = Opened(
+                plan = plan,
+                atMillis = clockMillis(),
+                starts = starts,
+                fromWarmCache = fromWarmCache,
+                requiresServerGate = requiresServerGate,
+                reusableSession = session,
+            )
+            session = null
+            NuxieLog.i(
+                LOG_TAG,
+                "Opened Nux publication plan",
+                null,
+                NuxieLog.sensitive("experienceId", experience.id),
+                NuxieLog.status("startEventCount", starts.size),
+            )
         } catch (error: Throwable) {
+            runCatching { session?.close() }
             if (error is CancellationException) throw error
             NuxieLog.e(
                 LOG_TAG,
@@ -1618,30 +1726,8 @@ internal class NuxHost(
                 NuxieLog.sensitive("experienceId", experience.id),
             )
         }
-        settle()
-    }
-
-    private fun handKeptTracks(experience: Listed, session: NuxMachineSession) {
-        val currentWanted = wanted as? Wanted.ListedPublications ?: return
-        val activeServices = services ?: return
-        val activeTracks = tracks ?: return
-        val place = NuxDisk.Kept(
-            person = currentWanted.person,
-            experience = experience.id,
-            plan = experience.publication.plan.sha256,
-        )
-        val kept = disk(activeServices).read(place) ?: return
-        try {
-            session.restore(kept)
-            activeTracks.hand(session.tracks(), experience = experience.id, person = currentWanted.person)
-        } catch (error: Throwable) {
-            if (error is CancellationException) throw error
-            NuxieLog.e(
-                LOG_TAG,
-                "Failed to read kept tracks from persisted Nux disk",
-                error,
-                NuxieLog.sensitive("experienceId", experience.id),
-            )
+        if (triggerSettle) {
+            settle()
         }
     }
 

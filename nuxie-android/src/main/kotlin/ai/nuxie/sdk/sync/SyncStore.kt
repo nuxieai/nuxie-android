@@ -16,6 +16,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
@@ -142,6 +143,8 @@ internal class SyncStore(
 ) {
     val maxItemBytes: Int = maxOf(1, maxItemBytes)
 
+    private val trustRootFingerprint: String = computeTrustRootFingerprint(publicationTrustRoots)
+
     private val writerExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "nuxie-sync-store").apply { isDaemon = true }
     }
@@ -156,9 +159,31 @@ internal class SyncStore(
     @Volatile
     private var cachedState: SyncStateSnapshot
 
+    private data class PendingHydrationReverify(
+        val initialInstallId: UUID,
+        val rawState: SyncStateSnapshot,
+        val preverifiedHeadEntries: List<SyncPublishedExperience> = emptyList(),
+        val preverifiedHeadPublications: List<NuxPublication> = emptyList(),
+        val verifiedPrefixCount: Int = 0,
+        val headHadDroppedEntries: Boolean = false,
+    )
+
+    private val hydrationListenerLock = Any()
+    private var hydrationReverifyListener: ((SyncStateSnapshot) -> Unit)? = null
+    private var completedReverifySnapshot: SyncStateSnapshot? = null
+    private val reverifyCompletion = CompletableDeferred<Unit>()
+    private val reverifyWasFullWithheld: Boolean
+    @Volatile
+    private var reverifyThread: Thread? = null
+
     internal val hasCachedPublishedOnHydration: Boolean
 
+    @Volatile
+    internal var hasPendingHydrationReverify: Boolean = false
+        private set
+
     private var storeCommitVersion: ULong = 0uL
+    private var catalogCommitVersion: ULong = 0uL
     private var nextAnswersSyncSequence: ULong = 0uL
 
     /**
@@ -169,7 +194,7 @@ internal class SyncStore(
 
     init {
         val hydrated = try {
-            writerExecutor.submit<Triple<SyncInstallState, SyncStateSnapshot, SyncStateSnapshot?>> {
+            writerExecutor.submit<Triple<SyncInstallState, SyncStateSnapshot, PendingHydrationReverify?>> {
                 openAndHydrateLocked(initialDistinctId = initialDistinctId, installId = installId)
             }.get()
         } catch (error: ExecutionException) {
@@ -180,13 +205,68 @@ internal class SyncStore(
             throw unwrapError(error)
         }
         cachedInstall = hydrated.first
-        cachedState = hydrated.second
-        hasCachedPublishedOnHydration =
-            hydrated.third != null || hydrated.second.published?.hasUsableCatalog == true
-        hydrated.third?.let { pendingRawState ->
-            writerExecutor.submit {
-                runCatching { reverifyHydratedPublishedLocked(pendingRawState) }
+        cachedState = hydrated.second.apply {
+            recordsFromDiskHydration = true
+        }
+        hasCachedPublishedOnHydration = hydrated.second.published?.hasUsableCatalog == true
+        val pendingReverify = hydrated.third
+        hasPendingHydrationReverify = pendingReverify != null
+        reverifyWasFullWithheld = pendingReverify != null && pendingReverify.verifiedPrefixCount == 0
+        if (pendingReverify == null) {
+            reverifyCompletion.complete(Unit)
+        } else {
+            // Run CPU-bound Ed25519 signature verification OFF the single FIFO SQLite writer
+            // so startup event persistence (`enqueueTrackedEvent` / `Nuxie.trigger()`) never
+            // blocks behind catalog tail verification, then commit only the tiny guarded merge
+            // back onto `writerExecutor`.
+            val worker = Thread(
+                {
+                    try {
+                        val verified = verifyHydratedPublishedOffWriter(pendingReverify)
+                        if (closed || writerExecutor.isShutdown) {
+                            hasPendingHydrationReverify = false
+                            reverifyCompletion.complete(Unit)
+                            return@Thread
+                        }
+                        runCatching {
+                            writerExecutor.submit {
+                                try {
+                                    if (!closed) {
+                                        commitHydratedPublishedLocked(pendingReverify, verified)
+                                    }
+                                } finally {
+                                    hasPendingHydrationReverify = false
+                                    reverifyCompletion.complete(Unit)
+                                }
+                            }
+                        }.onFailure {
+                            hasPendingHydrationReverify = false
+                            reverifyCompletion.complete(Unit)
+                        }
+                    } catch (_: Throwable) {
+                        hasPendingHydrationReverify = false
+                        reverifyCompletion.complete(Unit)
+                    }
+                },
+                "nuxie-sync-reverify",
+            )
+            worker.isDaemon = true
+            reverifyThread = worker
+            worker.start()
+        }
+    }
+
+    internal fun setHydrationReverifyListener(listener: ((SyncStateSnapshot) -> Unit)?) {
+        val alreadyCompleted: SyncStateSnapshot? = synchronized(hydrationListenerLock) {
+            hydrationReverifyListener = listener
+            if (listener != null) {
+                completedReverifySnapshot.also { completedReverifySnapshot = null }
+            } else {
+                null
             }
+        }
+        if (listener != null && alreadyCompleted != null) {
+            listener(alreadyCompleted)
         }
     }
 
@@ -228,6 +308,10 @@ internal class SyncStore(
     private fun closeLocked() {
         if (closed) return
         closed = true
+        hasPendingHydrationReverify = false
+        reverifyCompletion.complete(Unit)
+        runCatching { reverifyThread?.interrupt() }
+        reverifyThread = null
         runCatching { connection?.close() }
         connection = null
     }
@@ -236,7 +320,12 @@ internal class SyncStore(
 
     suspend fun installState(): SyncInstallState = onWriter { cachedInstall }
 
-    suspend fun snapshot(): SyncStateSnapshot = onWriter { cachedState }
+    suspend fun snapshot(): SyncStateSnapshot {
+        if (reverifyWasFullWithheld && !reverifyCompletion.isCompleted) {
+            reverifyCompletion.await()
+        }
+        return onWriter { cachedState }
+    }
 
     suspend fun isTombstoned(): Boolean = onWriter { cachedInstall.isTombstoned }
 
@@ -1155,6 +1244,7 @@ internal class SyncStore(
                 published = nextPublished,
                 publishedETag = nextPublishedETag,
                 preserveCachedDisksUntilSync = nextPreserveCachedDisks,
+                verifiedTrustRootFingerprint = if (nextPublished != null) trustRootFingerprint else cachedState.verifiedTrustRootFingerprint,
                 facts = nextFacts,
                 pendingRegionFactsReset = nextPendingRegionFactsReset,
                 home = nextHome,
@@ -1188,10 +1278,16 @@ internal class SyncStore(
                 state = nextState,
                 answersSeq = updatedAnswersSeq,
                 ackedEvents = ackedEventCount,
+                recordsConfirmed = response.records != null || identityChanged,
+                catalogReplaced = verifiedPublished != null,
             )
         }
         cachedInstall = committed.install
-        val committedState = commitCachedStateLocked(committed.state)
+        val committedState = commitCachedStateLocked(
+            committed.state,
+            recordsConfirmedByLiveSync = committed.recordsConfirmed,
+            catalogReplaced = committed.catalogReplaced,
+        )
         nextAnswersSyncSequence = committed.answersSeq
         SyncApplyResult(snapshot = committedState, acknowledgedEventCount = committed.ackedEvents)
     }
@@ -1508,7 +1604,7 @@ internal class SyncStore(
             reconcileEdgeEventsLocked(db, mergedCounted)
             updated
         }
-        return commitCachedStateLocked(next) to true
+        return commitCachedStateLocked(next, catalogReplaced = true) to true
     }
 
     /**
@@ -1596,12 +1692,13 @@ internal class SyncStore(
                 publishedETag = if (finalPublished.hasDroppedEntries) null else (etag ?: finalPublished.tag),
                 answersPublishedTag = nextAnswersPublishedTag,
                 assetBaseUrl = assetBase,
+                verifiedTrustRootFingerprint = trustRootFingerprint,
             )
             persistStateLocked(db, updated)
             reconcileEdgeEventsLocked(db, finalPublished.countedEvents.toSet())
             updated
         }
-        commitCachedStateLocked(next) to true
+        commitCachedStateLocked(next, catalogReplaced = true) to true
     }
 
     suspend fun applyPublished(
@@ -1652,12 +1749,13 @@ internal class SyncStore(
                 publishedETag = if (finalPublished.hasDroppedEntries) null else (etag ?: finalPublished.tag),
                 answersPublishedTag = nextAnswersPublishedTag,
                 assetBaseUrl = assetBase,
+                verifiedTrustRootFingerprint = trustRootFingerprint,
             )
             persistStateLocked(db, updated)
             reconcileEdgeEventsLocked(db, finalPublished.countedEvents.toSet())
             updated
         }
-        commitCachedStateLocked(next)
+        commitCachedStateLocked(next, catalogReplaced = true)
     }
 
     suspend fun setHome(home: URL, installId: UUID): HomeUpdateResult = onWriter { db ->
@@ -1681,7 +1779,10 @@ internal class SyncStore(
                 persistStateLocked(db, updated)
                 updated
             } else {
-                cachedState.copy(installId = installId)
+                cachedState.copy(installId = installId).apply {
+                    storeCommitVersion = cachedState.storeCommitVersion
+                    recordsFromDiskHydration = cachedState.recordsFromDiskHydration
+                }
             }
             HomeUpdateResult(snapshot = next, didChange = changed)
         }
@@ -1713,7 +1814,7 @@ internal class SyncStore(
         }
         if (committed != null) {
             cachedInstall = committed.first
-            commitCachedStateLocked(committed.second)
+            commitCachedStateLocked(committed.second, catalogReplaced = true)
         } else {
             null
         }
@@ -1767,7 +1868,7 @@ internal class SyncStore(
             InstallResetResult(install = freshInstall, state = freshState)
         }
         cachedInstall = result.install
-        val committedState = commitCachedStateLocked(result.state)
+        val committedState = commitCachedStateLocked(result.state, catalogReplaced = true)
         InstallResetResult(install = result.install, state = committedState)
     }
     }
@@ -1795,6 +1896,8 @@ internal class SyncStore(
         val state: SyncStateSnapshot,
         val answersSeq: ULong,
         val ackedEvents: Int,
+        val recordsConfirmed: Boolean,
+        val catalogReplaced: Boolean,
     )
 
     private data class CommittedGap(
@@ -1821,7 +1924,7 @@ internal class SyncStore(
     private fun openAndHydrateLocked(
         initialDistinctId: String?,
         installId: UUID?,
-    ): Triple<SyncInstallState, SyncStateSnapshot, SyncStateSnapshot?> {
+    ): Triple<SyncInstallState, SyncStateSnapshot, PendingHydrationReverify?> {
         val path = if (databaseFile == null || databaseFile.path == ":memory:") {
             ":memory:"
         } else {
@@ -1885,21 +1988,111 @@ internal class SyncStore(
                     (cachedPublished.experiences.isEmpty() && !cachedPublished.droppedDuringDecode)
                 ) {
                     val readyState = if (cachedPublished != null && cachedPublished.hasDroppedEntries) {
-                        rawState.copy(publishedETag = null)
+                        rawState.copy(
+                            publishedETag = null,
+                            verifiedTrustRootFingerprint = trustRootFingerprint,
+                        )
+                    } else if (cachedPublished != null && rawState.verifiedTrustRootFingerprint != trustRootFingerprint) {
+                        rawState.copy(verifiedTrustRootFingerprint = trustRootFingerprint)
                     } else {
                         rawState
                     }
                     Triple(install, readyState, null)
-                } else {
-                    // Always defer Ed25519 verification of cached publications off the
-                    // synchronous SDK setup path while withholding them from frame-0
-                    // state until verified by the FIFO writer queue (catches both
-                    // trust-root rotation and on-disk tampering before reusing tag/ETag).
+                } else if (rawState.verifiedTrustRootFingerprint != null &&
+                    rawState.verifiedTrustRootFingerprint != trustRootFingerprint
+                ) {
+                    // Trust roots rotated since this catalog was cached: fail closed immediately
+                    // on Frame 0 (withhold unverified entries and ETag) and reverify against the
+                    // active roots on the FIFO writer queue.
                     val withheld = rawState.copy(
                         published = null,
                         publishedETag = null,
+                        preserveCachedDisksUntilSync = true,
                     )
-                    Triple(install, withheld, rawState)
+                    Triple(
+                        install,
+                        withheld,
+                        PendingHydrationReverify(
+                            initialInstallId = install.installId,
+                            rawState = rawState,
+                        ),
+                    )
+                } else if (cachedPublished.experiences.size <= SYNC_HYDRATION_VERIFY_LIMIT) {
+                    // Synchronous Frame-0 Ed25519 verification of cached publications so NuxHost
+                    // receives verified catalog + verifiedCatalog immediately without an async hop,
+                    // failing closed on any tampered or untrusted entry.
+                    val verified = filterVerifiedPublished(
+                        cachedPublished,
+                        defaultPublicationEnvironment,
+                        publicationTrustRoots,
+                    )
+                    val dropped = verified.hasDroppedEntries || cachedPublished.droppedDuringDecode
+                    val nextETag = if (dropped) null else rawState.publishedETag
+                    val nextAnswersTag = if (dropped && rawState.answersPublishedTag == cachedPublished.tag) {
+                        null
+                    } else {
+                        rawState.answersPublishedTag
+                    }
+                    val sanitized = rawState.copy(
+                        published = verified,
+                        publishedETag = nextETag,
+                        answersPublishedTag = nextAnswersTag,
+                        preserveCachedDisksUntilSync = rawState.preserveCachedDisksUntilSync || dropped,
+                        verifiedTrustRootFingerprint = trustRootFingerprint,
+                    )
+                    if (cachedPublished.droppedDuringDecode || sanitized != rawState) {
+                        persistStateLocked(db, sanitized)
+                    }
+                    Triple(install, sanitized, null)
+                } else {
+                    // Large catalog (>8 experiences): fast-verify launch-eligible head synchronously
+                    // as provisional so Frame 0 can render immediately, and pass the preverified head
+                    // to the background tail verifier so those signatures are never verified twice.
+                    val headRaw = cachedPublished.experiences.take(SYNC_HYDRATION_VERIFY_LIMIT)
+                    val headEntries = ArrayList<SyncPublishedExperience>(headRaw.size)
+                    val headPublications = ArrayList<NuxPublication>(headRaw.size)
+                    var headDropped = false
+                    for (entry in headRaw) {
+                        val pub = NuxPublication.fromSyncEntry(
+                            entry = entry,
+                            defaultEnvironment = defaultPublicationEnvironment,
+                            trustedKeys = publicationTrustRoots,
+                        )
+                        if (pub != null) {
+                            headEntries.add(entry)
+                            headPublications.add(pub)
+                        } else {
+                            headDropped = true
+                        }
+                    }
+                    val verifiedHead = cachedPublished.copy(
+                        experiences = headEntries,
+                        hasDroppedEntries = true,
+                        isProvisional = true,
+                    ).apply {
+                        verifiedCatalog = VerifiedPublishedCatalog(
+                            publications = headPublications,
+                            defaultEnvironment = defaultPublicationEnvironment,
+                            trustRoots = publicationTrustRoots,
+                        )
+                    }
+                    val provisional = rawState.copy(
+                        published = verifiedHead,
+                        publishedETag = null,
+                        preserveCachedDisksUntilSync = true,
+                    )
+                    Triple(
+                        install,
+                        provisional,
+                        PendingHydrationReverify(
+                            initialInstallId = install.installId,
+                            rawState = rawState,
+                            preverifiedHeadEntries = headEntries,
+                            preverifiedHeadPublications = headPublications,
+                            verifiedPrefixCount = headRaw.size,
+                            headHadDroppedEntries = headDropped,
+                        ),
+                    )
                 }
             }
             connection = db
@@ -1910,39 +2103,111 @@ internal class SyncStore(
         }
     }
 
-    private fun reverifyHydratedPublishedLocked(rawState: SyncStateSnapshot) {
+    private fun verifyHydratedPublishedOffWriter(pending: PendingHydrationReverify): SyncPublished? {
+        val cachedPublished = pending.rawState.published ?: return null
+        return if (pending.verifiedPrefixCount > 0 &&
+            pending.verifiedPrefixCount <= cachedPublished.experiences.size
+        ) {
+            val verifiedEntries = ArrayList<SyncPublishedExperience>(cachedPublished.experiences.size)
+            val verifiedPublications = ArrayList<NuxPublication>(cachedPublished.experiences.size)
+            verifiedEntries.addAll(pending.preverifiedHeadEntries)
+            verifiedPublications.addAll(pending.preverifiedHeadPublications)
+            var dropped = cachedPublished.hasDroppedEntries || pending.headHadDroppedEntries
+            for (index in pending.verifiedPrefixCount until cachedPublished.experiences.size) {
+                if (closed) return null
+                val entry = cachedPublished.experiences[index]
+                val publication = NuxPublication.fromSyncEntry(
+                    entry = entry,
+                    defaultEnvironment = defaultPublicationEnvironment,
+                    trustedKeys = publicationTrustRoots,
+                )
+                if (publication != null) {
+                    verifiedEntries.add(entry)
+                    verifiedPublications.add(publication)
+                } else {
+                    dropped = true
+                }
+            }
+            cachedPublished.copy(
+                experiences = verifiedEntries,
+                hasDroppedEntries = dropped || cachedPublished.isProvisional,
+                isProvisional = cachedPublished.isProvisional,
+                isFromOrigin = cachedPublished.isFromOrigin,
+            ).apply {
+                verifiedCatalog = VerifiedPublishedCatalog(
+                    publications = verifiedPublications,
+                    defaultEnvironment = defaultPublicationEnvironment,
+                    trustRoots = publicationTrustRoots,
+                )
+            }
+        } else {
+            filterVerifiedPublished(
+                cachedPublished,
+                defaultPublicationEnvironment,
+                publicationTrustRoots,
+            )
+        }
+    }
+
+    private fun commitHydratedPublishedLocked(
+        pending: PendingHydrationReverify,
+        verified: SyncPublished?,
+    ) {
         val db = connection ?: return
-        if (closed) return
+        if (closed || verified == null) return
+        // Guarded merge: only discard when a live `/v1/sync` catalog, `applyPublished`,
+        // `markTombstoned`, or `resetInstall` already replaced the catalog. Unrelated state
+        // mutations (`applyFacts`, `setHome`) preserve their updates and merge in the verified tail!
+        if (catalogCommitVersion != 0uL || cachedInstall.installId != pending.initialInstallId) return
+        val rawState = pending.rawState
         val cachedPublished = rawState.published ?: return
-        val verified = filterVerifiedPublished(
-            cachedPublished,
-            defaultPublicationEnvironment,
-            publicationTrustRoots,
-        )
+        val base = cachedState
         val nextETag = if (verified.hasDroppedEntries) null else rawState.publishedETag
-        val nextAnswersTag = if (verified.hasDroppedEntries && rawState.answersPublishedTag == cachedPublished.tag) {
+        val nextAnswersTag = if (verified.hasDroppedEntries && base.answersPublishedTag == cachedPublished.tag) {
             null
         } else {
-            rawState.answersPublishedTag
+            base.answersPublishedTag
         }
-        val sanitized = rawState.copy(
+        val sanitized = base.copy(
             published = verified,
             publishedETag = nextETag,
             answersPublishedTag = nextAnswersTag,
+            preserveCachedDisksUntilSync = rawState.preserveCachedDisksUntilSync || verified.hasDroppedEntries,
+            verifiedTrustRootFingerprint = trustRootFingerprint,
         )
-        if (cachedPublished.droppedDuringDecode || sanitized != rawState) {
+        if (cachedPublished.droppedDuringDecode || sanitized != base || sanitized != rawState) {
             runCatching {
                 db.immediateTransaction {
                     persistStateLocked(db, sanitized)
                 }
             }
         }
-        commitCachedStateLocked(sanitized)
+        val committed = commitCachedStateLocked(sanitized, catalogReplaced = true)
+        val listener = synchronized(hydrationListenerLock) {
+            val active = hydrationReverifyListener
+            if (active == null) {
+                completedReverifySnapshot = committed
+            }
+            active
+        }
+        listener?.invoke(committed)
     }
 
-    private fun commitCachedStateLocked(state: SyncStateSnapshot): SyncStateSnapshot {
+    private fun commitCachedStateLocked(
+        state: SyncStateSnapshot,
+        recordsConfirmedByLiveSync: Boolean = false,
+        catalogReplaced: Boolean = false,
+    ): SyncStateSnapshot {
         storeCommitVersion += 1uL
+        if (catalogReplaced) {
+            catalogCommitVersion += 1uL
+        }
         state.storeCommitVersion = storeCommitVersion
+        state.recordsFromDiskHydration = if (recordsConfirmedByLiveSync || state.isTombstoned) {
+            false
+        } else {
+            cachedState.recordsFromDiskHydration
+        }
         cachedState = state
         return state
     }
@@ -2291,6 +2556,21 @@ internal class SyncStore(
                 .digest("$SCOPE_DOMAIN$normalizedOrigin\u0000$apiKey".encodeToByteArray())
             val hash = SyncHex.encode(digest)
             return File(directory, "sync-$hash.db")
+        }
+
+        private const val SYNC_HYDRATION_VERIFY_LIMIT = 8
+        private const val TRUST_ROOT_FINGERPRINT_DOMAIN = "nuxie.trust-roots.v1\u0000"
+
+        internal fun computeTrustRootFingerprint(keys: List<NuxPinnedPublicKey>): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            digest.update(TRUST_ROOT_FINGERPRINT_DOMAIN.encodeToByteArray())
+            for (key in keys) {
+                digest.update((key.keyId ?: "").encodeToByteArray())
+                digest.update(0)
+                digest.update(key.publicKeyBytes)
+                digest.update(0)
+            }
+            return SyncHex.encode(digest.digest())
         }
 
         private fun filterVerifiedPublished(

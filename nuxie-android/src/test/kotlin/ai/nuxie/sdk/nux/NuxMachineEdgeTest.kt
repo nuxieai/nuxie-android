@@ -11,6 +11,7 @@ import ai.nuxie.sdk.runtime.NUX_MACHINE_ASSET_SCRIPT
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ASSET_SHADER
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ASSET_VIDEO
 import ai.nuxie.sdk.runtime.NUX_MACHINE_BUSY
+import ai.nuxie.sdk.runtime.NUX_MACHINE_ENTRY_SURFACE_CLIENT
 import ai.nuxie.sdk.runtime.NUX_MACHINE_FAILURE_OFFLINE
 import ai.nuxie.sdk.runtime.NUX_MACHINE_FAULTED
 import ai.nuxie.sdk.runtime.NUX_MACHINE_OK
@@ -34,6 +35,7 @@ import ai.nuxie.sdk.runtime.NativeMachineEffect
 import ai.nuxie.sdk.runtime.NativeMachinePresented
 import ai.nuxie.sdk.runtime.NativeMachineSceneAsset
 import ai.nuxie.sdk.runtime.NativeMachineSceneObject
+import ai.nuxie.sdk.runtime.NativeMachineStartEvent
 import ai.nuxie.sdk.runtime.NativeMachineTrack
 import ai.nuxie.sdk.runtime.NativePlayerInput
 import ai.nuxie.sdk.runtime.NativePlayerPointer
@@ -41,6 +43,7 @@ import ai.nuxie.sdk.runtime.NativePlayerPress
 import ai.nuxie.sdk.runtime.NativePlayerStepOutcome
 import ai.nuxie.sdk.runtime.NativePlayerSwipe
 import ai.nuxie.sdk.runtime.NuxImageDecoder
+import ai.nuxie.sdk.runtime.NuxMachineNativeApi
 import ai.nuxie.sdk.runtime.NuxMachineNativeSession
 import ai.nuxie.sdk.runtime.NuxieFocusState
 import ai.nuxie.sdk.runtime.NuxieMachineVideoPlayback
@@ -76,7 +79,9 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -2880,6 +2885,514 @@ class NuxMachineEdgeTest {
         advanceUntilIdle()
         assertEquals(2, openedRequests.size)
         assertEquals(1, machineApi.webSurfaceCancelCount)
+        edge.close()
+    }
+
+    @Test
+    fun warmDiskCachePopulatesAssetsSynchronouslyWithZeroShimmerWaiting() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val tempDir = Files.createTempDirectory("edge-sync-cache").toFile()
+        try {
+            val fontBytes = byteArrayOf(10, 20, 30)
+            val heroBytes = byteArrayOf(1, 2, 3, 4)
+            val shaderBytes = byteArrayOf(9, 8, 7, 6, 5)
+            val pub = NuxPublication(
+                schema = NuxPublication.SUPPORTED_SCHEMA,
+                experienceId = "exp_warm_edge",
+                experienceVersionId = "ver_1",
+                versionNumber = 1,
+                environment = "live",
+                appPlatformId = "plat_android",
+                buildId = "build_1",
+                plan = NuxPublication.File("p.bin", sha256Hex(byteArrayOf(1)), 1L),
+                assets = listOf(
+                    NuxPublication.Asset("assets/inter.ttf", "font", "k1", sha256Hex(fontBytes), fontBytes.size.toLong(), "font/ttf"),
+                    NuxPublication.Asset("assets/hero.png", "image", "k2", sha256Hex(heroBytes), heroBytes.size.toLong(), "image/png"),
+                    NuxPublication.Asset("assets/glow.rstb", "shader", "k3", sha256Hex(shaderBytes), shaderBytes.size.toLong(), "application/octet-stream"),
+                ),
+                hasVerifiedEd25519Signature = true,
+            )
+            // Offline transport: zero network fetches allowed!
+            val files = NuxFiles(directory = tempDir, transport = FakeHttpAssetTransport(failAll = true), ioDispatcher = dispatcher)
+            assertNotNull(files.ingestVerifiedBlob(sha256Hex(fontBytes), fontBytes, fontBytes.size.toLong()))
+            assertNotNull(files.ingestVerifiedBlob(sha256Hex(heroBytes), heroBytes, heroBytes.size.toLong()))
+            assertNotNull(files.ingestVerifiedBlob(sha256Hex(shaderBytes), shaderBytes, shaderBytes.size.toLong()))
+
+            val byteSource = NuxByteSource(
+                publication = pub,
+                base = java.net.URI("https://cdn.nuxie.test/"),
+                files = files,
+                onAskingChanged = {},
+                ioDispatcher = dispatcher,
+            )
+
+            val machineApi = RecordingMachineNativeApi().apply {
+                sceneRecordsResult = ByteArray(0)
+                presentedResult = arrayOf(presented(1L, 10L, "screen1"))
+                sceneAssetsResult = arrayOf(
+                    NativeMachineSceneAsset(NUX_MACHINE_ASSET_FONT, "assets/inter.ttf"),
+                    NativeMachineSceneAsset(NUX_MACHINE_ASSET_PICTURE, "assets/hero.png"),
+                    NativeMachineSceneAsset(NUX_MACHINE_ASSET_SHADER, "assets/glow.rstb"),
+                )
+            }
+            val session = NuxMachineNativeSession.open(byteArrayOf(1), machineApi)
+            val runtimeNative = FakeTypedRuntimeNative()
+            val reports = mutableListOf<NuxMachineEdgeReport>()
+            val metrics = NuxStartupMetrics(elapsedNanos = { 10L }, epochMillis = { 1_000L })
+            metrics.markConfigureStarted(atNanos = 10L, atEpochMillis = 1_000L)
+            metrics.markCacheHydrated(hasWarmCatalog = true, atNanos = 20L)
+
+            val edge = NuxMachineEdge(
+                session = session,
+                store = object : NuxMachineStore {
+                    override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                        CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+                },
+                byteSource = byteSource,
+                keepDisk = { true },
+                tracked = {},
+                serverCall = {},
+                onReport = { report ->
+                    reports.add(report)
+                    if (report is NuxMachineEdgeReport.Delivered &&
+                        report.rows.any { it is NuxMachineHostRow.Assets && it.assets is NuxMachineAssets.Waiting }
+                    ) {
+                        metrics.markShimmerShown()
+                    }
+                },
+                runtime = NuxieRuntime(runtimeNative),
+                dispatcher = dispatcher,
+                trustsNativeShaders = true,
+                startupMetrics = metrics,
+            )
+
+            // Opens synchronously on the very first start() turn BEFORE advanceUntilIdle()!
+            edge.start("open", emptyMap(), nowMillis = 1_000L)
+            assertEquals("Warm disk cache must open Screen 1 synchronously", 1, edge.openPageCount)
+            val delivered = reports.single() as NuxMachineEdgeReport.Delivered
+            assertFalse(
+                "Warm disk cache must NEVER emit Waiting shimmer",
+                delivered.rows.any { it is NuxMachineHostRow.Assets && it.assets is NuxMachineAssets.Waiting },
+            )
+            assertTrue(delivered.rows.contains(NuxMachineHostRow.Assets(NuxMachineAssets.Ready)))
+            assertFalse(metrics.snapshot().warmCacheShimmerShown)
+            assertNotNull(metrics.snapshot().tScreen1Opened)
+
+            edge.close()
+            files.close()
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun uncachedSizedPictureRendersPlaceholderImmediatelyAndHotSwapsViaUpdateImage() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val machineApi = RecordingMachineNativeApi().apply {
+            sceneRecordsResult = ByteArray(0)
+            presentedResult = arrayOf(presented(1L, 33L, "hero_screen"))
+            sceneAssetsResult = arrayOf(
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_PICTURE, "assets/hero.png", width = 640, height = 480),
+            )
+        }
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), machineApi)
+        val runtimeNative = FakeTypedRuntimeNative()
+        val heroDownload = CompletableDeferred<ByteArray>()
+        val reports = mutableListOf<NuxMachineEdgeReport>()
+        var frameRequests = 0
+
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = when (path) {
+                    "assets/hero.png" -> heroDownload.await()
+                    else -> ByteArray(0)
+                }
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = {},
+            onReport = { reports.add(it) },
+            onNeedsFrame = { frameRequests++ },
+            runtime = NuxieRuntime(runtimeNative),
+            dispatcher = dispatcher,
+        )
+
+        // Screen 1 opens IMMEDIATELY with a sized 640x480 placeholder and ZERO Waiting shimmer!
+        edge.start("open", emptyMap(), nowMillis = 1_000L)
+        assertEquals("Sized uncached picture must not block Screen 1 open", 1, edge.openPageCount)
+        val firstDelivered = reports.single() as NuxMachineEdgeReport.Delivered
+        assertFalse(
+            "Sized uncached picture must not emit Waiting shimmer",
+            firstDelivered.rows.any { it is NuxMachineHostRow.Assets && it.assets is NuxMachineAssets.Waiting },
+        )
+        assertTrue(firstDelivered.rows.contains(NuxMachineHostRow.Assets(NuxMachineAssets.Ready)))
+        assertTrue("Placeholder must register empty bytes", "image:assets/hero.png:0" in runtimeNative.emptySurfaceOps)
+        assertTrue(
+            "Placeholder must pass exact intrinsic 640x480 dimensions",
+            "image:assets/hero.png:640x480" in runtimeNative.registeredMediaDimensions,
+        )
+
+        val page = requireNotNull(edge.pageRuntime(NuxMachineShown(1L, 33L)))
+        page.needsStep = false
+        page.needsRender = false
+        val framesBeforeSwap = frameRequests
+
+        // Complete download -> hot-swaps in place via updateImage() + marks page dirty + requests frame!
+        val realHeroBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A)
+        heroDownload.complete(realHeroBytes)
+        advanceUntilIdle()
+
+        assertTrue(
+            "Completed picture must hot-swap real bytes via file.updateImage()",
+            "image:assets/hero.png:${realHeroBytes.size}" in runtimeNative.emptySurfaceOps,
+        )
+        assertTrue("Hot-swap must mark page.needsStep = true", page.needsStep)
+        assertTrue("Hot-swap must mark page.needsRender = true", page.needsRender)
+        assertTrue("Hot-swap must request a new frame", frameRequests > framesBeforeSwap)
+
+        edge.close()
+    }
+
+    @Test
+    fun warmStoreSkipsBlockingPreStartReadHoldAndRefreshesInBackground() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val machineApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("app_opened", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryClientReadsByIndex[0] = intArrayOf(5)
+            presentedResult = arrayOf(presented(1L, 44L, "paywall"))
+        }
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), machineApi)
+        val warmGate = CompletableDeferred<Unit>()
+        var warmCalls = 0
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+                override fun hasWarmCache(): Boolean = true
+                override suspend fun warmForStart() {
+                    warmCalls++
+                    warmGate.await()
+                }
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = {},
+            onReport = {},
+            runtime = NuxieRuntime(FakeTypedRuntimeNative()),
+            dispatcher = dispatcher,
+            preStartReadTimeoutMillis = 2_500L,
+        )
+
+        // Even though warmForStart() never completes until warmGate opens, start() returns immediately!
+        edge.start("app_opened", emptyMap(), nowMillis = 1_000L)
+        assertEquals("Warm store cache must open immediately without blocking 2.5s", 1, edge.openPageCount)
+        assertEquals(1_000L, machineApi.lastStartNowMillis)
+        runCurrent()
+        assertEquals("Background Play Billing refresh must still be launched", 1, warmCalls)
+
+        warmGate.complete(Unit)
+        advanceUntilIdle()
+        edge.close()
+    }
+
+    @Test
+    fun offlinePlaceholderPictureFailureRetriesAutomaticallyWhenOnlineReturns() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val machineApi = RecordingMachineNativeApi().apply {
+            sceneRecordsResult = ByteArray(0)
+            presentedResult = arrayOf(presented(1L, 55L, "offline_hero"))
+            sceneAssetsResult = arrayOf(
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_PICTURE, "assets/hero.png", width = 320, height = 240),
+            )
+        }
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), machineApi)
+        val runtimeNative = FakeTypedRuntimeNative()
+        var attempts = 0
+        val realHeroBytes = byteArrayOf(1, 2, 3, 4, 5, 6, 7)
+
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray {
+                    attempts++
+                    if (attempts == 1) throw java.net.UnknownHostException("offline")
+                    return realHeroBytes
+                }
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = {},
+            onReport = {},
+            runtime = NuxieRuntime(runtimeNative),
+            dispatcher = dispatcher,
+        )
+
+        // First open fails placeholder fetch while offline, keeping Screen 1 alive with 320x240 placeholder.
+        edge.start("open", emptyMap(), nowMillis = 1_000L)
+        advanceUntilIdle()
+        assertEquals(1, edge.openPageCount)
+        assertEquals(1, attempts)
+        assertTrue("image:assets/hero.png:0" in runtimeNative.emptySurfaceOps)
+
+        // Connectivity returns -> failed placeholder retries automatically and hot-swaps!
+        edge.world(NuxMachineWorldWord.Online(true), nowMillis = 2_000L)
+        advanceUntilIdle()
+        assertEquals(2, attempts)
+        assertTrue("image:assets/hero.png:${realHeroBytes.size}" in runtimeNative.emptySurfaceOps)
+
+        edge.close()
+    }
+
+    @Test
+    fun placeholderPictureInFlightFailureRetriesWhenOnlineArrivesMidFlightAndCachesSceneRecords() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val delegateApi = RecordingMachineNativeApi().apply {
+            sceneRecordsResult = ByteArray(0)
+            presentedResult = arrayOf(presented(1L, 56L, "midflight_hero"))
+            sceneAssetsResult = arrayOf(
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_PICTURE, "assets/hero.png", width = 320, height = 240),
+            )
+        }
+        var sceneRecordsCalls = 0
+        val countingApi = object : NuxMachineNativeApi by delegateApi {
+            override fun sceneRecords(handle: Long, statusOut: IntArray): ByteArray? {
+                sceneRecordsCalls += 1
+                return delegateApi.sceneRecords(handle, statusOut)
+            }
+        }
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), countingApi)
+        val runtimeNative = FakeTypedRuntimeNative()
+        val firstAttemptStarted = CompletableDeferred<Unit>()
+        val releaseFirstFailure = CompletableDeferred<Unit>()
+        var attempts = 0
+        val realHeroBytes = byteArrayOf(9, 8, 7, 6, 5, 4, 3, 2)
+
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray {
+                    attempts += 1
+                    if (attempts == 1) {
+                        firstAttemptStarted.complete(Unit)
+                        releaseFirstFailure.await()
+                        throw java.net.UnknownHostException("offline mid-flight")
+                    }
+                    return realHeroBytes
+                }
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = {},
+            onReport = {},
+            runtime = NuxieRuntime(runtimeNative),
+            dispatcher = dispatcher,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1_000L)
+        runCurrent()
+        assertTrue("First placeholder fetch must be in flight", firstAttemptStarted.isCompleted)
+        assertEquals(1, edge.openPageCount)
+        assertEquals("sceneRecords should be cached after first read", 1, sceneRecordsCalls)
+
+        // Connectivity returns WHILE the first fetch is still in flight.
+        edge.world(NuxMachineWorldWord.Online(true), nowMillis = 1_500L)
+        runCurrent()
+
+        // First fetch now fails -> because onlineEpoch advanced mid-flight, edge retries automatically!
+        releaseFirstFailure.complete(Unit)
+        advanceUntilIdle()
+        assertEquals("Mid-flight Online(true) must trigger automatic retry", 2, attempts)
+        assertTrue("Retry must hot-swap real hero bytes", "image:assets/hero.png:${realHeroBytes.size}" in runtimeNative.emptySurfaceOps)
+        assertEquals("sceneRecords must not be re-copied on asset callbacks", 1, sceneRecordsCalls)
+
+        edge.close()
+    }
+
+    @Test
+    fun warmStoreBackgroundRefreshIsBoundedByPreStartReadTimeout() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val machineApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("app_opened", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryClientReadsByIndex[0] = intArrayOf(5)
+            presentedResult = arrayOf(presented(1L, 57L, "paywall"))
+        }
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), machineApi)
+        var warmCancelled = false
+        val neverCompletes = CompletableDeferred<Unit>()
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+                override fun hasWarmCache(): Boolean = true
+                override suspend fun warmForStart() {
+                    try {
+                        neverCompletes.await()
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        warmCancelled = true
+                        throw cancelled
+                    }
+                }
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = {},
+            onReport = {},
+            runtime = NuxieRuntime(FakeTypedRuntimeNative()),
+            dispatcher = dispatcher,
+            preStartReadTimeoutMillis = 500L,
+        )
+
+        edge.start("app_opened", emptyMap(), nowMillis = 1_000L)
+        assertEquals(1, edge.openPageCount)
+        runCurrent()
+        assertFalse("Background refresh should still be active before timeout", warmCancelled)
+
+        advanceTimeBy(500L)
+        advanceUntilIdle()
+        assertTrue("Hung background warmForStart must be cancelled at preStartReadTimeoutMillis", warmCancelled)
+
+        edge.close()
+    }
+
+    @Test
+    fun synchronousWarmHydrationRespectsPerTurnByteBudget() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val machineApi = RecordingMachineNativeApi().apply {
+            sceneRecordsResult = ByteArray(0)
+            presentedResult = arrayOf(presented(1L, 58L, "budget_screen"))
+            sceneAssetsResult = arrayOf(
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_FONT, "assets/font1.ttf"),
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_FONT, "assets/font2.ttf"),
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_FONT, "assets/font3.ttf"),
+            )
+        }
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), machineApi)
+        val chunk = ByteArray(1_800_000) { 0x42 } // 1.8 MB each -> 2 fit in 4 MiB, 3rd exceeds budget
+        val syncLookups = mutableListOf<Pair<String, Long>>()
+        val asyncFetches = mutableListOf<String>()
+
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override fun cachedBytesSync(path: String): ByteArray? = chunk
+                override fun cachedBytesSync(path: String, maxBytes: Long): ByteArray? {
+                    syncLookups.add(path to maxBytes)
+                    return if (chunk.size.toLong() <= maxBytes) chunk else null
+                }
+                override suspend fun bytes(path: String): ByteArray {
+                    asyncFetches.add(path)
+                    return chunk
+                }
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = {},
+            onReport = {},
+            runtime = NuxieRuntime(FakeTypedRuntimeNative()),
+            dispatcher = dispatcher,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1_000L)
+        advanceUntilIdle()
+        assertEquals(1, edge.openPageCount)
+        assertEquals(
+            "3rd 1.8 MB asset must defer to async fetch so cumulative sync reads never exceed 4 MiB",
+            listOf("assets/font3.ttf"),
+            asyncFetches,
+        )
+        assertTrue("Sync lookups must pass strictly decreasing remaining budget", syncLookups.size == 3)
+        assertTrue(syncLookups[2].second < chunk.size.toLong())
+
+        edge.close()
+    }
+
+    @Test
+    fun coldPageAssetCompletionsDoNotReprobeInFlightAssetsSynchronously() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val machineApi = RecordingMachineNativeApi().apply {
+            sceneRecordsResult = ByteArray(0)
+            presentedResult = arrayOf(presented(1L, 59L, "cold_multi_asset"))
+            sceneAssetsResult = arrayOf(
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_FONT, "assets/f1.ttf"),
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_FONT, "assets/f2.ttf"),
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_FONT, "assets/f3.ttf"),
+            )
+        }
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), machineApi)
+        val gates = mapOf(
+            "assets/f1.ttf" to CompletableDeferred<ByteArray>(),
+            "assets/f2.ttf" to CompletableDeferred<ByteArray>(),
+            "assets/f3.ttf" to CompletableDeferred<ByteArray>(),
+        )
+        val syncProbes = LinkedHashMap<String, Int>()
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override fun cachedBytesSync(path: String): ByteArray? {
+                    syncProbes[path] = (syncProbes[path] ?: 0) + 1
+                    return null
+                }
+                override suspend fun bytes(path: String): ByteArray = gates.getValue(path).await()
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = {},
+            onReport = {},
+            runtime = NuxieRuntime(FakeTypedRuntimeNative()),
+            dispatcher = dispatcher,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1_000L)
+        runCurrent()
+        assertEquals(mapOf("assets/f1.ttf" to 1, "assets/f2.ttf" to 1, "assets/f3.ttf" to 1), syncProbes)
+
+        // Completing each asset must NOT re-probe already in-flight assets synchronously!
+        gates.getValue("assets/f1.ttf").complete(byteArrayOf(1))
+        runCurrent()
+        assertEquals(mapOf("assets/f1.ttf" to 1, "assets/f2.ttf" to 1, "assets/f3.ttf" to 1), syncProbes)
+
+        gates.getValue("assets/f2.ttf").complete(byteArrayOf(2))
+        runCurrent()
+        assertEquals(mapOf("assets/f1.ttf" to 1, "assets/f2.ttf" to 1, "assets/f3.ttf" to 1), syncProbes)
+
+        gates.getValue("assets/f3.ttf").complete(byteArrayOf(3))
+        advanceUntilIdle()
+        assertEquals(1, edge.openPageCount)
+        assertEquals(mapOf("assets/f1.ttf" to 1, "assets/f2.ttf" to 1, "assets/f3.ttf" to 1), syncProbes)
+
         edge.close()
     }
 }

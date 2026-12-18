@@ -1048,6 +1048,28 @@ internal class NuxMachineNativeSession internal constructor(
             .mapTo(LinkedHashSet()) { it.event }
     }
 
+    override fun requiresServerGateOnStart(): Boolean {
+        // Fail closed: bypass launch currency gating ONLY when both start entries and
+        // resource descriptors are affirmatively readable and declare zero server dependencies.
+        return runCatching {
+            val handle = requireHandle()
+            val startStatus = intArrayOf(NUX_MACHINE_OK)
+            val startEntries = api.startEvents(handle, startStatus)
+            if (startStatus[0] != NUX_MACHINE_OK || startEntries == null) {
+                return@runCatching true
+            }
+            if (startEntries.any { it.place == NUX_MACHINE_PLACE_SERVER }) {
+                return@runCatching true
+            }
+            val resourceStatus = intArrayOf(NUX_MACHINE_OK)
+            val resourceEntries = api.resourceInfos(handle, resourceStatus)
+            if (resourceStatus[0] != NUX_MACHINE_OK) {
+                return@runCatching true
+            }
+            resourceEntries.orEmpty().any { it.place == NUX_MACHINE_PLACE_SERVER }
+        }.getOrDefault(true)
+    }
+
     override fun startEntryClientReads(startIndex: Int): IntArray {
         if (startIndex < 0) {
             throw NuxMachineError.Fault("Nux machine startEntryClientReads failed with status=$NUX_MACHINE_OUT_OF_RANGE")
@@ -1683,7 +1705,12 @@ internal class NuxMachineNativeSession internal constructor(
         checkStatus(status[0], "sceneAssets")
         return raw.orEmpty().mapIndexedNotNull { ordinal, item ->
             when (item.kind) {
-                NUX_MACHINE_ASSET_PICTURE -> NuxieMachineSceneAsset.Picture(ordinal, item.path.orEmpty())
+                NUX_MACHINE_ASSET_PICTURE -> NuxieMachineSceneAsset.Picture(
+                    ordinal = ordinal,
+                    path = item.path.orEmpty(),
+                    width = item.width,
+                    height = item.height,
+                )
                 NUX_MACHINE_ASSET_FONT -> NuxieMachineSceneAsset.Font(ordinal, item.path.orEmpty())
                 NUX_MACHINE_ASSET_PLATFORM_FONT -> NuxieMachineSceneAsset.PlatformFont(ordinal, italic = false)
                 NUX_MACHINE_ASSET_PLATFORM_FONT_ITALIC -> NuxieMachineSceneAsset.PlatformFont(ordinal, italic = true)

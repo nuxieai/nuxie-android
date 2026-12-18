@@ -427,7 +427,11 @@ internal class NuxDisk(
         val laneTask = durableLane.submit {
             executed = true
             val result = runCatching {
-                describe(kept = kept, sessionId = sessionId, installId = installId)
+                describe(
+                    kept = kept,
+                    sessionId = sessionId,
+                    installId = installId,
+                )
             }
             try {
                 onComplete?.invoke(result)
@@ -620,21 +624,7 @@ internal class NuxDisk(
         }
     }
 
-    private fun parseAbout(file: File): About? = runCatching {
-        if (!file.isFile) return null
-        val obj = Json.parseToJsonElement(file.readText(Charsets.UTF_8)).jsonObject
-        val experience = (obj["experience"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
-        val plan = (obj["plan"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
-        val sessionId = (obj["sessionId"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-        val installId = (obj["installId"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-            ?.let(SyncUuid::parseOrNull)
-        About(
-            experience = experience,
-            plan = plan,
-            sessionId = sessionId,
-            installId = installId,
-        )
-    }.getOrNull()
+    private fun parseAbout(file: File): About? = parseAboutFile(file)
 
     private fun writeAtomicallyLocked(target: File, bytes: ByteArray) {
         if (!directory.exists() && !directory.mkdirs() && !directory.isDirectory) {
@@ -659,6 +649,22 @@ internal class NuxDisk(
         private const val TEMP_SUFFIX = ".tmp"
 
         fun prefix(person: Long): String = "${java.lang.Long.toUnsignedString(person)}-"
+
+        private fun parseAboutFile(file: File): About? = runCatching {
+            if (!file.isFile) return null
+            val obj = Json.parseToJsonElement(file.readText(Charsets.UTF_8)).jsonObject
+            val experience = (obj["experience"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+            val plan = (obj["plan"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+            val sessionId = (obj["sessionId"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            val installId = (obj["installId"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?.let(SyncUuid::parseOrNull)
+            About(
+                experience = experience,
+                plan = plan,
+                sessionId = sessionId,
+                installId = installId,
+            )
+        }.getOrNull()
 
         fun sha256Hex(text: String): String {
             val digest = MessageDigest.getInstance("SHA-256").digest(text.encodeToByteArray())

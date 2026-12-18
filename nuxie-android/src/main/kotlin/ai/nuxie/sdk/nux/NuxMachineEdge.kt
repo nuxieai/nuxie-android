@@ -1,5 +1,6 @@
 package ai.nuxie.sdk.nux
 
+import ai.nuxie.sdk.logging.NuxieLog
 import ai.nuxie.sdk.runtime.NuxMachineNativeAvailability
 import ai.nuxie.sdk.runtime.NuxMachineNativeSession
 import ai.nuxie.sdk.runtime.NuxMachineNativeSessionFactory
@@ -382,6 +383,9 @@ internal class NuxMachineEdge(
     private val suppliedFiles = LinkedHashMap<String, File>()
     private val failedAssets = LinkedHashMap<String, NuxMachineAssetFailureReason>()
     private val failedShaderAssets = LinkedHashMap<String, NuxMachineAssetFailureReason>()
+    private val failedPlaceholderPictures = LinkedHashMap<String, NuxMachineAssetFailureReason>()
+    private var onlineEpoch: Long = 0L
+    private var cachedSceneRecords: ByteArray? = null
     private val fetchingAssets = LinkedHashSet<String>()
     private val fetchingShaderAssets = LinkedHashSet<String>()
 
@@ -417,25 +421,42 @@ internal class NuxMachineEdge(
             runCatching { session.startClientReadIdsForEvent(event) }.getOrDefault(IntArray(0))
         }
         val effectiveNow = if (waitReads.isNotEmpty()) {
-            val waitStartedAt = clockMillis()
             val waiter = preStartReadWaiter
-            withTimeoutOrNull(preStartReadTimeoutMillis) {
-                withContext(workDispatcher) {
-                    try {
-                        if (waiter != null) {
-                            waiter(waitReads)
-                        } else {
+            if (waiter == null && store.hasWarmCache()) {
+                // Warm product/ownership cache already holds values for pre-start reads:
+                // open immediately without blocking 2.5s on Play Billing and refresh in background.
+                workScope.launch {
+                    withTimeoutOrNull(preStartReadTimeoutMillis) {
+                        try {
                             store.warmForStart()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Throwable) {
+                            // Best-effort background refresh.
                         }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Throwable) {
-                        // Pre-start read warming is best-effort; fallback cache handles offline/errors.
                     }
                 }
+                nowMillis
+            } else {
+                val waitStartedAt = clockMillis()
+                withTimeoutOrNull(preStartReadTimeoutMillis) {
+                    withContext(workDispatcher) {
+                        try {
+                            if (waiter != null) {
+                                waiter(waitReads)
+                            } else {
+                                store.warmForStart()
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Throwable) {
+                            // Pre-start read warming is best-effort; fallback cache handles offline/errors.
+                        }
+                    }
+                }
+                val waitedMillis = (clockMillis() - waitStartedAt).coerceAtLeast(0L)
+                nowMillis + waitedMillis
             }
-            val waitedMillis = (clockMillis() - waitStartedAt).coerceAtLeast(0L)
-            nowMillis + waitedMillis
         } else {
             nowMillis
         }
@@ -617,6 +638,13 @@ internal class NuxMachineEdge(
                 is NuxMachineWorldWord.Online -> session.setOnlineWithEffects(word.online, nowMillis)
                 is NuxMachineWorldWord.Clear -> session.setClearWithEffects(word.clear, nowMillis)
             }
+            if (word is NuxMachineWorldWord.Online && word.online) {
+                onlineEpoch += 1L
+                if (failedPlaceholderPictures.isNotEmpty()) {
+                    failedPlaceholderPictures.clear()
+                    retryMissingPlaceholderPictures()
+                }
+            }
             finishDelivery(rows, nowMillis)
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -725,10 +753,12 @@ internal class NuxMachineEdge(
         try {
             failedAssets.clear()
             failedShaderAssets.clear()
+            failedPlaceholderPictures.clear()
             val shown = runCatching { session.readPresented() }.getOrElse { emptyList() }
             val hostRows = mutableListOf<NuxMachineHostRow>()
             reconcilePagesAndAssets(shown, hostRows)
             if (faulted == null) {
+                retryMissingPlaceholderPictures()
                 markAllPagesDirty()
                 flushPendingAssetDispatches()
                 emitUiCallback { onReport(NuxMachineEdgeReport.Delivered(shown = shown, rows = hostRows)) }
@@ -738,6 +768,25 @@ internal class NuxMachineEdge(
             throw cancelled
         } catch (error: Throwable) {
             handleDeliveryError(error, "refreshAssets", clockMillis())
+        }
+    }
+
+    private fun retryMissingPlaceholderPictures() {
+        if (pages.values.none { it.openedFromEmptySurface }) return
+        val assets = runCatching { session.sceneAssets() }.getOrElse { emptyList() }
+        for (asset in assets) {
+            if (asset is NuxieMachineSceneAsset.Picture &&
+                asset.path.isNotEmpty() &&
+                asset.width > 0 &&
+                asset.height > 0 &&
+                asset.path !in suppliedBytes &&
+                asset.path !in failedPlaceholderPictures &&
+                fetchingAssets.add(asset.path)
+            ) {
+                pendingAssetDispatches.add {
+                    launchAssetFetch(asset.path, AssetFetchKind.PLACEHOLDER_PICTURE)
+                }
+            }
         }
     }
 
@@ -3255,7 +3304,8 @@ internal class NuxMachineEdge(
         val missingPages = shown.filter { it.isPage && it.shown !in pages }
         if (missingPages.isNotEmpty()) {
             val assets = session.sceneAssets()
-            if (checkAssetsAndStartDownloads(assets, hostRows)) {
+            val isEmptySurface = sceneRecordsCached().isEmpty()
+            if (checkAssetsAndStartDownloads(assets, isEmptySurface, hostRows)) {
                 for (presented in missingPages) {
                     if (faulted != null) return
                     openPage(presented, assets)
@@ -3277,18 +3327,27 @@ internal class NuxMachineEdge(
     }
 
     /**
-     * Checks cached readiness for required non-video assets and schedules any
-     * missing required or optional video downloads asynchronously off-lane so
-     * [NuxMachineAssets.Waiting] is published immediately before fetches finish
-     * and optional videos never block first paint (UNIV-8360 P2 #9).
+     * Checks synchronous disk-cache hits first and schedules any remaining missing
+     * required, placeholder picture, or optional video downloads asynchronously off-lane so:
+     * - Warm disk caches populate `suppliedBytes`/`suppliedShaderBytes`/`suppliedFiles`
+     *   synchronously and open Screen 1 immediately with zero shimmer (`Waiting` never emitted).
+     * - On CSS-mode empty surfaces (`isEmptySurface == true`), sized pictures (`width > 0 && height > 0`)
+     *   render immediately with a sized placeholder (`ByteArray(0), width, height`) and hot-swap via
+     *   `file.updateImage(...)` when background download finishes.
+     * - Structural assets (fonts, scripts, shaders, `0x0` pictures, models, audio) still wait
+     *   before first paint so layout never shifts (UNIV-8360 P2 #9).
      */
     private fun checkAssetsAndStartDownloads(
         assets: List<NuxieMachineSceneAsset>,
+        isEmptySurface: Boolean,
         hostRows: MutableList<NuxMachineHostRow>,
     ): Boolean {
         val requiredNonShaderPaths = assets.mapNotNull { asset ->
             when (asset) {
-                is NuxieMachineSceneAsset.Picture -> asset.path.takeIf { it.isNotEmpty() }
+                is NuxieMachineSceneAsset.Picture -> {
+                    val canUsePlaceholder = isEmptySurface && asset.width > 0 && asset.height > 0
+                    asset.path.takeIf { it.isNotEmpty() && !canUsePlaceholder }
+                }
                 is NuxieMachineSceneAsset.Font -> asset.path
                 is NuxieMachineSceneAsset.Script -> asset.path
                 is NuxieMachineSceneAsset.Model3d -> asset.path
@@ -3298,6 +3357,15 @@ internal class NuxMachineEdge(
                 is NuxieMachineSceneAsset.Video -> null
             }
         }.distinct()
+        val requiredNonShaderSet = requiredNonShaderPaths.toSet()
+        val placeholderPicturePaths = if (isEmptySurface) {
+            assets.filterIsInstance<NuxieMachineSceneAsset.Picture>()
+                .filter { it.path.isNotEmpty() && it.width > 0 && it.height > 0 && it.path !in requiredNonShaderSet }
+                .map { it.path }
+                .distinct()
+        } else {
+            emptyList()
+        }
         val shaderPaths = assets.filterIsInstance<NuxieMachineSceneAsset.Shader>()
             .map { it.path }
             .distinct()
@@ -3309,10 +3377,67 @@ internal class NuxMachineEdge(
             .filter { it.isNotEmpty() }
             .distinct()
 
+        // Synchronous warm-disk-cache hydration BEFORE emitting Waiting or launching async jobs,
+        // bounded by MAX_SYNC_TURN_BYTES per turn so warm reads never stall the rendering lane.
+        var remainingSyncBudgetBytes = MAX_SYNC_TURN_BYTES
+        for (path in requiredNonShaderPaths) {
+            if (remainingSyncBudgetBytes <= 0L) break
+            if (path !in suppliedBytes && path !in failedAssets && path !in fetchingAssets) {
+                val cached = runCatching {
+                    if (path in model3dPaths) {
+                        byteSource.cachedModel3dBytesSync(path, remainingSyncBudgetBytes)
+                    } else {
+                        byteSource.cachedBytesSync(path, remainingSyncBudgetBytes)
+                    }
+                }.getOrNull()
+                if (cached != null) {
+                    suppliedBytes[path] = cached
+                    remainingSyncBudgetBytes -= cached.size.toLong()
+                }
+            }
+        }
+        for (path in shaderPaths) {
+            if (remainingSyncBudgetBytes <= 0L) break
+            if (path !in suppliedShaderBytes && path !in failedShaderAssets && path !in fetchingShaderAssets) {
+                val cached = runCatching {
+                    byteSource.cachedShaderBytesSync(path, remainingSyncBudgetBytes)
+                }.getOrNull()
+                if (cached != null) {
+                    suppliedShaderBytes[path] = cached
+                    remainingSyncBudgetBytes -= cached.size.toLong()
+                }
+            }
+        }
+        for (path in placeholderPicturePaths) {
+            if (remainingSyncBudgetBytes <= 0L) break
+            if (path !in suppliedBytes && path !in failedPlaceholderPictures && path !in fetchingAssets) {
+                val cached = runCatching {
+                    byteSource.cachedBytesSync(path, remainingSyncBudgetBytes)
+                }.getOrNull()
+                if (cached != null) {
+                    suppliedBytes[path] = cached
+                    remainingSyncBudgetBytes -= cached.size.toLong()
+                }
+            }
+        }
+        for (path in videoPaths) {
+            if (path !in suppliedFiles && path !in suppliedBytes && path !in failedAssets && path !in fetchingAssets) {
+                val cachedFile = runCatching { byteSource.cachedFileSync(path) }.getOrNull()
+                if (cachedFile != null) {
+                    suppliedFiles[path] = cachedFile
+                }
+            }
+        }
+
         for (path in requiredNonShaderPaths) {
             if (path !in suppliedBytes && path !in failedAssets && fetchingAssets.add(path)) {
                 val fetchKind = if (path in model3dPaths) AssetFetchKind.MODEL3D else AssetFetchKind.REQUIRED
                 pendingAssetDispatches.add { launchAssetFetch(path, fetchKind) }
+            }
+        }
+        for (path in placeholderPicturePaths) {
+            if (path !in suppliedBytes && path !in failedPlaceholderPictures && fetchingAssets.add(path)) {
+                pendingAssetDispatches.add { launchAssetFetch(path, AssetFetchKind.PLACEHOLDER_PICTURE) }
             }
         }
         for (path in shaderPaths) {
@@ -3357,6 +3482,7 @@ internal class NuxMachineEdge(
             return false
         }
         if (requiredNonShaderPaths.isNotEmpty() || shaderPaths.isNotEmpty() ||
+            placeholderPicturePaths.isNotEmpty() ||
             lastAssetsState is NuxMachineAssets.Waiting ||
             lastAssetsState is NuxMachineAssets.Failed
         ) {
@@ -3367,12 +3493,14 @@ internal class NuxMachineEdge(
 
     private enum class AssetFetchKind {
         REQUIRED,
+        PLACEHOLDER_PICTURE,
         MODEL3D,
         SHADER,
         VIDEO,
     }
 
     private fun launchAssetFetch(path: String, kind: AssetFetchKind) {
+        val startedOnlineEpoch = onlineEpoch
         workScope.launch {
             var fetchedBytes: ByteArray? = null
             var fetchedFile: File? = null
@@ -3394,6 +3522,9 @@ internal class NuxMachineEdge(
                         fetchedBytes = byteSource.shaderBytes(path)
                     }
                     AssetFetchKind.REQUIRED -> {
+                        fetchedBytes = byteSource.criticalBytes(path)
+                    }
+                    AssetFetchKind.PLACEHOLDER_PICTURE -> {
                         fetchedBytes = byteSource.bytes(path)
                     }
                 }
@@ -3409,6 +3540,7 @@ internal class NuxMachineEdge(
                     bytes = fetchedBytes,
                     file = fetchedFile,
                     failureReason = failureReason,
+                    startedOnlineEpoch = startedOnlineEpoch,
                     nowMillis = clockMillis(),
                 )
             }
@@ -3421,6 +3553,7 @@ internal class NuxMachineEdge(
         bytes: ByteArray?,
         file: File?,
         failureReason: NuxMachineAssetFailureReason?,
+        startedOnlineEpoch: Long,
         nowMillis: Long,
     ) = inTurn {
         if (kind == AssetFetchKind.SHADER) {
@@ -3429,6 +3562,50 @@ internal class NuxMachineEdge(
                 failedShaderAssets[path] = failureReason
             } else if (bytes != null) {
                 suppliedShaderBytes[path] = bytes
+            }
+        } else if (kind == AssetFetchKind.PLACEHOLDER_PICTURE) {
+            fetchingAssets.remove(path)
+            if (failureReason != null) {
+                if (onlineEpoch > startedOnlineEpoch) {
+                    // Connectivity returned while this fetch was in flight; re-enqueue
+                    // immediately for open empty-surface pages instead of caching failure.
+                    if (pages.values.any { it.openedFromEmptySurface } && fetchingAssets.add(path)) {
+                        pendingAssetDispatches.add {
+                            launchAssetFetch(path, AssetFetchKind.PLACEHOLDER_PICTURE)
+                        }
+                    }
+                } else {
+                    failedPlaceholderPictures[path] = failureReason
+                }
+            } else if (bytes != null && bytes.isNotEmpty()) {
+                suppliedBytes[path] = bytes
+                // Hot-swap the newly downloaded picture bytes directly onto every live
+                // CSS-mode PageRuntime referencing this path (running on NuxieRuntimeLane).
+                for (page in pages.values) {
+                    if (!page.openedFromEmptySurface) continue
+                    val picture = page.assetsByOrdinal.values.firstOrNull {
+                        it is NuxieMachineSceneAsset.Picture && it.path == path
+                    } as? NuxieMachineSceneAsset.Picture ?: continue
+                    try {
+                        page.file.updateImage(
+                            name = path,
+                            bytes = bytes,
+                            width = picture.width.toFloat(),
+                            height = picture.height.toFloat(),
+                        )
+                        page.needsStep = true
+                        page.needsRender = true
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        NuxieLog.w(
+                            "NuxMachineEdge",
+                            "Failed to hot-swap placeholder picture",
+                            error,
+                            NuxieLog.sensitive("assetPath", path),
+                        )
+                    }
+                }
             }
         } else {
             fetchingAssets.remove(path)
@@ -3595,11 +3772,15 @@ internal class NuxMachineEdge(
         }
     }
 
+    private fun sceneRecordsCached(): ByteArray =
+        cachedSceneRecords ?: session.sceneRecords().also { cachedSceneRecords = it }
+
     private fun openPage(
         presented: NuxMachinePresented,
         assets: List<NuxieMachineSceneAsset>,
     ) {
-        val records = session.sceneRecords()
+        val records = sceneRecordsCached()
+        val openedEmpty = records.isEmpty()
         val artboardIndex = session.sceneArtboard(presented.shown)
         val canvasArgb = session.sceneCanvas(presented.shown)
         val knownPlace = knownPlaces[presented.shown]
@@ -3628,8 +3809,11 @@ internal class NuxMachineEdge(
                 is NuxieMachineSceneAsset.Picture -> {
                     if (asset.path.isNotEmpty()) {
                         val bytes = suppliedBytes[asset.path]
-                            ?: throw NuxMachineEdgeFault("edge.unsupplied-asset", "Missing picture ${asset.path}")
-                        external[asset.ordinal] = bytes
+                        if (bytes != null) {
+                            external[asset.ordinal] = bytes
+                        } else if (!openedEmpty || asset.width <= 0 || asset.height <= 0) {
+                            throw NuxMachineEdgeFault("edge.unsupplied-asset", "Missing picture ${asset.path}")
+                        }
                     }
                 }
                 is NuxieMachineSceneAsset.Font -> {
@@ -3687,7 +3871,6 @@ internal class NuxMachineEdge(
             }
         }
 
-        val openedEmpty = records.isEmpty()
         val file: NuxieRuntimeFile = if (openedEmpty) {
             val emptyFile = runtime.newEmptyFile(renderer, initialWidth, initialHeight)
                 ?: throw NuxMachineEdgeFault("engine.open", "Failed to create empty surface for ${presented.route}")
@@ -3832,8 +4015,16 @@ internal class NuxMachineEdge(
                         file.registerImage("__nux_empty_picture_${asset.ordinal}", ByteArray(0), 1f, 1f)
                     } else {
                         val bytes = external[asset.ordinal]
-                            ?: throw NuxMachineEdgeFault("edge.unsupplied-asset", "Missing picture ${asset.path}")
-                        file.registerImage(asset.path, bytes, 0f, 0f)
+                        if (bytes != null) {
+                            file.registerImage(asset.path, bytes, asset.width.toFloat(), asset.height.toFloat())
+                        } else if (asset.width > 0 && asset.height > 0) {
+                            // Uncached picture with known intrinsic dimensions: register a sized
+                            // placeholder so Screen 1 paints immediately with zero layout shift
+                            // and hot-swaps via `file.updateImage(...)` when download completes.
+                            file.registerImage(asset.path, ByteArray(0), asset.width.toFloat(), asset.height.toFloat())
+                        } else {
+                            throw NuxMachineEdgeFault("edge.unsupplied-asset", "Missing picture ${asset.path}")
+                        }
                     }
                 }
                 is NuxieMachineSceneAsset.Script -> {
@@ -4657,6 +4848,7 @@ internal class NuxMachineEdge(
         private const val MAX_SETTLE_PASSES = 16
         private const val MAX_ACCUMULATED_ELAPSED_SECONDS = 0.1
         private const val DRAWN_FIELD_HIT_TEST_TIMEOUT_MILLIS = 250L
+        private const val MAX_SYNC_TURN_BYTES: Long = 4L * 1024L * 1024L
         internal const val DEFAULT_PRE_START_READ_TIMEOUT_MILLIS = 2_500L
         internal const val OPEN_LINK_EXTERN_NAME = "open_link"
         internal const val GLFW_KEY_ENTER = 257
@@ -4897,6 +5089,7 @@ internal object NuxDefaultRunnerFactory {
                 files = request.files,
                 onAskingChanged = request.onDownloadChanged,
                 ioDispatcher = ioDispatcher,
+                mediaScheduler = request.mediaScheduler,
             )
 
             val managedHost = object : NuxMachineSegmentHost by segmentHost {

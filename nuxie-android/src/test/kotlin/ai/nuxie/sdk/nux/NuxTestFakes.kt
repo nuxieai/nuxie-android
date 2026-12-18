@@ -140,7 +140,11 @@ internal class FakeNuxMachineSession(
         if (endedByFault) throw NuxMachineError.Ended()
     }
 
+    var requiresServerGate: Boolean = false
+
     override fun startEvents(): Set<String> = starts
+
+    override fun requiresServerGateOnStart(): Boolean = requiresServerGate
 
     override fun recordOpen(): Boolean {
         checkNotEnded()

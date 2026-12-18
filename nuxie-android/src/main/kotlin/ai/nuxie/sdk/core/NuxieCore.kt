@@ -27,6 +27,7 @@ import ai.nuxie.sdk.logging.NuxieLog as Log
 import ai.nuxie.sdk.network.HttpTransport
 import ai.nuxie.sdk.network.HttpTransportFactory
 import ai.nuxie.sdk.nux.DefaultNuxSyncChannel
+import ai.nuxie.sdk.nux.NuxBootstrapBlobIngestor
 import ai.nuxie.sdk.nux.NuxDefaultRunnerFactory
 import ai.nuxie.sdk.nux.NuxEvent
 import ai.nuxie.sdk.nux.NuxExperienceRunner
@@ -45,8 +46,10 @@ import ai.nuxie.sdk.nux.NuxieStoreService
 import ai.nuxie.sdk.nux.NuxieTrackService
 import ai.nuxie.sdk.runtime.NuxieSharedVulkanRenderer
 import ai.nuxie.sdk.runtime.VkPipelineCacheStore
+import ai.nuxie.sdk.sync.HeldCopies
 import ai.nuxie.sdk.sync.NuxieSyncApi
 import ai.nuxie.sdk.sync.NuxieSyncApiClient
+import ai.nuxie.sdk.sync.SyncBootstrapRequest
 import ai.nuxie.sdk.sync.SyncCoordinator
 import ai.nuxie.sdk.sync.SyncCoordinatorConfiguration
 import ai.nuxie.sdk.sync.SyncEndpoints
@@ -79,6 +82,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Constructor-injected composition root (iOS `NuxieCore` parity):
@@ -283,6 +287,7 @@ internal class NuxieCore(
         NuxInstall.directory(storageBase, apiKey, apiEndpoint)
     }
     private var nuxFiles: NuxFiles? = null
+    private var bootHaveProviderOwner: UUID? = null
     internal var nuxProductCache: NuxProductDiskCache? = null
         private set
 
@@ -501,6 +506,46 @@ internal class NuxieCore(
         if (runner != null && dir != null) {
             val files = NuxFiles(directory = dir, transport = transport)
             nuxFiles = files
+            val bootHaveOwner = UUID.randomUUID()
+            bootHaveProviderOwner = bootHaveOwner
+            // Wire Frame-0 single-query bootstrap parameters, verified inline blob ingestion,
+            // and scoped empty `have` BEFORE `startForeground()` fires the first `POST /v1/sync`:
+            // `nux_machine_disk` never persists live copies across process death, so a freshly
+            // launched process holds zero live copies until `NuxHost` replaces this provider.
+            syncCoordinator.setScopedHaveProvider(
+                provider = {
+                    val installNow = syncStore.installStateSync()
+                    val idSnapshot = identity.snapshot()
+                    HeldCopies(
+                        installId = installNow.installId,
+                        distinctIds = listOf(idSnapshot.distinctId),
+                        copies = emptyList(),
+                    )
+                },
+                owner = bootHaveOwner,
+            )
+            syncCoordinator.setBootstrapProvider {
+                val cachedBlobs = withContext(Dispatchers.IO) {
+                    files.cachedSha256Hashes(limit = SyncBootstrapRequest.MAX_HAVE_BLOBS)
+                }
+                SyncBootstrapRequest(
+                    platform = "android",
+                    haveBlobs = cachedBlobs,
+                    inlineBudgetBytes = SyncBootstrapRequest.DEFAULT_INLINE_BUDGET_BYTES,
+                    acceptBlobEncodings = listOf("gzip"),
+                )
+            }
+            syncCoordinator.setInlineBlobHandler { blobs, snapshot ->
+                val verifiedPublications = snapshot.published?.verifiedCatalog?.publications
+                    ?: return@setInlineBlobHandler
+                withContext(Dispatchers.IO) {
+                    NuxBootstrapBlobIngestor.ingest(
+                        blobs = blobs,
+                        verifiedPublications = verifiedPublications,
+                        files = files,
+                    )
+                }
+            }
             val productCache = NuxProductDiskCache(
                 file = File(dir, "product-cache.json"),
                 clockMillis = nowMillis,
@@ -652,11 +697,6 @@ internal class NuxieCore(
             }
             syncCoordinator.startForeground()
             scheduleForegroundEventFlush(delayMillis = FOREGROUND_EVENT_FLUSH_COALESCE_MILLIS)
-            producerScope.launch {
-                if (syncStore.snapshot().published?.hasUsableCatalog != true) {
-                    runCatching { syncCoordinator.fetchPublished(onlyIfEmpty = true) }
-                }
-            }
             if (!testStoreEnabled) {
                 billing.connect()
             }
@@ -717,7 +757,15 @@ internal class NuxieCore(
             facadeChannel.close()
             facadeDrainJob.join()
         },
-        { syncCoordinator.stopForeground() },
+        {
+            syncCoordinator.setBootstrapProvider(null)
+            syncCoordinator.setInlineBlobHandler(null)
+            bootHaveProviderOwner?.let { owner ->
+                syncCoordinator.setScopedHaveProvider(null, owner = owner)
+                bootHaveProviderOwner = null
+            }
+            syncCoordinator.stopForeground()
+        },
         { features.stop() },
         { nuxObserverJob?.cancel(); nuxObserverJob?.join() },
         { nuxExperiences?.end() },

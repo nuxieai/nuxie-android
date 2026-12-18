@@ -173,6 +173,7 @@ internal data class NuxRecordPresenterRequest(
     val onIslandUnplaced: (NuxMachineUnplacedIsland) -> Unit = {},
     val onOpenWebSurface: (suspend (NuxWebSurfaceOpenRequest) -> Boolean)? = null,
     val diskPersistLane: NuxDurableDiskLane? = null,
+    val mediaScheduler: NuxMediaScheduler? = null,
 )
 
 /** Creates a [NuxRecordPresenter] for a record, or returns `null` if no host UI is available. */

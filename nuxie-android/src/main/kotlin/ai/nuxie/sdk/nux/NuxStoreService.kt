@@ -59,6 +59,15 @@ internal interface NuxStoreService {
     /** Returns a disk-cached product fallback for [id], if available (`UNIV-6488`). */
     fun cachedProduct(id: String): NuxStoreProduct? = null
 
+    /**
+     * Returns a warm cached product eligible for immediate non-blocking Screen-1 render
+     * (with background Play Billing refresh), or `null` when a live query is required.
+     */
+    fun warmCachedProduct(id: String): NuxStoreProduct? = null
+
+    /** Returns `true` when cached ownership/product snapshots can satisfy pre-start reads immediately. */
+    fun hasWarmCache(): Boolean = false
+
     /** Warms active ownership and store reads before entry evaluation (`UNIV-6488`). */
     suspend fun warmForStart() {}
 

@@ -560,6 +560,7 @@ internal class NuxDevice(
     private data class OpenedSession(
         val session: NuxMachineSession,
         val sessionId: String,
+        val hasPersistedHeldCopy: Boolean = false,
     )
 
     private data class PendingUnretiredReports(
@@ -676,6 +677,9 @@ internal class NuxDevice(
     var ended: Boolean = false
         private set
 
+    /** True when launch restored a persisted disk carrying an active server-held copy. */
+    val hasPersistedHeldCopyOnLaunch: Boolean
+
     var onAsked: (() -> Unit)? = null
     var onCopy: ((ByteArray, CopyIdentity?) -> Boolean)? = null
     var onLetGo: (() -> Unit)? = null
@@ -686,6 +690,7 @@ internal class NuxDevice(
         )
         session = opened.session
         sessionId = opened.sessionId
+        hasPersistedHeldCopyOnLaunch = opened.hasPersistedHeldCopy
         fence = NuxDiskFence(
             sessionId = opened.sessionId,
             installId = deviceInstallId,
@@ -716,6 +721,7 @@ internal class NuxDevice(
     private fun openConfiguredSession(expectedInstallId: UUID?): OpenedSession {
         val created = openSession()
         var resolvedSessionId: String? = null
+        var hasPersistedHeldCopy = false
         try {
             val persisted = disk.read(kept)
             if (persisted != null) {
@@ -729,6 +735,18 @@ internal class NuxDevice(
                     try {
                         created.restore(persisted)
                         resolvedSessionId = about?.sessionId
+                        hasPersistedHeldCopy = runCatching { created.heldCopy() != null }.getOrDefault(false)
+                        tracks?.let { activeTracks ->
+                            runCatching { created.tracks() }.getOrNull()?.let { keptTracks ->
+                                if (keptTracks.isNotEmpty()) {
+                                    activeTracks.hand(
+                                        keptTracks,
+                                        experience = kept.experience,
+                                        person = kept.person,
+                                    )
+                                }
+                            }
+                        }
                     } catch (error: Throwable) {
                         if (error is CancellationException) throw error
                         NuxieLog.e(
@@ -756,6 +774,7 @@ internal class NuxDevice(
             return OpenedSession(
                 session = created,
                 sessionId = resolvedSessionId ?: UUID.randomUUID().toString().lowercase(Locale.ROOT),
+                hasPersistedHeldCopy = hasPersistedHeldCopy,
             )
         } catch (error: Throwable) {
             runCatching { created.close() }
@@ -1071,14 +1090,19 @@ internal class NuxDevice(
         if (snapshot.stateSequence < lastReceivedStateSequence) return
         lastReceivedStateSequence = snapshot.stateSequence
 
-        val serverRecord = snapshot.records.firstOrNull { it.experience == kept.experience }
-        latestServerRecord = serverRecord?.let {
-            ServerRecordState(
-                id = it.id,
-                generation = it.generation,
-                alive = it.alive,
-                copyBytes = it.copyBytes?.copyOf(),
-            )
+        // Never admit persisted server copies from an unconfirmed pre-sync disk hydration
+        // snapshot (or a live sync that omitted `records`); only update `latestServerRecord`
+        // and offer copies once a live `POST /v1/sync` confirms `records`.
+        if (!snapshot.recordsFromDiskHydration) {
+            val serverRecord = snapshot.records.firstOrNull { it.experience == kept.experience }
+            latestServerRecord = serverRecord?.let {
+                ServerRecordState(
+                    id = it.id,
+                    generation = it.generation,
+                    alive = it.alive,
+                    copyBytes = it.copyBytes?.copyOf(),
+                )
+            }
         }
 
         val needsReportRetirement = pendingUnretiredReports != null
@@ -1156,10 +1180,12 @@ internal class NuxDevice(
             }
         }
 
-        val beforeCopy = copyTail
-        copyTail = spawn {
-            beforeCopy?.join()
-            takeCopy(from = snapshot)
+        if (!snapshot.recordsFromDiskHydration) {
+            val beforeCopy = copyTail
+            copyTail = spawn {
+                beforeCopy?.join()
+                takeCopy(from = snapshot)
+            }
         }
     }
 
@@ -1247,38 +1273,63 @@ internal class NuxDevice(
             }
             if (askTicket != ticket) return false
             val open = appHere()
-            val request = spawnAsync {
-                runCatching { sync.sync(open = open) }
+            // Reuse an already-fresh live `/v1/sync` snapshot (e.g. Frame-0 single bootstrap sync)
+            // when it already carries a matching in-scope answer for this plan and held copy,
+            // eliminating a redundant second `/v1/sync` round-trip on cold or warm launch.
+            val liveSnapshot = sync.currentState()
+            if (askTicket != ticket) return false
+            val liveAnswer = liveSnapshot.answers[kept.experience]
+            val canReuseLiveSnapshot = !liveSnapshot.isTombstoned &&
+                !liveSnapshot.answersOmittedHave &&
+                liveSnapshot.distinctId != null &&
+                acceptsDeviceIdentity(liveSnapshot.distinctId) &&
+                (boundDeviceInstallId == null || liveSnapshot.installId == null || liveSnapshot.installId == boundDeviceInstallId) &&
+                liveSnapshot.answersSyncSequence > 0uL &&
+                liveSnapshot.answersSyncSequence > (lastAppliedAnswer?.first ?: 0uL) &&
+                (!open || liveSnapshot.answersWereOpen) &&
+                (liveSnapshot.published?.tag == null || liveSnapshot.answersPublishedTag == liveSnapshot.published.tag) &&
+                liveAnswer != null &&
+                liveAnswer.plan == kept.plan &&
+                liveAnswer.answerBytes != null &&
+                heldCopyMatches(heldBeforeAsk, liveSnapshot.answersHave[kept.experience])
+
+            var snapshot: SyncStateSnapshot = if (canReuseLiveSnapshot) {
+                liveSnapshot
+            } else {
+                val request = spawnAsync {
+                    runCatching { sync.sync(open = open) }
+                }
+                askOut = request
+                val outcome = try {
+                    request.await()
+                } catch (cancelled: CancellationException) {
+                    if (askTicket != ticket || ended) return false
+                    throw cancelled
+                }
+                if (askTicket != ticket) {
+                    NuxieLog.i(
+                        LOG_TAG,
+                        "Superseded ask answer dropped",
+                        null,
+                        NuxieLog.sensitive("experienceId", kept.experience),
+                    )
+                    return false
+                }
+                askOut = null
+                if (outcome == null) {
+                    askSettled()
+                    return true
+                }
+                val fetched = outcome.getOrElse { error ->
+                    if (error is CancellationException) throw error
+                    recordDeviceSyncRefusalIfNeeded(error)
+                    fail(error, "asking server if copy is current")
+                    askSettled()
+                    return true
+                }
+                if (ended) throw CancellationException("NuxDevice ended")
+                fetched
             }
-            askOut = request
-            val outcome = try {
-                request.await()
-            } catch (cancelled: CancellationException) {
-                if (askTicket != ticket || ended) return false
-                throw cancelled
-            }
-            if (askTicket != ticket) {
-                NuxieLog.i(
-                    LOG_TAG,
-                    "Superseded ask answer dropped",
-                    null,
-                    NuxieLog.sensitive("experienceId", kept.experience),
-                )
-                return false
-            }
-            askOut = null
-            if (outcome == null) {
-                askSettled()
-                return true
-            }
-            var snapshot = outcome.getOrElse { error ->
-                if (error is CancellationException) throw error
-                recordDeviceSyncRefusalIfNeeded(error)
-                fail(error, "asking server if copy is current")
-                askSettled()
-                return true
-            }
-            if (ended) throw CancellationException("NuxDevice ended")
 
             // If we joined an earlier in-flight sync whose `have` predated our held copy,
             // or hit a `still_open` shortcut that omitted fresh answers or kept an older plan's
@@ -1886,7 +1937,7 @@ internal class NuxDevice(
     }
 
     private suspend fun takeCopy(from: SyncStateSnapshot) {
-        if (edge != null || ended || refused || from.isTombstoned) return
+        if (edge != null || ended || refused || from.isTombstoned || from.recordsFromDiskHydration) return
         val snapDistinctId = from.distinctId ?: return
         if (!acceptsDeviceIdentity(snapDistinctId)) return
         if (from.stateSequence < lastReceivedStateSequence) return
