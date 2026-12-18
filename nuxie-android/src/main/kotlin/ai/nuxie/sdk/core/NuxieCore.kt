@@ -25,7 +25,7 @@ import ai.nuxie.sdk.features.FeatureService
 import ai.nuxie.sdk.identity.IdentityService
 import ai.nuxie.sdk.logging.NuxieLog as Log
 import ai.nuxie.sdk.network.HttpTransport
-import ai.nuxie.sdk.network.HttpUrlConnectionTransport
+import ai.nuxie.sdk.network.HttpTransportFactory
 import ai.nuxie.sdk.nux.DefaultNuxSyncChannel
 import ai.nuxie.sdk.nux.NuxDefaultRunnerFactory
 import ai.nuxie.sdk.nux.NuxEvent
@@ -171,8 +171,6 @@ internal class NuxieCore(
         }
     }
 
-    private val transport: HttpTransport = overrides.transport ?: httpTransportOverride ?: HttpUrlConnectionTransport()
-
     internal val startupMetrics: NuxStartupMetrics = NuxStartupMetrics(epochMillis = nowMillis).apply {
         val epoch = if (overrides.nowMillis != null) {
             nowMillis()
@@ -184,6 +182,13 @@ internal class NuxieCore(
             atEpochMillis = epoch,
         )
     }
+
+    private val transport: HttpTransport = overrides.transport
+        ?: httpTransportOverride
+        ?: HttpTransportFactory.create(
+            context = appContext,
+            onProtocolNegotiated = startupMetrics::markTransportProtocol,
+        )
 
     val syncStore: SyncStore = SyncStore(
         databaseFile = NuxInstall.syncDatabaseFile(storageBase, apiKey, apiEndpoint),

@@ -81,7 +81,13 @@ class NuxStartupMetricsTest {
         metrics.markSyncStarted(atNanos = 2_500_000_000L)
         metrics.markSyncFinished(atNanos = 2_600_000_000L)
 
+        // Transport protocol recording is first-write-wins and ignores blanks.
+        metrics.markTransportProtocol("   ")
+        metrics.markTransportProtocol("h3")
+        metrics.markTransportProtocol("h1")
+
         val snap = metrics.snapshot()
+        assertEquals("h3", snap.negotiatedProtocol)
         assertEquals(1_000_000_000L, snap.t0Configure)
         assertEquals(1_700_000_000_000L, snap.t0ConfigureEpochMillis)
         assertEquals(1_010_000_000L, snap.tCacheHydrated)

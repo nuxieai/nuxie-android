@@ -3,7 +3,7 @@ package ai.nuxie.nux
 import ai.nuxie.sdk.logging.NuxieLog
 import ai.nuxie.sdk.network.HttpCancellation
 import ai.nuxie.sdk.network.HttpTransport
-import ai.nuxie.sdk.network.HttpUrlConnectionTransport
+import ai.nuxie.sdk.network.HttpTransportFactory
 import ai.nuxie.sdk.nux.NuxBundleSignatureVerifier
 import ai.nuxie.sdk.sync.SyncJsonCodec
 import android.content.Context
@@ -41,9 +41,10 @@ import kotlinx.serialization.json.JsonPrimitive
  * `.nuxbundle` archives, APK `AssetManager` bundles, and developer self-hosted
  * OTA URLs — with zero Nuxie Cloud dependency and zero Nuxie API key requirement.
  *
- * Uses `java.net.HttpURLConnection` ([HttpUrlConnectionTransport]) with manual
+ * Uses Android's platform `HttpEngine` (HTTP/3+2+Brotli) with automatic
+ * `java.net.HttpURLConnection` fallback via [HttpTransportFactory], manual
  * same-origin + base-path redirect containment, coroutine-linked cancellation,
- * file-backed archive staging, and streaming byte caps (no OkHttp).
+ * file-backed archive staging, and streaming byte caps (zero third-party HTTP deps).
  */
 class NuxLoader internal constructor(
     private val appContext: Context?,
@@ -67,7 +68,7 @@ class NuxLoader internal constructor(
     ) : this(
         appContext = context?.applicationContext ?: context,
         cacheDirectory = cacheDirectory,
-        transport = HttpUrlConnectionTransport(),
+        transport = HttpTransportFactory.create(context = context),
         nowMillis = System::currentTimeMillis,
         ioDispatcher = Dispatchers.IO,
         debuggableOverride = null,

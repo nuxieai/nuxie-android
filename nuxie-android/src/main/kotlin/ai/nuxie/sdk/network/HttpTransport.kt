@@ -10,8 +10,10 @@ import java.net.URL
 import java.util.zip.GZIPInputStream
 
 /**
- * Transport seam under [NuxieApi]. Production uses [HttpUrlConnectionTransport];
- * tests inject an in-process fake (deps policy: no OkHttp, no MockWebServer).
+ * Transport seam under [NuxieApi]. Production uses platform `android.net.http.HttpEngine`
+ * via [HttpTransportFactory] when available (HTTP/3+2+Brotli, zero third-party deps) with
+ * automatic fallback to [HttpUrlConnectionTransport]; tests inject an in-process fake
+ * (deps policy: no OkHttp, no MockWebServer).
  */
 internal fun interface HttpTransport {
     class Request(
@@ -21,6 +23,13 @@ internal fun interface HttpTransport {
         val body: ByteArray,
         val method: String = "POST",
         val followRedirects: Boolean = true,
+        /**
+         * When `true`, routes through [HttpUrlConnectionTransport] up front instead of
+         * `android.net.http.HttpEngine` so stateful regional endpoints preserve the exact first
+         * `421`/`301` response and body without Cronet's automatic `421` upload rewind-retry or
+         * redirect-callback body discard.
+         */
+        val exactWireResponse: Boolean = false,
         val cancellation: HttpCancellation? = null,
         val connectTimeoutMillis: Int? = null,
         val readTimeoutMillis: Int? = null,
@@ -84,9 +93,10 @@ internal fun interface HttpTransport {
 
 /** HttpURLConnection transport with bounded buffered reads and opt-in streaming. */
 internal class HttpUrlConnectionTransport(
-    private val connectTimeoutMillis: Int = 30_000,
-    private val readTimeoutMillis: Int = 30_000,
+    private val connectTimeoutMillis: Int = DEFAULT_CONNECT_TIMEOUT_MILLIS,
+    private val readTimeoutMillis: Int = DEFAULT_READ_TIMEOUT_MILLIS,
     private val maxResponseBytes: Long = DEFAULT_MAX_RESPONSE_BYTES,
+    private val onProtocolNegotiated: ((String) -> Unit)? = null,
 ) : HttpTransport {
     override fun execute(request: HttpTransport.Request): HttpTransport.Response {
         return open(request).use { response ->
@@ -117,12 +127,19 @@ internal class HttpUrlConnectionTransport(
             }
 
             val statusCode = connection.responseCode
+            val rawHeaderFields = connection.headerFields
+            onProtocolNegotiated?.let { report ->
+                val statusLine = runCatching {
+                    rawHeaderFields.entries.firstOrNull { (key, _) -> key == null }?.value?.lastOrNull()
+                }.getOrNull()
+                runCatching { report(protocolFromStatusLine(statusLine)) }
+            }
             val stream = when (statusCode) {
                 204, 304 -> null
                 in 200..399 -> runCatching { connection.inputStream }.getOrNull() ?: connection.errorStream
                 else -> connection.errorStream
             }
-            val headers = connection.headerFields
+            val headers = rawHeaderFields
                 .filterKeys { it != null }
                 .mapKeys { (name, _) -> name!! }
                 .mapValues { (_, values) -> values.lastOrNull().orEmpty() }
@@ -154,38 +171,49 @@ internal class HttpUrlConnectionTransport(
         }
     }
 
-    private fun InputStream.readBounded(maxBytes: Long): ByteArray {
-        val output = ByteArrayOutputStream()
-        val buffer = ByteArray(16 * 1024)
-        var total = 0L
-        while (true) {
-            val read = read(buffer)
-            if (read < 0) break
-            total += read
-            if (total > maxBytes) throw IOException("Response exceeded $maxBytes bytes")
-            output.write(buffer, 0, read)
-        }
-        return output.toByteArray()
-    }
+    internal companion object {
+        const val DEFAULT_CONNECT_TIMEOUT_MILLIS = 30_000
+        const val DEFAULT_READ_TIMEOUT_MILLIS = 30_000
+        const val DEFAULT_MAX_RESPONSE_BYTES = 25L * 1024L * 1024L
 
-    private fun String?.parseContentEncodings(): List<String> =
-        this
-            ?.split(',')
-            ?.map(String::trim)
-            ?.filter(String::isNotEmpty)
-            ?.map(String::lowercase)
-            .orEmpty()
-
-    private fun InputStream.decodeContentEncodings(encodings: List<String>): InputStream =
-        encodings.asReversed().fold(this) { encodedStream, encoding ->
-            when (encoding) {
-                "identity" -> encodedStream
-                "gzip", "x-gzip" -> GZIPInputStream(encodedStream)
-                else -> throw IOException("Unsupported Content-Encoding: $encoding")
+        internal fun protocolFromStatusLine(statusLine: String?): String {
+            val normalized = statusLine?.trim()?.lowercase(java.util.Locale.ROOT).orEmpty()
+            return when {
+                normalized.startsWith("http/3") -> "h3"
+                normalized.startsWith("http/2") -> "h2"
+                else -> "h1"
             }
         }
-
-    private companion object {
-        const val DEFAULT_MAX_RESPONSE_BYTES = 25L * 1024L * 1024L
     }
 }
+
+internal fun InputStream.decodeContentEncodings(encodings: List<String>): InputStream =
+    encodings.asReversed().fold(this) { encodedStream, encoding ->
+        when (encoding) {
+            "identity" -> encodedStream
+            "gzip", "x-gzip" -> GZIPInputStream(encodedStream)
+            else -> throw IOException("Unsupported Content-Encoding: $encoding")
+        }
+    }
+
+internal fun InputStream.readBounded(maxBytes: Long): ByteArray {
+    val output = ByteArrayOutputStream()
+    val buffer = ByteArray(16 * 1024)
+    var total = 0L
+    while (true) {
+        val read = read(buffer)
+        if (read < 0) break
+        total += read
+        if (total > maxBytes) throw IOException("Response exceeded $maxBytes bytes")
+        output.write(buffer, 0, read)
+    }
+    return output.toByteArray()
+}
+
+internal fun String?.parseContentEncodings(): List<String> =
+    this
+        ?.split(',')
+        ?.map(String::trim)
+        ?.filter(String::isNotEmpty)
+        ?.map { it.lowercase(java.util.Locale.ROOT) }
+        .orEmpty()
