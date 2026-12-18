@@ -2,6 +2,7 @@ package ai.nuxie.sdk
 
 import ai.nuxie.sdk.features.FeatureAccess
 import ai.nuxie.sdk.webfunnel.WebClaimRedemptionResult
+import ai.nuxie.sdk.webfunnel.WebFunnelException
 
 /** Listener for callbacks requested by the Nuxie SDK. */
 fun interface NuxieListener {
@@ -19,5 +20,11 @@ fun interface NuxieListener {
     fun onWebClaimRedeemed(
         sdk: Nuxie,
         result: WebClaimRedemptionResult,
+    ) = Unit
+
+    /** Called on the main thread when a Web-to-App or web session return claim token fails to redeem. */
+    fun onWebClaimFailed(
+        sdk: Nuxie,
+        error: WebFunnelException,
     ) = Unit
 }

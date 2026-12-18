@@ -46,7 +46,9 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -88,14 +90,14 @@ class WebFunnelTest {
         override val baseUrl: URL = SyncEndpoints.STAGING
 
         val syncCalls = AtomicInteger(0)
-        private var serverDistinctId: String? = null
+        private val serverDistinctIdByInstall = Collections.synchronizedMap(mutableMapOf<UUID, String>())
 
         override suspend fun sync(request: SyncRequest, baseUrl: URL?): SyncResponse {
             val idx = syncCalls.getAndIncrement()
             request.items.mapNotNull { it.payload.identityTarget }.lastOrNull()?.let {
-                serverDistinctId = it
+                serverDistinctIdByInstall[request.install] = it
             }
-            val resolvedId = serverDistinctId ?: request.person.id
+            val resolvedId = serverDistinctIdByInstall[request.install] ?: request.person.id
             handler?.let { return it(request, idx, resolvedId) }
             val now = nowProvider()
             return SyncResponse(
@@ -1342,5 +1344,687 @@ class WebFunnelTest {
             assertEquals(410, error.statusCode)
             assertFalse(error.isRetryable)
         }
+    }
+
+    @Test
+    fun onWebClaimFailedFiresForExplicitIntentDeepLinkAndRedeemFailuresAndNotOnSuccessfulRetry() = runBlocking {
+        val nowMillis = AtomicLong(1_760_000_000_000L)
+        var syncFailure: Throwable? = null
+        val syncApi = MockSyncApi(nowProvider = nowMillis::get) { request, idx, resolvedId ->
+            syncFailure?.let { throw it }
+            SyncResponse(
+                taken = request.items.lastOrNull()?.n ?: 0L,
+                nowMillis = nowMillis.get(),
+                id = resolvedId,
+                heardMillis = nowMillis.get(),
+                revision = (idx + 1).toLong(),
+                facts = SyncFacts(revision = (idx + 1).toLong()),
+            )
+        }
+        var redeemBehavior: (suspend (String, Int) -> WebClaimRedemptionResult)? = null
+        val webApi = MockWebFunnelApi(
+            redeemHandler = { token, _, _, attempt ->
+                requireNotNull(redeemBehavior)(token, attempt)
+            },
+        )
+
+        val redeemed = Collections.synchronizedList(mutableListOf<WebClaimRedemptionResult>())
+        val failed = Collections.synchronizedList(mutableListOf<Pair<Nuxie, WebFunnelException>>())
+        var failureListenerException: Throwable? = null
+        installListener(
+            object : NuxieListener {
+                override fun onAppActionRequested(sdk: Nuxie, action: AppAction) = Unit
+                override fun onWebClaimRedeemed(sdk: Nuxie, result: WebClaimRedemptionResult) {
+                    redeemed.add(result)
+                }
+
+                override fun onWebClaimFailed(sdk: Nuxie, error: WebFunnelException) {
+                    failed.add(sdk to error)
+                    failureListenerException?.let { throw it }
+                }
+            },
+        )
+
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            syncApi = syncApi,
+            webFunnelApi = webApi,
+            nowMillis = nowMillis::get,
+            webFunnelSleepMillis = {},
+            registerLifecycle = false,
+            disableDefaultNuxRunner = true,
+            billingClientFactory = InertBillingClientAdapter.factory,
+        )
+        Nuxie.setup(RuntimeEnvironment.getApplication(), makeConfig())
+        Nuxie.identify("user_alice")
+
+        // Non-claim intent does not invoke onWebClaimFailed.
+        val plainIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://calm.nuxie.app/features"))
+        assertNull(Nuxie.handleIntent(plainIntent))
+        ShadowLooper.idleMainLooper()
+        assertTrue(failed.isEmpty())
+
+        // Invalid token fires onWebClaimFailed("invalid_token") and rethrows to caller.
+        try {
+            Nuxie.redeemWebClaim("short")
+            fail("Expected invalid_token")
+        } catch (error: WebFunnelException) {
+            assertEquals("invalid_token", error.code)
+        }
+        ShadowLooper.idleMainLooper()
+        assertEquals(1, failed.size)
+        assertTrue(failed.last().first === Nuxie)
+        assertEquals("invalid_token", failed.last().second.code)
+
+        // Explicit handleIntent permanent 410 claim_expired fires onWebClaimFailed with metadata.
+        redeemBehavior = { _, _ ->
+            throw WebFunnelException(
+                code = "claim_expired",
+                message = "Claim link expired",
+                statusCode = 410,
+                manageUrl = "https://calm.nuxie.app/manage",
+                isRetryable = false,
+            )
+        }
+        val expiredIntent = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("https://calm.nuxie.app/r/ExpiredToken_0123456789abcdef"),
+        )
+        try {
+            Nuxie.handleIntent(expiredIntent)
+            fail("Expected claim_expired")
+        } catch (error: WebFunnelException) {
+            assertEquals("claim_expired", error.code)
+        }
+        ShadowLooper.idleMainLooper()
+        assertEquals(2, failed.size)
+        assertEquals("claim_expired", failed.last().second.code)
+        assertEquals(410, failed.last().second.statusCode)
+        assertEquals("https://calm.nuxie.app/manage", failed.last().second.manageUrl)
+        assertFalse(failed.last().second.isRetryable)
+
+        // Retry exhaustion (503 across all 3 attempts) fires onWebClaimFailed once, not per attempt.
+        val exhaustedAttempts = AtomicInteger(0)
+        redeemBehavior = { _, _ ->
+            exhaustedAttempts.incrementAndGet()
+            throw WebFunnelException(
+                code = "service_unavailable",
+                message = "Temporarily unavailable",
+                statusCode = 503,
+                isRetryable = true,
+            )
+        }
+        try {
+            Nuxie.handleDeepLink("https://calm.nuxie.app/r/RetryFailToken_0123456789abcdef")
+            fail("Expected service_unavailable")
+        } catch (error: WebFunnelException) {
+            assertEquals("service_unavailable", error.code)
+        }
+        ShadowLooper.idleMainLooper()
+        assertEquals(3, exhaustedAttempts.get())
+        assertEquals(3, failed.size)
+        assertEquals("service_unavailable", failed.last().second.code)
+
+        // Transient busy conflict that succeeds on retry fires onWebClaimRedeemed and NOT onWebClaimFailed.
+        val recoverAttempts = AtomicInteger(0)
+        redeemBehavior = { _, _ ->
+            if (recoverAttempts.getAndIncrement() == 0) {
+                throw WebFunnelException(
+                    code = "claim_redemption_in_progress",
+                    message = "Busy",
+                    statusCode = 409,
+                    isRetryable = true,
+                )
+            }
+            WebClaimRedemptionResult(
+                status = "redeemed",
+                outcome = "merged",
+                kind = "web_claim",
+                entitlements = mapOf("pro" to true),
+            )
+        }
+        val recovered = Nuxie.redeemWebClaim("RecoverToken_0123456789abcdef")
+        ShadowLooper.idleMainLooper()
+        assertEquals("redeemed", recovered.status)
+        assertEquals(1, redeemed.size)
+        assertEquals(3, failed.size)
+
+        // Prerequisite /v1/sync 503 fires onWebClaimFailed("service_unavailable"), and a host
+        // listener throwing a runtime error or CancellationException preserves the original error.
+        syncFailure = NuxieSyncApiError.ServiceUnavailable(retryAfterMillis = null, detail = "Sync unavailable")
+        failureListenerException = IllegalStateException("host listener bug")
+        try {
+            Nuxie.handleDeepLink("https://calm.nuxie.app/r/SyncUnavailable_0123456789abcdef")
+            fail("Expected service_unavailable")
+        } catch (error: WebFunnelException) {
+            assertEquals("service_unavailable", error.code)
+            assertEquals(503, error.statusCode)
+        }
+        ShadowLooper.idleMainLooper()
+        assertEquals(4, failed.size)
+        assertEquals("service_unavailable", failed.last().second.code)
+
+        failureListenerException = CancellationException("host listener cancelled")
+        try {
+            Nuxie.redeemWebClaim("SyncCancelMask_0123456789abcdef")
+            fail("Expected service_unavailable")
+        } catch (error: WebFunnelException) {
+            assertEquals("service_unavailable", error.code)
+            assertEquals(503, error.statusCode)
+        }
+        ShadowLooper.idleMainLooper()
+        assertEquals(5, failed.size)
+        assertEquals("service_unavailable", failed.last().second.code)
+
+        // Prerequisite /v1/sync 410 Gone tombstones the install mid-call: throws install_tombstoned
+        // while suppressing onWebClaimFailed (matching iOS install-tombstone guard).
+        failureListenerException = null
+        syncFailure = NuxieSyncApiError.Gone("Install erased")
+        try {
+            Nuxie.handleDeepLink("https://calm.nuxie.app/r/TombstoneMidCall_0123456789abcdef")
+            fail("Expected install_tombstoned")
+        } catch (error: WebFunnelException) {
+            assertEquals("install_tombstoned", error.code)
+            assertEquals(410, error.statusCode)
+        }
+        ShadowLooper.idleMainLooper()
+        assertEquals(5, failed.size)
+
+        // A subsequent claim attempt on an already-tombstoned install DOES fire onWebClaimFailed.
+        try {
+            Nuxie.handleDeepLink("https://calm.nuxie.app/r/PreTombstonedTok_0123456789abcdef")
+            fail("Expected install_tombstoned")
+        } catch (error: WebFunnelException) {
+            assertEquals("install_tombstoned", error.code)
+            assertEquals(410, error.statusCode)
+        }
+        ShadowLooper.idleMainLooper()
+        assertEquals(6, failed.size)
+        assertEquals("install_tombstoned", failed.last().second.code)
+    }
+
+    @Test
+    fun onWebClaimFailedFiresForForegroundAndManualReconciliationClaimFailuresButNotStatusErrors() = runBlocking {
+        val nowMillis = AtomicLong(1_760_000_000_000L)
+        val syncApi = MockSyncApi(nowProvider = nowMillis::get)
+        val runner = RecordingWebSurfaceRunner()
+        val sessionSeq = AtomicInteger(0)
+        var statusResponder: (suspend (String) -> WebSessionStatus)? = null
+        var redeemResponder: (suspend (String) -> WebClaimRedemptionResult)? = null
+        val webApi = MockWebFunnelApi(
+            prepareHandler = { _, _, _, _ ->
+                val idx = sessionSeq.incrementAndGet()
+                WebSession(
+                    sessionId = "wss_fail_$idx",
+                    sessionUrl = "https://calm.nuxie.app/s/ws_fail_$idx",
+                    expiresAtMillis = nowMillis.get() + 600_000L,
+                )
+            },
+            statusHandler = { sid, _, _ -> requireNotNull(statusResponder)(sid) },
+            redeemHandler = { token, _, _, _ -> requireNotNull(redeemResponder)(token) },
+        )
+
+        val failed = Collections.synchronizedList(mutableListOf<WebFunnelException>())
+        val failedOnMain = Collections.synchronizedList(mutableListOf<Boolean>())
+        var failureListenerException: Throwable? = null
+        installListener(
+            object : NuxieListener {
+                override fun onAppActionRequested(sdk: Nuxie, action: AppAction) = Unit
+                override fun onWebClaimFailed(sdk: Nuxie, error: WebFunnelException) {
+                    failed.add(error)
+                    failedOnMain.add(android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
+                    failureListenerException?.let { throw it }
+                }
+            },
+        )
+
+        val activity = Robolectric.buildActivity(Activity::class.java).create().resume().get()
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            syncApi = syncApi,
+            webFunnelApi = webApi,
+            nuxExperiences = runner,
+            openWebSessionUrl = { _, _ -> true },
+            webFunnelSleepMillis = {},
+            nowMillis = nowMillis::get,
+            registerLifecycle = false,
+            billingClientFactory = InertBillingClientAdapter.factory,
+        )
+        Nuxie.setup(RuntimeEnvironment.getApplication(), makeConfig(experiencesEnabled = true))
+        Nuxie.identify("user_alice")
+
+        val request = WebSessionRequest(authoredExperienceId = "exp_paywall", targetRoute = "checkout")
+
+        // 1. Plain status-poll errors (HTTP 500 or offline IOException) MUST NOT fire onWebClaimFailed.
+        Nuxie.openWebSession(activity, request)
+        statusResponder = {
+            throw WebFunnelException(
+                code = "server_error",
+                message = "Status endpoint failed",
+                statusCode = 500,
+                isRetryable = true,
+            )
+        }
+        try {
+            Nuxie.reconcilePendingWebSession()
+            fail("Expected status-poll server_error")
+        } catch (error: WebFunnelException) {
+            assertEquals("server_error", error.code)
+        }
+        ShadowLooper.idleMainLooper()
+        assertTrue(failed.isEmpty())
+
+        statusResponder = { throw IOException("offline status check") }
+        assertNull(
+            Nuxie.core!!.webFunnel.reconcilePendingWebSession(waitForGrace = false, throwOnError = false),
+        )
+        ShadowLooper.idleMainLooper()
+        assertTrue(failed.isEmpty())
+
+        // Status returning CANCELLED with no claim token MUST NOT fire onWebClaimFailed.
+        statusResponder = { sid ->
+            WebSessionStatus(
+                sessionId = sid,
+                status = WebSessionLifecycleStatus.CANCELLED,
+                expiresAtMillis = nowMillis.get() + 600_000L,
+            )
+        }
+        assertEquals(WebSessionLifecycleStatus.CANCELLED, Nuxie.reconcilePendingWebSession()?.status)
+        ShadowLooper.idleMainLooper()
+        assertTrue(failed.isEmpty())
+
+        // 2. Automatic foreground reconciliation (`scheduleForegroundReconciliation`, throwOnError = false)
+        // fires onWebClaimFailed on the main thread when the returned claim token fails to redeem.
+        Nuxie.openWebSession(activity, request)
+        statusResponder = { sid ->
+            WebSessionStatus(
+                sessionId = sid,
+                status = WebSessionLifecycleStatus.COMPLETED,
+                authoredExperienceId = "exp_paywall",
+                claimToken = "AutoReconcileExpired_0123456789abcdef",
+                completedAtMillis = nowMillis.get(),
+                expiresAtMillis = nowMillis.get() + 600_000L,
+            )
+        }
+        redeemResponder = {
+            throw WebFunnelException(
+                code = "claim_expired",
+                message = "Claim expired during automatic reconciliation",
+                statusCode = 410,
+                manageUrl = "https://calm.nuxie.app/manage",
+                isRetryable = false,
+            )
+        }
+        Nuxie.core!!.webFunnel.scheduleForegroundReconciliation()
+        var waitedMs = 0
+        while (failed.isEmpty() && waitedMs < 2_000) {
+            ShadowLooper.idleMainLooper()
+            kotlinx.coroutines.delay(10L)
+            waitedMs += 10
+        }
+        ShadowLooper.idleMainLooper()
+        assertEquals(1, failed.size)
+        assertEquals("claim_expired", failed.single().code)
+        assertEquals(listOf(true), failedOnMain)
+
+        // 3. Explicit reconcilePendingWebSession() retryable claim failure (429 rate_limited)
+        // fires onWebClaimFailed and rethrows to caller while keeping pending session armed.
+        Nuxie.openWebSession(activity, request)
+        statusResponder = { sid ->
+            WebSessionStatus(
+                sessionId = sid,
+                status = WebSessionLifecycleStatus.EXPIRED,
+                authoredExperienceId = "exp_paywall",
+                claimToken = "ManualReconcileRetry_0123456789abcdef",
+                expiresAtMillis = nowMillis.get() - 1_000L,
+            )
+        }
+        redeemResponder = {
+            throw WebFunnelException(
+                code = "rate_limited",
+                message = "Too many requests",
+                statusCode = 429,
+                isRetryable = true,
+            )
+        }
+        try {
+            Nuxie.reconcilePendingWebSession()
+            fail("Expected rate_limited")
+        } catch (error: WebFunnelException) {
+            assertEquals("rate_limited", error.code)
+        }
+        ShadowLooper.idleMainLooper()
+        assertEquals(2, failed.size)
+        assertEquals("rate_limited", failed.last().code)
+        assertTrue(Nuxie.core!!.webFunnel.hasPendingWebSession())
+
+        // 4. Host listener throwing CancellationException during reconciliation claim failure must
+        // not abort permanent-error settlement or strand a waiting Experience.
+        Nuxie.core?.lifecycleCoordinator?.onActivityStarted(activity)
+        Nuxie.core?.lifecycleCoordinator?.onActivityResumed(activity)
+        val opener = requireNotNull(runner.services?.webSurfaceOpener)
+        assertTrue(
+            opener.openWebSurface(
+                publication = samplePublication("exp_cancel_listener"),
+                person = runner.currentPerson,
+                request = NuxWebSurfaceOpenRequest(targetRoute = "checkout"),
+                onSessionReady = {},
+            ),
+        )
+        statusResponder = { sid ->
+            WebSessionStatus(
+                sessionId = sid,
+                status = WebSessionLifecycleStatus.COMPLETED,
+                authoredExperienceId = "exp_cancel_listener",
+                claimToken = "ListenerCancelClaim_0123456789abcdef",
+                returnRoute = "complete",
+                completedAtMillis = nowMillis.get(),
+                expiresAtMillis = nowMillis.get() + 600_000L,
+            )
+        }
+        redeemResponder = {
+            throw WebFunnelException(
+                code = "claim_expired",
+                message = "Expired claim",
+                statusCode = 410,
+                isRetryable = false,
+            )
+        }
+        failureListenerException = CancellationException("host listener cancelled during reconcile")
+        val settledStatus = Nuxie.reconcilePendingWebSession()
+        ShadowLooper.idleMainLooper()
+        assertEquals(WebSessionLifecycleStatus.COMPLETED, settledStatus?.status)
+        assertEquals(3, failed.size)
+        assertEquals("claim_expired", failed.last().code)
+        assertFalse(Nuxie.core!!.webFunnel.hasPendingWebSession())
+        assertEquals(1, runner.returns.size)
+        assertEquals("complete", runner.returns.single().returnRoute)
+    }
+
+    @Test
+    fun onWebClaimFailedRespectsIdentityResetAndReconciliationSessionFencing() = runBlocking {
+        val nowMillis = AtomicLong(1_760_000_000_000L)
+        val syncApi = MockSyncApi(nowProvider = nowMillis::get)
+        val sessionSeq = AtomicInteger(0)
+        var statusResponder: (suspend (String) -> WebSessionStatus)? = null
+        var redeemResponder: (suspend (String) -> WebClaimRedemptionResult)? = null
+        val webApi = MockWebFunnelApi(
+            prepareHandler = { _, _, _, _ ->
+                val idx = sessionSeq.incrementAndGet()
+                WebSession(
+                    sessionId = "wss_fence_$idx",
+                    sessionUrl = "https://calm.nuxie.app/s/ws_fence_$idx",
+                    expiresAtMillis = nowMillis.get() + 600_000L,
+                )
+            },
+            statusHandler = { sid, _, _ -> requireNotNull(statusResponder)(sid) },
+            redeemHandler = { token, _, _, _ -> requireNotNull(redeemResponder)(token) },
+        )
+
+        val redeemed = Collections.synchronizedList(mutableListOf<WebClaimRedemptionResult>())
+        val failed = Collections.synchronizedList(mutableListOf<WebFunnelException>())
+        installListener(
+            object : NuxieListener {
+                override fun onAppActionRequested(sdk: Nuxie, action: AppAction) = Unit
+                override fun onWebClaimRedeemed(sdk: Nuxie, result: WebClaimRedemptionResult) {
+                    redeemed.add(result)
+                }
+
+                override fun onWebClaimFailed(sdk: Nuxie, error: WebFunnelException) {
+                    failed.add(error)
+                }
+            },
+        )
+
+        val activity = Robolectric.buildActivity(Activity::class.java).create().resume().get()
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            syncApi = syncApi,
+            webFunnelApi = webApi,
+            openWebSessionUrl = { _, _ -> true },
+            webFunnelSleepMillis = {},
+            nowMillis = nowMillis::get,
+            registerLifecycle = false,
+            disableDefaultNuxRunner = true,
+            billingClientFactory = InertBillingClientAdapter.factory,
+        )
+        Nuxie.setup(RuntimeEnvironment.getApplication(), makeConfig())
+
+        // 1. Mid-flight anonymous -> identified sign-in (preserves personGeneration, changes distinctId)
+        // must suppress stale anonymous claim failures.
+        redeemResponder = {
+            Nuxie.identify("user_alice")
+            Nuxie.core?.awaitPendingIdentityTransitions()
+            throw WebFunnelException(code = "claim_expired", message = "Stale anon claim", statusCode = 410)
+        }
+        try {
+            Nuxie.redeemWebClaim("AnonMidFlightFail_0123456789abcdef")
+            fail("Expected claim_expired")
+        } catch (error: WebFunnelException) {
+            assertEquals("claim_expired", error.code)
+        }
+        ShadowLooper.idleMainLooper()
+        assertTrue("Anonymous->identified mid-flight failure must not leak", failed.isEmpty())
+
+        // 2. Mid-flight identified account switch (user_alice -> user_bob) suppresses stale failure.
+        redeemResponder = {
+            Nuxie.identify("user_bob")
+            Nuxie.core?.awaitPendingIdentityTransitions()
+            throw WebFunnelException(code = "claim_not_found", message = "Stale Alice claim", statusCode = 404)
+        }
+        try {
+            Nuxie.redeemWebClaim("AliceMidFlightFail_0123456789abcdef")
+            fail("Expected claim_not_found")
+        } catch (error: WebFunnelException) {
+            assertEquals("claim_not_found", error.code)
+        }
+        ShadowLooper.idleMainLooper()
+        assertTrue("Account-switch mid-flight failure must not leak", failed.isEmpty())
+
+        // 3. Mid-flight reset() suppresses stale failure.
+        redeemResponder = {
+            Nuxie.reset()
+            throw WebFunnelException(code = "claim_expired", message = "Stale Bob claim", statusCode = 410)
+        }
+        try {
+            Nuxie.redeemWebClaim("ResetMidFlightFail_0123456789abcdef")
+            fail("Expected claim_expired")
+        } catch (error: WebFunnelException) {
+            assertEquals("claim_expired", error.code)
+        }
+        ShadowLooper.idleMainLooper()
+        assertTrue("Reset mid-flight failure must not leak", failed.isEmpty())
+
+        // 4. Stale foreground reconciliation session already settled by an explicit /r/<token> deep link
+        // must NOT fire a spurious onWebClaimFailed(claim_already_redeemed).
+        val session = Nuxie.openWebSession(
+            activity,
+            WebSessionRequest(authoredExperienceId = "exp_paywall", targetRoute = "checkout"),
+        )
+        val reconcileEntered = CompletableDeferred<Unit>()
+        val releaseReconcile = CompletableDeferred<Unit>()
+        statusResponder = { sid ->
+            WebSessionStatus(
+                sessionId = sid,
+                status = WebSessionLifecycleStatus.COMPLETED,
+                authoredExperienceId = "exp_paywall",
+                claimToken = "RacedReconcileToken_0123456789abcdef",
+                completedAtMillis = nowMillis.get(),
+                expiresAtMillis = nowMillis.get() + 600_000L,
+            )
+        }
+        redeemResponder = { token ->
+            if (token.startsWith("RacedReconcile")) {
+                reconcileEntered.complete(Unit)
+                releaseReconcile.await()
+                throw WebFunnelException(
+                    code = "claim_already_redeemed",
+                    message = "Already redeemed by deep link",
+                    statusCode = 409,
+                    isRetryable = false,
+                )
+            } else {
+                WebClaimRedemptionResult(
+                    status = "redeemed",
+                    outcome = "merged",
+                    kind = "web_session_return",
+                    authoredExperienceId = "exp_paywall",
+                    sessionId = session.sessionId,
+                    entitlements = mapOf("pro" to true),
+                )
+            }
+        }
+        val reconcileJob = launch {
+            Nuxie.core!!.webFunnel.reconcilePendingWebSession(waitForGrace = false, throwOnError = false)
+        }
+        reconcileEntered.await()
+
+        // Explicit deep link redeems and settles the pending session first.
+        val deepLinkResult = Nuxie.handleDeepLink("https://calm.nuxie.app/r/DeepLinkWins_0123456789abcdef")
+        ShadowLooper.idleMainLooper()
+        assertEquals("redeemed", deepLinkResult?.status)
+        assertEquals(1, redeemed.size)
+        assertFalse(Nuxie.core!!.webFunnel.hasPendingWebSession())
+
+        // Release the racing reconciliation failure; session fencing suppresses onWebClaimFailed.
+        releaseReconcile.complete(Unit)
+        reconcileJob.join()
+        ShadowLooper.idleMainLooper()
+        assertTrue("Already-settled reconciliation session must not fire onWebClaimFailed", failed.isEmpty())
+
+        // 5. Even if a background reconciliation failure has already queued its main-thread
+        // callback on the looper, settling the session via an explicit /r/<token> deep link before
+        // the main looper drains MUST suppress the queued onWebClaimFailed callback.
+        val queuedSession = Nuxie.openWebSession(
+            activity,
+            WebSessionRequest(authoredExperienceId = "exp_paywall", targetRoute = "checkout"),
+        )
+        val queuedRedeemFailed = CompletableDeferred<Unit>()
+        statusResponder = { sid ->
+            WebSessionStatus(
+                sessionId = sid,
+                status = WebSessionLifecycleStatus.COMPLETED,
+                authoredExperienceId = "exp_paywall",
+                claimToken = "QueuedMainRaceTok_0123456789abcdef",
+                completedAtMillis = nowMillis.get(),
+                expiresAtMillis = nowMillis.get() + 600_000L,
+            )
+        }
+        redeemResponder = { token ->
+            if (token.startsWith("QueuedMainRace")) {
+                queuedRedeemFailed.complete(Unit)
+                throw WebFunnelException(
+                    code = "claim_already_redeemed",
+                    message = "Already redeemed by racing deep link",
+                    statusCode = 409,
+                    isRetryable = false,
+                )
+            } else {
+                WebClaimRedemptionResult(
+                    status = "redeemed",
+                    outcome = "merged",
+                    kind = "web_session_return",
+                    authoredExperienceId = "exp_paywall",
+                    sessionId = queuedSession.sessionId,
+                    entitlements = mapOf("pro" to true),
+                )
+            }
+        }
+        ShadowLooper.idleMainLooper()
+        val queuedReconcileJob = launch(Dispatchers.Default) {
+            Nuxie.core!!.webFunnel.reconcilePendingWebSession(waitForGrace = false, throwOnError = false)
+        }
+        queuedRedeemFailed.await()
+        var waitQueueMs = 0
+        while (ShadowLooper.shadowMainLooper().isIdle && waitQueueMs < 2_000) {
+            kotlinx.coroutines.delay(10L)
+            waitQueueMs += 10
+        }
+        assertFalse(
+            "Expected reconciliation onWebClaimFailed runnable to be queued on main looper",
+            ShadowLooper.shadowMainLooper().isIdle,
+        )
+        assertTrue(failed.isEmpty())
+
+        // Settle the pending session via explicit deep link BEFORE draining the queued runnable.
+        val settledDeepLink = Nuxie.handleDeepLink("https://calm.nuxie.app/r/DeepLinkSettlesQ_0123456789abcdef")
+        assertEquals("redeemed", settledDeepLink?.status)
+        assertFalse(Nuxie.core!!.webFunnel.hasPendingWebSession())
+
+        // Now drain the queued main-thread runnable; main-thread isCurrent predicate suppresses it.
+        ShadowLooper.idleMainLooper()
+        queuedReconcileJob.join()
+        assertTrue("Queued stale reconciliation callback must be suppressed on main thread", failed.isEmpty())
+
+        // 6. When reconciliation fails (e.g. HTTP 429) FIRST while a competing explicit deep-link
+        // redemption for the same session is still in flight, reconciliation waits for the
+        // competing redemption to finish before reporting failure so conflicting failed+redeemed
+        // callbacks are never delivered.
+        val competingSession = Nuxie.openWebSession(
+            activity,
+            WebSessionRequest(authoredExperienceId = "exp_paywall", targetRoute = "checkout"),
+        )
+        val competingReconcileEntered = CompletableDeferred<Unit>()
+        val competingDeepLinkEntered = CompletableDeferred<Unit>()
+        val releaseCompetingDeepLink = CompletableDeferred<Unit>()
+        val competingReconcileFailed = CompletableDeferred<Unit>()
+        statusResponder = { sid ->
+            WebSessionStatus(
+                sessionId = sid,
+                status = WebSessionLifecycleStatus.COMPLETED,
+                authoredExperienceId = "exp_paywall",
+                claimToken = "CompetingReconcile_0123456789abcdef",
+                completedAtMillis = nowMillis.get(),
+                expiresAtMillis = nowMillis.get() + 600_000L,
+            )
+        }
+        redeemResponder = { token ->
+            if (token.startsWith("CompetingDeepLink")) {
+                competingDeepLinkEntered.complete(Unit)
+                releaseCompetingDeepLink.await()
+                WebClaimRedemptionResult(
+                    status = "redeemed",
+                    outcome = "merged",
+                    kind = "web_session_return",
+                    authoredExperienceId = "exp_paywall",
+                    sessionId = competingSession.sessionId,
+                    entitlements = mapOf("pro" to true),
+                )
+            } else {
+                competingReconcileEntered.complete(Unit)
+                competingDeepLinkEntered.await()
+                competingReconcileFailed.complete(Unit)
+                throw WebFunnelException(
+                    code = "rate_limited",
+                    message = "Too many requests",
+                    statusCode = 429,
+                    isRetryable = true,
+                )
+            }
+        }
+        val redeemedBeforeCompeting = redeemed.size
+        val competingReconcileJob = launch(Dispatchers.Default) {
+            Nuxie.core!!.webFunnel.reconcilePendingWebSession(waitForGrace = false, throwOnError = false)
+        }
+        competingReconcileEntered.await()
+        val competingDeepLinkJob = launch(Dispatchers.Default) {
+            Nuxie.handleDeepLink("https://calm.nuxie.app/r/CompetingDeepLink_0123456789abcdef")
+        }
+        competingReconcileFailed.await()
+        // Give reconciliation a chance to reach its competing-redemption barrier; no failure may
+        // be queued or delivered while the explicit deep link is still active.
+        kotlinx.coroutines.delay(50L)
+        ShadowLooper.idleMainLooper()
+        assertTrue("Reconciliation must wait for competing explicit redemption", failed.isEmpty())
+
+        releaseCompetingDeepLink.complete(Unit)
+        var waitCompleteMs = 0
+        while ((!competingDeepLinkJob.isCompleted || !competingReconcileJob.isCompleted) && waitCompleteMs < 2_000) {
+            ShadowLooper.idleMainLooper()
+            kotlinx.coroutines.delay(10L)
+            waitCompleteMs += 10
+        }
+        competingDeepLinkJob.join()
+        competingReconcileJob.join()
+        ShadowLooper.idleMainLooper()
+        assertEquals(redeemedBeforeCompeting + 1, redeemed.size)
+        assertTrue("Competing explicit redemption success must suppress reconciliation failure", failed.isEmpty())
     }
 }

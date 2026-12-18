@@ -276,6 +276,21 @@ internal class SyncCoordinator(
         }
     }
 
+    /**
+     * Synchronous check for whether [expectedInstallId] is still the live, untombstoned install,
+     * including in-flight resets and in-memory `410 Gone` tombstones not yet committed to SQLite.
+     */
+    fun isInstallLiveSync(expectedInstallId: UUID): Boolean {
+        val (isClosed, resetting, tombstoned) = synchronized(stateLock) {
+            Triple(closed, activeResetCount > 0, locallyTombstoned)
+        }
+        if (isClosed || resetting || tombstoned) {
+            return false
+        }
+        val state = store.installStateSync()
+        return !state.isTombstoned && state.installId == expectedInstallId
+    }
+
     fun setHaveProvider(provider: HaveProvider?, owner: UUID? = null) {
         if (provider != null) {
             setScopedHaveProvider({ HeldCopies.unscoped(provider()) }, owner = owner)
