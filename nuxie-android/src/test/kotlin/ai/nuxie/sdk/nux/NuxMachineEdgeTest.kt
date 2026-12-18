@@ -372,6 +372,7 @@ class NuxMachineEdgeTest {
         )
 
         edge.start("app_open", emptyMap(), nowMillis = 1000L)
+        edge.flushPendingDiskWrites()
         assertEquals(1, runtimeNative.emptyFileCalls)
         assertEquals(0, runtimeNative.importFileCalls)
         assertEquals(0, runtimeNative.inspectCalls)
@@ -1038,6 +1039,7 @@ class NuxMachineEdgeTest {
         )
 
         edge.start("open", emptyMap(), nowMillis = 1000L)
+        edge.flushPendingDiskWrites()
         assertEquals(1, edge.openPageCount)
         assertEquals(1, persistedDisks.size)
 
@@ -1085,6 +1087,7 @@ class NuxMachineEdgeTest {
         )
 
         edge.wake(nowMillis = 2000L)
+        edge.flushPendingDiskWrites()
 
         assertEquals(0, edge.openPageCount)
         assertEquals(2, persistedDisks.size)
@@ -1601,9 +1604,11 @@ class NuxMachineEdgeTest {
         )
 
         edge.start("open", emptyMap(), nowMillis = 1000L)
+        edge.flushPendingDiskWrites()
         assertEquals(1, persistedDisks.size)
 
         assertFalse(edge.renderFrame(nowMillis = 1500L, elapsedSeconds = 0.016, monotonicSeconds = 1.5))
+        edge.flushPendingDiskWrites()
 
         assertEquals(0, edge.openPageCount)
         assertEquals(2, persistedDisks.size)
@@ -1666,8 +1671,10 @@ class NuxMachineEdgeTest {
 
         // Frame 3: trigger a redraw (resize) and verify negative disposition faults the edge and persists disk.
         edge.resizeSurface(shown, 780, 1688, 2f)
+        edge.flushPendingDiskWrites()
         val diskCountBeforeFault = persistedDisks.size
         assertFalse(edge.renderFrame(nowMillis = 1048L, elapsedSeconds = 0.016, monotonicSeconds = 1.048))
+        edge.flushPendingDiskWrites()
         assertEquals(0, edge.openPageCount)
         assertEquals(diskCountBeforeFault + 1, persistedDisks.size)
         val faultReport = reports.last() as NuxMachineEdgeReport.Fault

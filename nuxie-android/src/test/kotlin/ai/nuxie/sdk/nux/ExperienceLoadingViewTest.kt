@@ -98,4 +98,74 @@ class ExperienceLoadingViewTest {
             controller.pause().stop().destroy()
         }
     }
+
+    @Test fun `onShimmerDrawn fires once only on actual shimmer draw and not when inactive or reduced motion`() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup().visible()
+        val activity = controller.get()
+        val resolver = activity.contentResolver
+        fun scale(value: Float) {
+            ReflectionHelpers.callStaticMethod<Unit>(
+                ValueAnimator::class.java,
+                "setDurationScale",
+                ReflectionHelpers.ClassParameter.from(Float::class.javaPrimitiveType, value),
+            )
+            Settings.Global.putFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, value)
+            resolver.notifyChange(Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE), null)
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(16))
+        }
+        val metrics = NuxStartupMetrics(elapsedNanos = { 100L }, epochMillis = { 1000L })
+        metrics.markConfigureStarted()
+        metrics.markCacheHydrated(hasWarmCatalog = true)
+        var drawCallbacks = 0
+        scale(0f)
+        val view = ExperienceLoadingView(
+            context = activity,
+            backgroundColor = 0x80000000.toInt(),
+            onShimmerDrawn = {
+                drawCallbacks += 1
+                metrics.markShimmerShown()
+            },
+        )
+        activity.setContentView(view)
+        shadowOf(Looper.getMainLooper()).idle()
+        org.robolectric.shadows.ShadowChoreographer.setPaused(true)
+        view.layout(0, 0, 200, 400)
+        val animator = ReflectionHelpers.getField<ValueAnimator>(view, "animator")
+        fun drawAt(playTime: Long? = null) {
+            if (playTime != null && animator.isStarted) animator.currentPlayTime = playTime
+            val bitmap = Bitmap.createBitmap(200, 400, Bitmap.Config.ARGB_8888)
+            view.draw(Canvas(bitmap))
+            bitmap.recycle()
+        }
+        try {
+            // Inactive + reduced motion -> must not fire.
+            drawAt()
+            assertEquals(0, drawCallbacks)
+            assertFalse(metrics.snapshot().warmCacheShimmerShown)
+
+            // Active + reduced motion -> still must not fire because shimmer does not paint.
+            view.setActive(true)
+            drawAt()
+            assertEquals(0, drawCallbacks)
+            assertFalse(metrics.snapshot().warmCacheShimmerShown)
+
+            // Enable motion: progress == 0 and progress == 1 (pause) place the highlight
+            // band completely outside the viewport and must NOT fire onShimmerDrawn yet.
+            scale(1f)
+            drawAt(0L)
+            drawAt(1300L)
+            assertEquals(0, drawCallbacks)
+            assertFalse(metrics.snapshot().warmCacheShimmerShown)
+
+            // Once the non-transparent band actually enters the viewport, fires once!
+            drawAt(600L)
+            drawAt(700L)
+            assertEquals(1, drawCallbacks)
+            assertTrue(metrics.snapshot().warmCacheShimmerShown)
+        } finally {
+            view.close()
+            scale(1f)
+            controller.pause().stop().destroy()
+        }
+    }
 }

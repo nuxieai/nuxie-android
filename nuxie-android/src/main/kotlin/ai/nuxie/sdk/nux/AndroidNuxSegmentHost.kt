@@ -135,6 +135,7 @@ internal class AndroidNuxPageView(
     private val onIslandNaturalSize: (NuxMachineShown, NuxieSceneObject, Float?, Float?) -> Unit = { _, _, _, _ -> },
     private val onDrawnFieldOffsetAt: (NuxMachineShown, NuxieSceneObject, Float, Float) -> Int? = { _, _, _, _ -> null },
     private val isInlineEmbedded: Boolean = false,
+    onShimmerDrawn: (() -> Unit)? = null,
 ) : FrameLayout(context) {
 
     var presented: NuxMachinePresented = presented
@@ -180,7 +181,11 @@ internal class AndroidNuxPageView(
         onUnplacedIsland = { event -> this@AndroidNuxPageView.onIslandUnplaced(event) }
     }
 
-    val loadingView: ExperienceLoadingView = ExperienceLoadingView(context, backgroundColor)
+    val loadingView: ExperienceLoadingView = ExperienceLoadingView(
+        context = context,
+        backgroundColor = backgroundColor,
+        onShimmerDrawn = onShimmerDrawn,
+    )
 
     /** Notified by hosted island fields when typing begins (`true`) or ends (`false`). */
     internal var onEditingChanged: ((Boolean) -> Unit)? = null
@@ -1723,6 +1728,7 @@ internal class AndroidNuxSegmentHost(
     private val presentationMode: NuxMachinePresentationMode = NuxMachinePresentationMode.NATIVE_MODALS,
     hostContext: Context = activity ?: inlineContainer?.context
         ?: error("AndroidNuxSegmentHost requires an Activity, inlineContainer, or hostContext"),
+    private val onShimmerDrawn: (() -> Unit)? = null,
 ) : NuxMachineSegmentHost {
 
     private sealed interface SegmentSlot {
@@ -2413,6 +2419,7 @@ internal class AndroidNuxSegmentHost(
                 callbacks.onDrawnFieldOffsetAt(pageShown, field, worldX, worldY)
             },
             isInlineEmbedded = isInline,
+            onShimmerDrawn = onShimmerDrawn,
         )
         pages[presented.shown] = created
         return created

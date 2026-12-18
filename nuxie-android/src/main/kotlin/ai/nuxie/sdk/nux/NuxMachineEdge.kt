@@ -45,15 +45,20 @@ import java.io.File
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -158,6 +163,10 @@ internal class NuxMachineEdge(
     private val callHandler: (suspend (NuxMachineCall) -> NuxMachineReply?)? = null,
     private val renderPages: Boolean = true,
     private val onOpenWebSurface: (suspend (NuxWebSurfaceOpenRequest) -> Boolean)? = null,
+    private val diskPersistLane: NuxDurableDiskLane? = null,
+    private val startupMetrics: NuxStartupMetrics? = null,
+    private val onDiskSnapshotCaptured: ((ByteArray) -> Unit)? = null,
+    private val onDiskPersistFailed: (() -> Unit)? = null,
 ) : NuxMachinePresenterEdge {
 
     internal class PageRuntime(
@@ -232,13 +241,86 @@ internal class NuxMachineEdge(
         ) : DrawnFieldAction()
     }
 
+    private data class PostPersistDispatch(
+        val survivesClose: Boolean = false,
+        val requiredUnansweredCall: NuxMachineCallID? = null,
+        val expectedEndEpoch: Long = 0L,
+        val run: () -> Unit,
+    )
+
+    private sealed interface PersistOutcome {
+        data object Succeeded : PersistOutcome
+        data object DiskWriteFailed : PersistOutcome
+        data class PostDispatchFailed(val detail: String) : PersistOutcome
+    }
+
+    private class PendingPersistEntry(
+        var writer: (ByteArray) -> Boolean,
+        var diskBytes: ByteArray,
+        var tracksSnapshot: List<NuxMachineTrack>,
+        var postDispatches: List<PostPersistDispatch>,
+        var bestEffort: Boolean,
+        var isTerminal: Boolean,
+        val completion: CompletableDeferred<PersistOutcome>,
+        var laneSequence: Long = 0L,
+        var started: Boolean = false,
+    ) {
+        fun canCoalesceNext(
+            nextTracks: List<NuxMachineTrack>,
+            nextBestEffort: Boolean,
+            currentLaneSequence: Long,
+        ): Boolean {
+            if (started || postDispatches.isNotEmpty() || isTerminal || bestEffort || nextBestEffort) {
+                return false
+            }
+            // Only coalesce in place when no other edge or host disk barrier was queued
+            // on the shared durable lane after this entry, preserving global FIFO order.
+            if (laneSequence != currentLaneSequence) {
+                return false
+            }
+            // Coalesce pure checkpoints and repeated unacknowledged offline track snapshots
+            // while preserving every distinct track/effect/terminal barrier in strict FIFO order.
+            return tracksSnapshot.isEmpty() || tracksSnapshot == nextTracks
+        }
+    }
+
+    private class PersistSnapshot(
+        val writer: (ByteArray) -> Boolean,
+        val diskBytes: ByteArray,
+        val tracksSnapshot: List<NuxMachineTrack>,
+        val postDispatches: List<PostPersistDispatch>,
+        val bestEffort: Boolean,
+        val isTerminal: Boolean,
+    )
+
+    private data class PendingTerminalDelivery(
+        val persistResult: CompletableDeferred<PersistOutcome>,
+        val report: NuxMachineEdgeReport,
+        val notifyNeedsFrame: Boolean = false,
+        val onBeforeReport: (() -> Unit)? = null,
+    )
+
     private val sessionLock = Any()
     private val pointerLock = Any()
+    private val persistQueueLock = Any()
     private val presenterScope = CoroutineScope(SupervisorJob() + presenterDispatcher)
     private val workScope = CoroutineScope(SupervisorJob() + workDispatcher)
     // Unawaited fire-and-forget client sends survive normal terminal edge teardown
     // so an `open_link` or analytics send immediately preceding `End` still runs.
     private val unawaitedScope = CoroutineScope(SupervisorJob() + workDispatcher)
+    private val unawaitedPresenterScope = CoroutineScope(SupervisorJob() + presenterDispatcher)
+    private val ownsDiskPersistLane: Boolean = diskPersistLane == null
+    private val effectiveDiskPersistLane: NuxDurableDiskLane = diskPersistLane
+        ?: createDefaultDiskPersistLane(presenterDispatcher, workDispatcher)
+    private val pendingPersistQueue = ArrayDeque<PendingPersistEntry>()
+    private var inFlightPersistCount: Int = 0
+    private var lastQueuedDiskBytes: ByteArray? = null
+    private var lastQueuedTracks: List<NuxMachineTrack>? = null
+    private var lastQueuedLaneSequence: Long = -1L
+    private var lastPersistResult: CompletableDeferred<PersistOutcome>? = null
+    private var pendingTerminalDelivery: PendingTerminalDelivery? = null
+    private val diskWriteFaulted = AtomicBoolean(false)
+    private val postPersistFaultDetail = AtomicReference<String?>(null)
     private val pages = LinkedHashMap<NuxMachineShown, PageRuntime>()
     private val surfaces = LinkedHashMap<NuxMachineShown, SurfaceAttachment>()
     private val detachedSurfaces = HashSet<NuxMachineShown>()
@@ -251,7 +333,8 @@ internal class NuxMachineEdge(
     private var activeEngineDragShown: NuxMachineShown? = null
     private val unansweredCalls = LinkedHashSet<NuxMachineCallID>()
     private val inFlightServerCalls = LinkedHashMap<NuxMachineCallID, Job>()
-    private val pendingAsyncDispatches = ArrayList<() -> Unit>()
+    private val pendingAssetDispatches = ArrayList<() -> Unit>()
+    private val pendingPostPersistDispatches = ArrayList<PostPersistDispatch>()
     private val suppliedBytes = LinkedHashMap<String, ByteArray>()
     private val suppliedShaderBytes = LinkedHashMap<String, ByteArray>()
     private val suppliedFiles = LinkedHashMap<String, File>()
@@ -264,6 +347,7 @@ internal class NuxMachineEdge(
     private var nextRenderOrder: Long = 0L
     private var isAppHere: Boolean = true
     private var closed = false
+    private var machineEndEpoch: Long = 0L
     private var faulted: NuxMachineEdgeFault? = null
     private var lastAssetsState: NuxMachineAssets? = null
 
@@ -323,8 +407,16 @@ internal class NuxMachineEdge(
                                 persistDisk = true,
                             )
                         } else {
-                            persistAndReportTracks()
-                            onReport(NuxMachineEdgeReport.NotStarted(outcome.reason.ifEmpty { null }))
+                            val declinedReport = NuxMachineEdgeReport.NotStarted(outcome.reason.ifEmpty { null })
+                            val persistResult = persistAndReportTracks(isTerminal = true)
+                            if (persistResult == null) {
+                                onReport(declinedReport)
+                            } else {
+                                pendingTerminalDelivery = PendingTerminalDelivery(
+                                    persistResult = persistResult,
+                                    report = declinedReport,
+                                )
+                            }
                         }
                     }
                     is NuxMachineStartOutcome.Started -> {
@@ -368,32 +460,41 @@ internal class NuxMachineEdge(
         nowMillis: Long,
         onApplied: (() -> Unit)?,
     ) {
-        withContext(presenterDispatcher) {
-            synchronized(sessionLock) {
-                if (closed) {
-                    throw NuxMachineError.Ended("Nux machine edge is closed")
-                }
-                val currentFault = faulted
-                if (currentFault != null) {
-                    throw NuxMachineError.Fault(currentFault.detail)
-                }
-                try {
-                    val rows = session.setResourceJson(name, json, nowMillis)
-                    onApplied?.invoke()
-                    finishDelivery(rows, nowMillis)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (refused: NuxMachineError.UnknownResource) {
-                    throw refused
-                } catch (refused: NuxMachineError.ResourceDoesNotFit) {
-                    throw refused
-                } catch (refused: NuxMachineError.ServerUnavailable) {
-                    throw refused
-                } catch (error: Throwable) {
-                    handleDeliveryError(error, "setResourceJson($name)", nowMillis)
-                    throw error
+        var terminal: PendingTerminalDelivery? = null
+        try {
+            withContext(presenterDispatcher) {
+                synchronized(sessionLock) {
+                    if (closed) {
+                        throw NuxMachineError.Ended("Nux machine edge is closed")
+                    }
+                    val currentFault = faulted
+                    if (currentFault != null) {
+                        throw NuxMachineError.Fault(currentFault.detail)
+                    }
+                    try {
+                        val rows = session.setResourceJson(name, json, nowMillis)
+                        onApplied?.invoke()
+                        finishDelivery(rows, nowMillis)
+                        terminal = pendingTerminalDelivery.also { pendingTerminalDelivery = null }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (refused: NuxMachineError.UnknownResource) {
+                        throw refused
+                    } catch (refused: NuxMachineError.ResourceDoesNotFit) {
+                        throw refused
+                    } catch (refused: NuxMachineError.ServerUnavailable) {
+                        throw refused
+                    } catch (error: Throwable) {
+                        handleDeliveryError(error, "setResourceJson($name)", nowMillis)
+                        throw error
+                    }
                 }
             }
+        } finally {
+            settleTerminalDelivery(terminal)
+        }
+        if (terminal != null) {
+            currentCoroutineContext().ensureActive()
         }
     }
 
@@ -568,7 +669,7 @@ internal class NuxMachineEdge(
             reconcilePagesAndAssets(shown, hostRows)
             if (faulted == null) {
                 markAllPagesDirty()
-                flushPendingAsyncDispatches()
+                flushPendingAssetDispatches()
                 onReport(NuxMachineEdgeReport.Delivered(shown = shown, rows = hostRows))
                 if (pages.isNotEmpty()) onNeedsFrame()
             }
@@ -988,11 +1089,22 @@ internal class NuxMachineEdge(
                     nowMillis = nowMillis,
                 )
             }
-            if (faulted == null && hostRows.isNotEmpty() && persistAndReportTracks()) {
-                flushPendingAsyncDispatches()
-                onReport(NuxMachineEdgeReport.Delivered(shown = latestShown, rows = hostRows))
+            if (faulted == null && hostRows.isNotEmpty()) {
+                val isTerminal = hostRows.any { it is NuxMachineHostRow.End }
+                val persistResult = persistAndReportTracks(isTerminal = isTerminal)
+                flushPendingAssetDispatches()
+                val report = NuxMachineEdgeReport.Delivered(shown = latestShown, rows = hostRows)
+                if (isTerminal && persistResult != null) {
+                    pendingTerminalDelivery = PendingTerminalDelivery(
+                        persistResult = persistResult,
+                        report = report,
+                        notifyNeedsFrame = true,
+                    )
+                } else {
+                    onReport(report)
+                }
             }
-            if (faulted == null) {
+            if (faulted == null && pendingTerminalDelivery == null) {
                 onNeedsFrame()
             }
         }
@@ -1084,6 +1196,7 @@ internal class NuxMachineEdge(
                         // 1 (PRESENTED) or 2 (SUBOPTIMAL): prior frame delivered.
                         attachment.pendingPresentation = false
                         polledThisTick.add(shown)
+                        startupMetrics?.markFirstVblankPainted()
                     }
                 }
             }
@@ -1146,9 +1259,19 @@ internal class NuxMachineEdge(
                 val presentedChanged = latestShown.asSequence().filter { it.isPage }.map { it.shown }.toList() != pages.keys.toList()
                 if (mutated || hostRows.isNotEmpty() || presentedChanged) {
                     reconcilePagesAndAssets(latestShown, hostRows)
-                    if (faulted == null && persistAndReportTracks()) {
-                        flushPendingAsyncDispatches()
-                        onReport(NuxMachineEdgeReport.Delivered(shown = latestShown, rows = hostRows))
+                    if (faulted == null) {
+                        val isTerminal = hostRows.any { it is NuxMachineHostRow.End }
+                        val persistResult = persistAndReportTracks(isTerminal = isTerminal)
+                        flushPendingAssetDispatches()
+                        val report = NuxMachineEdgeReport.Delivered(shown = latestShown, rows = hostRows)
+                        if (isTerminal && persistResult != null) {
+                            pendingTerminalDelivery = PendingTerminalDelivery(
+                                persistResult = persistResult,
+                                report = report,
+                            )
+                        } else {
+                            onReport(report)
+                        }
                     }
                 }
                 if (faulted == null) {
@@ -1251,6 +1374,7 @@ internal class NuxMachineEdge(
                                 attachment.pendingPresentation = false
                                 page.needsRender = false
                                 page.lastRenderedOrder = ++nextRenderOrder
+                                startupMetrics?.markFirstVblankPainted()
                             }
                         }
                     }
@@ -1391,11 +1515,23 @@ internal class NuxMachineEdge(
                         } ?: false
                     }
                 }
-                if (faulted == null && persistAndReportTracks()) {
-                    flushPendingAsyncDispatches()
-                    onReport(NuxMachineEdgeReport.Delivered(shown = updatedShown, rows = hostRows))
-                    if (outcome.keepGoing || settled.keepGoing || videoActive) {
-                        onNeedsFrame()
+                if (faulted == null) {
+                    val isTerminal = hostRows.any { it is NuxMachineHostRow.End }
+                    val persistResult = persistAndReportTracks(isTerminal = isTerminal)
+                    flushPendingAssetDispatches()
+                    val report = NuxMachineEdgeReport.Delivered(shown = updatedShown, rows = hostRows)
+                    val wantsFrame = outcome.keepGoing || settled.keepGoing || videoActive
+                    if (isTerminal && persistResult != null) {
+                        pendingTerminalDelivery = PendingTerminalDelivery(
+                            persistResult = persistResult,
+                            report = report,
+                            notifyNeedsFrame = wantsFrame,
+                        )
+                    } else {
+                        onReport(report)
+                        if (wantsFrame) {
+                            onNeedsFrame()
+                        }
                     }
                 }
             }
@@ -1427,12 +1563,24 @@ internal class NuxMachineEdge(
             if (faulted == null) {
                 val updatedShown = session.readPresented()
                 reconcilePagesAndAssets(updatedShown, hostRows)
-                if (faulted == null && persistAndReportTracks()) {
+                if (faulted == null) {
+                    val isTerminal = hostRows.any { it is NuxMachineHostRow.End }
+                    val persistResult = persistAndReportTracks(isTerminal = isTerminal)
                     markAllPagesDirty()
-                    flushPendingAsyncDispatches()
-                    onReport(NuxMachineEdgeReport.Delivered(shown = updatedShown, rows = hostRows))
-                    if (settled.keepGoing || pages.isNotEmpty()) {
-                        onNeedsFrame()
+                    flushPendingAssetDispatches()
+                    val report = NuxMachineEdgeReport.Delivered(shown = updatedShown, rows = hostRows)
+                    val wantsFrame = settled.keepGoing || pages.isNotEmpty()
+                    if (isTerminal && persistResult != null) {
+                        pendingTerminalDelivery = PendingTerminalDelivery(
+                            persistResult = persistResult,
+                            report = report,
+                            notifyNeedsFrame = wantsFrame,
+                        )
+                    } else {
+                        onReport(report)
+                        if (wantsFrame) {
+                            onNeedsFrame()
+                        }
                     }
                 }
             }
@@ -1473,12 +1621,24 @@ internal class NuxMachineEdge(
             if (faulted == null) {
                 val updatedShown = session.readPresented()
                 reconcilePagesAndAssets(updatedShown, hostRows)
-                if (faulted == null && persistAndReportTracks()) {
+                if (faulted == null) {
+                    val isTerminal = hostRows.any { it is NuxMachineHostRow.End }
+                    val persistResult = persistAndReportTracks(isTerminal = isTerminal)
                     markAllPagesDirty()
-                    flushPendingAsyncDispatches()
-                    onReport(NuxMachineEdgeReport.Delivered(shown = updatedShown, rows = hostRows))
-                    if (settled.keepGoing || pages.isNotEmpty()) {
-                        onNeedsFrame()
+                    flushPendingAssetDispatches()
+                    val report = NuxMachineEdgeReport.Delivered(shown = updatedShown, rows = hostRows)
+                    val wantsFrame = settled.keepGoing || pages.isNotEmpty()
+                    if (isTerminal && persistResult != null) {
+                        pendingTerminalDelivery = PendingTerminalDelivery(
+                            persistResult = persistResult,
+                            report = report,
+                            notifyNeedsFrame = wantsFrame,
+                        )
+                    } else {
+                        onReport(report)
+                        if (wantsFrame) {
+                            onNeedsFrame()
+                        }
                     }
                 }
             }
@@ -1491,51 +1651,168 @@ internal class NuxMachineEdge(
         }
     }
 
+    override suspend fun flushDisk() {
+        val target = synchronized(persistQueueLock) { lastPersistResult }
+        target?.await()
+    }
+
+    /** Test/diagnostic helper: awaits all disk writes & track handoffs enqueued by this edge. */
+    internal suspend fun flushPendingDiskWrites() {
+        flushDisk()
+    }
+
     override suspend fun close() {
-        withContext(presenterDispatcher) {
+        val alreadyClosed = withContext(presenterDispatcher) {
             synchronized(sessionLock) {
-                if (closed) return@withContext
-                closed = true
-                pendingAsyncDispatches.clear()
-                cancelAllInFlightServerCallsLocked()
-                unansweredCalls.clear()
-                knownPlaces.clear()
-                fetchingAssets.clear()
-                fetchingShaderAssets.clear()
-                detachedSurfaces.clear()
-                scene3dAudio.release()
-                closeAllPagesAndSurfaces()
-                closeOwnedRenderer()
-                reportedNaturalSizes.clear()
+                if (closed) {
+                    true
+                } else {
+                    closed = true
+                    pendingTerminalDelivery = null
+                    pendingAssetDispatches.clear()
+                    pendingPostPersistDispatches.clear()
+                    cancelAllInFlightServerCallsLocked()
+                    unansweredCalls.clear()
+                    knownPlaces.clear()
+                    fetchingAssets.clear()
+                    fetchingShaderAssets.clear()
+                    detachedSurfaces.clear()
+                    scene3dAudio.release()
+                    closeAllPagesAndSurfaces()
+                    closeOwnedRenderer()
+                    reportedNaturalSizes.clear()
+                    false
+                }
             }
         }
-        val droppedDrawn = synchronized(pointerLock) {
-            pendingPointers.clear()
-            val all = pendingDrawnActions.values.flatten()
-            pendingDrawnActions.clear()
-            all
+        if (!alreadyClosed) {
+            val droppedDrawn = synchronized(pointerLock) {
+                pendingPointers.clear()
+                val all = pendingDrawnActions.values.flatten()
+                pendingDrawnActions.clear()
+                all
+            }
+            finishDrawnActions(droppedDrawn)
+            workScope.cancel()
+            presenterScope.cancel()
         }
-        finishDrawnActions(droppedDrawn)
-        workScope.cancel()
-        presenterScope.cancel()
+        withContext(NonCancellable) {
+            if (ownsDiskPersistLane) {
+                effectiveDiskPersistLane.drainAndClose()
+            }
+            val finalOutcome = synchronized(persistQueueLock) { lastPersistResult }?.await()
+            if (!alreadyClosed) {
+                withContext(presenterDispatcher) {
+                    synchronized(sessionLock) {
+                        if (faulted == null) {
+                            val pendingFault = when {
+                                diskWriteFaulted.get() || finalOutcome is PersistOutcome.DiskWriteFailed -> NuxMachineEdgeFault(
+                                    code = "edge.disk-write",
+                                    detail = "Could not persist Nux machine disk bytes",
+                                )
+                                postPersistFaultDetail.get() != null -> NuxMachineEdgeFault(
+                                    code = "edge.post-persist",
+                                    detail = postPersistFaultDetail.get() ?: "Post-persist dispatch failed",
+                                )
+                                finalOutcome is PersistOutcome.PostDispatchFailed -> NuxMachineEdgeFault(
+                                    code = "edge.post-persist",
+                                    detail = finalOutcome.detail,
+                                )
+                                else -> null
+                            }
+                            if (pendingFault != null) {
+                                faulted = pendingFault
+                                onReport(NuxMachineEdgeReport.Fault(pendingFault))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        currentCoroutineContext().ensureActive()
     }
 
     private suspend inline fun inTurn(crossinline block: () -> Unit) {
-        withContext(presenterDispatcher) {
-            synchronized(sessionLock) {
-                if (closed || faulted != null) return@withContext
-                block()
+        var terminal: PendingTerminalDelivery? = null
+        try {
+            withContext(presenterDispatcher) {
+                synchronized(sessionLock) {
+                    if (closed || faulted != null) return@withContext
+                    block()
+                    terminal = pendingTerminalDelivery.also { pendingTerminalDelivery = null }
+                }
             }
+        } finally {
+            settleTerminalDelivery(terminal)
+        }
+        if (terminal != null) {
+            currentCoroutineContext().ensureActive()
         }
     }
 
-    private suspend inline fun <T> inTurnResult(stoppedValue: T, crossinline block: () -> T): T =
-        withContext(presenterDispatcher) {
-            synchronized(sessionLock) {
-                if (closed || faulted != null) return@withContext stoppedValue
-                block()
+    private suspend inline fun <T> inTurnResult(stoppedValue: T, crossinline block: () -> T): T {
+        var terminal: PendingTerminalDelivery? = null
+        var result: T = stoppedValue
+        var terminalOk = true
+        try {
+            result = withContext(presenterDispatcher) {
+                synchronized(sessionLock) {
+                    if (closed || faulted != null) return@withContext stoppedValue
+                    val value = block()
+                    terminal = pendingTerminalDelivery.also { pendingTerminalDelivery = null }
+                    value
+                }
+            }
+        } finally {
+            terminalOk = settleTerminalDelivery(terminal)
+        }
+        if (terminal != null) {
+            currentCoroutineContext().ensureActive()
+        }
+        return if (terminalOk) result else stoppedValue
+    }
+
+    private suspend fun settleTerminalDelivery(pending: PendingTerminalDelivery?): Boolean {
+        if (pending == null) return true
+        return withContext(NonCancellable) {
+            val outcome = pending.persistResult.await()
+            withContext(presenterDispatcher) {
+                synchronized(sessionLock) {
+                    if (closed || faulted != null) return@withContext false
+                    when (outcome) {
+                        PersistOutcome.Succeeded -> {
+                            pending.onBeforeReport?.invoke()
+                            onReport(pending.report)
+                            if (pending.notifyNeedsFrame && pages.isNotEmpty()) {
+                                onNeedsFrame()
+                            }
+                            true
+                        }
+                        PersistOutcome.DiskWriteFailed -> {
+                            stopWithFault(
+                                NuxMachineEdgeFault(
+                                    code = "edge.disk-write",
+                                    detail = "Could not persist Nux machine disk bytes",
+                                ),
+                                persistDisk = false,
+                            )
+                            false
+                        }
+                        is PersistOutcome.PostDispatchFailed -> {
+                            stopWithFault(
+                                NuxMachineEdgeFault(
+                                    code = "edge.post-persist",
+                                    detail = outcome.detail,
+                                ),
+                                persistDisk = false,
+                            )
+                            false
+                        }
+                    }
+                }
             }
         }
+    }
 
     private fun dispatchOnPresenter(work: suspend () -> Unit) {
         val scheduler = scheduleOnPresenter
@@ -1805,13 +2082,23 @@ internal class NuxMachineEdge(
         val shown = session.readPresented()
         reconcilePagesAndAssets(shown, hostRows)
         if (faulted != null) return
-        if (!persistAndReportTracks()) return
+        val isTerminal = hostRows.any { it is NuxMachineHostRow.End }
+        val persistResult = persistAndReportTracks(isTerminal = isTerminal)
         pruneRetiredServerCallsLocked()
         markAllPagesDirty()
-        flushPendingAsyncDispatches()
-        onReport(NuxMachineEdgeReport.Delivered(shown = shown, rows = hostRows))
-        if (pages.isNotEmpty()) {
-            onNeedsFrame()
+        flushPendingAssetDispatches()
+        val report = NuxMachineEdgeReport.Delivered(shown = shown, rows = hostRows)
+        if (isTerminal && persistResult != null) {
+            pendingTerminalDelivery = PendingTerminalDelivery(
+                persistResult = persistResult,
+                report = report,
+                notifyNeedsFrame = true,
+            )
+        } else {
+            onReport(report)
+            if (pages.isNotEmpty()) {
+                onNeedsFrame()
+            }
         }
     }
 
@@ -1826,6 +2113,7 @@ internal class NuxMachineEdge(
                 is NuxieMachineEffectRow.Dismiss -> hostRows.add(NuxMachineHostRow.Dismiss(row.reason))
                 is NuxieMachineEffectRow.WakeAt -> hostRows.add(NuxMachineHostRow.WakeAt(row.momentMillis))
                 is NuxieMachineEffectRow.End -> {
+                    machineEndEpoch += 1L
                     cancelAllInFlightServerCallsLocked()
                     unansweredCalls.clear()
                     if (row.faultCode != null) {
@@ -1854,13 +2142,16 @@ internal class NuxMachineEdge(
         row: NuxieMachineEffectRow.OpenWebSurface,
         nowMillis: Long,
     ) {
+        val currentEndEpoch = machineEndEpoch
         val opener = onOpenWebSurface
         if (opener == null) {
-            pendingAsyncDispatches.add {
-                dispatchOnPresenter {
-                    webSurfaceCancel(maxOf(nowMillis, clockMillis()))
-                }
-            }
+            pendingPostPersistDispatches.add(
+                PostPersistDispatch(expectedEndEpoch = currentEndEpoch) {
+                    dispatchOnPresenter {
+                        webSurfaceCancel(maxOf(nowMillis, clockMillis()))
+                    }
+                },
+            )
             return
         }
         val stateMap = LinkedHashMap<String, Any?>(row.persistedState.size)
@@ -1873,25 +2164,27 @@ internal class NuxMachineEdge(
             targetQuery = row.query.takeIf { it.isNotEmpty() },
             persistedState = stateMap,
         )
-        pendingAsyncDispatches.add {
-            workScope.launch {
-                val opened = try {
-                    opener(request)
-                } catch (cancelled: CancellationException) {
-                    if (!currentCoroutineContext().isActive) {
-                        return@launch
+        pendingPostPersistDispatches.add(
+            PostPersistDispatch(expectedEndEpoch = currentEndEpoch) {
+                workScope.launch {
+                    val opened = try {
+                        opener(request)
+                    } catch (cancelled: CancellationException) {
+                        if (!currentCoroutineContext().isActive) {
+                            return@launch
+                        }
+                        false
+                    } catch (_: Throwable) {
+                        false
                     }
-                    false
-                } catch (_: Throwable) {
-                    false
-                }
-                if (!opened) {
-                    dispatchOnPresenter {
-                        webSurfaceCancel(maxOf(nowMillis, clockMillis()))
+                    if (!opened) {
+                        dispatchOnPresenter {
+                            webSurfaceCancel(maxOf(nowMillis, clockMillis()))
+                        }
                     }
                 }
-            }
-        }
+            },
+        )
     }
 
     private fun machineValueToNative(value: NuxMachineValue): Any? = when (value) {
@@ -1911,14 +2204,17 @@ internal class NuxMachineEdge(
     }
 
     private fun dispatchExternCall(call: NuxieMachineEffectRow.Call, nowMillis: Long) {
+        val currentEndEpoch = machineEndEpoch
         unansweredCalls.add(call.id)
         if (call.isServer) {
             if (!call.awaited) {
-                pendingAsyncDispatches.add {
-                    dispatchOnPresenter {
-                        deliverCallReply(call, Result.success(offlineFailureReply()), maxOf(nowMillis, clockMillis()))
-                    }
-                }
+                pendingPostPersistDispatches.add(
+                    PostPersistDispatch(expectedEndEpoch = currentEndEpoch) {
+                        dispatchOnPresenter {
+                            deliverCallReply(call, Result.success(offlineFailureReply()), maxOf(nowMillis, clockMillis()))
+                        }
+                    },
+                )
                 return
             }
             val arrival = try {
@@ -1933,29 +2229,38 @@ internal class NuxMachineEdge(
                 // Live awaited server call with no arrival JSON (e.g. prepared server read
                 // such as `assigned`): settle offline on the presenter lane. If the call
                 // was genuinely retired, `session.reply` throws UnknownCall/NoRecord and drops cleanly.
-                pendingAsyncDispatches.add {
-                    dispatchOnPresenter {
-                        deliverCallReply(call, Result.success(offlineFailureReply()), maxOf(nowMillis, clockMillis()))
-                    }
-                }
+                pendingPostPersistDispatches.add(
+                    PostPersistDispatch(expectedEndEpoch = currentEndEpoch) {
+                        dispatchOnPresenter {
+                            deliverCallReply(call, Result.success(offlineFailureReply()), maxOf(nowMillis, clockMillis()))
+                        }
+                    },
+                )
                 return
             }
-            pendingAsyncDispatches.add {
-                synchronized(sessionLock) {
-                    if (closed || faulted != null) return@synchronized
-                    val job = workScope.launch {
-                        runCatching { serverCall(call.id) }
-                    }
-                    inFlightServerCalls[call.id] = job
-                    job.invokeOnCompletion {
-                        synchronized(sessionLock) {
-                            if (inFlightServerCalls[call.id] === job) {
-                                inFlightServerCalls.remove(call.id)
+            pendingPostPersistDispatches.add(
+                PostPersistDispatch(
+                    requiredUnansweredCall = call.id,
+                    expectedEndEpoch = currentEndEpoch,
+                ) {
+                    synchronized(sessionLock) {
+                        if (closed || faulted != null || machineEndEpoch != currentEndEpoch || call.id !in unansweredCalls) {
+                            return@synchronized
+                        }
+                        val job = workScope.launch {
+                            runCatching { serverCall(call.id) }
+                        }
+                        inFlightServerCalls[call.id] = job
+                        job.invokeOnCompletion {
+                            synchronized(sessionLock) {
+                                if (inFlightServerCalls[call.id] === job) {
+                                    inFlightServerCalls.remove(call.id)
+                                }
                             }
                         }
                     }
-                }
-            }
+                },
+            )
             return
         }
         val customCallHandler = callHandler
@@ -1968,61 +2273,68 @@ internal class NuxMachineEdge(
             )
             if (!call.awaited) {
                 unansweredCalls.remove(call.id)
-                pendingAsyncDispatches.add {
-                    unawaitedScope.launch {
-                        try {
-                            customCallHandler(machineCall)
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Throwable) {
-                            // Fire-and-forget standalone client calls never fault the session.
+                pendingPostPersistDispatches.add(
+                    PostPersistDispatch(survivesClose = true) {
+                        unawaitedScope.launch {
+                            try {
+                                customCallHandler(machineCall)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Throwable) {
+                                // Fire-and-forget standalone client calls never fault the session.
+                            }
                         }
-                    }
-                }
+                    },
+                )
             } else {
-                pendingAsyncDispatches.add {
-                    workScope.launch {
-                        val outcome = try {
-                            val reply = customCallHandler(machineCall)
-                                ?: NuxMachineReply.Failure(
-                                    NuxMachineFailure(
-                                        code = NuxMachineFailure.Code.REFUSED,
-                                        reason = "unhandled_extern",
-                                        message = "No host handler returned a reply for '${call.externName}'",
+                pendingPostPersistDispatches.add(
+                    PostPersistDispatch(
+                        requiredUnansweredCall = call.id,
+                        expectedEndEpoch = currentEndEpoch,
+                    ) {
+                        workScope.launch {
+                            val outcome = try {
+                                val reply = customCallHandler(machineCall)
+                                    ?: NuxMachineReply.Failure(
+                                        NuxMachineFailure(
+                                            code = NuxMachineFailure.Code.REFUSED,
+                                            reason = "unhandled_extern",
+                                            message = "No host handler returned a reply for '${call.externName}'",
+                                        ),
+                                    )
+                                Result.success(reply)
+                            } catch (timeout: TimeoutCancellationException) {
+                                Result.success(
+                                    NuxMachineReply.Failure(
+                                        NuxMachineFailure(
+                                            code = NuxMachineFailure.Code.TIMEOUT,
+                                            reason = "timeout",
+                                            message = timeout.message ?: "Extern call timed out",
+                                        ),
                                     ),
                                 )
-                            Result.success(reply)
-                        } catch (timeout: TimeoutCancellationException) {
-                            Result.success(
-                                NuxMachineReply.Failure(
-                                    NuxMachineFailure(
-                                        code = NuxMachineFailure.Code.TIMEOUT,
-                                        reason = "timeout",
-                                        message = timeout.message ?: "Extern call timed out",
+                            } catch (cancelled: CancellationException) {
+                                if (!currentCoroutineContext().isActive) {
+                                    return@launch
+                                }
+                                Result.success(
+                                    NuxMachineReply.Failure(
+                                        NuxMachineFailure(
+                                            code = NuxMachineFailure.Code.ERROR,
+                                            reason = "handler_cancelled",
+                                            message = cancelled.message ?: "Extern handler was cancelled",
+                                        ),
                                     ),
-                                ),
-                            )
-                        } catch (cancelled: CancellationException) {
-                            if (!currentCoroutineContext().isActive) {
-                                return@launch
+                                )
+                            } catch (error: Throwable) {
+                                Result.failure(error)
                             }
-                            Result.success(
-                                NuxMachineReply.Failure(
-                                    NuxMachineFailure(
-                                        code = NuxMachineFailure.Code.ERROR,
-                                        reason = "handler_cancelled",
-                                        message = cancelled.message ?: "Extern handler was cancelled",
-                                    ),
-                                ),
-                            )
-                        } catch (error: Throwable) {
-                            Result.failure(error)
+                            dispatchOnPresenter {
+                                deliverCallReply(call, outcome, maxOf(nowMillis, clockMillis()))
+                            }
                         }
-                        dispatchOnPresenter {
-                            deliverCallReply(call, outcome, maxOf(nowMillis, clockMillis()))
-                        }
-                    }
-                }
+                    },
+                )
             }
             return
         }
@@ -2030,54 +2342,73 @@ internal class NuxMachineEdge(
             val rawUrl = (call.arguments.firstOrNull { it.name == "url" }?.value as? NuxMachineValue.TextValue)?.value
             if (!call.awaited) {
                 unansweredCalls.remove(call.id)
-                pendingAsyncDispatches.add {
-                    dispatchOnPresenter {
-                        openLinkCall(rawUrl)
-                    }
-                }
+                pendingPostPersistDispatches.add(
+                    PostPersistDispatch(survivesClose = true) {
+                        unawaitedPresenterScope.launch {
+                            openLinkCall(rawUrl)
+                        }
+                    },
+                )
             } else {
-                pendingAsyncDispatches.add {
-                    dispatchOnPresenter {
-                        val reply = openLinkCall(rawUrl)
-                        deliverCallReply(call, Result.success(reply), maxOf(nowMillis, clockMillis()))
-                    }
-                }
+                pendingPostPersistDispatches.add(
+                    PostPersistDispatch(
+                        requiredUnansweredCall = call.id,
+                        expectedEndEpoch = currentEndEpoch,
+                    ) {
+                        dispatchOnPresenter {
+                            val reply = openLinkCall(rawUrl)
+                            deliverCallReply(call, Result.success(reply), maxOf(nowMillis, clockMillis()))
+                        }
+                    },
+                )
             }
             return
         }
-        pendingAsyncDispatches.add {
-            val deferred = store.perform(
-                NuxMachineCall(
-                    externName = call.externName,
-                    arguments = call.arguments,
-                    library = call.library,
-                ),
-            )
-            workScope.launch {
-                val outcome = try {
-                    Result.success(deferred.await())
-                } catch (cancelled: CancellationException) {
-                    deferred.cancel(cancelled)
-                    return@launch
-                } catch (error: Throwable) {
-                    Result.failure(error)
+        pendingPostPersistDispatches.add(
+            PostPersistDispatch(
+                requiredUnansweredCall = call.id,
+                expectedEndEpoch = currentEndEpoch,
+            ) {
+                val deferred = store.perform(
+                    NuxMachineCall(
+                        externName = call.externName,
+                        arguments = call.arguments,
+                        library = call.library,
+                    ),
+                )
+                workScope.launch {
+                    val outcome = try {
+                        Result.success(deferred.await())
+                    } catch (cancelled: CancellationException) {
+                        deferred.cancel(cancelled)
+                        return@launch
+                    } catch (error: Throwable) {
+                        Result.failure(error)
+                    }
+                    // Switch back to the presenter lane so native players are reconciled on the
+                    // owning thread and presenter reports are drained immediately (UNIV-8360 P2 #7).
+                    dispatchOnPresenter {
+                        deliverCallReply(call, outcome, maxOf(nowMillis, clockMillis()))
+                    }
                 }
-                // Switch back to the presenter lane so native players are reconciled on the
-                // owning thread and presenter reports are drained immediately (UNIV-8360 P2 #7).
-                dispatchOnPresenter {
-                    deliverCallReply(call, outcome, maxOf(nowMillis, clockMillis()))
-                }
-            }
-        }
+            },
+        )
     }
 
-    private fun flushPendingAsyncDispatches() {
-        if (pendingAsyncDispatches.isEmpty()) return
-        val toRun = pendingAsyncDispatches.toList()
-        pendingAsyncDispatches.clear()
+    private fun flushPendingAssetDispatches() {
+        if (pendingAssetDispatches.isEmpty()) return
+        val toRun = pendingAssetDispatches.toList()
+        pendingAssetDispatches.clear()
         for (dispatch in toRun) {
             dispatch()
         }
+    }
+
+    private fun drainPendingPostPersistDispatches(): List<PostPersistDispatch> {
+        if (pendingPostPersistDispatches.isEmpty()) return emptyList()
+        val toRun = pendingPostPersistDispatches.toList()
+        pendingPostPersistDispatches.clear()
+        return toRun
     }
 
     private suspend fun deliverCallReply(
@@ -2354,17 +2685,17 @@ internal class NuxMachineEdge(
         for (path in requiredNonShaderPaths) {
             if (path !in suppliedBytes && path !in failedAssets && fetchingAssets.add(path)) {
                 val fetchKind = if (path in model3dPaths) AssetFetchKind.MODEL3D else AssetFetchKind.REQUIRED
-                pendingAsyncDispatches.add { launchAssetFetch(path, fetchKind) }
+                pendingAssetDispatches.add { launchAssetFetch(path, fetchKind) }
             }
         }
         for (path in shaderPaths) {
             if (path !in suppliedShaderBytes && path !in failedShaderAssets && fetchingShaderAssets.add(path)) {
-                pendingAsyncDispatches.add { launchAssetFetch(path, AssetFetchKind.SHADER) }
+                pendingAssetDispatches.add { launchAssetFetch(path, AssetFetchKind.SHADER) }
             }
         }
         for (path in videoPaths) {
             if (path !in suppliedFiles && path !in suppliedBytes && path !in failedAssets && fetchingAssets.add(path)) {
-                pendingAsyncDispatches.add { launchAssetFetch(path, AssetFetchKind.VIDEO) }
+                pendingAssetDispatches.add { launchAssetFetch(path, AssetFetchKind.VIDEO) }
             }
         }
 
@@ -2509,7 +2840,7 @@ internal class NuxMachineEdge(
             reconcilePagesAndAssets(shown, hostRows)
             if (faulted == null) {
                 markAllPagesDirty()
-                flushPendingAsyncDispatches()
+                flushPendingAssetDispatches()
                 if (hostRows.isNotEmpty() || pages.size != previousOpenCount) {
                     onReport(NuxMachineEdgeReport.Delivered(shown = shown, rows = hostRows))
                 }
@@ -2725,6 +3056,7 @@ internal class NuxMachineEdge(
                 openedFromEmptySurface = openedEmpty
             }
             pages[presented.shown] = pageRuntime
+            startupMetrics?.markScreen1Opened()
         } catch (error: Throwable) {
             runCatching { videoPlayback?.close() }
             runCatching { player?.close() }
@@ -3139,29 +3471,272 @@ internal class NuxMachineEdge(
         stopWithFault(toFault(error, doing), persistDisk = error is NuxMachineError.Fault)
     }
 
-    private fun persistAndReportTracks(): Boolean {
+    private fun persistAndReportTracks(isTerminal: Boolean = false): CompletableDeferred<PersistOutcome>? {
+        val postDispatches = drainPendingPostPersistDispatches()
         val writer = keepDisk
-        if (writer != null) {
-            val diskBytes = session.disk()
-            if (!writer(diskBytes)) {
-                stopWithFault(NuxMachineEdgeFault("edge.disk-write", "Could not persist Nux machine disk bytes"))
-                return false
-            }
+        val tracksSnapshot = session.tracks().toList()
+        if (writer == null) {
+            tracked(tracksSnapshot)
+            runPostPersistDispatches(postDispatches)
+            return null
         }
-        tracked(session.tracks())
-        return true
+        val diskBytes = session.disk().copyOf()
+        return enqueueDurablePersist(
+            writer = writer,
+            diskBytes = diskBytes,
+            tracksSnapshot = tracksSnapshot,
+            postDispatches = postDispatches,
+            bestEffort = false,
+            isTerminal = isTerminal,
+        )
     }
 
     private fun persistAndReportTracksBestEffort() {
         runCatching {
             val writer = keepDisk
+            val tracksSnapshot = session.tracks().toList()
             if (writer == null) {
-                tracked(session.tracks())
+                tracked(tracksSnapshot)
             } else {
-                val diskBytes = session.disk()
-                if (writer(diskBytes)) {
-                    tracked(session.tracks())
+                val diskBytes = session.disk().copyOf()
+                enqueueDurablePersist(
+                    writer = writer,
+                    diskBytes = diskBytes,
+                    tracksSnapshot = tracksSnapshot,
+                    postDispatches = emptyList(),
+                    bestEffort = true,
+                    isTerminal = false,
+                )
+            }
+        }
+    }
+
+    private fun enqueueDurablePersist(
+        writer: (ByteArray) -> Boolean,
+        diskBytes: ByteArray,
+        tracksSnapshot: List<NuxMachineTrack>,
+        postDispatches: List<PostPersistDispatch>,
+        bestEffort: Boolean,
+        isTerminal: Boolean,
+    ): CompletableDeferred<PersistOutcome> {
+        var submittedEntry: PendingPersistEntry? = null
+        var scheduledTask: CompletableDeferred<Unit>? = null
+        val completion: CompletableDeferred<PersistOutcome> = synchronized(persistQueueLock) {
+            if (diskWriteFaulted.get()) {
+                return CompletableDeferred(PersistOutcome.DiskWriteFailed)
+            }
+            // Publish pending snapshot to any standalone remount gate ONLY after verifying
+            // admission under persistQueueLock so rejected turns never repopulate the gate.
+            onDiskSnapshotCaptured?.invoke(diskBytes)
+            val currentSeq = effectiveDiskPersistLane.currentSequence()
+            val dedupEligible = postDispatches.isEmpty() && !isTerminal && !bestEffort
+            if (inFlightPersistCount > 0 &&
+                dedupEligible &&
+                lastQueuedLaneSequence == currentSeq &&
+                lastQueuedDiskBytes?.contentEquals(diskBytes) == true &&
+                lastQueuedTracks == tracksSnapshot
+            ) {
+                val prev = lastPersistResult
+                if (prev != null) {
+                    return prev
                 }
+                return CompletableDeferred(PersistOutcome.Succeeded)
+            }
+            val tail = pendingPersistQueue.lastOrNull()
+            if (tail != null && tail.canCoalesceNext(tracksSnapshot, bestEffort, currentSeq)) {
+                // Coalesce superseded snapshots into the unstarted tail entry in place,
+                // reusing its single completion deferred so memory stays O(1) while
+                // preserving global cross-edge FIFO order and all track/effect barriers.
+                tail.writer = writer
+                tail.diskBytes = diskBytes
+                tail.tracksSnapshot = tracksSnapshot
+                tail.postDispatches = postDispatches
+                tail.isTerminal = isTerminal
+                lastQueuedDiskBytes = diskBytes
+                lastQueuedTracks = tracksSnapshot
+                lastPersistResult = tail.completion
+                tail.completion
+            } else {
+                val newCompletion = CompletableDeferred<PersistOutcome>()
+                val entry = PendingPersistEntry(
+                    writer = writer,
+                    diskBytes = diskBytes,
+                    tracksSnapshot = tracksSnapshot,
+                    postDispatches = postDispatches,
+                    bestEffort = bestEffort,
+                    isTerminal = isTerminal,
+                    completion = newCompletion,
+                )
+                pendingPersistQueue.addLast(entry)
+                inFlightPersistCount += 1
+                lastQueuedDiskBytes = diskBytes
+                lastQueuedTracks = tracksSnapshot
+                lastPersistResult = newCompletion
+                submittedEntry = entry
+                // Schedule one bounded unit of work per entry on the shared FIFO lane so
+                // multiple edges and host disk barriers interleave fairly.
+                val submitted = effectiveDiskPersistLane.submitWithSequence {
+                    executePersistEntry(entry)
+                }
+                entry.laneSequence = submitted.sequence
+                lastQueuedLaneSequence = submitted.sequence
+                scheduledTask = submitted.done
+                newCompletion
+            }
+        }
+        val entryForFallback = submittedEntry
+        val taskForFallback = scheduledTask
+        if (taskForFallback != null && entryForFallback != null) {
+            taskForFallback.invokeOnCompletion {
+                failUnstartedPersistEntry(entryForFallback)
+            }
+        }
+        return completion
+    }
+
+    private fun executePersistEntry(entry: PendingPersistEntry) {
+        var claimed = false
+        var outcome: PersistOutcome = PersistOutcome.DiskWriteFailed
+        var nonTerminalPostFaultDetail: String? = null
+        try {
+            val snapshot = synchronized(persistQueueLock) {
+                if (entry.started) return
+                entry.started = true
+                claimed = true
+                if (pendingPersistQueue.firstOrNull() === entry) {
+                    pendingPersistQueue.removeFirst()
+                } else {
+                    pendingPersistQueue.remove(entry)
+                }
+                PersistSnapshot(
+                    writer = entry.writer,
+                    diskBytes = entry.diskBytes,
+                    tracksSnapshot = entry.tracksSnapshot,
+                    postDispatches = entry.postDispatches,
+                    bestEffort = entry.bestEffort,
+                    isTerminal = entry.isTerminal,
+                )
+            }
+            if (diskWriteFaulted.get()) {
+                outcome = PersistOutcome.DiskWriteFailed
+                return
+            }
+            val wroteOk = try {
+                snapshot.writer(snapshot.diskBytes)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                false
+            }
+            if (!wroteOk) {
+                outcome = PersistOutcome.DiskWriteFailed
+                val firstDiskFault = !snapshot.bestEffort && diskWriteFaulted.compareAndSet(false, true)
+                synchronized(persistQueueLock) {
+                    lastQueuedDiskBytes = null
+                    lastQueuedTracks = null
+                    lastQueuedLaneSequence = -1L
+                }
+                // Clear standalone remount gate AFTER flipping `diskWriteFaulted` and
+                // synchronizing on `persistQueueLock` so no concurrently admitted delivery
+                // can repopulate the gate with rejected bytes.
+                runCatching { onDiskPersistFailed?.invoke() }
+                if (firstDiskFault && !snapshot.isTerminal) {
+                    runCatching {
+                        dispatchOnPresenter {
+                            inTurn {
+                                stopWithFault(
+                                    NuxMachineEdgeFault(
+                                        code = "edge.disk-write",
+                                        detail = "Could not persist Nux machine disk bytes",
+                                    ),
+                                    persistDisk = false,
+                                )
+                            }
+                        }
+                    }
+                }
+                return
+            }
+            // Strict write-before-track-emission ordering: emit tracks and outbound side effects
+            // strictly AFTER this delivery's durable disk write succeeds on the FIFO lane.
+            runCatching { tracked(snapshot.tracksSnapshot) }
+            try {
+                runPostPersistDispatches(snapshot.postDispatches)
+                outcome = PersistOutcome.Succeeded
+            } catch (cancelled: CancellationException) {
+                val detail = cancelled.message ?: "Post-persist dispatch cancelled"
+                postPersistFaultDetail.compareAndSet(null, detail)
+                outcome = PersistOutcome.PostDispatchFailed(detail = detail)
+                throw cancelled
+            } catch (error: Throwable) {
+                val detail = "Post-persist dispatch failed: ${error.message ?: error::class.simpleName}"
+                postPersistFaultDetail.compareAndSet(null, detail)
+                outcome = PersistOutcome.PostDispatchFailed(detail = detail)
+                if (!snapshot.isTerminal) {
+                    nonTerminalPostFaultDetail = detail
+                }
+            }
+        } finally {
+            if (claimed) {
+                synchronized(persistQueueLock) {
+                    inFlightPersistCount = (inFlightPersistCount - 1).coerceAtLeast(0)
+                    if (inFlightPersistCount == 0) {
+                        lastQueuedDiskBytes = null
+                        lastQueuedTracks = null
+                        lastQueuedLaneSequence = -1L
+                    }
+                }
+                if (nonTerminalPostFaultDetail != null) {
+                    val detail = nonTerminalPostFaultDetail
+                    runCatching {
+                        dispatchOnPresenter {
+                            inTurn {
+                                stopWithFault(
+                                    NuxMachineEdgeFault(
+                                        code = "edge.post-persist",
+                                        detail = detail,
+                                    ),
+                                    persistDisk = false,
+                                )
+                            }
+                        }
+                    }
+                }
+                entry.completion.complete(outcome)
+            }
+        }
+    }
+
+    private fun failUnstartedPersistEntry(entry: PendingPersistEntry) {
+        val shouldFail = synchronized(persistQueueLock) {
+            if (entry.started) {
+                false
+            } else {
+                entry.started = true
+                pendingPersistQueue.remove(entry)
+                inFlightPersistCount = (inFlightPersistCount - 1).coerceAtLeast(0)
+                lastQueuedDiskBytes = null
+                lastQueuedTracks = null
+                lastQueuedLaneSequence = -1L
+                true
+            }
+        }
+        if (shouldFail) {
+            entry.completion.complete(PersistOutcome.DiskWriteFailed)
+        }
+    }
+
+    private fun runPostPersistDispatches(dispatches: List<PostPersistDispatch>) {
+        if (dispatches.isEmpty()) return
+        for (dispatch in dispatches) {
+            val allowed = synchronized(sessionLock) {
+                faulted == null &&
+                    (!closed || dispatch.survivesClose) &&
+                    (dispatch.survivesClose || dispatch.expectedEndEpoch == machineEndEpoch) &&
+                    (dispatch.requiredUnansweredCall == null || dispatch.requiredUnansweredCall in unansweredCalls)
+            }
+            if (allowed) {
+                dispatch.run()
             }
         }
     }
@@ -3169,10 +3744,12 @@ internal class NuxMachineEdge(
     private fun stopWithFault(fault: NuxMachineEdgeFault, persistDisk: Boolean = false) {
         if (faulted != null) return
         faulted = fault
+        pendingTerminalDelivery = null
+        pendingAssetDispatches.clear()
+        pendingPostPersistDispatches.clear()
         if (persistDisk) {
             persistAndReportTracksBestEffort()
         }
-        pendingAsyncDispatches.clear()
         cancelAllInFlightServerCallsLocked()
         unansweredCalls.clear()
         knownPlaces.clear()
@@ -3321,6 +3898,23 @@ internal class NuxMachineEdge(
         internal const val OPEN_LINK_EXTERN_NAME = "open_link"
         internal const val GLFW_KEY_ENTER = 257
 
+        private fun createDefaultDiskPersistLane(
+            presenterDispatcher: CoroutineDispatcher,
+            workDispatcher: CoroutineDispatcher,
+        ): NuxDurableDiskLane {
+            val isMain = workDispatcher === Dispatchers.Main || workDispatcher === Dispatchers.Main.immediate
+            val isStandardPool = workDispatcher === Dispatchers.Default ||
+                workDispatcher === Dispatchers.IO ||
+                workDispatcher === Dispatchers.Unconfined
+            val isMainPresenter = presenterDispatcher === Dispatchers.Main ||
+                presenterDispatcher === Dispatchers.Main.immediate
+            return if (isMain || isStandardPool || isMainPresenter) {
+                NuxDurableDiskLane.newSingleThread()
+            } else {
+                NuxDurableDiskLane.fromDispatcher(workDispatcher)
+            }
+        }
+
         private fun offlineFailureReply(): NuxMachineReply.Failure = NuxMachineReply.Failure(
             NuxMachineFailure(
                 code = NuxMachineFailure.Code.OFFLINE,
@@ -3360,6 +3954,7 @@ internal object NuxDefaultRunnerFactory {
         mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
         workDispatcher: CoroutineDispatcher = Dispatchers.Default,
         onNeedsFrame: (() -> Unit)? = null,
+        startupMetrics: NuxStartupMetrics? = null,
     ): NuxExperienceRunner? {
         if (!NuxMachineNativeAvailability.isRuntimeReady) return null
         return create(
@@ -3373,6 +3968,7 @@ internal object NuxDefaultRunnerFactory {
             mainDispatcher = mainDispatcher,
             workDispatcher = workDispatcher,
             onNeedsFrame = onNeedsFrame,
+            startupMetrics = startupMetrics,
         )
     }
 
@@ -3399,6 +3995,7 @@ internal object NuxDefaultRunnerFactory {
         onNeedsFrame: (() -> Unit)? = null,
         onSegmentHostCreated: ((AndroidNuxSegmentHost) -> Unit)? = null,
         onEdgeCreated: ((NuxMachineEdge) -> Unit)? = null,
+        startupMetrics: NuxStartupMetrics? = null,
     ): NuxExperienceRunner {
         val presenterFactory = createPresenterFactory(
             appContext = appContext,
@@ -3414,6 +4011,7 @@ internal object NuxDefaultRunnerFactory {
             onNeedsFrame = onNeedsFrame,
             onSegmentHostCreated = onSegmentHostCreated,
             onEdgeCreated = onEdgeCreated,
+            startupMetrics = startupMetrics,
         )
         return NuxHost(
             sessionFactory = sessionFactory,
@@ -3439,6 +4037,7 @@ internal object NuxDefaultRunnerFactory {
         onNeedsFrame: (() -> Unit)? = null,
         onSegmentHostCreated: ((AndroidNuxSegmentHost) -> Unit)? = null,
         onEdgeCreated: ((NuxMachineEdge) -> Unit)? = null,
+        startupMetrics: NuxStartupMetrics? = null,
     ): NuxRecordPresenterFactory {
         return NuxRecordPresenterFactory { request ->
             val activity = currentActivity() ?: return@NuxRecordPresenterFactory null
@@ -3496,6 +4095,7 @@ internal object NuxDefaultRunnerFactory {
                     )
                 },
                 onRequestFrame = requestNextFrame,
+                onShimmerDrawn = startupMetrics?.let { metrics -> { metrics.markShimmerShown() } },
             )
             onSegmentHostCreated?.invoke(segmentHost)
 
@@ -3559,6 +4159,8 @@ internal object NuxDefaultRunnerFactory {
                         // additionally enforces kind, media type, byte size, and SHA-256).
                         trustsNativeShaders = request.publication.hasVerifiedEd25519Signature,
                         onOpenWebSurface = request.onOpenWebSurface,
+                        diskPersistLane = request.diskPersistLane,
+                        startupMetrics = startupMetrics,
                     )
                     activeEdge = created
                     onEdgeCreated?.invoke(created)

@@ -156,6 +156,8 @@ internal class SyncStore(
     @Volatile
     private var cachedState: SyncStateSnapshot
 
+    internal val hasCachedPublishedOnHydration: Boolean
+
     private var storeCommitVersion: ULong = 0uL
     private var nextAnswersSyncSequence: ULong = 0uL
 
@@ -179,6 +181,8 @@ internal class SyncStore(
         }
         cachedInstall = hydrated.first
         cachedState = hydrated.second
+        hasCachedPublishedOnHydration =
+            hydrated.third != null || hydrated.second.published?.hasUsableCatalog == true
         hydrated.third?.let { pendingRawState ->
             writerExecutor.submit {
                 runCatching { reverifyHydratedPublishedLocked(pendingRawState) }

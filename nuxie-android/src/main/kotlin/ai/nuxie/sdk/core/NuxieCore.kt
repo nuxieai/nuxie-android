@@ -37,6 +37,7 @@ import ai.nuxie.sdk.nux.NuxInstall
 import ai.nuxie.sdk.nux.NuxMachineAddressRouter
 import ai.nuxie.sdk.nux.NuxProductDiskCache
 import ai.nuxie.sdk.nux.NuxPublication
+import ai.nuxie.sdk.nux.NuxStartupMetrics
 import ai.nuxie.sdk.nux.NuxTrustRoots
 import ai.nuxie.sdk.nux.NuxWebSurfaceOpener
 import ai.nuxie.sdk.nux.NuxWithdrawal
@@ -100,6 +101,8 @@ internal class NuxieCore(
     overrides: Overrides = Overrides(),
     construction: CoreConstruction? = null,
     val instanceId: UUID = UUID.randomUUID(),
+    configureStartedAtNanos: Long = NuxStartupMetrics.defaultElapsedNanos(),
+    configureStartedAtEpochMillis: Long? = null,
     onWebClaimRedeemed: suspend (WebClaimRedemptionResult, Long) -> Unit = { _, _ -> },
 ) {
     init {
@@ -170,6 +173,18 @@ internal class NuxieCore(
 
     private val transport: HttpTransport = overrides.transport ?: httpTransportOverride ?: HttpUrlConnectionTransport()
 
+    internal val startupMetrics: NuxStartupMetrics = NuxStartupMetrics(epochMillis = nowMillis).apply {
+        val epoch = if (overrides.nowMillis != null) {
+            nowMillis()
+        } else {
+            configureStartedAtEpochMillis ?: nowMillis()
+        }
+        markConfigureStarted(
+            atNanos = configureStartedAtNanos,
+            atEpochMillis = epoch,
+        )
+    }
+
     val syncStore: SyncStore = SyncStore(
         databaseFile = NuxInstall.syncDatabaseFile(storageBase, apiKey, apiEndpoint),
         initialDistinctId = IdentityService.generateAnonymousId(),
@@ -207,6 +222,7 @@ internal class NuxieCore(
         store = syncStore,
         config = overrides.syncCoordinatorConfiguration ?: SyncCoordinatorConfiguration(),
         nowMillis = nowMillis,
+        startupMetrics = startupMetrics,
     ).also { coordinator -> construction?.onFailure { coordinator.close() } }
 
     val contextBuilder: NuxieContextBuilder = NuxieContextBuilder(appContext, environment, logLevel, identity)
@@ -241,6 +257,7 @@ internal class NuxieCore(
                     appContext = appContext,
                     currentActivity = { lifecycleCoordinator.purchaseActivity() },
                     addressRouter = addressRouter,
+                    startupMetrics = startupMetrics,
                 )
             }
     }
@@ -385,6 +402,7 @@ internal class NuxieCore(
             snapshot = initialSnapshot,
             identityGeneration = identity.snapshot().personGeneration,
         )
+        startupMetrics.markCacheHydrated(hasWarmCatalog = syncStore.hasCachedPublishedOnHydration)
     }
 
     // MARK: - FIFO Serialized Facade Lane

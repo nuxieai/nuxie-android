@@ -39,14 +39,23 @@ internal class NuxCheckpointWriter(
     initialBytes: ByteArray? = null,
 ) {
     private val gate: FileGate = gateFor(file)
-    private val ownerGeneration: Long = gate.claimNextGeneration()
+    private val ownerGeneration: Long
     private val lock = Any()
-    private var lastWritten: ByteArray? = initialBytes?.copyOf()
+    private var lastWritten: ByteArray?
     private var lastQueued: ByteArray? = initialBytes?.copyOf()
     private var pendingAsyncBytes: ByteArray? = null
     private var asyncDraining = false
     private var retired = false
     private var fileRemoved = false
+
+    init {
+        val (claimedGeneration, hadPendingQueued) = gate.claimNextGenerationWithPendingState()
+        ownerGeneration = claimedGeneration
+        // If `initialBytes` came from an unpersisted in-memory FileGate snapshot of a
+        // superseded writer, do NOT assume it is already durable on disk — leave `lastWritten`
+        // null so the replacement writer flushes it to disk on its next checkpoint write.
+        lastWritten = if (initialBytes != null && !hadPendingQueued) initialBytes.copyOf() else null
+    }
 
     /**
      * Atomically writes [bytes] to [file] when active and changed.
@@ -67,6 +76,22 @@ internal class NuxCheckpointWriter(
         val active = synchronized(lock) { !retired } && gate.isCurrent(ownerGeneration)
         if (!active) return true
         writeLocked(bytes)
+    }
+
+    /**
+     * Synchronously publishes [bytes] to the shared [FileGate] in memory so an
+     * immediate detach/remount observes the latest queued snapshot before an
+     * asynchronous durable write executes off the Main thread.
+     */
+    fun recordPendingSnapshotIfActive(bytes: ByteArray) {
+        synchronized(lock) {
+            if (retired || !gate.isCurrent(ownerGeneration)) return
+            val previousQueued = lastQueued
+            if (previousQueued != null && previousQueued.contentEquals(bytes)) return
+            val copy = bytes.copyOf()
+            lastQueued = copy
+            gate.recordQueuedBytesIfCurrent(ownerGeneration, copy)
+        }
     }
 
     /**
@@ -142,10 +167,14 @@ internal class NuxCheckpointWriter(
     private fun writeLocked(bytes: ByteArray): Boolean {
         val previous = synchronized(lock) { lastWritten }
         if (previous != null && previous.contentEquals(bytes)) {
+            // Reconcile the remount gate when state reverted back to already-durable bytes
+            // (e.g. A -> B -> A coalesced before B hit disk) so no stale pending bytes remain.
+            gate.clearQueuedIfMatches(ownerGeneration, bytes)
             return true
         }
         val parent = file.parentFile
         if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.exists()) {
+            onWriteFailedLocked(bytes)
             NuxieLog.e(LOG_TAG, "Failed creating standalone checkpoint directory")
             return false
         }
@@ -157,6 +186,7 @@ internal class NuxCheckpointWriter(
             }
             if (!temp.renameTo(file)) {
                 runCatching { temp.delete() }
+                onWriteFailedLocked(bytes)
                 NuxieLog.e(LOG_TAG, "Failed atomically replacing standalone checkpoint file")
                 return false
             }
@@ -169,9 +199,36 @@ internal class NuxCheckpointWriter(
             true
         } catch (error: Throwable) {
             runCatching { temp.delete() }
+            onWriteFailedLocked(bytes)
             NuxieLog.e(LOG_TAG, "Failed writing standalone checkpoint", error)
             false
         }
+    }
+
+    /**
+     * Discards any unpersisted pending snapshots belonging to this writer generation
+     * after a durable write failure, without disturbing snapshots belonging to any
+     * replacement writer.
+     */
+    fun discardPendingSnapshots() {
+        synchronized(lock) {
+            if (!retired) {
+                lastQueued = lastWritten?.copyOf()
+            }
+        }
+        gate.clearQueuedForGeneration(ownerGeneration)
+    }
+
+    private fun onWriteFailedLocked(failedBytes: ByteArray) {
+        synchronized(lock) {
+            if (!retired && lastQueued?.contentEquals(failedBytes) == true) {
+                lastQueued = lastWritten?.copyOf()
+            }
+        }
+        // Discard unpersisted snapshots published by this failed writer generation so a
+        // subsequent session restores the last durable checkpoint instead of failed state,
+        // without disturbing snapshots belonging to any replacement writer.
+        gate.clearQueuedForGeneration(ownerGeneration)
     }
 
     /**
@@ -201,15 +258,24 @@ internal class NuxCheckpointWriter(
         val ioLock = Any()
         private var generation: Long = 0L
         private var latestQueued: ByteArray? = null
+        private var latestQueuedGeneration: Long = 0L
 
-        fun claimNextGeneration(): Long = synchronized(this) {
+        fun claimNextGenerationWithPendingState(): Pair<Long, Boolean> = synchronized(this) {
             generation += 1L
-            generation
+            val hadPending = latestQueued != null
+            if (hadPending) {
+                // Transfer ownership of the inherited pending snapshot to the replacement
+                // writer generation so a write failure on the replacement clears it cleanly
+                // without disturbing any subsequent writer.
+                latestQueuedGeneration = generation
+            }
+            generation to hadPending
         }
 
         fun claimRemovalGeneration(): Long = synchronized(this) {
             generation += 1L
             latestQueued = null
+            latestQueuedGeneration = 0L
             generation
         }
 
@@ -223,6 +289,7 @@ internal class NuxCheckpointWriter(
             } else {
                 generation += 1L
                 latestQueued = null
+                latestQueuedGeneration = 0L
                 true
             }
         }
@@ -230,12 +297,23 @@ internal class NuxCheckpointWriter(
         fun recordQueuedBytesIfCurrent(expected: Long, bytes: ByteArray) = synchronized(this) {
             if (generation == expected) {
                 latestQueued = bytes.copyOf()
+                latestQueuedGeneration = expected
             }
         }
 
         fun clearQueuedIfMatches(expected: Long, written: ByteArray) = synchronized(this) {
-            if (generation == expected && latestQueued?.contentEquals(written) == true) {
+            if (generation == expected &&
+                (latestQueuedGeneration < expected || latestQueued?.contentEquals(written) == true)
+            ) {
                 latestQueued = null
+                latestQueuedGeneration = 0L
+            }
+        }
+
+        fun clearQueuedForGeneration(expected: Long) = synchronized(this) {
+            if (latestQueuedGeneration == expected) {
+                latestQueued = null
+                latestQueuedGeneration = 0L
             }
         }
 
