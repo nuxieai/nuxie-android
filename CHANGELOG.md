@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.0
+
+- Adds standalone zero-cloud Nux + Primer runtime APIs (`NuxLoader`, `NuxSurfaceView`, `NuxActivity`, `NuxPresenter`, `NuxPresentationHandle`, `NuxTrustPolicy`, `NuxSessionConfiguration`) for running compiled `.nux` bundles from APK assets, local disk, or self-hosted HTTPS URLs without a Nuxie API key or cloud calls.
+- Adds unified Ed25519 bundle signature verification (`nux.sig.v2`), trust-domain scoped monotonic anti-rollback version watermarks (`antiRollbackTrustDomain`), deduplicated `CACHE_FIRST_THEN_REFRESH` background refreshes, and checkpoint-preserving `NuxPresentationHandle.teardown()`.
+- Adds the optional `:nuxie-compose` companion module exposing `@Composable fun NuxView(...)` over `NuxSurfaceView` while keeping `:nuxie-android` free of Jetpack Compose dependencies.
+- Pins the published product `NuxMachine` native artifact [nux-machine-v0.12.0](https://github.com/nuxieai/nuxie-android/releases/tag/nux-machine-v0.12.0) alongside embedded Nux Android runtime [nux-android-v0.11.0](https://github.com/nuxieai/nux/releases/tag/nux-android-v0.11.0).
+
 ## [0.11.0]
 
 - Adds procedural `<scene3d>` Luau 3D + `Material3D` runtime support on Android Vulkan.
