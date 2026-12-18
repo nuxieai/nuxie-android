@@ -591,6 +591,17 @@ internal interface NuxieTypedRuntimeNative : NuxieSemanticNative {
     fun newAndroidVulkanRenderer(pixelWidth: Int, pixelHeight: Int): Long =
         error("newAndroidVulkanRenderer is not implemented")
 
+    fun newAndroidVulkanRendererWithCache(
+        pixelWidth: Int,
+        pixelHeight: Int,
+        pipelineCacheBytes: ByteArray?,
+    ): Long = newAndroidVulkanRenderer(pixelWidth, pixelHeight)
+
+    fun copyAndroidVulkanPipelineCache(
+        rendererHandle: Long,
+        maxBytes: Int,
+    ): ByteArray? = null
+
     /** 0: GPU attached, -1: unsupported capability, positive: runtime failure status. */
     fun attachRendererSurface(rendererHandle: Long, windowHandle: Long): Int =
         error("attachRendererSurface is not implemented")
@@ -1144,6 +1155,24 @@ internal object JniNuxieTypedRuntimeNative : NuxieTypedRuntimeNative {
 
     override fun newAndroidVulkanRenderer(pixelWidth: Int, pixelHeight: Int): Long =
         NuxieRuntimeBridge.nativeRendererNewAndroidVulkan(pixelWidth, pixelHeight)
+
+    override fun newAndroidVulkanRendererWithCache(
+        pixelWidth: Int,
+        pixelHeight: Int,
+        pipelineCacheBytes: ByteArray?,
+    ): Long = NuxieRuntimeBridge.nativeRendererNewAndroidVulkanWithCache(
+        pixelWidth,
+        pixelHeight,
+        pipelineCacheBytes,
+    )
+
+    override fun copyAndroidVulkanPipelineCache(
+        rendererHandle: Long,
+        maxBytes: Int,
+    ): ByteArray? = NuxieRuntimeBridge.nativeRendererCopyPipelineCache(
+        rendererHandle,
+        maxBytes,
+    )
 
     override fun attachRendererSurface(rendererHandle: Long, windowHandle: Long): Int =
         NuxieRuntimeBridge.nativeRendererAttachSurface(rendererHandle, windowHandle)

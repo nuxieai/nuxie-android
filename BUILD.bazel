@@ -22,7 +22,7 @@ cc_binary(
     ] + glob(["nuxie-android/src/main/cpp/*.h"]),
     defines = ["NUX_CAPI_ANDROID_VULKAN", "NUX_CAPI_ANDROID_AUTHORED_WGSL"],
     copts = ["-O2"],
-    linkopts = ["-landroid", "-llog", "-Wl,-z,max-page-size=16384", "-Wl,-soname,libnuxie_runtime_android.so"],
+    linkopts = ["-landroid", "-ljnigraphics", "-llog", "-Wl,-z,max-page-size=16384", "-Wl,-soname,libnuxie_runtime_android.so"],
     linkshared = True,
     deps = ["@nuxie_runtime_android//:capi"],
     target_compatible_with = ["@platforms//os:android"],

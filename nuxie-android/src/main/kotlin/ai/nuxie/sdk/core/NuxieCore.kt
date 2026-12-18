@@ -43,6 +43,8 @@ import ai.nuxie.sdk.nux.NuxWebSurfaceOpener
 import ai.nuxie.sdk.nux.NuxWithdrawal
 import ai.nuxie.sdk.nux.NuxieStoreService
 import ai.nuxie.sdk.nux.NuxieTrackService
+import ai.nuxie.sdk.runtime.NuxieSharedVulkanRenderer
+import ai.nuxie.sdk.runtime.VkPipelineCacheStore
 import ai.nuxie.sdk.sync.NuxieSyncApi
 import ai.nuxie.sdk.sync.NuxieSyncApiClient
 import ai.nuxie.sdk.sync.SyncCoordinator
@@ -134,6 +136,7 @@ internal class NuxieCore(
         val nuxExperiences: NuxExperienceRunner? = null,
         val disableDefaultNuxRunner: Boolean = false,
         val debugBuild: Boolean? = null,
+        val sharedVulkanRenderer: NuxieSharedVulkanRenderer? = null,
     )
 
     private val appContext: Context = context.applicationContext ?: context
@@ -251,6 +254,12 @@ internal class NuxieCore(
 
     internal val addressRouter: NuxMachineAddressRouter = NuxMachineAddressRouter()
 
+    private val sharedVulkanRenderer: NuxieSharedVulkanRenderer? = if (!experiencesEnabled) {
+        null
+    } else {
+        overrides.sharedVulkanRenderer ?: NuxieSharedVulkanRenderer.shared
+    }
+
     internal val nuxExperiences: NuxExperienceRunner? = if (!experiencesEnabled) {
         null
     } else {
@@ -262,6 +271,7 @@ internal class NuxieCore(
                     appContext = appContext,
                     currentActivity = { lifecycleCoordinator.purchaseActivity() },
                     addressRouter = addressRouter,
+                    sharedRenderer = sharedVulkanRenderer,
                     startupMetrics = startupMetrics,
                 )
             }
@@ -373,6 +383,7 @@ internal class NuxieCore(
             }
         },
         afterBackground = {
+            sharedVulkanRenderer?.persistPipelineCacheAsync(force = true)
             if (!effectiveSuppressBackgroundWork) {
                 // Wait for $app_backgrounded queued by trackAppBackgrounded() to commit to SQLite first.
                 runFacadeOperation {}
@@ -630,6 +641,15 @@ internal class NuxieCore(
         lifecycleTracker.trackAppLaunchEvents()
 
         if (!effectiveSuppressBackgroundWork) {
+            // Frame-0 parallel Gfx init: prewarm process-wide shared Vulkan renderer
+            // (seeded from persisted VkPipelineCache) and platform fonts on NuxieRuntimeLane
+            // concurrently with network sync and Play Billing warmup.
+            if (experiencesEnabled && sharedVulkanRenderer?.isRuntimeAvailable == true) {
+                sharedVulkanRenderer.prewarm(
+                    cacheStore = VkPipelineCacheStore.forCacheDir(appContext.cacheDir),
+                    startupMetrics = startupMetrics,
+                )
+            }
             syncCoordinator.startForeground()
             scheduleForegroundEventFlush(delayMillis = FOREGROUND_EVENT_FLUSH_COALESCE_MILLIS)
             producerScope.launch {

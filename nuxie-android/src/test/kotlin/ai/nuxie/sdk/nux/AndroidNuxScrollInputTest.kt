@@ -102,4 +102,39 @@ class AndroidNuxScrollInputTest {
         assertEquals(0.0, elapsedLog[2], 1e-9)
         assertEquals(0.008333333, elapsedLog[3], 1e-6)
     }
+
+    @Test
+    fun `frame loop coalesces requests while an asynchronous frame turn is in flight`() {
+        val pending = ArrayDeque<(Long) -> Unit>()
+        val deliveredTimes = mutableListOf<Long>()
+
+        val loop = AndroidNuxFrameLoop(
+            onFrame = { nanos, _ -> deliveredTimes.add(nanos) },
+            scheduleFrame = { cb -> pending.addLast(cb) },
+            coalesceWhileInFlight = true,
+        )
+
+        // Start Frame 1: leaves loop inFlight until finishFrame() is called.
+        loop.requestFrame()
+        assertEquals(1, pending.size)
+        pending.removeFirst().invoke(1_000_000_000L)
+        assertEquals(listOf(1_000_000_000L), deliveredTimes)
+
+        // Burst of touch/render requests arriving while Frame 1 is still running on the
+        // runtime lane must coalesce without scheduling extra Choreographer callbacks.
+        repeat(5) { loop.requestFrame() }
+        assertEquals(0, pending.size)
+        assertTrue(loop.isScheduled)
+
+        // Finishing Frame 1 (even with keepGoing=false) schedules exactly one fresh follow-up tick.
+        loop.finishFrame(keepGoing = false)
+        assertEquals(1, pending.size)
+        pending.removeFirst().invoke(1_048_000_000L)
+        assertEquals(listOf(1_000_000_000L, 1_048_000_000L), deliveredTimes)
+
+        // Finishing Frame 2 with keepGoing=false and no queued requests goes idle cleanly.
+        loop.finishFrame(keepGoing = false)
+        assertEquals(0, pending.size)
+        assertFalse(loop.isScheduled)
+    }
 }

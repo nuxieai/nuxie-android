@@ -112,6 +112,15 @@ internal interface AndroidNuxSegmentCallbacks {
         worldX: Float,
         worldY: Float,
     ): Int? = null
+    fun onDrawnFieldOffsetAtAsync(
+        pageShown: NuxMachineShown,
+        field: NuxieSceneObject,
+        worldX: Float,
+        worldY: Float,
+        onResult: (Int?) -> Unit,
+    ) {
+        onResult(onDrawnFieldOffsetAt(pageShown, field, worldX, worldY))
+    }
     fun onIslandUnplaced(event: NuxMachineUnplacedIsland) {}
 }
 
@@ -134,6 +143,7 @@ internal class AndroidNuxPageView(
     private val onDrawnFieldEdits: (NuxMachineShown, List<NuxiePlayerTextEdit>, Boolean, () -> Unit) -> Unit = { _, _, _, done -> done() },
     private val onIslandNaturalSize: (NuxMachineShown, NuxieSceneObject, Float?, Float?) -> Unit = { _, _, _, _ -> },
     private val onDrawnFieldOffsetAt: (NuxMachineShown, NuxieSceneObject, Float, Float) -> Int? = { _, _, _, _ -> null },
+    private val onDrawnFieldOffsetAtAsync: ((NuxMachineShown, NuxieSceneObject, Float, Float, (Int?) -> Unit) -> Unit)? = null,
     private val isInlineEmbedded: Boolean = false,
     onShimmerDrawn: (() -> Unit)? = null,
 ) : FrameLayout(context) {
@@ -491,6 +501,15 @@ internal class AndroidNuxPageView(
                 val fieldToWorld = islandsView.fieldToWorldFor(islandId)
                 val (overlayX, overlayY) = fieldToWorld?.mapPoint(localX, localY) ?: (localX to localY)
                 onDrawnFieldOffsetAt(shown, targetObj, overlayX / density, overlayY / density)
+            },
+            onOffsetAtAsync = onDrawnFieldOffsetAtAsync?.let { asyncResolver ->
+                { localX, localY, onResult ->
+                    val targetObj = drawn.fieldSceneObject ?: initialFieldObject
+                    val density = resources.displayMetrics.density.takeIf { it.isFinite() && it > 0f } ?: 1f
+                    val fieldToWorld = islandsView.fieldToWorldFor(islandId)
+                    val (overlayX, overlayY) = fieldToWorld?.mapPoint(localX, localY) ?: (localX to localY)
+                    asyncResolver(shown, targetObj, overlayX / density, overlayY / density, onResult)
+                }
             },
         )
         drawn.fieldSceneObject = initialFieldObject
@@ -2109,6 +2128,13 @@ internal class AndroidNuxSegmentHost(
                 worldX: Float,
                 worldY: Float,
             ): Int? = presenter.drawnFieldOffsetAt(pageShown, field, worldX, worldY)
+            override fun onDrawnFieldOffsetAtAsync(
+                pageShown: NuxMachineShown,
+                field: NuxieSceneObject,
+                worldX: Float,
+                worldY: Float,
+                onResult: (Int?) -> Unit,
+            ) = presenter.resolveDrawnFieldOffsetAt(pageShown, field, worldX, worldY, onResult)
             override fun onIslandUnplaced(event: NuxMachineUnplacedIsland) =
                 presenter.onIslandUnplaced(event)
         }
@@ -2417,6 +2443,9 @@ internal class AndroidNuxSegmentHost(
             },
             onDrawnFieldOffsetAt = { pageShown, field, worldX, worldY ->
                 callbacks.onDrawnFieldOffsetAt(pageShown, field, worldX, worldY)
+            },
+            onDrawnFieldOffsetAtAsync = { pageShown, field, worldX, worldY, onResult ->
+                callbacks.onDrawnFieldOffsetAtAsync(pageShown, field, worldX, worldY, onResult)
             },
             isInlineEmbedded = isInline,
             onShimmerDrawn = onShimmerDrawn,

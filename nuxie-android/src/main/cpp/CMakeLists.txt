@@ -20,4 +20,4 @@ target_compile_definitions(nuxie_runtime_android PRIVATE
     $<$<CONFIG:Debug>:NUXIE_FONT_TESTING>
     NUX_CAPI_ANDROID_VULKAN
     NUX_CAPI_ANDROID_AUTHORED_WGSL)
-target_link_libraries(nuxie_runtime_android nux_capi android log)
+target_link_libraries(nuxie_runtime_android nux_capi android jnigraphics log)

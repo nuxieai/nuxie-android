@@ -444,6 +444,18 @@ internal object NuxieRuntimeBridge {
         statusOut: IntArray,
     ): NativePlayerStepOutcome?
 
+    /**
+     * Copies tightly packed premultiplied RGBA8 bytes directly from an Android
+     * `ARGB_8888` [Bitmap] via NDK `AndroidBitmap_lockPixels`, returning `null`
+     * on non-Android host runtimes or incompatible bitmap formats.
+     */
+    external fun nativeBitmapToPremultipliedRgba(
+        bitmap: android.graphics.Bitmap,
+        expectedWidth: Int,
+        expectedHeight: Int,
+        isPremultiplied: Boolean,
+    ): ByteArray?
+
     // MARK: Android Vulkan presentation extension
 
     /**
@@ -454,6 +466,27 @@ internal object NuxieRuntimeBridge {
         pixelWidth: Int,
         pixelHeight: Int,
     ): Long
+
+    /**
+     * nux_renderer_new_android_vulkan_with_cache (dynamically resolved with clean
+     * fallback to nux_renderer_new_android_vulkan on older prebuilt runtimes) ->
+     * renderer handle (0 = failure).
+     */
+    external fun nativeRendererNewAndroidVulkanWithCache(
+        pixelWidth: Int,
+        pixelHeight: Int,
+        pipelineCacheBytes: ByteArray?,
+    ): Long
+
+    /**
+     * Copies opaque `VkPipelineCache` bytes from [renderer] up to [maxBytes] via
+     * `nux_renderer_android_vulkan_pipeline_cache_copy` (returns `null` when
+     * unsupported, empty, or over [maxBytes]).
+     */
+    external fun nativeRendererCopyPipelineCache(
+        renderer: Long,
+        maxBytes: Int,
+    ): ByteArray?
 
     external fun nativeRendererAttachSurface(renderer: Long, window: Long): Int
 

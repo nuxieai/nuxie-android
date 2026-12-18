@@ -128,6 +128,16 @@ internal interface NuxMachinePresenterEdge : NuxRecordEdge {
         worldY: Float,
     ): Int? = null
 
+    fun resolveDrawnFieldOffsetAt(
+        pageShown: NuxMachineShown,
+        field: NuxieSceneObject,
+        worldX: Float,
+        worldY: Float,
+        onResolved: (Int?) -> Unit,
+    ) {
+        onResolved(drawnFieldOffsetAt(pageShown, field, worldX, worldY))
+    }
+
     suspend fun presentationBeginInteractive(
         shown: NuxMachineShown,
         gesture: NuxMachineSwipeGesture,
@@ -1014,6 +1024,26 @@ internal class NuxMachineSheetPresenter(
         return currentEdge.drawnFieldOffsetAt(pageShown, field, worldX, worldY)
     }
 
+    /**
+     * Asynchronously hit-tests a world-space dp point inside a drawn `input` to a
+     * UTF-16 offset on the runtime lane and delivers the result back on [mainDispatcher]
+     * without blocking Android's Main thread.
+     */
+    fun resolveDrawnFieldOffsetAt(
+        pageShown: NuxMachineShown,
+        field: NuxieSceneObject,
+        worldX: Float,
+        worldY: Float,
+        onResolved: (Int?) -> Unit,
+    ) {
+        val currentEdge = activeEdge()
+        if (currentEdge == null) {
+            onResolved(null)
+            return
+        }
+        currentEdge.resolveDrawnFieldOffsetAt(pageShown, field, worldX, worldY, onResolved)
+    }
+
     private fun formatFiniteSlideNumber(value: Double): String {
         val normalized = if (value == 0.0) 0.0 else value
         return BigDecimal.valueOf(normalized).stripTrailingZeros().toPlainString()
@@ -1056,10 +1086,30 @@ internal class NuxMachineSheetPresenter(
      * afterward so native players are reconciled on the presenter thread and
      * reports are never left sitting in [reports].
      */
-    internal fun scheduleEdgeTurn(work: suspend () -> Unit) {
-        if (isEnded() || isLaneStopped()) return
-        postToLane {
-            if (isEnded() || isLaneStopped() || activeEdge() == null) return@postToLane
+    internal fun scheduleEdgeTurn(work: suspend () -> Unit) =
+        scheduleEdgeTurn(onDropped = null, work = work)
+
+    internal fun scheduleEdgeTurn(
+        onDropped: (() -> Unit)?,
+        work: suspend () -> Unit,
+    ) {
+        if (isEnded() || isLaneStopped()) {
+            onDropped?.invoke()
+            return
+        }
+        val droppedOnce = AtomicBoolean(false)
+        val notifyDropped = {
+            if (droppedOnce.compareAndSet(false, true)) {
+                onDropped?.invoke()
+            }
+        }
+        val accepted = postToLane(
+            onCancelled = { _ -> notifyDropped() },
+        ) {
+            if (isEnded() || isLaneStopped() || activeEdge() == null) {
+                notifyDropped()
+                return@postToLane
+            }
             try {
                 work()
             } finally {
@@ -1068,6 +1118,9 @@ internal class NuxMachineSheetPresenter(
                 }
             }
             readPlan()
+        }
+        if (!accepted) {
+            notifyDropped()
         }
     }
 

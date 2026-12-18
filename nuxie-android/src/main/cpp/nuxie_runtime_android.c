@@ -8,6 +8,7 @@
 //   before returning.
 
 #if defined(__ANDROID__)
+#include <android/bitmap.h>
 #include <android/native_window_jni.h>
 #endif
 #include <dlfcn.h>
@@ -4616,6 +4617,106 @@ typed_step_cleanup:
   return outcome;
 }
 
+JNIEXPORT jbyteArray JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeBitmapToPremultipliedRgba(
+    JNIEnv *env, jobject self, jobject bitmap, jint expected_width,
+    jint expected_height, jboolean is_premultiplied) {
+  (void)self;
+#if defined(__ANDROID__)
+  if (bitmap == NULL || expected_width <= 0 || expected_height <= 0) {
+    return NULL;
+  }
+  AndroidBitmapInfo info;
+  memset(&info, 0, sizeof(info));
+  if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) {
+    return NULL;
+  }
+  if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+      info.width != (uint32_t)expected_width ||
+      info.height != (uint32_t)expected_height) {
+    return NULL;
+  }
+  const size_t tight_row = (size_t)info.width * 4u;
+  if (info.stride < tight_row ||
+      info.height > SIZE_MAX / tight_row ||
+      tight_row * (size_t)info.height > (size_t)INT32_MAX) {
+    return NULL;
+  }
+  const jsize total_bytes = (jsize)(tight_row * (size_t)info.height);
+  void *locked = NULL;
+  if (AndroidBitmap_lockPixels(env, bitmap, &locked) != ANDROID_BITMAP_RESULT_SUCCESS ||
+      locked == NULL) {
+    return NULL;
+  }
+  jbyteArray out = (*env)->NewByteArray(env, total_bytes);
+  if (clear_jni_exception(env) || out == NULL) {
+    AndroidBitmap_unlockPixels(env, bitmap);
+    return NULL;
+  }
+  const uint8_t *src = (const uint8_t *)locked;
+  if (is_premultiplied) {
+    if (info.stride == tight_row) {
+      (*env)->SetByteArrayRegion(env, out, 0, total_bytes, (const jbyte *)src);
+    } else {
+      for (uint32_t y = 0; y < info.height; y++) {
+        (*env)->SetByteArrayRegion(
+            env, out, (jsize)((size_t)y * tight_row), (jsize)tight_row,
+            (const jbyte *)(src + (size_t)y * (size_t)info.stride));
+        if ((*env)->ExceptionCheck(env)) break;
+      }
+    }
+  } else {
+    uint8_t *row_buf = (uint8_t *)malloc(tight_row);
+    if (row_buf == NULL) {
+      AndroidBitmap_unlockPixels(env, bitmap);
+      (*env)->DeleteLocalRef(env, out);
+      return NULL;
+    }
+    for (uint32_t y = 0; y < info.height; y++) {
+      const uint8_t *src_row = src + (size_t)y * (size_t)info.stride;
+      for (uint32_t x = 0; x < info.width; x++) {
+        const size_t idx = (size_t)x * 4u;
+        const uint32_t a = src_row[idx + 3u];
+        if (a == 255u) {
+          row_buf[idx] = src_row[idx];
+          row_buf[idx + 1u] = src_row[idx + 1u];
+          row_buf[idx + 2u] = src_row[idx + 2u];
+          row_buf[idx + 3u] = 255u;
+        } else if (a == 0u) {
+          row_buf[idx] = 0u;
+          row_buf[idx + 1u] = 0u;
+          row_buf[idx + 2u] = 0u;
+          row_buf[idx + 3u] = 0u;
+        } else {
+          row_buf[idx] = (uint8_t)(((uint32_t)src_row[idx] * a + 127u) / 255u);
+          row_buf[idx + 1u] = (uint8_t)(((uint32_t)src_row[idx + 1u] * a + 127u) / 255u);
+          row_buf[idx + 2u] = (uint8_t)(((uint32_t)src_row[idx + 2u] * a + 127u) / 255u);
+          row_buf[idx + 3u] = (uint8_t)a;
+        }
+      }
+      (*env)->SetByteArrayRegion(
+          env, out, (jsize)((size_t)y * tight_row), (jsize)tight_row,
+          (const jbyte *)row_buf);
+      if ((*env)->ExceptionCheck(env)) break;
+    }
+    free(row_buf);
+  }
+  AndroidBitmap_unlockPixels(env, bitmap);
+  if (clear_jni_exception(env)) {
+    (*env)->DeleteLocalRef(env, out);
+    return NULL;
+  }
+  return out;
+#else
+  (void)env;
+  (void)bitmap;
+  (void)expected_width;
+  (void)expected_height;
+  (void)is_premultiplied;
+  return NULL;
+#endif
+}
+
 JNIEXPORT jlong JNICALL
 Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeRendererNewAndroidVulkan(
     JNIEnv *env, jobject self, jint pixel_width, jint pixel_height) {
@@ -4628,6 +4729,119 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeRendererNewAndroidVulkan(
       (uint32_t)pixel_width, (uint32_t)pixel_height, &renderer, &result);
   log_and_free_result("renderer_new_android_vulkan", status, result);
   return status == NUX_STATUS_OK ? as_handle(renderer) : 0;
+}
+
+JNIEXPORT jlong JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeRendererNewAndroidVulkanWithCache(
+    JNIEnv *env, jobject self, jint pixel_width, jint pixel_height,
+    jbyteArray cache_bytes) {
+  (void)self;
+  if (pixel_width <= 0 || pixel_height <= 0) return 0;
+  typedef NuxStatus (*NewAndroidVulkanWithCacheFn)(
+      uint32_t, uint32_t, const uint8_t *, size_t,
+      struct NuxAndroidVulkanRenderer **, struct NuxCapiResult **);
+  NewAndroidVulkanWithCacheFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_renderer_new_android_vulkan_with_cache");
+  if (sym != NULL) {
+    memcpy(&fn, &sym, sizeof(sym));
+  }
+
+  struct NuxAndroidVulkanRenderer *renderer = NULL;
+  struct NuxCapiResult *result = NULL;
+  NuxStatus status;
+  if (fn != NULL) {
+    jbyte *cache_data = NULL;
+    jsize cache_len = 0;
+    if (cache_bytes != NULL) {
+      cache_len = (*env)->GetArrayLength(env, cache_bytes);
+      if (clear_jni_exception(env) || cache_len < 0) {
+        cache_len = 0;
+      } else if (cache_len > 0) {
+        cache_data = (*env)->GetByteArrayElements(env, cache_bytes, NULL);
+        if (clear_jni_exception(env) || cache_data == NULL) {
+          cache_data = NULL;
+          cache_len = 0;
+        }
+      }
+    }
+    status = fn(
+        (uint32_t)pixel_width, (uint32_t)pixel_height,
+        (const uint8_t *)cache_data, (size_t)cache_len,
+        &renderer, &result);
+    if (cache_data != NULL) {
+      (*env)->ReleaseByteArrayElements(env, cache_bytes, cache_data, JNI_ABORT);
+    }
+    log_and_free_result("renderer_new_android_vulkan_with_cache", status, result);
+  } else {
+    status = nux_renderer_new_android_vulkan(
+        (uint32_t)pixel_width, (uint32_t)pixel_height, &renderer, &result);
+    log_and_free_result("renderer_new_android_vulkan", status, result);
+  }
+  return status == NUX_STATUS_OK ? as_handle(renderer) : 0;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeRendererCopyPipelineCache(
+    JNIEnv *env, jobject self, jlong renderer, jint max_bytes) {
+  (void)self;
+  if (renderer == 0 || max_bytes <= 0) return NULL;
+  typedef NuxStatus (*PipelineCacheCopyFn)(
+      const struct NuxAndroidVulkanRenderer *, uint8_t *, size_t, size_t *,
+      struct NuxCapiResult **);
+  PipelineCacheCopyFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_renderer_android_vulkan_pipeline_cache_copy");
+  if (sym == NULL) return NULL;
+  memcpy(&fn, &sym, sizeof(sym));
+
+  const struct NuxAndroidVulkanRenderer *renderer_ptr =
+      (const struct NuxAndroidVulkanRenderer *)from_handle(renderer);
+  const size_t limit = (size_t)max_bytes;
+
+  size_t required_len = 0;
+  struct NuxCapiResult *size_result = NULL;
+  NuxStatus size_status = fn(renderer_ptr, NULL, 0, &required_len, &size_result);
+  log_and_free_result("renderer_android_vulkan_pipeline_cache_size", size_status, size_result);
+  if (size_status != NUX_STATUS_OK || required_len == 0 ||
+      required_len > limit || required_len > (size_t)INT32_MAX) {
+    return NULL;
+  }
+
+  size_t capacity = required_len;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    uint8_t *buffer = malloc(capacity);
+    if (buffer == NULL) return NULL;
+    size_t copied_len = 0;
+    struct NuxCapiResult *copy_result = NULL;
+    NuxStatus copy_status = fn(renderer_ptr, buffer, capacity, &copied_len, &copy_result);
+    if (copy_status == NUX_STATUS_LIMIT_EXCEEDED) {
+      free_result(copy_result);
+      free(buffer);
+      if (copied_len == 0 || copied_len > limit || copied_len > (size_t)INT32_MAX) {
+        return NULL;
+      }
+      capacity = copied_len;
+      continue;
+    }
+    log_and_free_result("renderer_android_vulkan_pipeline_cache_copy", copy_status, copy_result);
+    if (copy_status != NUX_STATUS_OK || copied_len == 0 ||
+        copied_len > capacity || copied_len > (size_t)INT32_MAX) {
+      free(buffer);
+      return NULL;
+    }
+    jbyteArray out = (*env)->NewByteArray(env, (jsize)copied_len);
+    if (clear_jni_exception(env) || out == NULL) {
+      free(buffer);
+      return NULL;
+    }
+    (*env)->SetByteArrayRegion(env, out, 0, (jsize)copied_len, (const jbyte *)buffer);
+    free(buffer);
+    if (clear_jni_exception(env)) {
+      (*env)->DeleteLocalRef(env, out);
+      return NULL;
+    }
+    return out;
+  }
+  return NULL;
 }
 
 #if defined(__ANDROID__)
@@ -4665,6 +4879,13 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeRendererResize(
   return (jint)status;
 }
 
+/* Distinct from -NuxStatus (-1..-11) so Kotlin can separate window-local
+ * ANativeWindow blit failures from Vulkan device loss in render_player,
+ * and fatal headless resize failures on copy-path attachment from window-local
+ * surface attach failures. */
+#define NUX_ANDROID_COPY_WINDOW_ERROR (-100)
+#define NUX_ANDROID_ATTACH_RESIZE_ERROR_BASE (-200)
+
 static jint blit_android_vulkan_frame(
     ANativeWindow *window, const struct NuxAndroidVulkanFrame *frame) {
   const uint32_t width = nux_android_vulkan_frame_width(frame);
@@ -4690,19 +4911,19 @@ static jint blit_android_vulkan_frame(
   if (ANativeWindow_setBuffersGeometry(window, (int32_t)width,
                                        (int32_t)height,
                                        WINDOW_FORMAT_RGBA_8888) != 0) {
-    return -((jint)NUX_STATUS_RUNTIME_ERROR);
+    return (jint)NUX_ANDROID_COPY_WINDOW_ERROR;
   }
 
   ANativeWindow_Buffer buffer;
   if (ANativeWindow_lock(window, &buffer, NULL) != 0) {
-    return -((jint)NUX_STATUS_RUNTIME_ERROR);
+    return (jint)NUX_ANDROID_COPY_WINDOW_ERROR;
   }
 
   jint outcome = 1;
   if (buffer.bits == NULL || buffer.format != WINDOW_FORMAT_RGBA_8888 ||
       buffer.width < (int32_t)width ||
       buffer.height < (int32_t)height || buffer.stride < (int32_t)width) {
-    outcome = -((jint)NUX_STATUS_RUNTIME_ERROR);
+    outcome = (jint)NUX_ANDROID_COPY_WINDOW_ERROR;
   } else {
     const size_t destination_stride = (size_t)buffer.stride * 4u;
     uint8_t *destination = (uint8_t *)buffer.bits;
@@ -4713,7 +4934,7 @@ static jint blit_android_vulkan_frame(
   }
 
   if (ANativeWindow_unlockAndPost(window) != 0) {
-    outcome = -((jint)NUX_STATUS_RUNTIME_ERROR);
+    outcome = (jint)NUX_ANDROID_COPY_WINDOW_ERROR;
   }
   return outcome;
 }
@@ -4772,7 +4993,9 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeRendererAttachSurface(
       (struct NuxAndroidVulkanRenderer *)from_handle(renderer),
       (uint32_t)width, (uint32_t)height, &result);
   log_and_free_result("renderer_android_vulkan_resize", status, result);
-  return status == NUX_STATUS_OK ? -1 : (jint)status;
+  return status == NUX_STATUS_OK
+      ? -1
+      : (jint)(NUX_ANDROID_ATTACH_RESIZE_ERROR_BASE - (jint)status);
 }
 
 JNIEXPORT jint JNICALL
