@@ -2934,12 +2934,27 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerSetReduceMotion(
     JNIEnv *env, jobject self, jlong player, jboolean reduce_motion) {
   (void)env;
   (void)self;
-  typedef NuxStatus (*SetReduceMotionFn)(struct NuxPlayer *, bool);
+  typedef NuxStatus (*SetReduceMotionFn)(struct NuxPlayer *, uint8_t);
   void *sym = resolve_nux_capi_ext_symbol("nux_player_set_reduce_motion");
   if (sym == NULL) return NUX_STATUS_OK;
   SetReduceMotionFn fn = NULL;
   memcpy(&fn, &sym, sizeof(sym));
-  return (jint)fn((struct NuxPlayer *)from_handle(player), reduce_motion == JNI_TRUE);
+  return (jint)fn((struct NuxPlayer *)from_handle(player),
+                  reduce_motion == JNI_TRUE ? 1 : 0);
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerSetReduceTransparency(
+    JNIEnv *env, jobject self, jlong player, jboolean reduce_transparency) {
+  (void)env;
+  (void)self;
+  typedef NuxStatus (*SetReduceTransparencyFn)(struct NuxPlayer *, uint8_t);
+  void *sym = resolve_nux_capi_ext_symbol("nux_player_set_reduce_transparency");
+  if (sym == NULL) return NUX_STATUS_OK;
+  SetReduceTransparencyFn fn = NULL;
+  memcpy(&fn, &sym, sizeof(sym));
+  return (jint)fn((struct NuxPlayer *)from_handle(player),
+                  reduce_transparency == JNI_TRUE ? 1 : 0);
 }
 
 JNIEXPORT jint JNICALL

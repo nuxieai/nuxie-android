@@ -47,13 +47,23 @@ class AndroidNuxEnvironmentTest {
 
         // System animator scale == 0f reports reduceMotion = true when no override is set.
         Settings.Global.putFloat(base.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 0f)
+        Settings.Global.putInt(base.contentResolver, "disable_window_blurs", 1)
         val systemReduced = NuxMachineEnvironment.fromContext(
             context = base,
             colorSchemeMode = NuxMachineColorSchemeMode.DARK,
         )
         assertTrue(systemReduced.dark)
         assertTrue(systemReduced.reduceMotion)
+        assertTrue(systemReduced.reduceTransparency)
         Settings.Global.putFloat(base.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+        Settings.Global.putInt(base.contentResolver, "disable_window_blurs", 0)
+
+        val explicitTransparency = NuxMachineEnvironment.fromContext(
+            context = base,
+            reducesTransparency = true,
+        )
+        assertFalse(systemDark.reduceTransparency)
+        assertTrue(explicitTransparency.reduceTransparency)
     }
 
     @Test

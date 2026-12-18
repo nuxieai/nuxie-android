@@ -47,6 +47,7 @@ internal data class NuxMachineEnvironment(
     val styleWeights: List<Double>,
     val platformControls: Boolean = true,
     val reduceMotion: Boolean = false,
+    val reduceTransparency: Boolean = false,
     val locale: String = defaultLocaleTag(),
     val platform: String = PLATFORM_ANDROID,
 ) {
@@ -60,6 +61,7 @@ internal data class NuxMachineEnvironment(
             fontScale: Double = 1.0,
             fontWeightAdjustment: Int = 0,
             reduceMotion: Boolean = false,
+            reduceTransparency: Boolean = false,
             platformControls: Boolean = true,
             locale: String = defaultLocaleTag(),
             platform: String = PLATFORM_ANDROID,
@@ -75,6 +77,7 @@ internal data class NuxMachineEnvironment(
                 },
                 platformControls = platformControls,
                 reduceMotion = reduceMotion,
+                reduceTransparency = reduceTransparency,
                 locale = locale,
                 platform = platform,
             )
@@ -84,6 +87,7 @@ internal data class NuxMachineEnvironment(
             context: Context,
             colorSchemeMode: NuxMachineColorSchemeMode = NuxMachineColorSchemeMode.SYSTEM,
             reducesMotion: Boolean? = null,
+            reducesTransparency: Boolean? = null,
             platformControls: Boolean = true,
             locale: String? = null,
         ): NuxMachineEnvironment {
@@ -101,12 +105,14 @@ internal data class NuxMachineEnvironment(
             }
             val weightAdjustment = readFontWeightAdjustment(config)
             val reducedMotion = reducesMotion ?: readSystemReduceMotion(context)
+            val reducedTransparency = reducesTransparency ?: readSystemReduceTransparency(context)
             val resolvedLocale = locale ?: readLocaleTag(config)
             return default(
                 dark = dark,
                 fontScale = fontScale,
                 fontWeightAdjustment = weightAdjustment,
                 reduceMotion = reducedMotion,
+                reduceTransparency = reducedTransparency,
                 platformControls = platformControls,
                 locale = resolvedLocale,
                 platform = PLATFORM_ANDROID,
@@ -143,6 +149,12 @@ internal data class NuxMachineEnvironment(
                 )
             }.getOrDefault(1f)
             return setting == 0f
+        }
+
+        private fun readSystemReduceTransparency(context: Context): Boolean {
+            return runCatching {
+                Settings.Global.getInt(context.contentResolver, "disable_window_blurs", 0) != 0
+            }.getOrDefault(false)
         }
     }
 }
