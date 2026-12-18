@@ -4,6 +4,7 @@ import ai.nuxie.sdk.network.HttpCancellation
 import ai.nuxie.sdk.network.HttpTransport
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -110,6 +111,7 @@ internal class NuxFiles(
     private val directory: File,
     private val transport: HttpTransport,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val renameAtomically: (File, File) -> Boolean = NuxDisk::defaultRenameAtomically,
 ) {
     private class Fetch(
         val work: Deferred<File>,
@@ -121,29 +123,47 @@ internal class NuxFiles(
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val fetching = mutableMapOf<String, Fetch>()
     private val lastPromotedEpoch = mutableMapOf<String, Long>()
+    private val verifiedInProcess = hashSetOf<String>()
+    private val durableInProcess = hashSetOf<String>()
     private var promotionEpoch = 0L
     private var closed = false
 
-    suspend fun ensure(key: String, sha256: String, sizeBytes: Long, base: URI): File {
+    suspend fun ensure(
+        key: String,
+        sha256: String,
+        sizeBytes: Long,
+        base: URI,
+        durable: Boolean = false,
+    ): File {
         require(SHA256_REGEX.matches(sha256)) { "sha256 must be 64 lowercase hex digits" }
         require(sizeBytes >= 0L) { "sizeBytes must be non-negative" }
 
         val destination = place(sha256)
-        if (destination.isFile) return destination
+        if (hasReusableCachedFile(destination, sha256, sizeBytes, durable)) return destination
 
         val source = resolve(key = key, base = base)
         val ask = UUID.randomUUID()
         val fetch: Fetch = synchronized(lock) {
-            if (destination.isFile) return destination
+            if (isVerifiedCachedFileLocked(destination, sha256, sizeBytes, durable)) return destination
             if (closed) throw CancellationException("NuxFiles is closed")
             fetching.getOrPut(sha256) {
                 val cancellation = HttpCancellation()
                 val work = scope.async {
+                    // Validate any pre-existing file from a prior process once inside this
+                    // deduplicated fetch lane; if power loss left it truncated or zero-filled,
+                    // evict and re-download cleanly.
+                    if (verifyPreexistingCacheHit(destination, sha256, sizeBytes)) {
+                        if (durable) {
+                            ensureDurableFile(destination, sha256)
+                        }
+                        return@async destination
+                    }
                     downloadAndPromote(
                         source = source,
                         destination = destination,
                         expectedSha256 = sha256,
                         expectedSize = sizeBytes,
+                        durable = durable,
                         cancellation = cancellation,
                     )
                 }
@@ -151,8 +171,8 @@ internal class NuxFiles(
             }.also { it.asks.add(ask) }
         }
 
-        try {
-            return fetch.work.await()
+        val ensured = try {
+            fetch.work.await()
         } catch (cancel: CancellationException) {
             val stoppedWork = leave(sha256, fetch, ask, stopping = true)
             if (stoppedWork != null) {
@@ -164,6 +184,10 @@ internal class NuxFiles(
         } finally {
             leave(sha256, fetch, ask, stopping = false)
         }
+        if (durable) {
+            ensureDurableFile(ensured, sha256)
+        }
+        return ensured
     }
 
     private fun leave(sha256: String, fetch: Fetch, ask: UUID, stopping: Boolean): Deferred<File>? {
@@ -187,6 +211,7 @@ internal class NuxFiles(
         destination: File,
         expectedSha256: String,
         expectedSize: Long,
+        durable: Boolean,
         cancellation: HttpCancellation,
     ): File = withContext(ioDispatcher) {
         destination.parentFile?.mkdirs()
@@ -196,7 +221,7 @@ internal class NuxFiles(
             if (source.scheme.equals("file", ignoreCase = true)) {
                 val sourceFile = File(source)
                 FileInputStream(sourceFile).use { input ->
-                    copyVerified(input, tempFile, expectedSize, expectedSha256)
+                    copyVerified(input, tempFile, expectedSize, expectedSha256, syncToDisk = durable)
                 }
             } else {
                 val request = HttpTransport.Request(
@@ -215,11 +240,15 @@ internal class NuxFiles(
                     if (declaredLength != null && declaredLength > expectedSize) {
                         throw NuxFileFault.SizeMismatch(expected = expectedSize, actual = declaredLength)
                     }
-                    copyVerified(response.body, tempFile, expectedSize, expectedSha256)
+                    copyVerified(response.body, tempFile, expectedSize, expectedSha256, syncToDisk = durable)
                 }
             }
             synchronized(lock) {
-                promoteAtomically(tempFile, destination)
+                promoteAtomicallyLocked(tempFile, destination, expectedSha256, expectedSize)
+                verifiedInProcess.add(expectedSha256)
+                if (durable) {
+                    durableInProcess.add(expectedSha256)
+                }
                 promotionEpoch++
                 lastPromotedEpoch[expectedSha256] = promotionEpoch
             }
@@ -236,6 +265,7 @@ internal class NuxFiles(
         tempFile: File,
         expectedSize: Long,
         expectedSha256: String,
+        syncToDisk: Boolean,
     ) {
         val digest = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(16 * 1024)
@@ -252,24 +282,125 @@ internal class NuxFiles(
                 digest.update(buffer, 0, read)
                 output.write(buffer, 0, read)
             }
-            output.fd.sync()
+            // Replaceable media assets skip per-asset fsync (content-addressed cache self-heals on crash).
+            // Compiled plans (`syncToDisk = true`) retain fsync so superseded sessions can still drain
+            // uncaptured tracks after sudden power loss.
+            if (syncToDisk) {
+                output.fd.sync()
+            }
         }
         if (total != expectedSize) {
             throw NuxFileFault.SizeMismatch(expected = expectedSize, actual = total)
         }
-        val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+        val actualSha = NuxDisk.bytesToHex(digest.digest())
         if (actualSha != expectedSha256) {
             throw NuxFileFault.DigestMismatch(expected = expectedSha256, actual = actualSha)
         }
     }
 
-    private fun promoteAtomically(tempFile: File, destination: File) {
-        if (destination.isFile) {
+    private suspend fun ensureDurableFile(destination: File, sha256: String) {
+        val alreadyDurable = synchronized(lock) { sha256 in durableInProcess }
+        if (alreadyDurable || !destination.isFile) return
+        withContext(ioDispatcher) {
+            FileInputStream(destination).use { input ->
+                input.fd.sync()
+            }
+            synchronized(lock) {
+                if (destination.isFile) {
+                    durableInProcess.add(sha256)
+                }
+            }
+        }
+    }
+
+    private fun hasReusableCachedFile(
+        destination: File,
+        sha256: String,
+        expectedSize: Long,
+        durable: Boolean,
+    ): Boolean = synchronized(lock) {
+        isVerifiedCachedFileLocked(destination, sha256, expectedSize, durable)
+    }
+
+    private fun isVerifiedCachedFileLocked(
+        destination: File,
+        sha256: String,
+        expectedSize: Long,
+        durable: Boolean,
+    ): Boolean {
+        if (!destination.isFile) return false
+        if (durable && sha256 !in durableInProcess) return false
+        // Already digest-verified in this process: never evict valid content-addressed files
+        // even if another publication declares a mismatched sizeBytes.
+        if (sha256 in verifiedInProcess) return true
+        // Files larger than declared size are returned to callers so defense-in-depth
+        // limit/integrity checks in NuxByteSource can diagnose manifest vs on-disk mismatches.
+        return destination.length() > expectedSize
+    }
+
+    private suspend fun verifyPreexistingCacheHit(
+        destination: File,
+        expectedSha256: String,
+        expectedSize: Long,
+    ): Boolean = withContext(ioDispatcher) {
+        if (!destination.isFile) return@withContext false
+        if (destination.length() > expectedSize) return@withContext true
+        val digestMatches = try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(16 * 1024)
+            var total = 0L
+            FileInputStream(destination).use { input ->
+                while (true) {
+                    kotlin.coroutines.coroutineContext.ensureActive()
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    total += read
+                    if (total > expectedSize) return@withContext true
+                    digest.update(buffer, 0, read)
+                }
+                NuxDisk.bytesToHex(digest.digest()) == expectedSha256
+            }
+        } catch (cancelled: CancellationException) {
+            // Never evict a cached asset when verification was cancelled by caller teardown.
+            throw cancelled
+        } catch (missing: FileNotFoundException) {
+            // Concurrent prune removed the file before verification opened it; proceed to download.
+            if (!destination.isFile) return@withContext false
+            throw missing
+        }
+        if (digestMatches) {
+            synchronized(lock) {
+                if (destination.isFile) {
+                    verifiedInProcess.add(expectedSha256)
+                }
+            }
+            true
+        } else {
+            // Only evict when a completed hash check proves corruption (truncated or zero-filled
+            // crash residue), never on transient read errors or mismatched manifest sizes.
+            synchronized(lock) {
+                verifiedInProcess.remove(expectedSha256)
+                durableInProcess.remove(expectedSha256)
+                if (destination.isFile) {
+                    destination.delete()
+                }
+            }
+            false
+        }
+    }
+
+    private fun promoteAtomicallyLocked(
+        tempFile: File,
+        destination: File,
+        expectedSha256: String,
+        expectedSize: Long,
+    ) {
+        if (destination.isFile && expectedSha256 in verifiedInProcess && destination.length() == expectedSize) {
             tempFile.delete()
             return
         }
-        if (!tempFile.renameTo(destination)) {
-            if (destination.isFile) {
+        if (!renameAtomically(tempFile, destination)) {
+            if (destination.isFile && expectedSha256 in verifiedInProcess && destination.length() == expectedSize) {
                 tempFile.delete()
                 return
             }
@@ -333,6 +464,8 @@ internal class NuxFiles(
                 if (name !in fetching && promotedAt <= pruneStartEpoch) {
                     if (kept.removeUnlessNamed(name, file)) {
                         lastPromotedEpoch.remove(name)
+                        verifiedInProcess.remove(name)
+                        durableInProcess.remove(name)
                     }
                 }
             }
@@ -355,6 +488,8 @@ internal class NuxFiles(
                 destination.delete()
             }
             lastPromotedEpoch.remove(sha256)
+            verifiedInProcess.remove(sha256)
+            durableInProcess.remove(sha256)
         }
     }
 

@@ -268,11 +268,7 @@ class NuxSession internal constructor(
                 var restoredDiskBytes: ByteArray? = null
                 if (persistenceFile != null) {
                     val kept = withContext(presenterDispatcher) {
-                        if (persistenceFile.isFile) {
-                            runCatching { persistenceFile.readBytes() }.getOrNull()
-                        } else {
-                            null
-                        }
+                        NuxCheckpointWriter.readBytesSynchronized(persistenceFile)
                     }
                     if (kept != null && kept.isNotEmpty()) {
                         try {
@@ -323,6 +319,8 @@ class NuxSession internal constructor(
                     store = NuxStandaloneFallbackStore,
                     byteSource = bundle.asMachineByteSource(),
                     keepDisk = writer?.let { w -> { bytes: ByteArray -> w.writeIfActive(bytes) } },
+                    onDiskSnapshotCaptured = writer?.let { w -> { bytes: ByteArray -> w.recordPendingSnapshotIfActive(bytes) } },
+                    onDiskPersistFailed = writer?.let { w -> { w.discardPendingSnapshots() } },
                     tracked = {},
                     serverCall = {},
                     onReport = { report -> handleEdgeReport(report) },

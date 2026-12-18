@@ -87,6 +87,9 @@ internal interface NuxRecordEdge {
         block: (NuxMachineSession) -> T,
     ): NuxEdgeDelivery<T>
 
+    /** Suspends until all disk writes enqueued by deliveries on this edge have completed. */
+    suspend fun flushDisk() {}
+
     /** Closes the edge and returns ownership of the session back to [NuxDevice]. */
     suspend fun close()
 }
@@ -169,6 +172,7 @@ internal data class NuxRecordPresenterRequest(
     val onDownloadChanged: (Boolean) -> Unit,
     val onIslandUnplaced: (NuxMachineUnplacedIsland) -> Unit = {},
     val onOpenWebSurface: (suspend (NuxWebSurfaceOpenRequest) -> Boolean)? = null,
+    val diskPersistLane: NuxDurableDiskLane? = null,
 )
 
 /** Creates a [NuxRecordPresenter] for a record, or returns `null` if no host UI is available. */

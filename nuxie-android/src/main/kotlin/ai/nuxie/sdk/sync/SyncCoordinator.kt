@@ -1,6 +1,7 @@
 package ai.nuxie.sdk.sync
 
 import ai.nuxie.sdk.logging.NuxieLog
+import ai.nuxie.sdk.nux.NuxStartupMetrics
 import java.net.URL
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -86,6 +87,7 @@ internal class SyncCoordinator(
     haveProvider: HaveProvider? = null,
     backgroundDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val nowMillis: () -> Long = System::currentTimeMillis,
+    private val startupMetrics: NuxStartupMetrics? = null,
 ) {
     /** Default environment for `NuxPublication` manifests that omit `environment`. */
     val defaultPublicationEnvironment: String
@@ -865,6 +867,7 @@ internal class SyncCoordinator(
         )
 
         return try {
+            startupMetrics?.markSyncStarted()
             val response = api.sync(request, baseUrl = batch.state.home)
             checkGeneration(generation)
             clearRetryNotBefore()
@@ -884,6 +887,7 @@ internal class SyncCoordinator(
                 )
                 val promoted = runCatching { store.reconcileEdgeEventsWithPublished() }.getOrDefault(0)
                 publish(committed.snapshot)
+                startupMetrics?.markSyncFinished()
                 committed to promoted
             }
             loop.totalAcknowledgedEvents += applied.acknowledgedEventCount

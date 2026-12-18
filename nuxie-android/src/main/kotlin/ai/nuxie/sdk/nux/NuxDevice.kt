@@ -95,50 +95,51 @@ internal class NuxDiskFence(
         }
     }
 
-    fun write(bytes: ByteArray, disk: NuxDisk, kept: NuxDisk.Kept): WriteResult {
-        synchronized(lock) {
-            if (!open) return WriteResult(changed = false, held = false)
-            val previous = last
-            val isNew = previous == null || !previous.contentEquals(bytes)
-            // Skip only when the exact bytes are already durably held on disk; if a previous
-            // write of these bytes failed (`held == false`), retry once storage recovers.
-            if (!isNew && held) {
-                return WriteResult(changed = false, held = true)
-            }
-            last = bytes.copyOf()
-            held = false
-            try {
-                if (!described) {
-                    // If an older file exists for a different install or session, remove it
-                    // before writing `.about` so a crash or failed write between `.about` and
-                    // session bytes can never label old bytes as belonging to the new install.
-                    if (disk.read(kept) != null) {
-                        val existing = disk.readAbout(kept)
-                        if (existing?.installId != installId || existing?.sessionId != sessionId) {
-                            disk.remove(kept)
-                        }
-                    }
-                    disk.describe(
-                        kept = kept,
-                        sessionId = sessionId,
-                        installId = installId,
-                    )
-                    described = true
+    fun write(bytes: ByteArray, disk: NuxDisk, kept: NuxDisk.Kept): WriteResult =
+        disk.runOnDurableLaneBlocking {
+            synchronized(lock) {
+                if (!open) return@runOnDurableLaneBlocking WriteResult(changed = false, held = false)
+                val previous = last
+                val isNew = previous == null || !previous.contentEquals(bytes)
+                // Skip only when the exact bytes are already durably held on disk; if a previous
+                // write of these bytes failed (`held == false`), retry once storage recovers.
+                if (!isNew && held) {
+                    return@runOnDurableLaneBlocking WriteResult(changed = false, held = true)
                 }
-                disk.write(bytes, asKept = kept)
-                held = true
-            } catch (error: Throwable) {
-                if (error is CancellationException) throw error
-                NuxieLog.e(
-                    LOG_TAG,
-                    "Failed to persist Nux device disk",
-                    error,
-                    NuxieLog.sensitive("experienceId", kept.experience),
-                )
+                last = bytes.copyOf()
+                held = false
+                try {
+                    if (!described) {
+                        // If an older file exists for a different install or session, remove it
+                        // before writing `.about` so a crash or failed write between `.about` and
+                        // session bytes can never label old bytes as belonging to the new install.
+                        if (disk.read(kept) != null) {
+                            val existing = disk.readAbout(kept)
+                            if (existing?.installId != installId || existing?.sessionId != sessionId) {
+                                disk.remove(kept)
+                            }
+                        }
+                        disk.describe(
+                            kept = kept,
+                            sessionId = sessionId,
+                            installId = installId,
+                        )
+                        described = true
+                    }
+                    disk.write(bytes, asKept = kept)
+                    held = true
+                } catch (error: Throwable) {
+                    if (error is CancellationException) throw error
+                    NuxieLog.e(
+                        LOG_TAG,
+                        "Failed to persist Nux device disk",
+                        error,
+                        NuxieLog.sensitive("experienceId", kept.experience),
+                    )
+                }
+                WriteResult(changed = isNew, held = held)
             }
-            return WriteResult(changed = isNew, held = held)
         }
-    }
 
     fun close() {
         synchronized(lock) {
@@ -912,9 +913,20 @@ internal class NuxDevice(
         }
     }
 
-    fun end() {
+    internal suspend fun awaitHandingBack() = withContext(actorDispatcher) {
+        while (true) {
+            val pending = handingBack ?: break
+            pending.join()
+            if (handingBack === pending) handingBack = null
+        }
+    }
+
+    /**
+     * Cancels in-flight sync walks and prevents new session activity during normal
+     * shutdown while keeping [fence] open until already-accepted edge writes drain.
+     */
+    internal fun beginShutdown() {
         ended = true
-        fence.close()
         val jobs = underWay.values.toList()
         underWay.clear()
         jobs.forEach { it.cancel() }
@@ -931,6 +943,11 @@ internal class NuxDevice(
         onCopy = null
         onLetGo = null
         onAsked = null
+    }
+
+    fun end() {
+        beginShutdown()
+        fence.close()
         if (edge == null) {
             runCatching { session.close() }
         }
@@ -2779,13 +2796,20 @@ internal class NuxDevice(
             val activePresenter = presenter
             if (activePresenter != null) {
                 when (val answered = activePresenter.server(admitted = admitted, block = body)) {
-                    is NuxPresenterDelivery.Delivered -> return NuxEdgeDelivery.Delivered(answered.value)
+                    is NuxPresenterDelivery.Delivered -> {
+                        currentEdge.flushDisk()
+                        return NuxEdgeDelivery.Delivered(answered.value)
+                    }
                     NuxPresenterDelivery.Dropped -> return NuxEdgeDelivery.Dropped
                     NuxPresenterDelivery.Unavailable -> Unit
                 }
             }
             val now = clockMillis()
-            return currentEdge.server(nowMillis = now, admitted = admitted) { s -> body(s, now) }
+            val delivered = currentEdge.server(nowMillis = now, admitted = admitted) { s -> body(s, now) }
+            if (delivered is NuxEdgeDelivery.Delivered) {
+                currentEdge.flushDisk()
+            }
+            return delivered
         }
         if (!admitted()) return NuxEdgeDelivery.Dropped
         return try {

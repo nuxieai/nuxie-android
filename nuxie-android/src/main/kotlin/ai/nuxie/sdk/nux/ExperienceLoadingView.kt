@@ -17,13 +17,18 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /** A transparent loading overlay. The container alone owns the authenticated ground color. */
-internal class ExperienceLoadingView(context: Context, backgroundColor: Int) : View(context), AutoCloseable {
+internal class ExperienceLoadingView(
+    context: Context,
+    backgroundColor: Int,
+    private val onShimmerDrawn: (() -> Unit)? = null,
+) : View(context), AutoCloseable {
     private val paint = Paint()
     private val transform = Matrix()
     private var gradient: LinearGradient? = null
     private var reducedMotion = true
     private var active = false
     private var closed = false
+    private var shimmerDrawnReported = false
     private var preference: ExperienceReducedMotion? = null
     private val highlight = loadingHighlight(backgroundColor)
     private val animator = ValueAnimator.ofFloat(0f, 1f).apply {
@@ -96,6 +101,12 @@ internal class ExperienceLoadingView(context: Context, backgroundColor: Int) : V
         shader.setLocalMatrix(transform)
         paint.shader = shader
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
+        // Only count shimmer once the non-transparent highlight band actually enters the
+        // viewport (progress == 0f and 1f place the band completely outside the corners).
+        if (!shimmerDrawnReported && progress > 0f && progress < 1f) {
+            shimmerDrawnReported = true
+            onShimmerDrawn?.invoke()
+        }
     }
 
     override fun close() {

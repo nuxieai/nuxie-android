@@ -669,7 +669,7 @@ internal class NuxStandalonePresentationController(
                         session = nativeSession,
                         store = NuxStandaloneFallbackStore,
                         byteSource = loadedBundle.asMachineByteSource(),
-                        keepDisk = keepDisk,
+                        keepDisk = writer?.let { w -> { bytes: ByteArray -> w.writeIfActive(bytes) } },
                         tracked = {},
                         serverCall = {},
                         onReport = onReport,
@@ -703,6 +703,10 @@ internal class NuxStandalonePresentationController(
                             allowsHostExterns = loadedBundle.allowsHostExterns,
                         ),
                         renderPages = true,
+                        onDiskSnapshotCaptured = writer?.let { w ->
+                            { bytes: ByteArray -> w.recordPendingSnapshotIfActive(bytes) }
+                        },
+                        onDiskPersistFailed = writer?.let { w -> { w.discardPendingSnapshots() } },
                     )
                     activeNativeEdge = nativeEdge
                     nativeEdge

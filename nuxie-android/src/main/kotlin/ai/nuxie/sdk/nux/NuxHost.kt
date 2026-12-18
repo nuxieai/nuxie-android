@@ -196,6 +196,7 @@ internal class NuxHost(
     private var timeZoneHandle: NuxTimeZoneHandle? = null
     private var online: Boolean? = null
     private var tracks: NuxTracks? = null
+    private var activeDisk: NuxDisk? = null
 
     @Volatile
     var recordsStarted: Int = 0
@@ -204,6 +205,7 @@ internal class NuxHost(
     override suspend fun begin(services: NuxExperienceServices) = withContext(actorDispatcher) {
         if (this@NuxHost.services != null) return@withContext
         this@NuxHost.services = services
+        activeDisk = NuxDisk(File(services.directory, "disk"))
         tracks = services.tracks?.let {
             NuxTracks(
                 service = it,
@@ -486,13 +488,9 @@ internal class NuxHost(
         if (deviceSync != null && providerOwner != null) {
             deviceSync.setHaveProvider(null, owner = providerOwner)
         }
-        endingAll = true
-        settle()
-        endDevices { true }
-        for (listing in openListings()) {
-            listing.closing = true
-            listing.fetching.forEach { it.cancel() }
-        }
+        // Stop accepting new deliveries and close active records/walks BEFORE retiring
+        // device disk fences so already-accepted async checkpoint writes & tracks drain durably.
+        endingAll = false
         wanted = Wanted.Unheard
         here = null
         hereDistinctId = null
@@ -512,15 +510,33 @@ internal class NuxHost(
         timeZoneHandle?.stop()
         timeZoneHandle = null
         online = null
+        for (record in records.toList()) {
+            if (!record.closing) close(record)
+        }
+        for (device in devices.values.toList()) {
+            device.beginShutdown()
+        }
+        for (listing in openListings()) {
+            listing.closing = true
+            listing.fetching.forEach { it.cancel() }
+        }
         services = null
         activeFiles.close()
         settle()
         for (record in records.toList()) {
             record.ending.await()
         }
+        for (device in devices.values.toList()) {
+            device.awaitHandingBack()
+        }
+        activeDisk?.flush()
+        endDevices { true }
         for (listing in listed.toList()) {
             listing.ending.await()
         }
+        val closingDisk = activeDisk
+        activeDisk = null
+        closingDisk?.close()
         tracks?.drain()
         tracks = null
         pruning?.join()
@@ -588,6 +604,7 @@ internal class NuxHost(
             pruneJob?.join()
             startJobs.forEach { it.join() }
             activeDevices.forEach { it.waitForAllWalks() }
+            activeDisk?.flush()
             val stillBusy = listed.any { l -> l.fetching.any { it.isActive } } ||
                 (pruning?.isActive == true) ||
                 records.any { it.startJob?.isActive == true }
@@ -977,6 +994,7 @@ internal class NuxHost(
                         }
                     }
                 },
+                diskPersistLane = disk(activeServices).durableLane,
             ),
         )
         if (presenter == null) {
@@ -1513,6 +1531,7 @@ internal class NuxHost(
                         sha256 = publication.plan.sha256,
                         sizeBytes = publication.plan.sizeBytes,
                         base = base,
+                        durable = true,
                     )
                     planFile.readBytes()
                 }
@@ -1645,8 +1664,11 @@ internal class NuxHost(
 
     private fun currentlyOnline(): Boolean = online ?: (connectionHandle?.currentlyOnline ?: true)
 
-    private fun disk(activeServices: NuxExperienceServices): NuxDisk =
-        NuxDisk(File(activeServices.directory, "disk"))
+    private fun disk(activeServices: NuxExperienceServices): NuxDisk {
+        val existing = activeDisk
+        if (existing != null) return existing
+        return NuxDisk(File(activeServices.directory, "disk")).also { activeDisk = it }
+    }
 
     companion object {
         private const val LOG_TAG = "NuxHost"

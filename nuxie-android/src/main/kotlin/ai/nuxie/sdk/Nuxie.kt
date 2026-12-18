@@ -18,6 +18,7 @@ import ai.nuxie.sdk.identity.IdentityService
 import ai.nuxie.sdk.logging.NuxieLog as Log
 import ai.nuxie.sdk.nux.ExperienceAddresses
 import ai.nuxie.sdk.nux.NuxEvent
+import ai.nuxie.sdk.nux.NuxStartupMetrics
 import ai.nuxie.sdk.nux.NuxWithdrawal
 import ai.nuxie.sdk.sync.SyncUuid
 import ai.nuxie.sdk.webfunnel.WebClaimRedemptionResult
@@ -101,6 +102,8 @@ object Nuxie {
      * Repeated setup, including during teardown, is ignored. Await shutdown before setting up again.
      */
     fun setup(context: Context, configuration: NuxieConfiguration) {
+        val configureStartedAtNanos = NuxStartupMetrics.defaultElapsedNanos()
+        val configureStartedAtEpochMillis = System.currentTimeMillis()
         val installed = lifecycle.install(create = {
             val trimmedKey = configuration.apiKey.trim()
             require(trimmedKey.isNotEmpty()) { "apiKey must not be blank." }
@@ -135,6 +138,8 @@ object Nuxie {
                     overrides = overridesForTesting ?: NuxieCore.Overrides(),
                     construction = construction,
                     instanceId = coreInstanceId,
+                    configureStartedAtNanos = configureStartedAtNanos,
+                    configureStartedAtEpochMillis = configureStartedAtEpochMillis,
                     onWebClaimRedeemed = { result, expectedPersonGeneration ->
                         deliverWebClaimRedeemed(
                             result = result,
