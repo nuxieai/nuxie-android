@@ -989,7 +989,7 @@ internal class AndroidNuxSegmentDialog(
         fun cancelActiveDrag() {
             cancelSettleAnimator()
             if (dragging) {
-                finishDrag(allowDismiss = false, releaseVelocityPxPerSec = 0f)
+                finishDrag(allowDismiss = false, releaseVelocityPxPerSec = 0f, immediateReset = true)
             } else {
                 recycleVelocityTracker()
                 translationY = 0f
@@ -1045,7 +1045,7 @@ internal class AndroidNuxSegmentDialog(
         override fun onTouchEvent(event: MotionEvent): Boolean {
             if (!isSheet || NuxMachineModalReason.LOADING in modalReasons) {
                 if (dragging) {
-                    finishDrag(allowDismiss = false, releaseVelocityPxPerSec = 0f)
+                    finishDrag(allowDismiss = false, releaseVelocityPxPerSec = 0f, immediateReset = true)
                     return true
                 }
                 return false
@@ -1129,7 +1129,7 @@ internal class AndroidNuxSegmentDialog(
          */
         private fun springBackToRest(startY: Float, velocityPxPerSec: Float) {
             cancelSettleAnimator()
-            if (abs(startY) < 0.5f && abs(velocityPxPerSec) < 1f) {
+            if (!ValueAnimator.areAnimatorsEnabled() || (abs(startY) < 0.5f && abs(velocityPxPerSec) < 1f)) {
                 translationY = 0f
                 return
             }
@@ -1162,7 +1162,11 @@ internal class AndroidNuxSegmentDialog(
             animator.start()
         }
 
-        private fun finishDrag(allowDismiss: Boolean, releaseVelocityPxPerSec: Float) {
+        private fun finishDrag(
+            allowDismiss: Boolean,
+            releaseVelocityPxPerSec: Float,
+            immediateReset: Boolean = false,
+        ) {
             val policy = activeDragSwipeDown
             val finalDy = currentDy
             val startY = translationY
@@ -1176,8 +1180,9 @@ internal class AndroidNuxSegmentDialog(
                 120f * density,
             ).coerceAtLeast(touchSlop + 1f)
             val flickVelocityThreshold = 600f * density
+            val minFlickDistance = (threshold * 0.5f).coerceAtLeast(touchSlop + 1f)
             val pastThreshold = allowDismiss &&
-                (finalDy >= threshold || (finalDy > touchSlop && releaseVelocityPxPerSec >= flickVelocityThreshold))
+                (finalDy >= threshold || (finalDy >= minFlickDistance && releaseVelocityPxPerSec >= flickVelocityThreshold))
             when (policy) {
                 NuxMachineSwipeWould.CLOSES -> {
                     if (pastThreshold) {
@@ -1187,12 +1192,22 @@ internal class AndroidNuxSegmentDialog(
                         dismissProgrammatically()
                         callbacks.onSwipeEnded(segmentId, completed = true)
                     } else {
-                        springBackToRest(startY, releaseVelocityPxPerSec)
+                        if (immediateReset) {
+                            cancelSettleAnimator()
+                            translationY = 0f
+                        } else {
+                            springBackToRest(startY, releaseVelocityPxPerSec)
+                        }
                         callbacks.onSwipeEnded(segmentId, completed = false)
                     }
                 }
                 NuxMachineSwipeWould.STAYS, NuxMachineSwipeWould.PRESSES -> {
-                    springBackToRest(startY, releaseVelocityPxPerSec * 0.15f)
+                    if (immediateReset) {
+                        cancelSettleAnimator()
+                        translationY = 0f
+                    } else {
+                        springBackToRest(startY, releaseVelocityPxPerSec * 0.15f)
+                    }
                     if (pastThreshold) {
                         callbacks.onSwipeRefused(segmentId)
                     }
