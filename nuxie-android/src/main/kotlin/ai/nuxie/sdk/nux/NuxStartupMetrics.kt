@@ -24,6 +24,7 @@ internal class NuxStartupMetrics(
         val t0Configure: Long? = null,
         val t0ConfigureEpochMillis: Long? = null,
         val tCacheHydrated: Long? = null,
+        val tGfxReady: Long? = null,
         val tSyncStarted: Long? = null,
         val tSyncFinished: Long? = null,
         val tScreen1Opened: Long? = null,
@@ -35,6 +36,10 @@ internal class NuxStartupMetrics(
         /** Elapsed milliseconds from [t0Configure] to [tCacheHydrated], or `null` if unavailable. */
         val cacheHydrationDurationMillis: Long?
             get() = elapsedMillisBetween(t0Configure, tCacheHydrated)
+
+        /** Elapsed milliseconds from [t0Configure] to [tGfxReady], or `null` if unavailable. */
+        val gfxInitDurationMillis: Long?
+            get() = elapsedMillisBetween(t0Configure, tGfxReady)
 
         /** Elapsed milliseconds from [tSyncStarted] to [tSyncFinished], or `null` if unavailable. */
         val syncDurationMillis: Long?
@@ -53,6 +58,7 @@ internal class NuxStartupMetrics(
     private var t0Configure: Long? = null
     private var t0ConfigureEpochMillis: Long? = null
     private var tCacheHydrated: Long? = null
+    private var tGfxReady: Long? = null
     private var tSyncStarted: Long? = null
     private var tSyncFinished: Long? = null
     private var tScreen1Opened: Long? = null
@@ -87,6 +93,15 @@ internal class NuxStartupMetrics(
             if (tCacheHydrated == null) {
                 tCacheHydrated = atNanos
                 hadWarmCatalogAtHydration = hasWarmCatalog
+            }
+        }
+    }
+
+    /** Records completion of launch-time shared Vulkan Gfx initialization (`tGfxReady`). */
+    fun markGfxReady(atNanos: Long = elapsedNanos()) {
+        synchronized(lock) {
+            if (tGfxReady == null) {
+                tGfxReady = atNanos
             }
         }
     }
@@ -178,6 +193,7 @@ internal class NuxStartupMetrics(
             t0Configure = null
             t0ConfigureEpochMillis = null
             tCacheHydrated = null
+            tGfxReady = null
             tSyncStarted = null
             tSyncFinished = null
             tScreen1Opened = null
@@ -193,6 +209,7 @@ internal class NuxStartupMetrics(
         t0Configure = t0Configure,
         t0ConfigureEpochMillis = t0ConfigureEpochMillis,
         tCacheHydrated = tCacheHydrated,
+        tGfxReady = tGfxReady,
         tSyncStarted = tSyncStarted,
         tSyncFinished = tSyncFinished,
         tScreen1Opened = tScreen1Opened,
@@ -208,6 +225,7 @@ internal class NuxStartupMetrics(
             "Recorded startup first vblank paint timing spans",
             null,
             NuxieLog.status("cacheHydrationMs", snapshot.cacheHydrationDurationMillis ?: -1L),
+            NuxieLog.status("gfxInitMs", snapshot.gfxInitDurationMillis ?: -1L),
             NuxieLog.status("syncDurationMs", snapshot.syncDurationMillis ?: -1L),
             NuxieLog.status("screen1OpenMs", snapshot.screen1OpenDurationMillis ?: -1L),
             NuxieLog.status("firstVblankPaintMs", snapshot.firstVblankPaintDurationMillis ?: -1L),

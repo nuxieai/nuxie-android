@@ -62,6 +62,10 @@ class NuxStartupMetricsTest {
         metrics.markCacheHydrated(hasWarmCatalog = true, atNanos = 1_010_000_000L)
         metrics.markCacheHydrated(hasWarmCatalog = false, atNanos = 1_999_000_000L)
 
+        // tGfxReady = +12ms from original t0 (first-write-wins)
+        metrics.markGfxReady(atNanos = 1_012_000_000L)
+        metrics.markGfxReady(atNanos = 1_999_000_000L)
+
         // Two sync round trips occur before first paint.
         metrics.markSyncStarted(atNanos = 1_015_000_000L)
         metrics.markSyncFinished(atNanos = 1_125_000_000L)
@@ -91,6 +95,7 @@ class NuxStartupMetricsTest {
         assertEquals(1_000_000_000L, snap.t0Configure)
         assertEquals(1_700_000_000_000L, snap.t0ConfigureEpochMillis)
         assertEquals(1_010_000_000L, snap.tCacheHydrated)
+        assertEquals(1_012_000_000L, snap.tGfxReady)
         assertEquals(1_015_000_000L, snap.tSyncStarted)
         assertEquals(1_125_000_000L, snap.tSyncFinished)
         assertEquals(1_210_000_000L, snap.tScreen1Opened)
@@ -99,6 +104,7 @@ class NuxStartupMetricsTest {
         assertEquals(2, snap.syncRoundTripsBeforePaint)
 
         assertEquals(10L, snap.cacheHydrationDurationMillis)
+        assertEquals(12L, snap.gfxInitDurationMillis)
         assertEquals(110L, snap.syncDurationMillis)
         assertEquals(210L, snap.screen1OpenDurationMillis)
         assertEquals(240L, snap.firstVblankPaintDurationMillis)

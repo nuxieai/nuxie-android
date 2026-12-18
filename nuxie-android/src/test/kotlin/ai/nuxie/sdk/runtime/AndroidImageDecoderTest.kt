@@ -66,6 +66,42 @@ class AndroidImageDecoderTest {
     }
 
     @Test
+    fun `decodes multi-row transparent semi-transparent and opaque pixels in premultiplied rgba order`() {
+        val decoded = AndroidImageDecoder.decode(
+            encoded = encodedBitmap(
+                width = 3,
+                height = 2,
+                colors = intArrayOf(
+                    Color.argb(0x00, 0xff, 0xaa, 0x55),
+                    Color.argb(0x80, 0x00, 0xff, 0x00),
+                    Color.argb(0xff, 0x10, 0x20, 0x30),
+                    Color.argb(0xff, 0xfe, 0xdc, 0xba),
+                    Color.argb(0x40, 0x00, 0x00, 0xff),
+                    Color.argb(0x00, 0x00, 0x00, 0x00),
+                ),
+            ),
+            maximumDimension = 4,
+            maximumDecodedBytes = 24,
+        )
+
+        assertNotNull(decoded)
+        assertEquals(3, decoded?.width)
+        assertEquals(2, decoded?.height)
+        assertEquals(12, decoded?.rowBytes)
+        assertArrayEquals(
+            byteArrayOf(
+                0x00, 0x00, 0x00, 0x00,
+                0x00, 0x80.toByte(), 0x00, 0x80.toByte(),
+                0x10, 0x20, 0x30, 0xff.toByte(),
+                0xfe.toByte(), 0xdc.toByte(), 0xba.toByte(), 0xff.toByte(),
+                0x00, 0x00, 0x40, 0x40,
+                0x00, 0x00, 0x00, 0x00,
+            ),
+            decoded?.pixels,
+        )
+    }
+
+    @Test
     fun `rejects an image over the request dimension ceiling`() {
         val encoded = encodedBitmap(width = 2, height = 1)
 

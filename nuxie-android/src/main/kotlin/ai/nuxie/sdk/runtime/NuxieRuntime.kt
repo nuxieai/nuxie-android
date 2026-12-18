@@ -68,10 +68,17 @@ internal class NuxieRuntime(
     fun newAndroidVulkanRenderer(
         pixelWidth: Int,
         pixelHeight: Int,
-    ): NuxieAndroidVulkanRenderer? =
-        native.newAndroidVulkanRenderer(pixelWidth, pixelHeight)
+        pipelineCacheBytes: ByteArray? = null,
+    ): NuxieAndroidVulkanRenderer? {
+        val handle = if (pipelineCacheBytes != null) {
+            native.newAndroidVulkanRendererWithCache(pixelWidth, pixelHeight, pipelineCacheBytes)
+        } else {
+            native.newAndroidVulkanRenderer(pixelWidth, pixelHeight)
+        }
+        return handle
             .takeUnless { it == 0L }
             ?.let { NuxieAndroidVulkanRenderer(it, native) }
+    }
 
     fun acquireWindow(surface: android.view.Surface): NuxieRuntimeWindow? =
         native.acquireWindow(surface)
@@ -295,6 +302,17 @@ internal class NuxieRuntimeFile(
         requireNativeSuccess(
             native.registerFileImage(owned.require(), name, bytes, width, height),
             "register file image '$name'",
+        )
+
+    /**
+     * Replaces or populates an already-registered image asset on this live [NuxieRuntimeFile]
+     * (wrapping `nux_file_register_image`), bumping the engine asset revision so the next
+     * player step hot-swaps the GPU texture in place with zero layout shift.
+     */
+    fun updateImage(name: String, bytes: ByteArray, width: Float = 0f, height: Float = 0f) =
+        requireNativeSuccess(
+            native.registerFileImage(owned.require(), name, bytes, width, height),
+            "update file image '$name'",
         )
 
     fun registerVideo(
@@ -1217,6 +1235,7 @@ internal class NuxieAndroidVulkanRenderer internal constructor(
     private var copiesToWindow = false
     private var pixelSize: Pair<Int, Int>? = null
     private var pendingWindow: Long? = null
+    private var lastResizeDetachFailed = false
 
     /** Counts the windows this renderer has attached, so a caller can tell that its own call attached one. */
     var attachments = 0L
@@ -1227,6 +1246,15 @@ internal class NuxieAndroidVulkanRenderer internal constructor(
      * detach, so a present that failed and detached still names the path it tried.
      */
     var presentPath = "swapchain"
+        private set
+
+    /**
+     * Whether the most recent negative [renderAndPresent] result indicates a
+     * renderer-wide failure (such as Vulkan device loss or a failed surface
+     * detachment leaving `pendingWindow` stuck) rather than a window-local error
+     * (invalid dimensions, failed surface attach, or copy-path `ANativeWindow` error).
+     */
+    var lastRenderFailureRequiresRendererRetirement: Boolean = false
         private set
 
     fun detachSurface(window: NuxieRuntimeWindow): Int =
@@ -1264,11 +1292,15 @@ internal class NuxieAndroidVulkanRenderer internal constructor(
         if (pixelSize == (pixelWidth to pixelHeight)) NUX_STATUS_OK else resize(pixelWidth, pixelHeight)
 
     fun resize(pixelWidth: Int, pixelHeight: Int): Int {
+        lastResizeDetachFailed = false
         // Android keeps the CPU producer connected after unlockAndPost. Resize
         // that producer in place instead of attempting Vulkan on the same window.
         if (copiesToWindow) return resizeNative(pixelWidth, pixelHeight)
         val status = detachSurface()
-        if (status != NUX_STATUS_OK) return status
+        if (status != NUX_STATUS_OK) {
+            lastResizeDetachFailed = true
+            return status
+        }
         return resizeNative(pixelWidth, pixelHeight)
     }
 
@@ -1288,18 +1320,38 @@ internal class NuxieAndroidVulkanRenderer internal constructor(
         val rendererHandle = owned.require()
         val playerHandle = player.requireHandle()
         val windowHandle = window.requireHandle()
+        lastRenderFailureRequiresRendererRetirement = false
         // A native pending frame must complete on its original surface. Nothing was
         // submitted for this window, so it must not read as this window's pending frame.
         if (pendingWindow != null && pendingWindow != windowHandle) return 0
         if (pendingWindow == null && pixelWidth != null && pixelHeight != null) {
             val resized = ensureSize(pixelWidth, pixelHeight)
-            if (resized != NUX_STATUS_OK) return -resized
+            if (resized != NUX_STATUS_OK) {
+                // Retire the shared renderer only if detach failed inside resize OR
+                // resizeNative returned a Vulkan runtime error; never infer detach
+                // failure from attachedWindow != null (which remains set on copy path).
+                lastRenderFailureRequiresRendererRetirement =
+                    lastResizeDetachFailed || resized == NUX_STATUS_RUNTIME_ERROR
+                return -resized
+            }
         }
         if (attachedWindow != windowHandle) {
             val detached = detachSurface()
-            if (detached != NUX_STATUS_OK) return -detached
+            if (detached != NUX_STATUS_OK) {
+                lastRenderFailureRequiresRendererRetirement = true
+                return -detached
+            }
             val status = native.attachRendererSurface(rendererHandle, windowHandle)
             if (status != NUX_STATUS_OK && status != NUX_SURFACE_ATTACHMENT_UNSUPPORTED) {
+                if (status <= NUX_ANDROID_ATTACH_RESIZE_ERROR_BASE) {
+                    val resizeStatus = NUX_ANDROID_ATTACH_RESIZE_ERROR_BASE - status
+                    lastRenderFailureRequiresRendererRetirement =
+                        resizeStatus == NUX_STATUS_RUNTIME_ERROR
+                    return if (resizeStatus > 0) -resizeStatus else -NUX_STATUS_RUNTIME_ERROR
+                }
+                // Attach failure leaves no surface or pending frame bound to this renderer;
+                // treat as window-local so one unusable window never faults sibling Experiences.
+                lastRenderFailureRequiresRendererRetirement = false
                 return if (status > 0) -status else -NUX_STATUS_RUNTIME_ERROR
             }
             attachedWindow = windowHandle
@@ -1312,7 +1364,19 @@ internal class NuxieAndroidVulkanRenderer internal constructor(
                 rendererHandle, playerHandle, windowHandle, clearColor, layoutScaleFactor,
             )
             pendingWindow = windowHandle.takeIf { disposition == 4 }
-            if (disposition < 0) detachSurface()
+            if (disposition < 0) {
+                // Window-blit errors (-100) come from ANativeWindow geometry/lock/post and
+                // are window-local. A Vulkan runtime error (-4) from render_player indicates
+                // device loss and must retire the shared renderer.
+                lastRenderFailureRequiresRendererRetirement =
+                    disposition == -NUX_STATUS_RUNTIME_ERROR
+                detachSurface()
+                return if (disposition == NUX_ANDROID_COPY_WINDOW_ERROR) {
+                    -NUX_STATUS_RUNTIME_ERROR
+                } else {
+                    disposition
+                }
+            }
             return disposition
         }
         val disposition = native.renderAndPresent(
@@ -1328,7 +1392,15 @@ internal class NuxieAndroidVulkanRenderer internal constructor(
         // Native SUBOPTIMAL retires the surface after delivering this frame.
         // Other errors require explicit recovery; don't reuse cached attachment.
         if (disposition == 2) attachedWindow = null
-        if (disposition < 0) detachSurface()
+        if (disposition < 0) {
+            val detachStatus = detachSurface()
+            // OUT_OF_DATE and SURFACE_LOST already map to positive REATTACH (3).
+            // Retire the shared renderer only if detaching failed (leaving pendingWindow
+            // stuck) or the swapchain hit a Vulkan runtime error (e.g. VK_ERROR_DEVICE_LOST),
+            // never for window/argument/handle-mismatch errors.
+            lastRenderFailureRequiresRendererRetirement =
+                detachStatus != NUX_STATUS_OK || disposition == -NUX_STATUS_RUNTIME_ERROR
+        }
         return disposition
     }
 
@@ -1342,6 +1414,16 @@ internal class NuxieAndroidVulkanRenderer internal constructor(
         clearColor,
         layoutScaleFactor,
     )
+
+    /**
+     * Copies this renderer's compiled `VkPipelineCache` bytes on the owning [NuxieRuntimeLane],
+     * or returns `null` when unavailable/empty/exceeding [maxBytes].
+     */
+    fun copyPipelineCache(maxBytes: Int = VkPipelineCacheStore.DEFAULT_MAX_BYTES): ByteArray? {
+        if (maxBytes <= 0) return null
+        return native.copyAndroidVulkanPipelineCache(owned.require(), maxBytes)
+            ?.takeIf { it.isNotEmpty() && it.size <= maxBytes }
+    }
 
     fun close() {
         try {
@@ -1418,6 +1500,8 @@ private class NuxieOwnedHandle(
 private const val NUX_STATUS_OK = 0
 private const val NUX_STATUS_RUNTIME_ERROR = 4
 private const val NUX_SURFACE_ATTACHMENT_UNSUPPORTED = -1
+internal const val NUX_ANDROID_COPY_WINDOW_ERROR = -100
+internal const val NUX_ANDROID_ATTACH_RESIZE_ERROR_BASE = -200
 
 /** One native read shared by all consumers of an evaluated frame. */
 internal data class NuxieCapturedViewModelSnapshot(

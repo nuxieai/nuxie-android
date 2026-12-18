@@ -50,6 +50,7 @@ internal class NuxMachineDrawnField(
     var islandId: NuxMachineIslandId,
     private val onTextEdits: (edits: List<NuxiePlayerTextEdit>, submitEnter: Boolean, onDone: () -> Unit) -> Unit,
     private val onOffsetAt: (localX: Float, localY: Float) -> Int? = { _, _ -> null },
+    private val onOffsetAtAsync: ((localX: Float, localY: Float, onResult: (Int?) -> Unit) -> Unit)? = null,
 ) : View(context), NuxMachineIslandView {
 
     override val view: View
@@ -67,8 +68,29 @@ internal class NuxMachineDrawnField(
     override val consumesDownwardDrag: Boolean
         get() = false
 
+    private sealed class PendingInputEntry {
+        class HitTest(
+            val expectedFocusGen: Int,
+            val expectedTarget: NuxieSceneObject?,
+            val applyResult: (Int?) -> Unit,
+            var resolved: Boolean = false,
+            var resolvedOffset: Int? = null,
+        ) : PendingInputEntry()
+
+        class Edit(val run: () -> Unit) : PendingInputEntry()
+    }
+
     override var focusGeneration: Int = 0
         private set
+
+    private val pendingInputQueue = ArrayDeque<PendingInputEntry>()
+    private var drainingInputQueue: Boolean = false
+
+    private val hasPendingInput: Boolean
+        get() = pendingInputQueue.isNotEmpty() && !drainingInputQueue
+
+    private fun hasQueuedEdits(): Boolean =
+        pendingInputQueue.any { it is PendingInputEntry.Edit }
 
     /** Latest runtime scene object for the engine-drawn `TextInput`. */
     var fieldSceneObject: NuxieSceneObject? = null
@@ -372,7 +394,7 @@ internal class NuxMachineDrawnField(
         caretRectWorld = caretRect
         selectionRectsWorld = selectionRects
 
-        if (editsWaiting > 0) {
+        if (editsWaiting > 0 || hasQueuedEdits()) {
             if (isFocused && cursorUpdateMode != 0) {
                 notifyCursorAnchorInfo()
             }
@@ -380,6 +402,9 @@ internal class NuxMachineDrawnField(
         }
 
         val textChanged = mirrorText != sceneText
+        if (textChanged) {
+            pendingInputQueue.clear()
+        }
         val prevSelStart = selectionStart
         val prevSelEnd = selectionEnd
         val prevCompStart = composingStart
@@ -440,6 +465,20 @@ internal class NuxMachineDrawnField(
         isFocusableInTouchMode = true
         val wasFocused = isFocused
         if (!wasFocused && !requestFocus()) return false
+        if (hasPendingInput && hasQueuedEdits()) {
+            pendingInputQueue.addLast(
+                PendingInputEntry.Edit {
+                    applyExplicitFocusCaret(caretOffset, wasFocused = isFocused)
+                },
+            )
+            return true
+        }
+        pendingInputQueue.clear()
+        applyExplicitFocusCaret(caretOffset, wasFocused = wasFocused)
+        return true
+    }
+
+    private fun applyExplicitFocusCaret(caretOffset: Int?, wasFocused: Boolean) {
         val targetOffset = snapToCharBoundary(mirrorText, caretOffset ?: mirrorText.length)
         selectionStart = targetOffset
         selectionEnd = targetOffset
@@ -454,29 +493,147 @@ internal class NuxMachineDrawnField(
         }
         notifySelectionChanged()
         showSoftInput()
-        return true
     }
 
     override fun focusAtPoint(localX: Float, localY: Float): Boolean {
-        val offset = onOffsetAt(localX, localY)
-        return focusAt(caretOffset = offset)
-    }
-
-    override fun selectWordAtPoint(localX: Float, localY: Float): Boolean {
-        if (!isFocused && !focusAtPoint(localX, localY)) return false
-        if (mirrorText.isEmpty()) return false
-        val (start, end) = if (obscured) {
-            0 to mirrorText.length
-        } else {
-            val offset = onOffsetAt(localX, localY) ?: selectionEnd
-            NuxMachineIslandField.wordRangeAt(mirrorText, offset) ?: return false
+        val asyncResolver = onOffsetAtAsync ?: return focusAt(caretOffset = onOffsetAt(localX, localY))
+        if (!isEnabled || presentationFocus != NuxMachineFieldFocus.OPEN) return false
+        isFocusable = true
+        isFocusableInTouchMode = true
+        val wasFocused = isFocused
+        if (!wasFocused && !requestFocus()) return false
+        val expectedFocusGen = focusGeneration
+        val expectedTarget = fieldSceneObject
+        var resolvedSync = false
+        var syncOffset: Int? = null
+        var asyncPhase = false
+        val entry = PendingInputEntry.HitTest(
+            expectedFocusGen = expectedFocusGen,
+            expectedTarget = expectedTarget,
+            applyResult = { offset ->
+                val targetOffset = snapToCharBoundary(mirrorText, offset ?: mirrorText.length)
+                applySelection(targetOffset, targetOffset, dispatch = true)
+            },
+        )
+        pendingInputQueue.addLast(entry)
+        asyncResolver(localX, localY) { offset ->
+            if (!asyncPhase && pendingInputQueue.size == 1 && pendingInputQueue.first() === entry) {
+                resolvedSync = true
+                syncOffset = offset
+            } else {
+                entry.resolvedOffset = offset
+                entry.resolved = true
+                drainPendingInputQueue()
+            }
         }
-        applySelection(start, end, dispatch = true)
-        showSelectionActionMode()
+        asyncPhase = true
+        if (resolvedSync) {
+            pendingInputQueue.remove(entry)
+            applyExplicitFocusCaret(syncOffset, wasFocused = wasFocused)
+        } else {
+            val target = fieldSceneObject
+            if (!wasFocused && target != null) {
+                dispatchEdits(listOf(NuxiePlayerTextEdit.Focus(target)), submitEnter = false)
+            }
+            showSoftInput()
+        }
         return true
     }
 
+    override fun selectWordAtPoint(localX: Float, localY: Float): Boolean {
+        val asyncResolver = onOffsetAtAsync
+        if (asyncResolver == null || obscured) {
+            if (!isFocused && !focusAtPoint(localX, localY)) return false
+            if (mirrorText.isEmpty()) return false
+            if (hasPendingInput && hasQueuedEdits()) {
+                pendingInputQueue.addLast(
+                    PendingInputEntry.Edit {
+                        val (start, end) = if (obscured) {
+                            0 to mirrorText.length
+                        } else {
+                            val offset = onOffsetAt(localX, localY) ?: selectionEnd
+                            NuxMachineIslandField.wordRangeAt(mirrorText, offset) ?: return@Edit
+                        }
+                        applySelection(start, end, dispatch = true)
+                        showSelectionActionMode()
+                    },
+                )
+                return true
+            }
+            pendingInputQueue.clear()
+            val (start, end) = if (obscured) {
+                0 to mirrorText.length
+            } else {
+                val offset = onOffsetAt(localX, localY) ?: selectionEnd
+                NuxMachineIslandField.wordRangeAt(mirrorText, offset) ?: return false
+            }
+            applySelection(start, end, dispatch = true)
+            showSelectionActionMode()
+            return true
+        }
+        if (!isEnabled || presentationFocus != NuxMachineFieldFocus.OPEN) return false
+        isFocusable = true
+        isFocusableInTouchMode = true
+        val wasFocused = isFocused
+        if (!wasFocused && !requestFocus()) return false
+        if (mirrorText.isEmpty()) return false
+        if (!wasFocused) {
+            fieldSceneObject?.let { target ->
+                dispatchEdits(listOf(NuxiePlayerTextEdit.Focus(target)), submitEnter = false)
+            }
+            showSoftInput()
+        }
+        val expectedFocusGen = focusGeneration
+        val expectedTarget = fieldSceneObject
+        var resolvedSync = false
+        var syncMatched = false
+        var asyncPhase = false
+        val entry = PendingInputEntry.HitTest(
+            expectedFocusGen = expectedFocusGen,
+            expectedTarget = expectedTarget,
+            applyResult = { offset ->
+                val resolved = offset ?: selectionEnd
+                val range = NuxMachineIslandField.wordRangeAt(mirrorText, resolved)
+                if (range != null) {
+                    applySelection(range.first, range.second, dispatch = true)
+                    showSelectionActionMode()
+                }
+            },
+        )
+        pendingInputQueue.addLast(entry)
+        asyncResolver(localX, localY) { offset ->
+            if (!asyncPhase && pendingInputQueue.size == 1 && pendingInputQueue.first() === entry) {
+                resolvedSync = true
+                pendingInputQueue.remove(entry)
+                val resolved = offset ?: selectionEnd
+                val range = NuxMachineIslandField.wordRangeAt(mirrorText, resolved)
+                if (range != null) {
+                    syncMatched = true
+                    applySelection(range.first, range.second, dispatch = true)
+                    showSelectionActionMode()
+                }
+            } else {
+                entry.resolvedOffset = offset
+                entry.resolved = true
+                drainPendingInputQueue()
+            }
+        }
+        asyncPhase = true
+        return if (resolvedSync) syncMatched else true
+    }
+
     override fun blur() {
+        if (hasPendingInput) {
+            if (hasQueuedEdits()) {
+                pendingInputQueue.addLast(PendingInputEntry.Edit { performBlurNow() })
+                return
+            }
+            pendingInputQueue.clear()
+        }
+        performBlurNow()
+    }
+
+    private fun performBlurNow() {
         finishActionMode()
         cancelLongPressRunnable()
         val wasFocused = isFocused
@@ -542,8 +699,28 @@ internal class NuxMachineDrawnField(
                         lastTapY = event.y
                         lastTapAtMillis = now
                         finishActionMode()
-                        val offset = onOffsetAt(event.x, event.y) ?: mirrorText.length
-                        applySelection(offset, offset, dispatch = true)
+                        val asyncResolver = onOffsetAtAsync
+                        if (asyncResolver == null) {
+                            val offset = onOffsetAt(event.x, event.y) ?: mirrorText.length
+                            applySelection(offset, offset, dispatch = true)
+                        } else {
+                            val expectedFocusGen = focusGeneration
+                            val expectedTarget = fieldSceneObject
+                            val entry = PendingInputEntry.HitTest(
+                                expectedFocusGen = expectedFocusGen,
+                                expectedTarget = expectedTarget,
+                                applyResult = { offset ->
+                                    val resolved = snapToCharBoundary(mirrorText, offset ?: mirrorText.length)
+                                    applySelection(resolved, resolved, dispatch = true)
+                                },
+                            )
+                            pendingInputQueue.addLast(entry)
+                            asyncResolver(event.x, event.y) { offset ->
+                                entry.resolvedOffset = offset
+                                entry.resolved = true
+                                drainPendingInputQueue()
+                            }
+                        }
                         showSoftInput()
                     }
                 }
@@ -607,14 +784,11 @@ internal class NuxMachineDrawnField(
                 true
             }
             KeyEvent.KEYCODE_MOVE_HOME -> {
-                val start = if (event.isShiftPressed) selectionStart else 0
-                applySelection(start, 0, dispatch = true)
+                moveToEdge(toStart = true, extendSelection = event.isShiftPressed)
                 true
             }
             KeyEvent.KEYCODE_MOVE_END -> {
-                val end = mirrorText.length
-                val start = if (event.isShiftPressed) selectionStart else end
-                applySelection(start, end, dispatch = true)
+                moveToEdge(toStart = false, extendSelection = event.isShiftPressed)
                 true
             }
             else -> {
@@ -631,6 +805,10 @@ internal class NuxMachineDrawnField(
     }
 
     internal fun submitAndBlur() {
+        if (hasPendingInput) {
+            pendingInputQueue.addLast(PendingInputEntry.Edit { submitAndBlur() })
+            return
+        }
         val target = fieldSceneObject
         val edits = mutableListOf<NuxiePlayerTextEdit>()
         if (hasComposing) {
@@ -660,6 +838,13 @@ internal class NuxMachineDrawnField(
     }
 
     internal fun selectAll() {
+        if (hasPendingInput) {
+            if (hasQueuedEdits()) {
+                pendingInputQueue.addLast(PendingInputEntry.Edit { selectAll() })
+                return
+            }
+            pendingInputQueue.clear()
+        }
         applySelection(0, mirrorText.length, dispatch = true)
         if (mirrorText.isNotEmpty()) {
             showSelectionActionMode()
@@ -679,6 +864,10 @@ internal class NuxMachineDrawnField(
 
     internal fun performCut(): Boolean {
         if (obscured) return false
+        if (hasPendingInput) {
+            pendingInputQueue.addLast(PendingInputEntry.Edit { performCut() })
+            return true
+        }
         if (!performCopy()) return false
         val minSel = minOf(selectionStart, selectionEnd)
         val maxSel = maxOf(selectionStart, selectionEnd)
@@ -827,6 +1016,10 @@ internal class NuxMachineDrawnField(
     }
 
     private fun replaceAllText(replacement: String) {
+        if (hasPendingInput) {
+            pendingInputQueue.addLast(PendingInputEntry.Edit { replaceAllText(replacement) })
+            return
+        }
         val clean = normalizeSingleLine(replacement)
         val kept = if (maxCharacters > 0) {
             NuxMachineIslandField.prefixFittingUtf16(clean, maxCharacters)
@@ -870,6 +1063,11 @@ internal class NuxMachineDrawnField(
         value.coerceIn(0L, max.toLong()).toInt()
 
     private fun commitTextInternal(rawText: CharSequence, newCursorPosition: Int) {
+        if (hasPendingInput) {
+            val snapshot = rawText.toString()
+            pendingInputQueue.addLast(PendingInputEntry.Edit { commitTextInternal(snapshot, newCursorPosition) })
+            return
+        }
         val clean = normalizeSingleLine(rawText)
         val hadComposing = hasComposing
         val replaceStart = if (hadComposing) composingStart else minOf(selectionStart, selectionEnd)
@@ -915,6 +1113,11 @@ internal class NuxMachineDrawnField(
     }
 
     private fun setComposingTextInternal(rawText: CharSequence, newCursorPosition: Int) {
+        if (hasPendingInput) {
+            val snapshot = rawText.toString()
+            pendingInputQueue.addLast(PendingInputEntry.Edit { setComposingTextInternal(snapshot, newCursorPosition) })
+            return
+        }
         val clean = normalizeSingleLine(rawText)
         val replaceStart = if (hasComposing) composingStart else minOf(selectionStart, selectionEnd)
         val replaceEnd = if (hasComposing) composingEnd else maxOf(selectionStart, selectionEnd)
@@ -952,6 +1155,10 @@ internal class NuxMachineDrawnField(
     }
 
     private fun setComposingRegionInternal(rawStart: Int, rawEnd: Int) {
+        if (hasPendingInput) {
+            pendingInputQueue.addLast(PendingInputEntry.Edit { setComposingRegionInternal(rawStart, rawEnd) })
+            return
+        }
         val edits = mutableListOf<NuxiePlayerTextEdit>()
         if (hasComposing) {
             appendFinishComposingEdits(edits)
@@ -1013,6 +1220,10 @@ internal class NuxMachineDrawnField(
     }
 
     private fun finishComposingInternal() {
+        if (hasPendingInput) {
+            pendingInputQueue.addLast(PendingInputEntry.Edit { finishComposingInternal() })
+            return
+        }
         if (!hasComposing) return
         val edits = mutableListOf<NuxiePlayerTextEdit>()
         appendFinishComposingEdits(edits)
@@ -1050,6 +1261,10 @@ internal class NuxMachineDrawnField(
     }
 
     private fun deleteSurroundingUtf16Internal(beforeLength: Int, afterLength: Int) {
+        if (hasPendingInput) {
+            pendingInputQueue.addLast(PendingInputEntry.Edit { deleteSurroundingUtf16Internal(beforeLength, afterLength) })
+            return
+        }
         val before = beforeLength.coerceAtLeast(0)
         val after = afterLength.coerceAtLeast(0)
         if (before == 0 && after == 0) return
@@ -1102,6 +1317,14 @@ internal class NuxMachineDrawnField(
     }
 
     private fun deleteSurroundingCodePointsInternal(beforeCodePoints: Int, afterCodePoints: Int) {
+        if (hasPendingInput) {
+            pendingInputQueue.addLast(
+                PendingInputEntry.Edit {
+                    deleteSurroundingCodePointsInternal(beforeCodePoints, afterCodePoints)
+                },
+            )
+            return
+        }
         val minSel = minOf(selectionStart, selectionEnd)
         val maxSel = maxOf(selectionStart, selectionEnd)
         val start = retreatCodePoints(mirrorText, minSel, beforeCodePoints.coerceAtLeast(0))
@@ -1110,6 +1333,10 @@ internal class NuxMachineDrawnField(
     }
 
     private fun deleteBackwardOne() {
+        if (hasPendingInput) {
+            pendingInputQueue.addLast(PendingInputEntry.Edit { deleteBackwardOne() })
+            return
+        }
         val minSel = minOf(selectionStart, selectionEnd)
         val maxSel = maxOf(selectionStart, selectionEnd)
         if (minSel != maxSel) {
@@ -1121,6 +1348,10 @@ internal class NuxMachineDrawnField(
     }
 
     private fun deleteForwardOne() {
+        if (hasPendingInput) {
+            pendingInputQueue.addLast(PendingInputEntry.Edit { deleteForwardOne() })
+            return
+        }
         val minSel = minOf(selectionStart, selectionEnd)
         val maxSel = maxOf(selectionStart, selectionEnd)
         if (minSel != maxSel) {
@@ -1131,7 +1362,24 @@ internal class NuxMachineDrawnField(
         }
     }
 
+    private fun moveToEdge(toStart: Boolean, extendSelection: Boolean) {
+        if (hasPendingInput) {
+            if (extendSelection || hasQueuedEdits()) {
+                pendingInputQueue.addLast(PendingInputEntry.Edit { moveToEdge(toStart, extendSelection) })
+                return
+            }
+            pendingInputQueue.clear()
+        }
+        val target = if (toStart) 0 else mirrorText.length
+        val start = if (extendSelection) selectionStart else target
+        applySelection(start, target, dispatch = true)
+    }
+
     private fun moveCaretHorizontal(delta: Int, extendSelection: Boolean) {
+        if (hasPendingInput) {
+            pendingInputQueue.addLast(PendingInputEntry.Edit { moveCaretHorizontal(delta, extendSelection) })
+            return
+        }
         val anchor = selectionStart
         val focus = selectionEnd
         val nextFocus = if (delta < 0) {
@@ -1156,7 +1404,39 @@ internal class NuxMachineDrawnField(
         dispatchEdits(listOf(factory(target)), submitEnter = false)
     }
 
-    private fun dispatchEdits(edits: List<NuxiePlayerTextEdit>, submitEnter: Boolean) {
+    private fun drainPendingInputQueue() {
+        if (drainingInputQueue) return
+        drainingInputQueue = true
+        try {
+            while (pendingInputQueue.isNotEmpty()) {
+                when (val head = pendingInputQueue.first()) {
+                    is PendingInputEntry.HitTest -> {
+                        if (!head.resolved) break
+                        pendingInputQueue.removeFirst()
+                        if (isFocused && isEnabled &&
+                            focusGeneration == head.expectedFocusGen &&
+                            fieldSceneObject == head.expectedTarget
+                        ) {
+                            head.applyResult(head.resolvedOffset)
+                        }
+                    }
+                    is PendingInputEntry.Edit -> {
+                        pendingInputQueue.removeFirst()
+                        if (isEnabled) {
+                            head.run()
+                        }
+                    }
+                }
+            }
+        } finally {
+            drainingInputQueue = false
+        }
+    }
+
+    private fun dispatchEdits(
+        edits: List<NuxiePlayerTextEdit>,
+        submitEnter: Boolean,
+    ) {
         if (edits.isEmpty() && !submitEnter) return
         editsWaiting += 1
         onTextEdits(edits, submitEnter) {
@@ -1304,6 +1584,13 @@ internal class NuxMachineDrawnField(
 
         override fun setSelection(start: Int, end: Int): Boolean {
             if (!isEnabled) return false
+            if (hasPendingInput) {
+                if (hasQueuedEdits()) {
+                    pendingInputQueue.addLast(PendingInputEntry.Edit { applySelection(start, end, dispatch = true) })
+                    return true
+                }
+                pendingInputQueue.clear()
+            }
             applySelection(start, end, dispatch = true)
             return true
         }

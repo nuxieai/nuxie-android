@@ -24,6 +24,7 @@ import ai.nuxie.sdk.runtime.NuxMachineNativeSession
 import ai.nuxie.sdk.runtime.NuxieAndroidVulkanRenderer
 import ai.nuxie.sdk.runtime.NuxieMachineVideoPlayback
 import ai.nuxie.sdk.runtime.NuxieRuntime
+import ai.nuxie.sdk.runtime.NuxieSharedVulkanRenderer
 import android.app.Activity
 import android.content.Context
 import android.content.res.Configuration
@@ -84,9 +85,8 @@ internal class NuxStandalonePresentationController(
         ) -> NuxMachinePresenterEdge
     )? = null,
     private val runtime: NuxieRuntime = NuxieRuntime.shared,
-    private val rendererFactory: (pixelWidth: Int, pixelHeight: Int) -> NuxieAndroidVulkanRenderer? = { w, h ->
-        runtime.newAndroidVulkanRenderer(w, h)
-    },
+    private val rendererFactory: ((pixelWidth: Int, pixelHeight: Int) -> NuxieAndroidVulkanRenderer?)? = null,
+    private val sharedRenderer: NuxieSharedVulkanRenderer? = null,
     private val platformFontBytes: (italic: Boolean) -> ByteArray? = AndroidNuxPlatformFonts.shared::load,
     private val frameScheduler: ((callback: (Long) -> Unit) -> Unit)? = null,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
@@ -598,19 +598,23 @@ internal class NuxStandalonePresentationController(
         val loopScope = CoroutineScope(SupervisorJob() + mainDispatcher)
         frameLoop = AndroidNuxFrameLoop(
             onFrame = { frameTimeNanos, elapsedSeconds ->
-                loopScope.launch {
-                    val keepGoing = createdPresenter.onFrameTick(
-                        elapsedSeconds = elapsedSeconds,
-                        monotonicSeconds = frameTimeNanos / 1_000_000_000.0,
-                    )
-                    if (keepGoing) {
-                        frameLoop.requestFrame()
-                    } else {
-                        frameLoop.markIdle()
+                val job = loopScope.launch {
+                    var keepGoing = false
+                    try {
+                        keepGoing = createdPresenter.onFrameTick(
+                            elapsedSeconds = elapsedSeconds,
+                            monotonicSeconds = frameTimeNanos / 1_000_000_000.0,
+                        )
+                    } finally {
+                        frameLoop.finishFrame(keepGoing)
                     }
+                }
+                if (job.isCancelled) {
+                    frameLoop.finishFrame(false)
                 }
             },
             scheduleFrame = frameScheduler ?: AndroidNuxFrameLoop.defaultChoreographerScheduler(),
+            coalesceWhileInFlight = true,
         )
 
         val effectiveMode = presentationModeOverride ?: configuration.presentationMode.toMachineMode()
@@ -641,6 +645,23 @@ internal class NuxStandalonePresentationController(
                     onPointers = { shown, pointers ->
                         activeNativeEdge?.queuePointers(shown, pointers)
                     },
+                    onSurfaceDestroyedAsync = { shown, onDetached ->
+                        val edgeAtDestroy = activeNativeEdge
+                        val fallbackDrain: () -> Unit = {
+                            if (edgeAtDestroy != null) {
+                                edgeAtDestroy.detachSurfaceDirectOnLane(shown, onDetached)
+                            } else {
+                                onDetached()
+                            }
+                        }
+                        createdPresenter.scheduleEdgeTurn(onDropped = fallbackDrain) {
+                            try {
+                                edgeAtDestroy?.detachSurface(shown)
+                            } finally {
+                                onDetached()
+                            }
+                        }
+                    },
                 )
             },
             onRequestFrame = { frameLoop.requestFrame() },
@@ -665,6 +686,19 @@ internal class NuxStandalonePresentationController(
                 } else {
                     val nativeSession = rawSession as? NuxMachineNativeSession
                         ?: error("Expected NuxMachineNativeSession for standalone NuxMachineEdge")
+                    val effectiveSharedRenderer = sharedRenderer
+                        ?: if (rendererFactory == null && runtime === NuxieRuntime.shared && runtime.isAvailable) {
+                            NuxieSharedVulkanRenderer.shared
+                        } else {
+                            null
+                        }
+                    effectiveSharedRenderer?.configureCacheDirIfUnset(appContext.cacheDir)
+                    val sharedLane = effectiveSharedRenderer?.laneOrNull()
+                    val sharedDispatcher = if (sharedLane != null) effectiveSharedRenderer.dispatcherOrNull() else null
+                    val activeSharedRenderer =
+                        if (sharedLane != null && sharedDispatcher != null) effectiveSharedRenderer else null
+                    val fallbackRendererFactory: (pixelWidth: Int, pixelHeight: Int) -> NuxieAndroidVulkanRenderer? =
+                        rendererFactory ?: { w, h -> runtime.newAndroidVulkanRenderer(w, h) }
                     val nativeEdge = NuxMachineEdge(
                         session = nativeSession,
                         store = NuxStandaloneFallbackStore,
@@ -674,7 +708,17 @@ internal class NuxStandalonePresentationController(
                         serverCall = {},
                         onReport = onReport,
                         runtime = runtime,
-                        rendererFactory = rendererFactory,
+                        rendererProvider = if (activeSharedRenderer != null) {
+                            { activeSharedRenderer.currentRendererForRead() }
+                        } else {
+                            { null }
+                        },
+                        rendererFactory = if (activeSharedRenderer != null) {
+                            { w, h -> activeSharedRenderer.acquireRendererOnLane(w, h) }
+                        } else {
+                            fallbackRendererFactory
+                        },
+                        ownsCreatedRenderer = activeSharedRenderer == null,
                         platformFontBytes = platformFontBytes,
                         videoPlaybackFactory = { player, sources, viewport, needsFrame ->
                             NuxieMachineVideoPlayback(
@@ -696,6 +740,9 @@ internal class NuxStandalonePresentationController(
                         clockMillis = clockMillis,
                         dispatcher = mainDispatcher,
                         presenterDispatcher = mainDispatcher,
+                        runtimeDispatcher = sharedDispatcher ?: mainDispatcher,
+                        runtimeLane = sharedLane,
+                        sharedRenderer = activeSharedRenderer,
                         workDispatcher = workDispatcher,
                         scheduleOnPresenter = { work -> createdPresenter.scheduleEdgeTurn(work) },
                         trustsNativeShaders = loadedBundle.trustsNativeShaders,

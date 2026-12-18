@@ -1336,19 +1336,101 @@ class NuxMachineEdgeTest {
         assertEquals(1, runtimeNative.steppedPlayerHandles.size)
         assertEquals(2, runtimeNative.renderCalls.size)
 
-        // Frame 3: polls renderAndPresent -> 1 (PRESENTED). Poll-only tick (ExperienceSurfaceHost
-        // parity): does NOT step or re-draw yet, preserves queued tap, and keeps loop alive for tick 4.
-        assertTrue(edge.renderFrame(nowMillis = 1048L, elapsedSeconds = 0.016, monotonicSeconds = 1.048))
-        assertEquals(1, runtimeNative.steppedPlayerHandles.size)
-        assertEquals(3, runtimeNative.renderCalls.size)
-
-        // Frame 4: delivers preserved tap to stepTyped and submits fresh frame -> 1 (PRESENTED),
-        // then settles cleanly to false.
-        assertFalse(edge.renderFrame(nowMillis = 1064L, elapsedSeconds = 0.016, monotonicSeconds = 1.064))
+        // Frame 3: polls renderAndPresent -> 1 (PRESENTED), clearing the pending slot, then
+        // immediately steps with the preserved tap and submits the fresh frame -> 1 (PRESENTED)
+        // in the same VSYNC without wasting an alternating tick.
+        assertFalse(edge.renderFrame(nowMillis = 1048L, elapsedSeconds = 0.016, monotonicSeconds = 1.048))
         assertEquals(2, runtimeNative.steppedPlayerHandles.size)
         assertEquals(1, runtimeNative.stepPointerBatches.last().size)
         assertEquals(120f, runtimeNative.stepPointerBatches.last().single().x, 0.01f)
         assertEquals(4, runtimeNative.renderCalls.size)
+
+        edge.close()
+        renderer.close()
+    }
+
+    @Test
+    fun animatingSinglePagePipelinedVsyncCadenceSubmitsEveryTickWithoutAlternatingStall() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val shown = NuxMachineShown(1L, 1011L)
+        val machineApi = RecordingMachineNativeApi().apply {
+            presentedResult = arrayOf(presented(shown.journey, shown.instance, "animating_page"))
+        }
+        // Strict async Vulkan model: every new submission returns 4 (SUBMITTED) and every poll returns 1 (PRESENTED).
+        var inFlightWindow: Long? = null
+        var presentedCount = 0
+        var submittedCount = 0
+        val runtimeNative = object : FakeTypedRuntimeNative() {
+            override fun renderAndPresent(
+                rendererHandle: Long,
+                playerHandle: Long,
+                windowHandle: Long,
+                clearColor: Int,
+                layoutScaleFactor: Float,
+            ): Int {
+                renderCalls.add(playerHandle)
+                return if (inFlightWindow == windowHandle) {
+                    inFlightWindow = null
+                    presentedCount++
+                    1
+                } else {
+                    inFlightWindow = windowHandle
+                    submittedCount++
+                    4
+                }
+            }
+        }.apply {
+            onStepPlayer = { _, _, _ ->
+                NativeCallResult(
+                    0,
+                    NativePlayerStepOutcome(
+                        keepGoing = true,
+                        pointerHits = intArrayOf(),
+                        events = emptyArray(),
+                        hostCommands = emptyArray(),
+                        viewModelChanges = emptyArray(),
+                    ),
+                )
+            }
+        }
+        val runtime = NuxieRuntime(runtimeNative)
+        val renderer = runtime.newAndroidVulkanRenderer(390, 844)!!
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), machineApi)
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = { _ -> },
+            onReport = {},
+            runtime = runtime,
+            rendererProvider = { renderer },
+            dispatcher = dispatcher,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1000L)
+        edge.attachWindow(shown, NuxieRuntimeWindow(78L, runtimeNative), 780, 1688, 2f)
+
+        // Over 5 VSYNC ticks, an animating page must step and submit on EVERY tick (5 steps,
+        // 5 submissions, 4 completed polls) instead of stalling every other VSYNC.
+        repeat(5) { idx ->
+            assertTrue(
+                edge.renderFrame(
+                    nowMillis = 1016L + idx * 16L,
+                    elapsedSeconds = 0.016,
+                    monotonicSeconds = 1.016 + idx * 0.016,
+                ),
+            )
+        }
+        assertEquals(5, runtimeNative.steppedPlayerHandles.size)
+        assertEquals(5, submittedCount)
+        assertEquals(4, presentedCount)
 
         edge.close()
         renderer.close()

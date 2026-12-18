@@ -32,7 +32,46 @@ internal class AndroidNuxPageSurfaceView(
     private val onSurfaceSizeChanged: (NuxMachineShown, Int, Int, Float) -> Unit,
     private val onSurfaceDestroyed: (NuxMachineShown) -> Unit,
     private val onPointers: (NuxMachineShown, List<NuxiePlayerPointerEvent>) -> Unit,
+    private val onSurfaceDestroyedAsync: ((NuxMachineShown, () -> Unit) -> Unit)? = null,
 ) : TextureView(context), TextureView.SurfaceTextureListener {
+
+    private class RetainedSurfaceLease(
+        val surface: Surface,
+        val texture: SurfaceTexture,
+    ) {
+        private val lock = Any()
+        private var detached: Boolean = false
+        private var textureOwnedByClient: Boolean = false
+        private var surfaceReleased: Boolean = false
+        private var textureReleased: Boolean = false
+
+        fun onDetached() {
+            val releaseSurface: Boolean
+            val releaseTexture: Boolean
+            synchronized(lock) {
+                detached = true
+                releaseSurface = !surfaceReleased
+                surfaceReleased = true
+                releaseTexture = textureOwnedByClient && !textureReleased
+                if (releaseTexture) textureReleased = true
+            }
+            if (releaseSurface) runCatching { surface.release() }
+            if (releaseTexture) runCatching { texture.release() }
+        }
+
+        fun claimTextureOwnership(): Boolean {
+            val releaseTextureNow: Boolean
+            synchronized(lock) {
+                textureOwnedByClient = true
+                releaseTextureNow = detached && !textureReleased
+                if (releaseTextureNow) textureReleased = true
+            }
+            if (releaseTextureNow) {
+                runCatching { texture.release() }
+            }
+            return false
+        }
+    }
 
     private data class TapCandidate(
         val androidPointerId: Int,
@@ -50,6 +89,9 @@ internal class AndroidNuxPageSurfaceView(
 
     private var activeSurface: Surface? = null
     private var activeSurfaceTexture: SurfaceTexture? = null
+    private var activeLease: RetainedSurfaceLease? = null
+    private val pendingDetachLock = Any()
+    private val pendingDetachLeases = HashMap<SurfaceTexture, RetainedSurfaceLease>()
     private var gestureStartMillis: Long? = null
     private var destroyedReported: Boolean = false
     private val activePointerIds = HashMap<Int, Int>()
@@ -79,11 +121,12 @@ internal class AndroidNuxPageSurfaceView(
         resources.displayMetrics.density.takeIf { it.isFinite() && it > 0f } ?: 1f
 
     override fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
-        releaseOwnedSurface(notifyHost = false)
+        releaseOwnedSurface(notifyHost = false, retainTextureOnAsync = false)
         destroyedReported = false
         val surface = Surface(surfaceTexture)
         activeSurface = surface
         activeSurfaceTexture = surfaceTexture
+        activeLease = RetainedSurfaceLease(surface = surface, texture = surfaceTexture)
         onSurfaceAvailable(shown, surface, width.coerceAtLeast(1), height.coerceAtLeast(1), currentDensity())
     }
 
@@ -94,7 +137,11 @@ internal class AndroidNuxPageSurfaceView(
 
     override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
         if (activeSurfaceTexture === surfaceTexture) {
-            releaseOwnedSurface(notifyHost = true)
+            return releaseOwnedSurface(notifyHost = true, retainTextureOnAsync = true)
+        }
+        val pending = synchronized(pendingDetachLock) { pendingDetachLeases.remove(surfaceTexture) }
+        if (pending != null) {
+            return pending.claimTextureOwnership()
         }
         return true
     }
@@ -234,7 +281,7 @@ internal class AndroidNuxPageSurfaceView(
 
     fun dispose() {
         resetTouchState()
-        releaseOwnedSurface(notifyHost = true)
+        releaseOwnedSurface(notifyHost = true, retainTextureOnAsync = false)
     }
 
     private fun resetTouchState() {
@@ -244,14 +291,50 @@ internal class AndroidNuxPageSurfaceView(
         liftedPointerIds.clear()
     }
 
-    private fun releaseOwnedSurface(notifyHost: Boolean) {
-        if (notifyHost && !destroyedReported && activeSurface != null) {
+    /**
+     * Releases the active surface, returning the boolean value suitable for
+     * [TextureView.SurfaceTextureListener.onSurfaceTextureDestroyed] (`false` when
+     * this view retains [SurfaceTexture] ownership until asynchronous runtime-lane
+     * detachment completes, or `true` when Android may release it immediately).
+     */
+    private fun releaseOwnedSurface(
+        notifyHost: Boolean,
+        retainTextureOnAsync: Boolean,
+    ): Boolean {
+        val surface = activeSurface
+        val lease = activeLease
+        activeSurface = null
+        activeSurfaceTexture = null
+        activeLease = null
+
+        val asyncDetach = onSurfaceDestroyedAsync
+        if (asyncDetach != null && notifyHost && !destroyedReported && surface != null && lease != null) {
+            destroyedReported = true
+            val returnToAndroid = if (retainTextureOnAsync) {
+                lease.claimTextureOwnership()
+            } else {
+                synchronized(pendingDetachLock) {
+                    pendingDetachLeases[lease.texture] = lease
+                }
+                true
+            }
+            asyncDetach(shown) {
+                synchronized(pendingDetachLock) {
+                    if (pendingDetachLeases[lease.texture] === lease) {
+                        pendingDetachLeases.remove(lease.texture)
+                    }
+                }
+                lease.onDetached()
+            }
+            return returnToAndroid
+        }
+
+        if (notifyHost && !destroyedReported && surface != null) {
             destroyedReported = true
             onSurfaceDestroyed(shown)
         }
-        activeSurface?.let { runCatching { it.release() } }
-        activeSurface = null
-        activeSurfaceTexture = null
+        surface?.let { runCatching { it.release() } }
+        return true
     }
 
     private fun resolveEnginePointerId(androidId: Int, kind: NuxiePlayerPointerKind): Int? = when (kind) {
@@ -340,26 +423,42 @@ internal class AndroidNuxPageSurfaceView(
 internal class AndroidNuxFrameLoop(
     private val onFrame: (frameTimeNanos: Long, elapsedSeconds: Double) -> Unit,
     private val scheduleFrame: (callback: (Long) -> Unit) -> Unit = defaultChoreographerScheduler(),
+    private val coalesceWhileInFlight: Boolean = false,
 ) {
     private val lock = Any()
     private var scheduled = false
+    private var inFlight = false
+    private var pendingWhileInFlight = false
     private var stopped = false
     private var lastFrameTimeNanos: Long? = null
 
     val isScheduled: Boolean
-        get() = synchronized(lock) { scheduled }
+        get() = synchronized(lock) { scheduled || (inFlight && pendingWhileInFlight) }
 
     fun requestFrame() {
         val shouldSchedule = synchronized(lock) {
-            if (stopped || scheduled) return@synchronized false
+            if (stopped) return@synchronized false
+            if (inFlight) {
+                pendingWhileInFlight = true
+                return@synchronized false
+            }
+            if (scheduled) return@synchronized false
             scheduled = true
             true
         }
         if (!shouldSchedule) return
+        scheduleCallback()
+    }
+
+    private fun scheduleCallback() {
         scheduleFrame { frameTimeNanos ->
             val elapsed = synchronized(lock) {
                 scheduled = false
                 if (stopped) return@synchronized null
+                if (coalesceWhileInFlight) {
+                    inFlight = true
+                    pendingWhileInFlight = false
+                }
                 val previous = lastFrameTimeNanos
                 lastFrameTimeNanos = frameTimeNanos
                 if (previous == null || frameTimeNanos <= previous) {
@@ -368,7 +467,48 @@ internal class AndroidNuxFrameLoop(
                     ((frameTimeNanos - previous) / 1_000_000_000.0).coerceIn(0.0, MAX_FRAME_ELAPSED_SECONDS)
                 }
             } ?: return@scheduleFrame
-            onFrame(frameTimeNanos, elapsed)
+            try {
+                onFrame(frameTimeNanos, elapsed)
+            } catch (error: Throwable) {
+                if (coalesceWhileInFlight) {
+                    finishFrame(keepGoing = false)
+                }
+                throw error
+            }
+        }
+    }
+
+    /**
+     * Completes an in-flight asynchronous frame turn when [coalesceWhileInFlight]
+     * is enabled. Schedules at most one next VSYNC callback if [keepGoing] is true
+     * or if any [requestFrame] arrived while this turn was in flight; otherwise
+     * resets the idle frame clock.
+     */
+    fun finishFrame(keepGoing: Boolean) {
+        val shouldSchedule = synchronized(lock) {
+            inFlight = false
+            if (stopped) {
+                pendingWhileInFlight = false
+                return@synchronized false
+            }
+            val needAnother = keepGoing || pendingWhileInFlight
+            pendingWhileInFlight = false
+            if (needAnother) {
+                if (scheduled) {
+                    false
+                } else {
+                    scheduled = true
+                    true
+                }
+            } else {
+                if (!scheduled) {
+                    lastFrameTimeNanos = null
+                }
+                false
+            }
+        }
+        if (shouldSchedule) {
+            scheduleCallback()
         }
     }
 
@@ -379,7 +519,7 @@ internal class AndroidNuxFrameLoop(
      */
     fun markIdle() {
         synchronized(lock) {
-            if (!scheduled) {
+            if (!scheduled && !inFlight) {
                 lastFrameTimeNanos = null
             }
         }
@@ -389,6 +529,8 @@ internal class AndroidNuxFrameLoop(
         synchronized(lock) {
             stopped = true
             scheduled = false
+            inFlight = false
+            pendingWhileInFlight = false
             lastFrameTimeNanos = null
         }
     }
