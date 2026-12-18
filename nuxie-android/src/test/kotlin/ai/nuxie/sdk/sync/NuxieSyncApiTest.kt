@@ -136,6 +136,44 @@ class NuxieSyncApiTest {
     }
 
     @Test
+    fun syncCompressesRequestBodyWhenOutboundSyncGzipEnabled() = runBlocking {
+        var captured: HttpTransport.Request? = null
+        val api = NuxieSyncApi(
+            apiKey = "pk_test_1",
+            baseUrl = URL("https://sdk.nuxie.dev"),
+            compressSyncRequests = true,
+            transport = HttpTransport { request ->
+                captured = request
+                HttpTransport.Response(
+                    statusCode = 200,
+                    body = """{"taken":1,"now":"2026-12-01T18:30:00Z","id":"user_1","revision":4}""".encodeToByteArray(),
+                )
+            },
+        )
+
+        val response = api.sync(
+            SyncRequest(
+                key = "pk_test_1",
+                install = installId,
+                personId = "\$anon_1",
+                items = listOf(SyncItem(1L, SyncItemPayload.Identify("user_1"))),
+                open = true,
+                published = "tag_1",
+            ),
+        )
+
+        val req = requireNotNull(captured)
+        assertEquals("https://sdk.nuxie.dev/v1/sync", req.url.toExternalForm())
+        assertEquals("gzip", req.headers["Content-Encoding"])
+        val decompressed = GZIPInputStream(ByteArrayInputStream(req.body)).use { it.readBytes() }
+        val reqBody = SyncJsonCodec.parseObject(decompressed)
+        assertEquals(JsonPrimitive(true), reqBody["open"])
+        assertEquals(JsonPrimitive("tag_1"), reqBody["published"])
+        assertEquals(1L, response.taken)
+        assertEquals(4L, response.revision)
+    }
+
+    @Test
     fun purchaseSpendCallWaitAndPublishedRoutesEncodeAndDecode() = runBlocking {
         val requests = mutableListOf<HttpTransport.Request>()
         val api = NuxieSyncApi(

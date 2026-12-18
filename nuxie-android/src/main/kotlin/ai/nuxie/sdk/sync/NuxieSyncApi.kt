@@ -109,9 +109,11 @@ internal interface NuxieSyncApiClient {
  *
  * - Sends `Authorization: Bearer <apiKey>` on every request, `"key"` in POST bodies,
  *   and `key=<apiKey>` query param on `GET /v1/wait` so direct `apps/nuxie-device` works without Edge.
- * - Gzips ONLY `POST /v1/events` (`Content-Encoding: gzip`), where Edge decompresses; stateful
- *   routes (`/v1/sync`, `/v1/purchase`, `/v1/spend`, `/v1/call`) send plain JSON so direct
- *   `apps/nuxie-device` and `421` regional `home` redirects work without Edge decompression.
+ * - Gzips `POST /v1/events` (`Content-Encoding: gzip`), where Edge decompresses; stateful
+ *   routes (`/v1/purchase`, `/v1/spend`, `/v1/call`) and `/v1/sync` (unless
+ *   [compressSyncRequests] is enabled) send plain JSON so direct `apps/nuxie-device` hosts
+ *   and `421` regional `home` origins work prior to origin `DecompressionLayer` rollout
+ *   (`apps/nuxie-device-edge` already decompresses gzipped `POST /v1/sync`).
  * - Disables automatic redirects (`followRedirects = false`) so `301`/`421` moves are handled
  *   explicitly without leaking credentials or rewriting `POST` into `GET`.
  */
@@ -123,6 +125,7 @@ internal class NuxieSyncApi(
     private val requestTimeoutMillis: Int = DEFAULT_REQUEST_TIMEOUT_MILLIS,
     private val waitTimeoutMillis: Int = DEFAULT_WAIT_TIMEOUT_MILLIS,
     private val nowMillis: () -> Long = System::currentTimeMillis,
+    private val compressSyncRequests: Boolean = false,
 ) : NuxieSyncApiClient {
 
     // MARK: - Stateful Routes
@@ -132,8 +135,9 @@ internal class NuxieSyncApi(
             path = "/v1/sync",
             body = request.toJsonObject(),
             targetBaseUrl = baseUrl ?: this.baseUrl,
-            compressGzip = false,
+            compressGzip = compressSyncRequests,
             timeoutMillis = requestTimeoutMillis,
+            exactWireResponse = true,
         )
         validateStatus(response, RouteKind.SYNC)
         return decodeStrictCatalogJson(response.body, insidePublishedObject = true, SyncResponse::fromJson)
@@ -149,6 +153,7 @@ internal class NuxieSyncApi(
             targetBaseUrl = baseUrl ?: this.baseUrl,
             compressGzip = false,
             timeoutMillis = requestTimeoutMillis,
+            exactWireResponse = true,
         )
         validateStatus(response, RouteKind.PURCHASE)
         return decodeJson(response.body, SyncPurchaseResponse::fromJson)
@@ -164,6 +169,7 @@ internal class NuxieSyncApi(
             targetBaseUrl = baseUrl ?: this.baseUrl,
             compressGzip = false,
             timeoutMillis = requestTimeoutMillis,
+            exactWireResponse = true,
         )
         validateStatus(response, RouteKind.PURCHASE)
         return decodeJson(response.body, SyncPurchaseResponse::fromJson)
@@ -176,6 +182,7 @@ internal class NuxieSyncApi(
             targetBaseUrl = baseUrl ?: this.baseUrl,
             compressGzip = false,
             timeoutMillis = requestTimeoutMillis,
+            exactWireResponse = true,
         )
         validateStatus(response, RouteKind.SPEND)
         return decodeJson(response.body, SyncSpendResponse::fromJson)
@@ -188,6 +195,7 @@ internal class NuxieSyncApi(
             targetBaseUrl = baseUrl ?: this.baseUrl,
             compressGzip = false,
             timeoutMillis = requestTimeoutMillis,
+            exactWireResponse = true,
         )
         if (response.statusCode != 200 && response.statusCode != 202) {
             throw mapHttpError(response, RouteKind.CALL)
@@ -228,6 +236,7 @@ internal class NuxieSyncApi(
                 body = ByteArray(0),
                 method = "GET",
                 followRedirects = false,
+                exactWireResponse = true,
                 connectTimeoutMillis = requestTimeoutMillis,
                 readTimeoutMillis = waitTimeoutMillis,
             ),
@@ -312,6 +321,7 @@ internal class NuxieSyncApi(
         targetBaseUrl: URL,
         compressGzip: Boolean,
         timeoutMillis: Int,
+        exactWireResponse: Boolean = false,
     ): HttpTransport.Response {
         val url = buildUrl(base = targetBaseUrl, path = path, queryParams = emptyList())
         val jsonBytes = SyncJsonCodec.encodeToBytes(body)
@@ -337,6 +347,7 @@ internal class NuxieSyncApi(
                 body = payloadBytes,
                 method = "POST",
                 followRedirects = false,
+                exactWireResponse = exactWireResponse,
                 connectTimeoutMillis = timeoutMillis,
                 readTimeoutMillis = timeoutMillis,
             ),
@@ -382,6 +393,7 @@ internal class NuxieSyncApi(
                 body = request.body,
                 method = request.method,
                 followRedirects = request.followRedirects,
+                exactWireResponse = request.exactWireResponse,
                 cancellation = cancellation,
                 connectTimeoutMillis = request.connectTimeoutMillis,
                 readTimeoutMillis = request.readTimeoutMillis,

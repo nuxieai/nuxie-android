@@ -150,6 +150,52 @@ class HttpUrlConnectionTransportTest {
         assertTrue(handler.connection.disconnected)
     }
 
+    @Test
+    fun reportsNegotiatedProtocolFromStatusLineWithH1Fallback() {
+        val reported = mutableListOf<String>()
+        val h2Handler = StubUrlStreamHandler(
+            statusCode = 200,
+            responseBody = "ok".encodeToByteArray(),
+            responseHeaders = mapOf(null to listOf("HTTP/2 200 OK")),
+        )
+        val h1Handler = StubUrlStreamHandler(
+            statusCode = 200,
+            responseBody = "ok".encodeToByteArray(),
+            responseHeaders = emptyMap(),
+        )
+        val transport = HttpUrlConnectionTransport(onProtocolNegotiated = reported::add)
+
+        transport.execute(get(URL(null, "https://unit.test/h2", h2Handler)))
+        transport.execute(get(URL(null, "https://unit.test/h1", h1Handler)))
+
+        assertEquals(listOf("h2", "h1"), reported)
+    }
+
+    @Test
+    fun protocolReportingHandlesNullRejectingHeaderMapsWithoutFailingResponse() {
+        val reported = mutableListOf<String>()
+        val nullRejectingHeaders = java.util.TreeMap<String?, List<String>>(
+            Comparator { a, b ->
+                if (a == null || b == null) throw NullPointerException("null key rejected")
+                a.compareTo(b, ignoreCase = true)
+            },
+        ).apply {
+            put("Content-Type", listOf("application/json"))
+        }
+        val handler = StubUrlStreamHandler(
+            statusCode = 200,
+            responseBody = """{"ok":true}""".encodeToByteArray(),
+            responseHeaders = nullRejectingHeaders,
+        )
+        val transport = HttpUrlConnectionTransport(onProtocolNegotiated = reported::add)
+
+        val response = transport.execute(get(URL(null, "https://unit.test/treemap", handler)))
+
+        assertEquals(200, response.statusCode)
+        assertEquals("""{"ok":true}""", response.body.decodeToString())
+        assertEquals(listOf("h1"), reported)
+    }
+
     private fun get(url: URL) = HttpTransport.Request(
         url = url,
         headers = mapOf("Accept-Encoding" to "gzip"),
@@ -168,7 +214,7 @@ class HttpUrlConnectionTransportTest {
     private class StubUrlStreamHandler(
         private val statusCode: Int,
         private val responseBody: ByteArray,
-        private val responseHeaders: Map<String, List<String>>,
+        private val responseHeaders: Map<String?, List<String>>,
     ) : URLStreamHandler() {
         lateinit var connection: StubHttpURLConnection
             private set
@@ -183,7 +229,7 @@ class HttpUrlConnectionTransportTest {
         url: URL,
         private val stubStatusCode: Int,
         private val responseBody: ByteArray,
-        private val responseHeaders: Map<String, List<String>>,
+        private val responseHeaders: Map<String?, List<String>>,
     ) : HttpURLConnection(url) {
         var disconnected = false
             private set
@@ -205,6 +251,6 @@ class HttpUrlConnectionTransportTest {
         override fun getErrorStream(): InputStream? =
             if (stubStatusCode in 200..299) null else ByteArrayInputStream(responseBody)
 
-        override fun getHeaderFields(): Map<String, List<String>> = responseHeaders
+        override fun getHeaderFields(): Map<String?, List<String>> = responseHeaders
     }
 }

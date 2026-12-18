@@ -30,6 +30,7 @@ internal class NuxStartupMetrics(
         val tFirstVblankPainted: Long? = null,
         val warmCacheShimmerShown: Boolean = false,
         val syncRoundTripsBeforePaint: Int = 0,
+        val negotiatedProtocol: String? = null,
     ) {
         /** Elapsed milliseconds from [t0Configure] to [tCacheHydrated], or `null` if unavailable. */
         val cacheHydrationDurationMillis: Long?
@@ -59,6 +60,7 @@ internal class NuxStartupMetrics(
     private var warmCacheShimmerShown: Boolean = false
     private var syncRoundTripsBeforePaint: Int = 0
     private var hadWarmCatalogAtHydration: Boolean = false
+    private var negotiatedProtocol: String? = null
 
     /** Records SDK setup/configure entry (`t0Configure`). First call wins. */
     fun markConfigureStarted(
@@ -141,6 +143,20 @@ internal class NuxStartupMetrics(
     }
 
     /**
+     * Records the first negotiated HTTP transport protocol (`"h3"`, `"h2"`, or `"h1"`).
+     * First non-blank write wins so startup diagnostics capture the initial connection protocol.
+     */
+    fun markTransportProtocol(protocol: String) {
+        val trimmed = protocol.trim()
+        if (trimmed.isEmpty()) return
+        synchronized(lock) {
+            if (negotiatedProtocol == null) {
+                negotiatedProtocol = trimmed
+            }
+        }
+    }
+
+    /**
      * Records the first presented vblank (`tFirstVblankPainted`) and emits a structured,
      * zero-PII diagnostic log entry once per launch.
      */
@@ -169,6 +185,7 @@ internal class NuxStartupMetrics(
             warmCacheShimmerShown = false
             syncRoundTripsBeforePaint = 0
             hadWarmCatalogAtHydration = false
+            negotiatedProtocol = null
         }
     }
 
@@ -182,6 +199,7 @@ internal class NuxStartupMetrics(
         tFirstVblankPainted = tFirstVblankPainted,
         warmCacheShimmerShown = warmCacheShimmerShown,
         syncRoundTripsBeforePaint = syncRoundTripsBeforePaint,
+        negotiatedProtocol = negotiatedProtocol,
     )
 
     private fun emitFirstPaintDiagnostic(snapshot: Snapshot) {
@@ -195,12 +213,20 @@ internal class NuxStartupMetrics(
             NuxieLog.status("firstVblankPaintMs", snapshot.firstVblankPaintDurationMillis ?: -1L),
             NuxieLog.status("warmCacheShimmerShown", if (snapshot.warmCacheShimmerShown) 1 else 0),
             NuxieLog.status("syncRoundTripsBeforePaint", snapshot.syncRoundTripsBeforePaint),
+            NuxieLog.status("transportProtocolVersion", protocolVersionCode(snapshot.negotiatedProtocol)),
         )
     }
 
     internal companion object {
         private const val LOG_TAG = "NuxStartup"
         private const val NANOS_PER_MILLI = 1_000_000L
+
+        private fun protocolVersionCode(protocol: String?): Int = when (protocol) {
+            "h3" -> 3
+            "h2" -> 2
+            "h1" -> 1
+            else -> 0
+        }
 
         internal fun defaultElapsedNanos(): Long {
             val androidNanos = try {
