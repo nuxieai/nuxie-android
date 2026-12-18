@@ -22,6 +22,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.VelocityTracker
@@ -1127,9 +1128,23 @@ internal class AndroidNuxSegmentDialog(
          * Settle `translationY` back to `0f` using an analytical underdamped/critically damped
          * spring preserving release velocity `v0` (replacing the legacy zero-velocity snap).
          */
+        private fun areAnimatorsEnabled(): Boolean {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                return ValueAnimator.areAnimatorsEnabled()
+            }
+            val scale = runCatching {
+                Settings.Global.getFloat(
+                    context.contentResolver,
+                    Settings.Global.ANIMATOR_DURATION_SCALE,
+                    1f,
+                )
+            }.getOrDefault(1f)
+            return scale != 0f
+        }
+
         private fun springBackToRest(startY: Float, velocityPxPerSec: Float) {
             cancelSettleAnimator()
-            if (!ValueAnimator.areAnimatorsEnabled() || (abs(startY) < 0.5f && abs(velocityPxPerSec) < 1f)) {
+            if (!areAnimatorsEnabled() || (abs(startY) < 0.5f && abs(velocityPxPerSec) < 1f)) {
                 translationY = 0f
                 return
             }
