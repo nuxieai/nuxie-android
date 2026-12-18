@@ -22,7 +22,7 @@ plugins {
 }
 
 group = "ai.nuxie"
-version = "0.11.0"
+version = "0.12.0"
 
 val androidToolchainFile = layout.projectDirectory.file("runtime/android-toolchain.properties").asFile
 val androidToolchain = Properties().apply {
