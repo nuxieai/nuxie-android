@@ -1756,6 +1756,13 @@ internal data class SyncStateSnapshot(
      */
     internal var pendingReconciledSync: Boolean = false
 
+    /**
+     * In-memory count (excluded from `equals`/`hashCode`/`toJsonObject`) of pending Edge
+     * events promoted into the stateful sync outbox inside the SQLite transaction that
+     * produced this snapshot.
+     */
+    internal var promotedEdgeEvents: Int = 0
+
     val isGone: Boolean
         get() = isTombstoned
 

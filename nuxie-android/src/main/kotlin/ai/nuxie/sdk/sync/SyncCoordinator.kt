@@ -153,9 +153,33 @@ internal class SyncCoordinator(
     private var lastPublishedStoreVersion: ULong = 0uL
     private var lastPublishedSnapshot: SyncStateSnapshot? = null
     private var pendingBlobIngestion: CompletableDeferred<Unit>? = null
+    private var activeIngestionFenceCount: Int = 0
     private var pendingReconciledSync: Boolean = false
     private var promotedReconciliationBarrierAnswersSeq: ULong = 0uL
     private val _state = MutableStateFlow(store.snapshotSync())
+
+    private fun acquireIngestionFence() {
+        synchronized(stateLock) {
+            if (activeIngestionFenceCount == 0) {
+                pendingBlobIngestion = CompletableDeferred()
+            }
+            activeIngestionFenceCount += 1
+        }
+    }
+
+    private fun releaseIngestionFence() {
+        val completed = synchronized(stateLock) {
+            activeIngestionFenceCount = maxOf(0, activeIngestionFenceCount - 1)
+            if (activeIngestionFenceCount == 0) {
+                val fence = pendingBlobIngestion
+                pendingBlobIngestion = null
+                fence
+            } else {
+                null
+            }
+        }
+        completed?.complete(Unit)
+    }
 
     fun hasPendingReconciledSync(): Boolean = synchronized(stateLock) { pendingReconciledSync }
 
@@ -1034,11 +1058,7 @@ internal class SyncCoordinator(
                 // Always fence snapshot reads across SQLite commit, optional inline blob ingestion,
                 // counted-event reconciliation, and state publication so readers never observe an
                 // uncommitted reconciliation flag even when no inline blobs were present.
-                val ingestionFence = CompletableDeferred<Unit>().also { fence ->
-                    synchronized(stateLock) {
-                        pendingBlobIngestion = fence
-                    }
-                }
+                acquireIngestionFence()
                 try {
                     val committed = store.applySyncResponseAndAcknowledge(
                         response = response,
@@ -1051,31 +1071,37 @@ internal class SyncCoordinator(
                     if (blobHandler != null && !inlineBlobs.isNullOrEmpty()) {
                         runCatching { blobHandler(inlineBlobs, committed.snapshot) }
                     }
-                    val promoted = runCatching { store.reconcileEdgeEventsWithPublished() }.getOrDefault(0)
+                    val promoted = committed.snapshot.promotedEdgeEvents +
+                        runCatching { store.reconcileEdgeEventsWithPublished() }.getOrDefault(0)
                     val remainingAfterReconcile = store.pendingSyncItemCount()
-                    synchronized(stateLock) {
+                    val currentPending = synchronized(stateLock) {
                         if (promoted > 0) {
                             markPromotedReconciliationLocked(committed.snapshot.answersSyncSequence)
-                        } else if (pendingReconciledSync &&
-                            !isEmptyBootstrapOnly &&
-                            remainingAfterReconcile == 0 &&
-                            !committed.snapshot.answersOmittedHave &&
-                            committed.snapshot.answersSyncSequence > promotedReconciliationBarrierAnswersSeq
-                        ) {
-                            pendingReconciledSync = false
-                            promotedReconciliationBarrierAnswersSeq = 0uL
+                        } else if (pendingReconciledSync) {
+                            if (remainingAfterReconcile > 0) {
+                                // Multi-batch promoted reconciliation still has unacknowledged items:
+                                // advance the barrier so clearing requires a fresh answer from the
+                                // round that completes reconciliation (or a subsequent round).
+                                if (committed.snapshot.answersSyncSequence > promotedReconciliationBarrierAnswersSeq) {
+                                    promotedReconciliationBarrierAnswersSeq = committed.snapshot.answersSyncSequence
+                                }
+                            } else if (!isEmptyBootstrapOnly &&
+                                response.answers != null &&
+                                !committed.snapshot.answersOmittedHave &&
+                                committed.snapshot.answersSyncSequence > promotedReconciliationBarrierAnswersSeq
+                            ) {
+                                pendingReconciledSync = false
+                                promotedReconciliationBarrierAnswersSeq = 0uL
+                            }
                         }
+                        pendingReconciledSync
                     }
+                    committed.snapshot.pendingReconciledSync = currentPending
                     publish(committed.snapshot)
                     startupMetrics?.markSyncFinished()
                     committed to promoted
                 } finally {
-                    synchronized(stateLock) {
-                        if (pendingBlobIngestion === ingestionFence) {
-                            pendingBlobIngestion = null
-                        }
-                    }
-                    ingestionFence.complete(Unit)
+                    releaseIngestionFence()
                 }
             }
             loop.totalAcknowledgedEvents += applied.acknowledgedEventCount
@@ -1243,7 +1269,7 @@ internal class SyncCoordinator(
                         installId = install.installId,
                     )
                     if (updated.published != null) {
-                        val promoted = store.reconcileEdgeEventsWithPublished()
+                        val promoted = updated.promotedEdgeEvents + store.reconcileEdgeEventsWithPublished()
                         if (promoted > 0) {
                             synchronized(stateLock) {
                                 markPromotedReconciliationLocked(updated.answersSyncSequence)
@@ -1693,7 +1719,8 @@ internal class SyncCoordinator(
                             etag = result.etag,
                             installId = install.installId,
                         )
-                        val promoted = runCatching { store.reconcileEdgeEventsWithPublished() }.getOrDefault(0)
+                        val promoted = updated.promotedEdgeEvents +
+                            runCatching { store.reconcileEdgeEventsWithPublished() }.getOrDefault(0)
                         if (promoted > 0) {
                             synchronized(stateLock) {
                                 markPromotedReconciliationLocked(updated.answersSyncSequence)
@@ -1732,11 +1759,27 @@ internal class SyncCoordinator(
                 val (snapshot, didApply) = try {
                     withContext(NonCancellable) {
                         checkGeneration(generation)
-                        store.applyPublishedIfEmpty(
-                            published = result.published,
-                            etag = result.etag,
-                            installId = install.installId,
-                        )
+                        acquireIngestionFence()
+                        try {
+                            val (appliedSnap, applied) = store.applyPublishedIfEmpty(
+                                published = result.published,
+                                etag = result.etag,
+                                installId = install.installId,
+                            )
+                            if (applied) {
+                                val promoted = appliedSnap.promotedEdgeEvents +
+                                    runCatching { store.reconcileEdgeEventsWithPublished() }.getOrDefault(0)
+                                if (promoted > 0) {
+                                    synchronized(stateLock) {
+                                        markPromotedReconciliationLocked(appliedSnap.answersSyncSequence)
+                                    }
+                                }
+                                publish(appliedSnap)
+                            }
+                            appliedSnap to applied
+                        } finally {
+                            releaseIngestionFence()
+                        }
                     }
                 } catch (_: SyncStoreError.InstallMismatch) {
                     checkGeneration(generation)
@@ -1745,17 +1788,6 @@ internal class SyncCoordinator(
                     throw SyncCoordinatorError.Tombstoned
                 }
                 checkGeneration(generation)
-                if (didApply) {
-                    val promoted = withContext(NonCancellable) {
-                        runCatching { store.reconcileEdgeEventsWithPublished() }.getOrDefault(0)
-                    }
-                    if (promoted > 0) {
-                        synchronized(stateLock) {
-                            markPromotedReconciliationLocked(snapshot.answersSyncSequence)
-                        }
-                    }
-                    publish(snapshot)
-                }
                 currentCoroutineContext().ensureActive()
                 snapshot.published
             }

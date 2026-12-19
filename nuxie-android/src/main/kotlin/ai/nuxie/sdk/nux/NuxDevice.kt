@@ -683,6 +683,9 @@ internal class NuxDevice(
     var liveAnswerAdmitted: Boolean = false
         private set
 
+    val hasPendingReconciledSync: Boolean
+        get() = deviceSync?.hasPendingReconciledSync() == true
+
     val hasDeviceSync: Boolean
         get() = deviceSync != null
 
@@ -1121,7 +1124,15 @@ internal class NuxDevice(
         val planAnswer = snapshot.answers[kept.experience]
         val answerBytes = planAnswer?.answerBytes
         val reconciliationPending = snapshot.pendingReconciledSync || sync.hasPendingReconciledSync()
-        val allowFreshStartAdmission = !reconciliationPending
+        if (reconciliationPending) {
+            liveAnswerAdmitted = false
+        }
+        val catalogStale = snapshot.published?.tag != null &&
+            (
+                (snapshot.answersPublishedTag != null && snapshot.answersPublishedTag != snapshot.published.tag) ||
+                    (snapshot.published.hasDroppedEntries && snapshot.answersPublishedTag == null)
+                )
+        val allowFreshStartAdmission = !reconciliationPending && !catalogStale
         val mayCarryActiveCopyInvalidation =
             edge != null || snapshot.answersHave[kept.experience] != null || hasPersistedHeldCopyOnLaunch
         val hasUsableAnswer = (allowFreshStartAdmission || mayCarryActiveCopyInvalidation) &&
@@ -1401,8 +1412,17 @@ internal class NuxDevice(
             val planAnswer = snapshot.answers[kept.experience]
             val answerBytes = planAnswer?.answerBytes
             val fetchedReconciliationPending = snapshot.pendingReconciledSync || sync.hasPendingReconciledSync()
+            val fetchedCatalogStale = snapshot.published?.tag != null &&
+                (
+                    (snapshot.answersPublishedTag != null && snapshot.answersPublishedTag != snapshot.published.tag) ||
+                        (snapshot.published.hasDroppedEntries && snapshot.answersPublishedTag == null)
+                    )
+            val fetchedAllowsFreshStart = !fetchedReconciliationPending && !fetchedCatalogStale
+            if (fetchedReconciliationPending) {
+                liveAnswerAdmitted = false
+            }
             if (!snapshot.isTombstoned &&
-                !(fetchedReconciliationPending && heldBeforeAsk == null) &&
+                !(!fetchedAllowsFreshStart && heldBeforeAsk == null) &&
                 snapshot.distinctId != null &&
                 acceptsDeviceIdentity(snapshot.distinctId) &&
                 snapshot.answersSyncSequence > 0uL &&
@@ -1458,7 +1478,7 @@ internal class NuxDevice(
                     latestReceivedAnswerSequence = snapshot.answersSyncSequence
                 }
                 owesAsk = false
-                if (!fetchedReconciliationPending) {
+                if (fetchedAllowsFreshStart) {
                     markLiveAnswerAdmitted()
                 }
                 letGoIfDone()
@@ -3032,6 +3052,10 @@ internal class NuxDevice(
             session = reopened.session
             sessionId = reopened.sessionId
             fence.updateSessionId(reopened.sessionId)
+            liveAnswerAdmitted = false
+            lastAppliedAnswer = null
+            latestReceivedAnswerSequence = 0uL
+            owesAsk = true
             resetCallAttempts()
             val now = clockMillis()
             direct { s -> s.setPresence(here, now) }
