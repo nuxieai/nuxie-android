@@ -1748,6 +1748,14 @@ internal data class SyncStateSnapshot(
      */
     internal var recordsFromDiskHydration: Boolean = false
 
+    /**
+     * In-memory flag (excluded from `equals`/`hashCode`/`toJsonObject`) marking that
+     * [SyncCoordinator] promoted counted events or scheduled an immediate follow-up sync
+     * after this round, so [NuxDevice] must wait for the reconciled snapshot before reusing
+     * bootstrap answers.
+     */
+    internal var pendingReconciledSync: Boolean = false
+
     val isGone: Boolean
         get() = isTombstoned
 

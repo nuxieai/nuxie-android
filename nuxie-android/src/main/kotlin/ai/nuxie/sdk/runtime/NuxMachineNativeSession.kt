@@ -1049,25 +1049,12 @@ internal class NuxMachineNativeSession internal constructor(
     }
 
     override fun requiresServerGateOnStart(): Boolean {
-        // Fail closed: bypass launch currency gating ONLY when both start entries and
-        // resource descriptors are affirmatively readable and declare zero server dependencies.
-        return runCatching {
-            val handle = requireHandle()
-            val startStatus = intArrayOf(NUX_MACHINE_OK)
-            val startEntries = api.startEvents(handle, startStatus)
-            if (startStatus[0] != NUX_MACHINE_OK || startEntries == null) {
-                return@runCatching true
-            }
-            if (startEntries.any { it.place == NUX_MACHINE_PLACE_SERVER }) {
-                return@runCatching true
-            }
-            val resourceStatus = intArrayOf(NUX_MACHINE_OK)
-            val resourceEntries = api.resourceInfos(handle, resourceStatus)
-            if (resourceStatus[0] != NUX_MACHINE_OK) {
-                return@runCatching true
-            }
-            resourceEntries.orEmpty().any { it.place == NUX_MACHINE_PLACE_SERVER }
-        }.getOrDefault(true)
+        // Fail closed until the pinned machine ABI exposes compiler-derived entry
+        // server-dependency classification across entry conditions, actions, and
+        // startup tasks (`resourceInfos()` enumerates resource rows only and misses
+        // server facts / `assigned()` experiment reads).
+        requireHandle()
+        return true
     }
 
     override fun startEntryClientReads(startIndex: Int): IntArray {

@@ -27,6 +27,8 @@ internal interface NuxSyncChannel {
         get() = emptyList()
     val state: StateFlow<SyncStateSnapshot>
 
+    fun hasPendingReconciledSync(): Boolean = false
+
     suspend fun currentState(): SyncStateSnapshot
     suspend fun installState(): SyncInstallState
     fun stateUpdates(replayCurrent: Boolean = true): Flow<SyncStateSnapshot>
@@ -87,6 +89,8 @@ internal class DefaultNuxSyncChannel(
 
     override val state: StateFlow<SyncStateSnapshot>
         get() = coordinator.state
+
+    override fun hasPendingReconciledSync(): Boolean = coordinator.hasPendingReconciledSync()
 
     override suspend fun currentState(): SyncStateSnapshot = coordinator.currentState()
 
