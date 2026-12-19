@@ -432,6 +432,7 @@ internal class FakeNuxSyncChannel(
         answersSyncSequence: ULong = _state.value.answersSyncSequence,
         answersHave: Map<String, HeldCopy> = _state.value.answersHave,
         answersOmittedHave: Boolean = _state.value.answersOmittedHave,
+        answersWereOpen: Boolean = _state.value.answersWereOpen,
         answersPublishedTag: String? = if (answers.isNotEmpty() && !answersOmittedHave) {
             published?.tag
         } else {
@@ -467,6 +468,7 @@ internal class FakeNuxSyncChannel(
             answersSyncSequence = answersSyncSequence,
             answersHave = answersHave,
             answersOmittedHave = answersOmittedHave,
+            answersWereOpen = answersWereOpen,
             answersPublishedTag = answersPublishedTag,
             isTombstoned = isTombstoned,
             pendingRegionFactsReset = pendingRegionFactsReset,
