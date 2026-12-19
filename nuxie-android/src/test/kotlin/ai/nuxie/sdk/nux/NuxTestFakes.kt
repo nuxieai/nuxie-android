@@ -336,6 +336,7 @@ internal class FakeNuxSyncChannel(
         NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
 ) : NuxSyncChannel {
     private var sequenceCounter: ULong = 0uL
+    private var resetEpochCounter: ULong = 0uL
     private var outboxSequence: Long = 0L
     private var install: SyncInstallState = SyncInstallState(
         installId = initialInstallId,
@@ -443,6 +444,15 @@ internal class FakeNuxSyncChannel(
         stateSequenceOverride: ULong? = null,
     ): SyncStateSnapshot {
         install = installOverride
+        val previous = _state.value
+        val homeChanged = home != null &&
+            previous.home != null &&
+            home.toExternalForm() != previous.home.toExternalForm()
+        val isReset = isTombstoned ||
+            (answersSyncSequence == 0uL && answers.isEmpty() && (pendingRegionFactsReset || homeChanged))
+        if (isReset) {
+            resetEpochCounter += 1uL
+        }
         val seq = stateSequenceOverride ?: (++sequenceCounter)
         val snap = SyncStateSnapshot(
             installId = installOverride.installId,
@@ -460,7 +470,9 @@ internal class FakeNuxSyncChannel(
             answersPublishedTag = answersPublishedTag,
             isTombstoned = isTombstoned,
             pendingRegionFactsReset = pendingRegionFactsReset,
-        )
+        ).apply {
+            answersResetEpoch = resetEpochCounter
+        }
         _state.value = snap
         updates.tryEmit(snap)
         return snap

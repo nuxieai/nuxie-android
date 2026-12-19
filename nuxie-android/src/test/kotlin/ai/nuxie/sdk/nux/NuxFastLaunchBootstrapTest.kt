@@ -3358,4 +3358,397 @@ class NuxFastLaunchBootstrapTest {
         )
         device.end()
     }
+
+    @Test
+    fun takeCopyOvertakingStreamed421ResetStillRevokesAdmissionEvenWhenRegionBReturnsEmptyAnswers() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val planSha = sha256Hex("take-copy-421-plan".encodeToByteArray())
+        val published = SyncPublished(tag = "tag-take-copy-421", experiences = emptyList())
+        val regionABytes = byteArrayOf(0x31)
+        val regionBBytes = byteArrayOf(0x32)
+        val regionAHome = URL("https://us.nuxie.test")
+        val regionBHome = URL("https://eu.nuxie.test")
+
+        val session = FakeNuxMachineSession(starts = setOf("go")).apply {
+            requiresServerGate = true
+            askPayload = nuxAskBytes(hasCopy = false)
+        }
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_take_copy")
+        val regionASnap = syncChannel.emitSnapshot(
+            published = published,
+            answers = mapOf(
+                "exp_take_copy" to SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(regionABytes)),
+            ),
+            answersSyncSequence = 1uL,
+            answersPublishedTag = published.tag,
+            home = regionAHome,
+            stateSequenceOverride = 1uL,
+        ).copy(answersWereOpen = true)
+        syncChannel.syncHandler = { _, _, _ -> regionASnap }
+
+        val device = NuxDevice(
+            kept = NuxDisk.Kept(person = 1L, experience = "exp_take_copy", plan = planSha),
+            openSession = { session },
+            deviceSync = syncChannel,
+            disk = NuxDisk(File(tempDir, "nux-disk-take-copy-421")),
+            tracks = null,
+            refusal = NuxRefusal(),
+            askWaitMillis = 1_000L,
+            appHere = { true },
+            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+            allowedDeviceDistinctIds = { setOf("user_take_copy") },
+            actorDispatcher = dispatcher,
+        )
+
+        device.launch()
+        advanceUntilIdle()
+        assertTrue(device.liveAnswerAdmitted)
+        assertEquals(1, session.answersReceived.size)
+        assertArrayEquals(regionABytes, session.answersReceived.single())
+
+        // Publish a 421 reset (stateSeq=2, seq=0) followed immediately by a Region B response
+        // whose `answers` map is empty for this experience (stateSeq=3, seq=2), WITHOUT
+        // delivering either snapshot to `device.receiveSyncSnapshot()` yet.
+        val resetSnap = syncChannel.emitSnapshot(
+            published = published,
+            answers = emptyMap(),
+            answersSyncSequence = 0uL,
+            answersPublishedTag = null,
+            home = regionBHome,
+            pendingRegionFactsReset = true,
+            stateSequenceOverride = 2uL,
+        )
+        val regionBEmptySnap = syncChannel.emitSnapshot(
+            published = published,
+            answers = emptyMap(),
+            answersSyncSequence = 2uL,
+            answersPublishedTag = published.tag,
+            home = regionBHome,
+            pendingRegionFactsReset = false,
+            stateSequenceOverride = 3uL,
+        )
+
+        // Immediately revoked because published state already crossed a reset epoch.
+        assertFalse(
+            "Published 421 reset must revoke liveAnswerAdmitted immediately before stateUpdates delivery",
+            device.liveAnswerAdmitted,
+        )
+
+        // Trigger `takeCopyNow()` via `reconnected()` so copy intake reads `stateSeq=3` BEFORE
+        // `receiveSyncSnapshot` processes `stateSeq=2`.
+        device.reconnected()
+        advanceUntilIdle()
+        assertFalse(device.liveAnswerAdmitted)
+
+        // Now deliver the delayed 421 reset (`stateSeq=2`) and Region B empty-answers snapshot (`stateSeq=3`).
+        // `takeCopyNow()` must NOT have caused `receiveSyncSnapshot` to skip `stateSeq=2`.
+        device.receiveSyncSnapshot(resetSnap)
+        device.receiveSyncSnapshot(regionBEmptySnap)
+        advanceUntilIdle()
+        assertFalse(
+            "Region A admission must stay revoked after delayed 421 reset and empty Region B snapshot",
+            device.liveAnswerAdmitted,
+        )
+        assertEquals(1, session.answersReceived.size)
+
+        // Once Region B returns a usable answer for this plan (`stateSeq=4, seq=3`), admission recovers.
+        val regionBAnswerSnap = syncChannel.emitSnapshot(
+            published = published,
+            answers = mapOf(
+                "exp_take_copy" to SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(regionBBytes)),
+            ),
+            answersSyncSequence = 3uL,
+            answersPublishedTag = published.tag,
+            home = regionBHome,
+            pendingRegionFactsReset = false,
+            stateSequenceOverride = 4uL,
+        )
+        device.receiveSyncSnapshot(regionBAnswerSnap)
+        advanceUntilIdle()
+        assertTrue(device.liveAnswerAdmitted)
+        assertEquals(2, session.answersReceived.size)
+        assertArrayEquals(regionBBytes, session.answersReceived.last())
+        device.end()
+    }
+
+    @Test
+    fun delayedPreFault421ResetDoesNotClearRenewalFloorBeforePreFaultRetryArrives() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val planSha = sha256Hex("delayed-prefault-421-renew".encodeToByteArray())
+        val published = SyncPublished(tag = "tag-prefault-421", experiences = emptyList())
+        val regionABytes = byteArrayOf(0x41)
+        val preFaultRegionBBytes = byteArrayOf(0x42)
+        val postRenewRegionBBytes = byteArrayOf(0x43)
+        val regionAHome = URL("https://us.nuxie.test")
+        val regionBHome = URL("https://eu.nuxie.test")
+
+        val sessions = mutableListOf<FakeNuxMachineSession>()
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_prefault_renew")
+        val regionASnap = syncChannel.emitSnapshot(
+            published = published,
+            answers = mapOf(
+                "exp_prefault_renew" to SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(regionABytes)),
+            ),
+            answersSyncSequence = 1uL,
+            answersPublishedTag = published.tag,
+            home = regionAHome,
+            stateSequenceOverride = 1uL,
+        ).copy(answersWereOpen = true)
+
+        var failSyncs = false
+        syncChannel.syncHandler = { _, _, _ ->
+            if (failSyncs) throw RuntimeException("simulated post-fault offline failure")
+            regionASnap
+        }
+
+        val device = NuxDevice(
+            kept = NuxDisk.Kept(person = 1L, experience = "exp_prefault_renew", plan = planSha),
+            openSession = {
+                FakeNuxMachineSession(starts = setOf("go")).apply {
+                    requiresServerGate = true
+                    askPayload = nuxAskBytes(hasCopy = false)
+                }.also { sessions.add(it) }
+            },
+            deviceSync = syncChannel,
+            disk = NuxDisk(File(tempDir, "nux-disk-prefault-421-renew")),
+            tracks = null,
+            refusal = NuxRefusal(),
+            askWaitMillis = 1_000L,
+            appHere = { true },
+            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+            allowedDeviceDistinctIds = { setOf("user_prefault_renew") },
+            actorDispatcher = dispatcher,
+        )
+
+        device.launch()
+        advanceUntilIdle()
+        assertEquals(1, sessions.size)
+        assertTrue(device.liveAnswerAdmitted)
+
+        // Publish BOTH a 421 reset (`stateSeq=3, seq=0`) and its pre-fault Region B retry
+        // (`stateSeq=4, seq=2`) into `syncChannel.state` BEFORE delivering either to `device`.
+        val preFaultResetSnap = syncChannel.emitSnapshot(
+            published = published,
+            answers = emptyMap(),
+            answersSyncSequence = 0uL,
+            answersPublishedTag = null,
+            home = regionBHome,
+            pendingRegionFactsReset = true,
+            stateSequenceOverride = 3uL,
+        )
+        val preFaultRegionBSnap = syncChannel.emitSnapshot(
+            published = published,
+            answers = mapOf(
+                "exp_prefault_renew" to SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(preFaultRegionBBytes)),
+            ),
+            answersSyncSequence = 2uL,
+            answersPublishedTag = published.tag,
+            home = regionBHome,
+            pendingRegionFactsReset = false,
+            stateSequenceOverride = 4uL,
+        )
+
+        // Fault and renew while network syncs fail; renew must lock its floor at `stateSeq=4, seq=2`.
+        failSyncs = true
+        device.fault()
+        advanceUntilIdle()
+        device.reconnected()
+        advanceUntilIdle()
+        assertEquals(2, sessions.size)
+        assertFalse(device.liveAnswerAdmitted)
+        assertTrue(sessions[1].answersReceived.isEmpty())
+
+        // Delayed pre-fault reset (`stateSeq=3`) followed by pre-fault retry (`stateSeq=4, seq=2`)
+        // now arrive via stateUpdates. The delayed reset must NOT wipe the renewal floor!
+        device.receiveSyncSnapshot(preFaultResetSnap)
+        device.receiveSyncSnapshot(preFaultRegionBSnap)
+        advanceUntilIdle()
+        assertFalse(
+            "Delayed pre-fault 421 reset must NOT wipe renewal floor and allow pre-fault seq=2 to re-admit",
+            device.liveAnswerAdmitted,
+        )
+        assertTrue(
+            "Pre-fault seq=2 must NOT be delivered to the renewed session",
+            sessions[1].answersReceived.isEmpty(),
+        )
+
+        // A genuinely newer post-renew Region B sync (`stateSeq=5, seq=3`) MUST be accepted.
+        val postRenewSnap = syncChannel.emitSnapshot(
+            published = published,
+            answers = mapOf(
+                "exp_prefault_renew" to SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(postRenewRegionBBytes)),
+            ),
+            answersSyncSequence = 3uL,
+            answersPublishedTag = published.tag,
+            home = regionBHome,
+            pendingRegionFactsReset = false,
+            stateSequenceOverride = 5uL,
+        )
+        device.receiveSyncSnapshot(postRenewSnap)
+        advanceUntilIdle()
+        assertTrue(device.liveAnswerAdmitted)
+        assertEquals(1, sessions[1].answersReceived.size)
+        assertArrayEquals(postRenewRegionBBytes, sessions[1].answersReceived.single())
+        device.end()
+    }
+
+    @Test
+    fun published421ResetBlocksPreResetAnswerQueuedBehindDeviceLaneEvenForHeldCopy() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val planSha = sha256Hex("held-lane-421-plan".encodeToByteArray())
+        val published = SyncPublished(tag = "tag-held-lane-421", experiences = emptyList())
+        val regionABytes = byteArrayOf(0x51)
+        val regionADirectBytes = byteArrayOf(0x52)
+        val regionAHome = URL("https://us.nuxie.test")
+        val regionBHome = URL("https://eu.nuxie.test")
+        val heldCopy = NuxMachineHeldCopy(id = 42uL, generation = 1u, entry = 0u)
+        val heldCopyWire = HeldCopy(experience = "exp_held_lane", id = 42uL, generation = 1u, entry = 0u)
+
+        val session = FakeNuxMachineSession(starts = setOf("go")).apply {
+            requiresServerGate = true
+            heldCopyValue = heldCopy
+            askPayload = nuxAskBytes(hasCopy = true)
+        }
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_held_lane")
+        val initialSnap = syncChannel.emitSnapshot(
+            published = published,
+            answers = emptyMap(),
+            answersSyncSequence = 0uL,
+            home = regionAHome,
+            stateSequenceOverride = 1uL,
+        )
+        val directAskGate = CompletableDeferred<Unit>()
+        var syncAttempt = 0
+        syncChannel.syncHandler = { _, _, _ ->
+            syncAttempt += 1
+            if (syncAttempt == 1) {
+                // Initial launch fails so we can test external delivery under held lane first.
+                throw RuntimeException("initial offline")
+            }
+            directAskGate.await()
+            SyncStateSnapshot(
+                installId = initialSnap.installId,
+                distinctId = "user_held_lane",
+                stateSequence = 4uL,
+                published = published,
+                home = regionBHome,
+                records = emptyList(),
+                answers = mapOf(
+                    "exp_held_lane" to SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(regionADirectBytes)),
+                ),
+                answersHave = mapOf("exp_held_lane" to heldCopyWire),
+                answersSyncSequence = 3uL,
+                answersPublishedTag = published.tag,
+                answersWereOpen = true,
+            ).apply {
+                // Pre-second-redirect epoch (epoch=1 before second 421 bumps epoch to 2).
+                answersResetEpoch = 1uL
+            }
+        }
+
+        val device = NuxDevice(
+            kept = NuxDisk.Kept(person = 1L, experience = "exp_held_lane", plan = planSha),
+            openSession = { session },
+            deviceSync = syncChannel,
+            disk = NuxDisk(File(tempDir, "nux-disk-held-lane-421")),
+            tracks = null,
+            refusal = NuxRefusal(),
+            askWaitMillis = 1_000L,
+            appHere = { true },
+            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+            allowedDeviceDistinctIds = { setOf("user_held_lane") },
+            actorDispatcher = dispatcher,
+        )
+
+        device.launch()
+        advanceUntilIdle()
+        assertFalse(device.liveAnswerAdmitted)
+        assertTrue(session.answersReceived.isEmpty())
+
+        // Part 1: External answer (`applyExternalDeviceAnswer`) queued behind a held device lane
+        // while a 421 reset is published into `syncChannel.state` (not yet delivered to `receiveSyncSnapshot`).
+        val laneAcquired1 = CompletableDeferred<Unit>()
+        val releaseLane1 = CompletableDeferred<Unit>()
+        val holdJob1 = launch(dispatcher) {
+            device.holdingLane {
+                laneAcquired1.complete(Unit)
+                releaseLane1.await()
+            }
+        }
+        laneAcquired1.await()
+
+        val preResetExternalSnap = syncChannel.emitSnapshot(
+            published = published,
+            answers = mapOf(
+                "exp_held_lane" to SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(regionABytes)),
+            ),
+            answersHave = mapOf("exp_held_lane" to heldCopyWire),
+            answersSyncSequence = 2uL,
+            answersPublishedTag = published.tag,
+            home = regionAHome,
+            stateSequenceOverride = 2uL,
+        )
+        device.receiveSyncSnapshot(preResetExternalSnap)
+        runCurrent()
+
+        // Publish 421 reset (epoch=1) into `syncChannel.state` WITHOUT delivering it to `device` yet.
+        val firstResetSnap = syncChannel.emitSnapshot(
+            published = published,
+            answers = emptyMap(),
+            answersSyncSequence = 0uL,
+            answersPublishedTag = null,
+            home = regionBHome,
+            pendingRegionFactsReset = true,
+            stateSequenceOverride = 3uL,
+        )
+        releaseLane1.complete(Unit)
+        holdJob1.join()
+        advanceUntilIdle()
+
+        assertTrue(
+            "Pre-421 external answer queued behind held lane must be dropped even when session holds a copy",
+            session.answersReceived.isEmpty(),
+        )
+        assertFalse(device.liveAnswerAdmitted)
+
+        // Deliver first reset so `device` enters epoch 1 cleanly, then test Part 2: direct `askViaDeviceSync`.
+        device.receiveSyncSnapshot(firstResetSnap)
+        advanceUntilIdle()
+
+        val laneAcquired2 = CompletableDeferred<Unit>()
+        val releaseLane2 = CompletableDeferred<Unit>()
+        device.reconnected()
+        runCurrent()
+        val holdJob2 = launch(dispatcher) {
+            device.holdingLane {
+                laneAcquired2.complete(Unit)
+                releaseLane2.await()
+            }
+        }
+        laneAcquired2.await()
+
+        // Complete the direct ask with an epoch-1 answer, then publish a second 421 reset (epoch=2)
+        // BEFORE releasing the device lane.
+        directAskGate.complete(Unit)
+        runCurrent()
+        syncChannel.emitSnapshot(
+            published = published,
+            answers = emptyMap(),
+            answersSyncSequence = 0uL,
+            answersPublishedTag = null,
+            home = URL("https://ap.nuxie.test"),
+            pendingRegionFactsReset = true,
+            stateSequenceOverride = 5uL,
+        )
+        releaseLane2.complete(Unit)
+        holdJob2.join()
+        advanceUntilIdle()
+
+        assertTrue(
+            "Pre-421 direct ask answer queued behind held lane must be dropped even when session holds a copy",
+            session.answersReceived.isEmpty(),
+        )
+        assertFalse(device.liveAnswerAdmitted)
+        device.end()
+    }
 }

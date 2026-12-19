@@ -598,6 +598,8 @@ internal class NuxDevice(
         val sentHeld: HeldCopy?,
         val syncSequence: ULong,
         val stateSequence: ULong,
+        val resetEpoch: ULong,
+        val home: String?,
         val generation: Long,
         val distinctId: String,
         val installId: UUID?,
@@ -659,7 +661,9 @@ internal class NuxDevice(
     private var lastOfferedCopy: OfferedCopy? = null
     private var latestServerRecord: ServerRecordState? = null
     private var lastReceivedStateSequence: ULong = 0uL
+    private var lastReceivedCopyStateSequence: ULong = 0uL
     private var lastAppliedAnswerStateSequence: ULong = 0uL
+    private var lastObservedResetEpoch: ULong = deviceSync?.state?.value?.answersResetEpoch ?: 0uL
     private var lastObservedHome: String? = null
     private var lastObservedDistinctId: String? = null
 
@@ -723,10 +727,35 @@ internal class NuxDevice(
 
     private var admittedAnswerSequence: ULong = 0uL
     private var admittedStateSequence: ULong = 0uL
+    private var admittedResetEpoch: ULong = 0uL
+    private var admittedHome: String? = null
     private var admittedCatalogTag: String? = null
     private var admittedDistinctId: String? = null
     private var reconciliationBarrierSequence: ULong = 0uL
     private var latestObservedCatalogTag: String? = null
+
+    private fun hasUnprocessedPublishedResetAfter(
+        stateSequence: ULong,
+        resetEpoch: ULong,
+        home: String?,
+    ): Boolean {
+        val current = deviceSync?.state?.value ?: return false
+        if (current.isTombstoned) return true
+        if (current.answersResetEpoch > resetEpoch) return true
+        val newerState = stateSequence == 0uL || current.stateSequence > stateSequence
+        val currentHome = current.home?.toExternalForm()
+        if (home != null && currentHome != null && currentHome != home && newerState) {
+            return true
+        }
+        if (current.pendingRegionFactsReset &&
+            current.answersSyncSequence == 0uL &&
+            current.answers.isEmpty() &&
+            newerState
+        ) {
+            return true
+        }
+        return false
+    }
 
     /**
      * Whether a live, catalog-current, identity-scoped, post-reconciliation server answer has
@@ -741,14 +770,10 @@ internal class NuxDevice(
             val current = sync.state.value
             if (current.isTombstoned) return false
             if (current.pendingReconciledSync || sync.hasPendingReconciledSync()) return false
-            if (current.pendingRegionFactsReset &&
-                current.answersSyncSequence == 0uL &&
-                current.answers.isEmpty() &&
-                (admittedStateSequence == 0uL || current.stateSequence > admittedStateSequence)
-            ) {
+            if (admittedAnswerSequence == 0uL) return false
+            if (hasUnprocessedPublishedResetAfter(admittedStateSequence, admittedResetEpoch, admittedHome)) {
                 return false
             }
-            if (admittedAnswerSequence == 0uL) return false
             if (admittedAnswerSequence <= reconciliationBarrierSequence) return false
             val distinctId = admittedDistinctId
             if (distinctId != null && !acceptsDeviceIdentity(distinctId)) return false
@@ -1203,7 +1228,7 @@ internal class NuxDevice(
         // Never admit persisted server copies from an unconfirmed pre-sync disk hydration
         // snapshot (or a live sync that omitted `records`); only update `latestServerRecord`
         // and offer copies once a live `POST /v1/sync` confirms `records`.
-        if (!snapshot.recordsFromDiskHydration) {
+        if (!snapshot.recordsFromDiskHydration && snapshot.stateSequence >= lastReceivedCopyStateSequence) {
             val serverRecord = snapshot.records.firstOrNull { it.experience == kept.experience }
             latestServerRecord = serverRecord?.let {
                 ServerRecordState(
@@ -1215,31 +1240,38 @@ internal class NuxDevice(
             }
         }
 
+        val resetEpochAdvanced = snapshot.answersResetEpoch > lastObservedResetEpoch
+        if (resetEpochAdvanced) {
+            lastObservedResetEpoch = snapshot.answersResetEpoch
+        }
+
         // Region moves (421) and identity resets clear answers alongside records
-        // (`answersSyncSequence == 0uL`, `answers.isEmpty()`); revoke prior live-answer
-        // admission and bump the generation fence so pre-reset queued/deferred/in-flight
-        // answers cannot admit post-reset starts.
-        if ((!snapshot.recordsFromDiskHydration || snapshot.pendingRegionFactsReset) &&
+        // (`answersSyncSequence == 0uL`, `answers.isEmpty()`, or an advancing
+        // `answersResetEpoch`/region `home` even when an intermediate reset snapshot
+        // was overtaken or conflated); revoke prior live-answer admission and bump the
+        // generation fence so pre-reset queued/deferred/in-flight answers cannot admit
+        // post-reset starts.
+        val resetNotOlderThanApplied = lastAppliedAnswerStateSequence == 0uL ||
+            snapshot.stateSequence >= lastAppliedAnswerStateSequence
+        val isEmptyResetSnapshot = (!snapshot.recordsFromDiskHydration || snapshot.pendingRegionFactsReset) &&
             snapshot.answersSyncSequence == 0uL &&
-            snapshot.answers.isEmpty()
-        ) {
-            val resetNotOlderThanApplied = lastAppliedAnswerStateSequence == 0uL ||
-                snapshot.stateSequence >= lastAppliedAnswerStateSequence
-            val isResetInvalidation = snapshot.pendingRegionFactsReset ||
-                homeChanged ||
-                distinctIdChanged ||
-                admittedAnswerSequence > 0uL ||
-                lastAppliedAnswer != null ||
-                latestReceivedAnswerSequence > 0uL ||
-                deferredExternalAnswer != null ||
-                minimumFreshAnswerSyncSequence > 0uL
-            if (resetNotOlderThanApplied && isResetInvalidation) {
-                if (snapshot.stateSequence > lastInvalidatedStateSequence) {
-                    lastInvalidatedStateSequence = snapshot.stateSequence
-                }
-                invalidateLiveAnswer(requireNewerAnswerSequence = false)
-                owesAsk = true
+            snapshot.answers.isEmpty() &&
+            (
+                snapshot.pendingRegionFactsReset ||
+                    homeChanged ||
+                    distinctIdChanged ||
+                    admittedAnswerSequence > 0uL ||
+                    lastAppliedAnswer != null ||
+                    latestReceivedAnswerSequence > 0uL ||
+                    deferredExternalAnswer != null ||
+                    minimumFreshAnswerSyncSequence > 0uL
+                )
+        if (resetNotOlderThanApplied && (resetEpochAdvanced || homeChanged || isEmptyResetSnapshot)) {
+            if (snapshot.stateSequence > lastInvalidatedStateSequence) {
+                lastInvalidatedStateSequence = snapshot.stateSequence
             }
+            invalidateLiveAnswer(requireNewerAnswerSequence = false)
+            owesAsk = true
         }
 
         val needsReportRetirement = pendingUnretiredReports != null
@@ -1269,6 +1301,7 @@ internal class NuxDevice(
         val mayCarryActiveCopyInvalidation =
             edge != null || snapshot.answersHave[kept.experience] != null || hasPersistedHeldCopyOnLaunch
         val hasUsableAnswer = (allowFreshStartAdmission || mayCarryActiveCopyInvalidation) &&
+            snapshot.answersResetEpoch >= lastObservedResetEpoch &&
             snapshot.answersSyncSequence > 0uL &&
             !snapshot.answersOmittedHave &&
             planAnswer != null &&
@@ -1289,6 +1322,8 @@ internal class NuxDevice(
                         sentHeld = snapshot.answersHave[kept.experience],
                         syncSequence = snapshot.answersSyncSequence,
                         stateSequence = snapshot.stateSequence,
+                        resetEpoch = snapshot.answersResetEpoch,
+                        home = snapHome,
                         generation = answerGeneration,
                         distinctId = snapDistinctId,
                         installId = snapshot.installId,
@@ -1308,6 +1343,8 @@ internal class NuxDevice(
                     sentHeld = snapshot.answersHave[kept.experience],
                     syncSequence = snapshot.answersSyncSequence,
                     stateSequence = snapshot.stateSequence,
+                    resetEpoch = snapshot.answersResetEpoch,
+                    home = snapHome,
                     generation = answerGeneration,
                     distinctId = snapDistinctId,
                     installId = snapshot.installId,
@@ -1339,6 +1376,8 @@ internal class NuxDevice(
                         sentHeld = pendingAnswer.sentHeld,
                         syncSequence = pendingAnswer.syncSequence,
                         stateSequence = pendingAnswer.stateSequence,
+                        resetEpoch = pendingAnswer.resetEpoch,
+                        home = pendingAnswer.home,
                         generation = pendingAnswer.generation,
                         distinctId = pendingAnswer.distinctId,
                         installId = pendingAnswer.installId,
@@ -1368,6 +1407,8 @@ internal class NuxDevice(
                     sentHeld = pendingAnswer.sentHeld,
                     syncSequence = pendingAnswer.syncSequence,
                     stateSequence = pendingAnswer.stateSequence,
+                    resetEpoch = pendingAnswer.resetEpoch,
+                    home = pendingAnswer.home,
                     generation = pendingAnswer.generation,
                     distinctId = pendingAnswer.distinctId,
                     installId = pendingAnswer.installId,
@@ -1499,6 +1540,12 @@ internal class NuxDevice(
                     !liveSnapshot.pendingReconciledSync &&
                     !sync.hasPendingReconciledSync() &&
                     !liveSnapshot.answersOmittedHave &&
+                    liveSnapshot.answersResetEpoch >= lastObservedResetEpoch &&
+                    !hasUnprocessedPublishedResetAfter(
+                        stateSequence = liveSnapshot.stateSequence,
+                        resetEpoch = liveSnapshot.answersResetEpoch,
+                        home = liveSnapshot.home?.toExternalForm(),
+                    ) &&
                     liveSnapshot.stateSequence >= lastInvalidatedStateSequence &&
                     liveSnapshot.distinctId != null &&
                     acceptsDeviceIdentity(liveSnapshot.distinctId) &&
@@ -1554,6 +1601,32 @@ internal class NuxDevice(
                 fetched
             }
 
+            fun reconcileDirectSyncResetBoundary(snap: SyncStateSnapshot) {
+                if (snap.isTombstoned) return
+                val snapDistinct = snap.distinctId ?: return
+                if (!acceptsDeviceIdentity(snapDistinct)) return
+                val snapHome = snap.home?.toExternalForm()
+                val snapHomeChanged = snapHome != null && lastObservedHome != null && snapHome != lastObservedHome
+                val snapResetEpochAdvanced = snap.answersResetEpoch > lastObservedResetEpoch
+                val snapResetNotOlderThanApplied = lastAppliedAnswerStateSequence == 0uL ||
+                    snap.stateSequence >= lastAppliedAnswerStateSequence
+                if (snapResetNotOlderThanApplied && (snapResetEpochAdvanced || snapHomeChanged)) {
+                    if (snap.answersResetEpoch > lastObservedResetEpoch) {
+                        lastObservedResetEpoch = snap.answersResetEpoch
+                    }
+                    if (snapHome != null) {
+                        lastObservedHome = snapHome
+                    }
+                    if (snap.stateSequence > lastInvalidatedStateSequence) {
+                        lastInvalidatedStateSequence = snap.stateSequence
+                    }
+                    invalidateLiveAnswer(requireNewerAnswerSequence = false)
+                    owesAsk = true
+                }
+            }
+
+            reconcileDirectSyncResetBoundary(snapshot)
+
             // If we joined an earlier in-flight sync whose `have` predated our held copy,
             // or hit a `still_open` shortcut that omitted fresh answers or kept an older plan's
             // cached answer, run one forced full sync (`revision: null`, bypassing single-flight
@@ -1567,7 +1640,13 @@ internal class NuxDevice(
                 snapshot.distinctId != null &&
                 acceptsDeviceIdentity(snapshot.distinctId) &&
                 (
-                    snapshot.stateSequence < lastInvalidatedStateSequence ||
+                    hasUnprocessedPublishedResetAfter(
+                        stateSequence = snapshot.stateSequence,
+                        resetEpoch = snapshot.answersResetEpoch,
+                        home = snapshot.home?.toExternalForm(),
+                    ) ||
+                        snapshot.answersResetEpoch < lastObservedResetEpoch ||
+                        snapshot.stateSequence < lastInvalidatedStateSequence ||
                         snapshot.answersSyncSequence <= answerSequenceFloor ||
                         !hasUsableAnswerForPlan ||
                         !heldCopyMatches(heldBeforeAsk, snapshot.answersHave[kept.experience])
@@ -1595,6 +1674,7 @@ internal class NuxDevice(
                     }
                 }
                 if (ended) throw CancellationException("NuxDevice ended")
+                reconcileDirectSyncResetBoundary(snapshot)
             }
 
             val planAnswer = snapshot.answers[kept.experience]
@@ -1615,6 +1695,7 @@ internal class NuxDevice(
             val fetchedAllowsFreshStart = !fetchedReconciliationPending && fetchedCatalogCurrent
             if (!snapshot.isTombstoned &&
                 !(!fetchedAllowsFreshStart && heldBeforeAsk == null) &&
+                snapshot.answersResetEpoch >= lastObservedResetEpoch &&
                 snapshot.stateSequence >= lastInvalidatedStateSequence &&
                 snapshot.distinctId != null &&
                 acceptsDeviceIdentity(snapshot.distinctId) &&
@@ -1628,9 +1709,15 @@ internal class NuxDevice(
                 val sentHeld = snapshot.answersHave[kept.experience]
                 val answerDistinctId = snapshot.distinctId
                 val answerInstallId = snapshot.installId
+                val answerHome = snapshot.home?.toExternalForm()
+                val answerResetEpoch = snapshot.answersResetEpoch
                 val answerGeneration = liveAnswerGeneration.get()
                 fun liveAskStillValid(): Boolean {
                     if (liveAnswerGeneration.get() != answerGeneration) return false
+                    if (answerResetEpoch < lastObservedResetEpoch) return false
+                    if (hasUnprocessedPublishedResetAfter(snapshot.stateSequence, answerResetEpoch, answerHome)) {
+                        return false
+                    }
                     if (snapshot.stateSequence < lastInvalidatedStateSequence) return false
                     if (snapshot.answersSyncSequence <= answerSequenceFloor) return false
                     if (admit(Inbound.Answer(ticket)) != Admission.NOW) return false
@@ -1644,7 +1731,9 @@ internal class NuxDevice(
                 val delivery = lane {
                     if (!liveAskStillValid()) return@lane NuxEdgeDelivery.Dropped
                     runWhen(again = false, admitted = { liveAskStillValid() }) { s, _ ->
-                        if (liveAnswerGeneration.get() != answerGeneration) {
+                        if (liveAnswerGeneration.get() != answerGeneration ||
+                            hasUnprocessedPublishedResetAfter(snapshot.stateSequence, answerResetEpoch, answerHome)
+                        ) {
                             false
                         } else {
                             val currentAsk = s.askIfCurrent()
@@ -1687,13 +1776,18 @@ internal class NuxDevice(
                 if (snapshot.stateSequence > lastReceivedStateSequence) {
                     lastReceivedStateSequence = snapshot.stateSequence
                 }
-                snapshot.home?.toExternalForm()?.let { lastObservedHome = it }
+                if (answerResetEpoch > lastObservedResetEpoch) {
+                    lastObservedResetEpoch = answerResetEpoch
+                }
+                answerHome?.let { lastObservedHome = it }
                 lastObservedDistinctId = snapshot.distinctId
                 owesAsk = false
                 if (fetchedAllowsFreshStart) {
                     markLiveAnswerAdmitted(
                         syncSequence = snapshot.answersSyncSequence,
                         stateSequence = snapshot.stateSequence,
+                        resetEpoch = answerResetEpoch,
+                        home = answerHome,
                         catalogTag = snapshot.published?.tag,
                         distinctId = snapshot.distinctId,
                         expectedGeneration = answerGeneration,
@@ -1747,6 +1841,8 @@ internal class NuxDevice(
                     sentHeld = deferred.sentHeld,
                     syncSequence = deferred.syncSequence,
                     stateSequence = deferred.stateSequence,
+                    resetEpoch = deferred.resetEpoch,
+                    home = deferred.home,
                     generation = deferred.generation,
                     distinctId = deferred.distinctId,
                     installId = deferred.installId,
@@ -1773,6 +1869,8 @@ internal class NuxDevice(
                     sentHeld = deferred.sentHeld,
                     syncSequence = deferred.syncSequence,
                     stateSequence = deferred.stateSequence,
+                    resetEpoch = deferred.resetEpoch,
+                    home = deferred.home,
                     generation = deferred.generation,
                     distinctId = deferred.distinctId,
                     installId = deferred.installId,
@@ -1849,6 +1947,8 @@ internal class NuxDevice(
         sentHeld: HeldCopy?,
         syncSequence: ULong,
         stateSequence: ULong,
+        resetEpoch: ULong,
+        home: String?,
         generation: Long,
         distinctId: String,
         installId: UUID?,
@@ -1860,6 +1960,7 @@ internal class NuxDevice(
     ) {
         fun canAdmitFreshStartNow(): Boolean {
             if (liveAnswerGeneration.get() != generation) return false
+            if (hasUnprocessedPublishedResetAfter(stateSequence, resetEpoch, home)) return false
             if (wasPendingReconciled) return false
             if (syncSequence <= reconciliationBarrierSequence) return false
             if (!acceptsDeviceIdentity(distinctId)) return false
@@ -1868,13 +1969,6 @@ internal class NuxDevice(
                 val current = sync.state.value
                 if (current.isTombstoned) return false
                 if (current.pendingReconciledSync || sync.hasPendingReconciledSync()) return false
-                if (current.pendingRegionFactsReset &&
-                    current.answersSyncSequence == 0uL &&
-                    current.answers.isEmpty() &&
-                    (stateSequence == 0uL || current.stateSequence > stateSequence)
-                ) {
-                    return false
-                }
                 val currentTag = current.published?.tag ?: latestObservedCatalogTag
                 if (currentTag != null && publishedTag != null && publishedTag != currentTag) return false
                 if (!isCatalogAnswerProvenanceCurrent(
@@ -1899,6 +1993,8 @@ internal class NuxDevice(
                 return false
             }
             if (liveAnswerGeneration.get() != generation) return false
+            if (resetEpoch < lastObservedResetEpoch) return false
+            if (hasUnprocessedPublishedResetAfter(stateSequence, resetEpoch, home)) return false
             if (!acceptsDeviceIdentity(distinctId)) return false
             val boundInstall = boundDeviceInstallId
             if (boundInstall != null && installId != null && installId != boundInstall) return false
@@ -1946,11 +2042,16 @@ internal class NuxDevice(
                     if (stateSequence > lastAppliedAnswerStateSequence) {
                         lastAppliedAnswerStateSequence = stateSequence
                     }
+                    if (resetEpoch > lastObservedResetEpoch) {
+                        lastObservedResetEpoch = resetEpoch
+                    }
                     owesAsk = false
                     if (canAdmitFreshStartNow()) {
                         markLiveAnswerAdmitted(
                             syncSequence = syncSequence,
                             stateSequence = stateSequence,
+                            resetEpoch = resetEpoch,
+                            home = home,
                             catalogTag = publishedTag,
                             distinctId = distinctId,
                             expectedGeneration = generation,
@@ -1992,11 +2093,15 @@ internal class NuxDevice(
         val priorAdmittedSeq = admittedAnswerSequence
         admittedAnswerSequence = 0uL
         admittedStateSequence = 0uL
+        admittedResetEpoch = 0uL
+        admittedHome = null
         admittedCatalogTag = null
         admittedDistinctId = null
         deferredExternalAnswer = null
         if (requireNewerAnswerSequence) {
-            val publishedSeq = deviceSync?.state?.value?.let { current ->
+            var publishedSeq = 0uL
+            var publishedCrossedReset = false
+            deviceSync?.state?.value?.let { current ->
                 val installMatches = boundDeviceInstallId == null ||
                     current.installId == null ||
                     current.installId == boundDeviceInstallId
@@ -2004,18 +2109,41 @@ internal class NuxDevice(
                     installMatches &&
                     acceptsDeviceIdentity(current.distinctId)
                 ) {
-                    current.answersSyncSequence
-                } else {
-                    0uL
+                    publishedSeq = current.answersSyncSequence
+                    val currentHome = current.home?.toExternalForm()
+                    val homeChangedInPublished = lastObservedHome != null &&
+                        currentHome != null &&
+                        currentHome != lastObservedHome
+                    val resetEpochAdvancedInPublished = current.answersResetEpoch > lastObservedResetEpoch
+                    val emptyResetInPublished = current.pendingRegionFactsReset &&
+                        current.answersSyncSequence == 0uL &&
+                        current.answers.isEmpty()
+                    publishedCrossedReset = resetEpochAdvancedInPublished ||
+                        homeChangedInPublished ||
+                        emptyResetInPublished
+                    if (current.stateSequence > lastAppliedAnswerStateSequence) {
+                        lastAppliedAnswerStateSequence = current.stateSequence
+                    }
+                    if (publishedCrossedReset && current.stateSequence > lastInvalidatedStateSequence) {
+                        lastInvalidatedStateSequence = current.stateSequence
+                    }
+                    if (current.answersResetEpoch > lastObservedResetEpoch) {
+                        lastObservedResetEpoch = current.answersResetEpoch
+                    }
+                    currentHome?.let { lastObservedHome = it }
                 }
-            } ?: 0uL
-            val floor = maxOf(
+            }
+            val floor = if (publishedCrossedReset) {
+                publishedSeq
+            } else {
                 maxOf(
-                    maxOf(minimumFreshAnswerSyncSequence, lastAppliedAnswer?.first ?: 0uL),
-                    maxOf(priorAdmittedSeq, latestReceivedAnswerSequence),
-                ),
-                maxOf(priorDeferredSeq, publishedSeq),
-            )
+                    maxOf(
+                        maxOf(minimumFreshAnswerSyncSequence, lastAppliedAnswer?.first ?: 0uL),
+                        maxOf(priorAdmittedSeq, latestReceivedAnswerSequence),
+                    ),
+                    maxOf(priorDeferredSeq, publishedSeq),
+                )
+            }
             minimumFreshAnswerSyncSequence = floor
             latestReceivedAnswerSequence = floor
         } else {
@@ -2029,6 +2157,8 @@ internal class NuxDevice(
     private fun markLiveAnswerAdmitted(
         syncSequence: ULong,
         stateSequence: ULong,
+        resetEpoch: ULong,
+        home: String?,
         catalogTag: String? = null,
         distinctId: String? = null,
         expectedGeneration: Long? = null,
@@ -2038,9 +2168,17 @@ internal class NuxDevice(
             return
         }
         val wasAdmitted = liveAnswerAdmitted
-        if (syncSequence >= admittedAnswerSequence) {
+        if (resetEpoch > admittedResetEpoch ||
+            (resetEpoch == admittedResetEpoch && syncSequence >= admittedAnswerSequence)
+        ) {
             admittedAnswerSequence = syncSequence
-            admittedStateSequence = maxOf(admittedStateSequence, stateSequence)
+            admittedStateSequence = if (resetEpoch > admittedResetEpoch) {
+                stateSequence
+            } else {
+                maxOf(admittedStateSequence, stateSequence)
+            }
+            admittedResetEpoch = resetEpoch
+            admittedHome = home
             admittedCatalogTag = catalogTag
             admittedDistinctId = distinctId
         }
@@ -2422,8 +2560,8 @@ internal class NuxDevice(
         if (edge != null || ended || refused || from.isTombstoned || from.recordsFromDiskHydration) return
         val snapDistinctId = from.distinctId ?: return
         if (!acceptsDeviceIdentity(snapDistinctId)) return
-        if (from.stateSequence < lastReceivedStateSequence) return
-        lastReceivedStateSequence = from.stateSequence
+        if (from.stateSequence < maxOf(lastReceivedStateSequence, lastReceivedCopyStateSequence)) return
+        lastReceivedCopyStateSequence = from.stateSequence
 
         val record = from.records.firstOrNull { it.experience == kept.experience }
         latestServerRecord = record?.let {
@@ -2467,7 +2605,7 @@ internal class NuxDevice(
             return
         }
         if (open || held != null || ended || edge != null) return
-        if (from.stateSequence < lastReceivedStateSequence) return
+        if (from.stateSequence < maxOf(lastReceivedStateSequence, lastReceivedCopyStateSequence)) return
         if (!acceptsDeviceIdentity(from.distinctId)) return
         val dismissedAfter = dismissedCopyIdentity
         if (dismissedAfter != null &&

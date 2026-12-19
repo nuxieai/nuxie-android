@@ -1749,6 +1749,13 @@ internal data class SyncStateSnapshot(
     internal var recordsFromDiskHydration: Boolean = false
 
     /**
+     * In-memory monotonic epoch bumped by [SyncStore] whenever cached server answers are
+     * invalidated (421 region redirect `setHome`, identity switch, gap-retired identity
+     * change, tombstone, or install reset). Excluded from `equals`/`hashCode`/`toJsonObject`.
+     */
+    internal var answersResetEpoch: ULong = 0uL
+
+    /**
      * Persisted flag (excluded from `equals`/`hashCode`) marking that counted Edge events
      * were promoted into the stateful sync outbox and are still awaiting reconciled server
      * answers, so [NuxDevice] must not admit pre-reconciliation bootstrap answers.
