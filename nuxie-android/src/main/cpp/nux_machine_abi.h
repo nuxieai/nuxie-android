@@ -16,6 +16,7 @@
 extern "C" {
 #endif
 
+typedef struct NuxMachinePlan NuxMachinePlan;
 typedef struct NuxMachineSession NuxMachineSession;
 typedef struct NuxMachineStr {
   const uint8_t *ptr;
@@ -205,6 +206,7 @@ enum {
   NUX_MACHINE_SERVER_UNAVAILABLE = 42,
   NUX_MACHINE_UNKNOWN_RESOURCE = 43,
   NUX_MACHINE_RESOURCE_DOES_NOT_FIT = 44,
+  NUX_MACHINE_NOT_A_PLAN = 45,
 };
 enum {
   NUX_MACHINE_ROW_PRESENT = 1,
@@ -295,14 +297,34 @@ enum {
   NUX_MACHINE_HOST_FAULT_FIRST_FRAME_DEADLINE = 0,
   NUX_MACHINE_HOST_FAULT_ENGINE_DEADLINE = 1,
 };
+uint32_t nux_machine_plan_open(const uint8_t *plan, size_t plan_len,
+                               NuxMachinePlan **out_plan, uint64_t *out_plan_name,
+                               uint8_t *refusals, size_t refusals_capacity,
+                               size_t *out_refusals_len);
+uint32_t nux_machine_plan_free(NuxMachinePlan *plan);
+uint32_t nux_machine_plan_start_count(const NuxMachinePlan *plan, size_t *out_count);
+uint32_t nux_machine_plan_start_event(const NuxMachinePlan *plan, size_t index,
+                                      NuxMachineStr *out_event, uint32_t *out_place);
+uint32_t nux_machine_plan_start_entry_requires_server_answers(const NuxMachinePlan *plan,
+                                                              size_t start_index,
+                                                              bool *out_requires);
 uint32_t nux_machine_session_open(const uint8_t *plan, size_t plan_len,
                                   NuxMachineSession **out_session,
                                   uint64_t *out_plan_name, uint8_t *refusals,
                                   size_t refusals_capacity, size_t *out_refusals_len);
+uint32_t nux_machine_session_open_plan(const NuxMachinePlan *plan,
+                                       NuxMachineSession **out_session,
+                                       uint64_t *out_plan_name, uint8_t *refusals,
+                                       size_t refusals_capacity, size_t *out_refusals_len);
 uint32_t nux_machine_session_open_standalone(const uint8_t *plan, size_t plan_len,
                                              NuxMachineSession **out_session,
                                              uint64_t *out_plan_name, uint8_t *refusals,
                                              size_t refusals_capacity, size_t *out_refusals_len);
+uint32_t nux_machine_session_open_plan_standalone(const NuxMachinePlan *plan,
+                                                  NuxMachineSession **out_session,
+                                                  uint64_t *out_plan_name, uint8_t *refusals,
+                                                  size_t refusals_capacity,
+                                                  size_t *out_refusals_len);
 uint32_t nux_machine_take_round_refusal(NuxMachineSession *session, uint32_t *out_status);
 uint32_t nux_machine_session_free(NuxMachineSession *session);
 uint32_t nux_machine_start_count(const NuxMachineSession *session, size_t *out_count);
@@ -312,6 +334,9 @@ uint32_t nux_machine_start_entry_client_reads(const NuxMachineSession *session, 
                                                  uint32_t *out_read_ids, size_t capacity, size_t *out_count);
 uint32_t nux_machine_start_entry_surface(const NuxMachineSession *session, size_t start_index,
                                          uint32_t *out_surface);
+uint32_t nux_machine_start_entry_requires_server_answers(const NuxMachineSession *session,
+                                                         size_t start_index,
+                                                         bool *out_requires);
 uint32_t nux_machine_start(NuxMachineSession *session, NuxMachineStr event, int64_t now,
                            NuxMachineStr *out_declined);
 uint32_t nux_machine_resume(NuxMachineSession *session, int64_t now, bool *out_resumed);
@@ -502,6 +527,9 @@ uint32_t nux_machine_scene_asset(const NuxMachineSession *session, size_t positi
                                  uint32_t *out_kind, NuxMachineStr *out_path);
 uint32_t nux_machine_scene_asset_dimensions(const NuxMachineSession *session, size_t position,
                                             uint32_t *out_width, uint32_t *out_height);
+uint32_t nux_machine_scene_screen_assets(const NuxMachineSession *session, NuxMachineStr route,
+                                         size_t *out_ordinals, size_t capacity,
+                                         size_t *out_count);
 uint32_t nux_machine_set_now(NuxMachineSession *session, int64_t now);
 uint32_t nux_machine_scene_holds_writes(const NuxMachineSession *session, uint64_t journey,
                                         uint64_t instance, bool *out_holds);

@@ -71,14 +71,62 @@ internal class NuxHost(
     private val wallClock: () -> NuxClock = { NuxClock() },
 ) : NuxExperienceRunner {
 
+    private class SharedPlanLease(
+        private val plan: NuxMachinePlan,
+    ) {
+        private val lock = Any()
+        private var refCount: Int = 1
+        private var closed: Boolean = false
+
+        fun retain(): Boolean = synchronized(lock) {
+            if (closed || refCount <= 0) return false
+            refCount += 1
+            true
+        }
+
+        fun openSessionOrNull(): NuxMachineSession? = synchronized(lock) {
+            if (closed || refCount <= 0) return null
+            plan.openSession()
+        }
+
+        fun release() {
+            val shouldClose = synchronized(lock) {
+                if (closed || refCount <= 0) {
+                    false
+                } else {
+                    refCount -= 1
+                    if (refCount == 0) {
+                        closed = true
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            if (shouldClose) {
+                runCatching { plan.close() }
+            }
+        }
+    }
+
     private class Opened(
         val plan: ByteArray,
         val atMillis: Long,
         val starts: Set<String>,
         val fromWarmCache: Boolean = false,
         val requiresServerGate: Boolean = false,
+        private val eventRequiresServerGate: Map<String, Boolean> = emptyMap(),
         private var reusableSession: NuxMachineSession? = null,
+        private var planLease: SharedPlanLease? = null,
     ) {
+        fun requiresServerGateFor(event: String): Boolean =
+            eventRequiresServerGate[event] ?: requiresServerGate
+
+        fun retainPlanLease(): SharedPlanLease? {
+            val lease = planLease ?: return null
+            return if (lease.retain()) lease else null
+        }
+
         fun takeReusableSession(): NuxMachineSession? {
             val existing = reusableSession
             reusableSession = null
@@ -91,6 +139,13 @@ internal class NuxHost(
             if (existing != null) {
                 runCatching { existing.close() }
             }
+        }
+
+        fun closeResources() {
+            closeReusableSession()
+            val lease = planLease
+            planLease = null
+            lease?.release()
         }
     }
 
@@ -128,6 +183,7 @@ internal class NuxHost(
         var startReturned: Boolean = false
         var downloads: Int = 0
         var closing: Boolean = false
+        var recordedBlockingSyncWait: Boolean = false
         var waitingForWebSurface: Boolean = false
         var pendingWebSessionId: String? = null
         var activeWebOpenJob: Job? = null
@@ -535,10 +591,10 @@ internal class NuxHost(
         for (device in devices.values.toList()) {
             device.beginShutdown()
         }
-        for (listing in openListings()) {
+        for (listing in listed) {
             listing.closing = true
             listing.fetching.forEach { it.cancel() }
-            listing.opened?.closeReusableSession()
+            listing.opened?.closeResources()
         }
         services = null
         mediaScheduler?.close()
@@ -743,8 +799,12 @@ internal class NuxHost(
 
         val openRecords = records.filter { !it.closing }
         if (openRecords.none { it.phase is RecordPhase.Starting }) {
-            val next = openRecords.firstOrNull {
-                it.phase is RecordPhase.Queued && canStartQueuedRecord(it)
+            val queuedRecords = openRecords.filter { it.phase is RecordPhase.Queued }
+            val next = queuedRecords.firstOrNull { canStartQueuedRecord(it) }
+            val head = queuedRecords.firstOrNull()
+            if (head != null && next !== head && !head.recordedBlockingSyncWait) {
+                head.recordedBlockingSyncWait = true
+                activeServices.startupMetrics?.recordBlockingSyncWait()
             }
             if (next != null) {
                 if (!start(next, activeServices)) {
@@ -768,7 +828,11 @@ internal class NuxHost(
         if (queued.beginning is NuxRecordStart.Copy) {
             return device.asked
         }
-        if (opened.requiresServerGate && device.hasDeviceSync) {
+        val eventName = (queued.beginning as? NuxRecordStart.Event)?.name
+        val requiresServerGate = eventName?.let(opened::requiresServerGateFor) ?: opened.requiresServerGate
+        val needsServerReconciliation = (requiresServerGate || device.awaitingPriorStartReconciliation) &&
+            device.hasDeviceSync
+        if (needsServerReconciliation) {
             if (!device.liveAnswerAdmitted) {
                 device.refreshCurrencyForGatedStart()
                 return false
@@ -777,11 +841,12 @@ internal class NuxHost(
         }
         if (device.asked) return true
         // Warm-cached client-triggered experiences without an unresolved server gate or
-        // persisted server-held copy start immediately on Frame 0 instead of stalling up to
-        // `launchAskWait`; server currency reconciles reactively when `/v1/sync` lands.
+        // persisted server-held copy / unacknowledged prior start launch immediately on Frame 0
+        // instead of stalling up to `launchAskWait`; server currency reconciles reactively
+        // when `/v1/sync` lands.
         return queued.beginning is NuxRecordStart.Event &&
             opened.fromWarmCache &&
-            !device.hasPersistedHeldCopyOnLaunch
+            !device.hasPersistedPendingStateOnLaunch
     }
 
     private fun close(record: NuxRecord) {
@@ -812,10 +877,15 @@ internal class NuxHost(
                 continue
             }
             val refusal = refusals.getOrPut(person) { NuxRefusal() }
+            val devicePlanLease = opened.retainPlanLease()
             try {
                 val device = NuxDevice(
                     kept = kept,
-                    openSession = { opened.takeReusableSession() ?: sessionFactory.open(opened.plan) },
+                    openSession = {
+                        opened.takeReusableSession()
+                            ?: devicePlanLease?.openSessionOrNull()
+                            ?: sessionFactory.open(opened.plan)
+                    },
                     deviceSync = activeServices.syncChannel,
                     disk = disk(activeServices),
                     tracks = tracks,
@@ -833,6 +903,7 @@ internal class NuxHost(
                     actorDispatcher = actorDispatcher,
                     clockMillis = clockMillis,
                     wallClock = wallClock,
+                    onEnded = { devicePlanLease?.release() },
                 )
                 device.onAsked = { settle() }
                 device.onCopy = { copy, identity -> copyArrived(copy, identity, device) }
@@ -847,6 +918,7 @@ internal class NuxHost(
                 )
             } catch (error: Throwable) {
                 opened.closeReusableSession()
+                devicePlanLease?.release()
                 if (error is CancellationException) throw error
                 NuxieLog.e(
                     LOG_TAG,
@@ -1086,8 +1158,14 @@ internal class NuxHost(
                 return@launch
             }
             if (!record.closing && !device.ended) {
-                val isEventStart = offered == null && queued.beginning is NuxRecordStart.Event
-                if (isEventStart && opened.requiresServerGate && device.hasDeviceSync && !device.liveAnswerAdmitted) {
+                val eventStart = if (offered == null) queued.beginning as? NuxRecordStart.Event else null
+                val requiresServerGate = eventStart?.let { opened.requiresServerGateFor(it.name) }
+                    ?: opened.requiresServerGate
+                if (eventStart != null &&
+                    (requiresServerGate || device.awaitingPriorStartReconciliation) &&
+                    device.hasDeviceSync &&
+                    !device.liveAnswerAdmitted
+                ) {
                     NuxieLog.i(
                         LOG_TAG,
                         "Re-queuing server-gated record because live answer admission was revoked during device handoff",
@@ -1250,7 +1328,7 @@ internal class NuxHost(
                 }
                 gone.closing = true
                 gone.fetching.forEach { it.cancel() }
-                gone.opened?.closeReusableSession()
+                gone.opened?.closeResources()
             }
         }
         for (experience in next) {
@@ -1729,20 +1807,40 @@ internal class NuxHost(
         triggerSettle: Boolean = true,
     ) {
         var session: NuxMachineSession? = null
+        var lease: SharedPlanLease? = null
         try {
-            session = sessionFactory.open(plan)
+            val sharedPlan = sessionFactory.openPlan(plan)
+            if (sharedPlan != null) {
+                lease = SharedPlanLease(sharedPlan)
+                session = sharedPlan.openSession()
+            } else {
+                session = sessionFactory.open(plan)
+            }
             val starts = session.startEvents()
-            val requiresServerGate = runCatching { session.requiresServerGateOnStart() }.getOrDefault(true)
-            experience.opened?.closeReusableSession()
+            val eventRequiresServerGate = LinkedHashMap<String, Boolean>(starts.size)
+            for (event in starts) {
+                eventRequiresServerGate[event] = runCatching {
+                    session.requiresServerGateOnStart(event)
+                }.getOrDefault(true)
+            }
+            val requiresServerGate = if (eventRequiresServerGate.isEmpty()) {
+                runCatching { session.requiresServerGateOnStart() }.getOrDefault(true)
+            } else {
+                eventRequiresServerGate.values.any { it }
+            }
+            experience.opened?.closeResources()
             experience.opened = Opened(
                 plan = plan,
                 atMillis = clockMillis(),
                 starts = starts,
                 fromWarmCache = fromWarmCache,
                 requiresServerGate = requiresServerGate,
+                eventRequiresServerGate = eventRequiresServerGate,
                 reusableSession = session,
+                planLease = lease,
             )
             session = null
+            lease = null
             NuxieLog.i(
                 LOG_TAG,
                 "Opened Nux publication plan",
@@ -1752,6 +1850,7 @@ internal class NuxHost(
             )
         } catch (error: Throwable) {
             runCatching { session?.close() }
+            lease?.release()
             if (error is CancellationException) throw error
             NuxieLog.e(
                 LOG_TAG,

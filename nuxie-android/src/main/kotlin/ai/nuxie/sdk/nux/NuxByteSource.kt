@@ -45,6 +45,18 @@ internal interface NuxMachineByteSource {
      */
     suspend fun file(path: String): File? = null
 
+    /** Background `P2` prefetch for off-screen assets (fonts, scripts, pictures, audio). */
+    suspend fun prefetchBytes(path: String): ByteArray = bytes(path)
+
+    /** Background `P2` prefetch for off-screen `model3d` (`.glb`) assets. */
+    suspend fun prefetchModel3dBytes(path: String): ByteArray = model3dBytes(path)
+
+    /** Background `P2` prefetch for off-screen `shader` assets. */
+    suspend fun prefetchShaderBytes(path: String): ByteArray = shaderBytes(path)
+
+    /** Background `P2` prefetch for off-screen streaming `video` files. */
+    suspend fun prefetchFile(path: String): File? = file(path)
+
     /**
      * Optional synchronous disk-cache lookup for an already-cached asset so warm launches
      * can populate `suppliedBytes` before deciding whether to emit [NuxMachineAssets.Waiting].
@@ -125,7 +137,16 @@ internal class NuxByteSource(
         require(maxModel3dBytes >= 0L) { "maxModel3dBytes must be non-negative" }
     }
 
-    override suspend fun file(path: String): File {
+    override suspend fun file(path: String): File =
+        readFile(path = path, priorityOverride = null)
+
+    override suspend fun prefetchFile(path: String): File =
+        readFile(path = path, priorityOverride = NuxMediaPriority.PREFETCH)
+
+    private suspend fun readFile(
+        path: String,
+        priorityOverride: NuxMediaPriority?,
+    ): File {
         if (!isSafeRelativePath(path)) {
             throw NuxMachineByteSourceFault.OutsideFolder(path)
         }
@@ -142,7 +163,10 @@ internal class NuxByteSource(
         }
         onAskingChanged(true)
         return try {
-            ensureAsset(asset)
+            ensureAsset(
+                asset = asset,
+                priority = priorityOverride ?: NuxMediaScheduler.priorityForAsset(asset, isPresenting = true),
+            )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } finally {
@@ -202,7 +226,7 @@ internal class NuxByteSource(
 
     private suspend fun ensureAsset(
         asset: NuxPublication.Asset,
-        forceCritical: Boolean = false,
+        priority: NuxMediaPriority,
     ): File {
         // Fast-path already-verified disk hit without consuming a scheduler slot.
         files.cachedFileSync(
@@ -213,11 +237,6 @@ internal class NuxByteSource(
 
         val scheduler = mediaScheduler
         return if (scheduler != null) {
-            val priority = if (forceCritical) {
-                NuxMediaPriority.CRITICAL
-            } else {
-                NuxMediaScheduler.priorityForAsset(asset, isPresenting = true)
-            }
             scheduler.runCoalesced(
                 priority = priority,
                 key = asset.sha256,
@@ -318,15 +337,30 @@ internal class NuxByteSource(
     }
 
     override suspend fun bytes(path: String): ByteArray =
-        readBytes(path = path, maxAllowedBytes = maxBytes, forceCritical = false)
+        readBytes(path = path, maxAllowedBytes = maxBytes, priorityOverride = null)
 
     override suspend fun criticalBytes(path: String): ByteArray =
-        readBytes(path = path, maxAllowedBytes = maxBytes, forceCritical = true)
+        readBytes(path = path, maxAllowedBytes = maxBytes, priorityOverride = NuxMediaPriority.CRITICAL)
 
     override suspend fun model3dBytes(path: String): ByteArray =
-        readBytes(path = path, maxAllowedBytes = maxModel3dBytes, forceCritical = true)
+        readBytes(path = path, maxAllowedBytes = maxModel3dBytes, priorityOverride = NuxMediaPriority.CRITICAL)
 
-    override suspend fun shaderBytes(path: String): ByteArray {
+    override suspend fun prefetchBytes(path: String): ByteArray =
+        readBytes(path = path, maxAllowedBytes = maxBytes, priorityOverride = NuxMediaPriority.PREFETCH)
+
+    override suspend fun prefetchModel3dBytes(path: String): ByteArray =
+        readBytes(path = path, maxAllowedBytes = maxModel3dBytes, priorityOverride = NuxMediaPriority.PREFETCH)
+
+    override suspend fun shaderBytes(path: String): ByteArray =
+        readShaderBytes(path = path, priority = NuxMediaPriority.CRITICAL)
+
+    override suspend fun prefetchShaderBytes(path: String): ByteArray =
+        readShaderBytes(path = path, priority = NuxMediaPriority.PREFETCH)
+
+    private suspend fun readShaderBytes(
+        path: String,
+        priority: NuxMediaPriority,
+    ): ByteArray {
         if (!isSafeRelativePath(path)) {
             throw NuxMachineByteSourceFault.OutsideFolder(path)
         }
@@ -356,7 +390,7 @@ internal class NuxByteSource(
         }
         onAskingChanged(true)
         return try {
-            val file = ensureAsset(asset, forceCritical = true)
+            val file = ensureAsset(asset, priority = priority)
             readVerifiedBounded(
                 file = file,
                 path = path,
@@ -374,7 +408,7 @@ internal class NuxByteSource(
     private suspend fun readBytes(
         path: String,
         maxAllowedBytes: Long,
-        forceCritical: Boolean,
+        priorityOverride: NuxMediaPriority?,
     ): ByteArray {
         if (!isSafeRelativePath(path)) {
             throw NuxMachineByteSourceFault.OutsideFolder(path)
@@ -400,7 +434,10 @@ internal class NuxByteSource(
         }
         onAskingChanged(true)
         return try {
-            val file = ensureAsset(asset, forceCritical = forceCritical)
+            val file = ensureAsset(
+                asset = asset,
+                priority = priorityOverride ?: NuxMediaScheduler.priorityForAsset(asset, isPresenting = true),
+            )
             readBounded(file = file, path = path, limit = limit, reportedMaxBytes = maxAllowedBytes)
         } catch (cancelled: CancellationException) {
             throw cancelled

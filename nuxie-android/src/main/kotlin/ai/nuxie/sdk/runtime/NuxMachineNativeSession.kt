@@ -12,6 +12,8 @@ import ai.nuxie.sdk.nux.NuxMachineError
 import ai.nuxie.sdk.nux.NuxMachineFailure
 import ai.nuxie.sdk.nux.NuxMachineHeldCopy
 import ai.nuxie.sdk.nux.NuxMachineHostFault
+import ai.nuxie.sdk.nux.NuxMachinePlan
+import ai.nuxie.sdk.nux.NuxMachinePlanStart
 import ai.nuxie.sdk.nux.NuxMachinePresented
 import ai.nuxie.sdk.nux.NuxMachineReply
 import ai.nuxie.sdk.nux.NuxMachineReportSaid
@@ -38,6 +40,35 @@ internal interface NuxMachineNativeApi {
     val isSceneWriterTableComplete: Boolean
     val supportsScenePress: Boolean
 
+    fun planOpen(
+        plan: ByteArray,
+        planNameOut: LongArray,
+        refusalsOut: Array<String?>,
+        statusOut: IntArray,
+    ): Long {
+        statusOut[0] = NUX_MACHINE_JNI_UNAVAILABLE
+        return 0L
+    }
+
+    fun planFree(planHandle: Long): Int = NUX_MACHINE_JNI_UNAVAILABLE
+
+    fun planStartEvents(
+        planHandle: Long,
+        statusOut: IntArray,
+    ): Array<NativeMachinePlanStartEvent>? {
+        statusOut[0] = NUX_MACHINE_JNI_UNAVAILABLE
+        return null
+    }
+
+    fun planStartEntryRequiresServerAnswers(
+        planHandle: Long,
+        startIndex: Int,
+        statusOut: IntArray,
+    ): Boolean {
+        statusOut[0] = NUX_MACHINE_JNI_UNAVAILABLE
+        return true
+    }
+
     fun sessionOpen(
         plan: ByteArray,
         planNameOut: LongArray,
@@ -45,8 +76,28 @@ internal interface NuxMachineNativeApi {
         statusOut: IntArray,
     ): Long
 
+    fun sessionOpenPlan(
+        planHandle: Long,
+        planNameOut: LongArray,
+        refusalsOut: Array<String?>,
+        statusOut: IntArray,
+    ): Long {
+        statusOut[0] = NUX_MACHINE_JNI_UNAVAILABLE
+        return 0L
+    }
+
     fun sessionOpenStandalone(
         plan: ByteArray,
+        planNameOut: LongArray,
+        refusalsOut: Array<String?>,
+        statusOut: IntArray,
+    ): Long {
+        statusOut[0] = NUX_MACHINE_JNI_UNAVAILABLE
+        return 0L
+    }
+
+    fun sessionOpenPlanStandalone(
+        planHandle: Long,
         planNameOut: LongArray,
         refusalsOut: Array<String?>,
         statusOut: IntArray,
@@ -87,6 +138,14 @@ internal interface NuxMachineNativeApi {
         IntArray(0).also { statusOut[0] = NUX_MACHINE_OK }
     fun startEntrySurface(handle: Long, startIndex: Int, statusOut: IntArray): Int =
         NUX_MACHINE_ENTRY_SURFACE_CLIENT.also { statusOut[0] = NUX_MACHINE_OK }
+    fun startEntryRequiresServerAnswers(
+        handle: Long,
+        startIndex: Int,
+        statusOut: IntArray,
+    ): Boolean {
+        statusOut[0] = NUX_MACHINE_JNI_UNAVAILABLE
+        return true
+    }
     fun recordOpen(handle: Long, statusOut: IntArray): Boolean
     fun isWaitingWebSurface(handle: Long, statusOut: IntArray): Boolean =
         false.also { statusOut[0] = NUX_MACHINE_OK }
@@ -216,6 +275,14 @@ internal interface NuxMachineNativeApi {
     fun sceneArtboard(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Int
     fun sceneCanvas(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Int
     fun sceneAssets(handle: Long, statusOut: IntArray): Array<NativeMachineSceneAsset>?
+    fun sceneScreenAssets(
+        handle: Long,
+        routeUtf8: ByteArray,
+        statusOut: IntArray,
+    ): IntArray? {
+        statusOut[0] = NUX_MACHINE_JNI_UNAVAILABLE
+        return null
+    }
     fun sceneHoldsWrites(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Boolean
     fun sceneAttachDriver(sessionHandle: Long, journey: Long, instance: Long, playerHandle: Long): Int
     fun scenePress(
@@ -352,6 +419,29 @@ internal object JniNuxMachineNativeApi : NuxMachineNativeApi {
     override val isSceneWriterTableComplete: Boolean get() = NuxMachineNativeBridge.isSceneWriterTableComplete
     override val supportsScenePress: Boolean get() = NuxMachineNativeBridge.supportsScenePress
 
+    override fun planOpen(
+        plan: ByteArray,
+        planNameOut: LongArray,
+        refusalsOut: Array<String?>,
+        statusOut: IntArray,
+    ): Long = NuxMachineNativeBridge.nativePlanOpen(plan, planNameOut, refusalsOut, statusOut)
+
+    override fun planFree(planHandle: Long): Int = NuxMachineNativeBridge.nativePlanFree(planHandle)
+
+    override fun planStartEvents(
+        planHandle: Long,
+        statusOut: IntArray,
+    ): Array<NativeMachinePlanStartEvent>? =
+        NuxMachineNativeBridge.nativePlanStartEvents(planHandle, statusOut)
+
+    override fun planStartEntryRequiresServerAnswers(
+        planHandle: Long,
+        startIndex: Int,
+        statusOut: IntArray,
+    ): Boolean = NuxMachineNativeBridge.nativePlanStartEntryRequiresServerAnswers(
+        planHandle, startIndex, statusOut,
+    )
+
     override fun sessionOpen(
         plan: ByteArray,
         planNameOut: LongArray,
@@ -359,12 +449,28 @@ internal object JniNuxMachineNativeApi : NuxMachineNativeApi {
         statusOut: IntArray,
     ): Long = NuxMachineNativeBridge.nativeSessionOpen(plan, planNameOut, refusalsOut, statusOut)
 
+    override fun sessionOpenPlan(
+        planHandle: Long,
+        planNameOut: LongArray,
+        refusalsOut: Array<String?>,
+        statusOut: IntArray,
+    ): Long = NuxMachineNativeBridge.nativeSessionOpenPlan(planHandle, planNameOut, refusalsOut, statusOut)
+
     override fun sessionOpenStandalone(
         plan: ByteArray,
         planNameOut: LongArray,
         refusalsOut: Array<String?>,
         statusOut: IntArray,
     ): Long = NuxMachineNativeBridge.nativeSessionOpenStandalone(plan, planNameOut, refusalsOut, statusOut)
+
+    override fun sessionOpenPlanStandalone(
+        planHandle: Long,
+        planNameOut: LongArray,
+        refusalsOut: Array<String?>,
+        statusOut: IntArray,
+    ): Long = NuxMachineNativeBridge.nativeSessionOpenPlanStandalone(
+        planHandle, planNameOut, refusalsOut, statusOut,
+    )
 
     override fun takeRoundRefusal(handle: Long, refusalStatusOut: IntArray): Int =
         NuxMachineNativeBridge.nativeTakeRoundRefusal(handle, refusalStatusOut)
@@ -403,6 +509,12 @@ internal object JniNuxMachineNativeApi : NuxMachineNativeApi {
 
     override fun startEntrySurface(handle: Long, startIndex: Int, statusOut: IntArray): Int =
         NuxMachineNativeBridge.nativeStartEntrySurface(handle, startIndex, statusOut)
+
+    override fun startEntryRequiresServerAnswers(
+        handle: Long,
+        startIndex: Int,
+        statusOut: IntArray,
+    ): Boolean = NuxMachineNativeBridge.nativeStartEntryRequiresServerAnswers(handle, startIndex, statusOut)
 
     override fun recordOpen(handle: Long, statusOut: IntArray): Boolean =
         NuxMachineNativeBridge.nativeRecordOpen(handle, statusOut)
@@ -626,6 +738,12 @@ internal object JniNuxMachineNativeApi : NuxMachineNativeApi {
 
     override fun sceneAssets(handle: Long, statusOut: IntArray): Array<NativeMachineSceneAsset>? =
         NuxMachineNativeBridge.nativeSceneAssets(handle, statusOut)
+
+    override fun sceneScreenAssets(
+        handle: Long,
+        routeUtf8: ByteArray,
+        statusOut: IntArray,
+    ): IntArray? = NuxMachineNativeBridge.nativeSceneScreenAssets(handle, routeUtf8, statusOut)
 
     override fun sceneHoldsWrites(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Boolean =
         NuxMachineNativeBridge.nativeSceneHoldsWrites(handle, journey, instance, statusOut)
@@ -1049,12 +1167,64 @@ internal class NuxMachineNativeSession internal constructor(
     }
 
     override fun requiresServerGateOnStart(): Boolean {
-        // Fail closed until the pinned machine ABI exposes compiler-derived entry
-        // server-dependency classification across entry conditions, actions, and
-        // startup tasks (`resourceInfos()` enumerates resource rows only and misses
-        // server facts / `assigned()` experiment reads).
-        requireHandle()
-        return true
+        val status = intArrayOf(NUX_MACHINE_OK)
+        val entries = api.startEvents(requireHandle(), status)
+        checkStatus(status[0], "startEvents")
+        var sawClientEntry = false
+        for (index in entries.orEmpty().indices) {
+            val entry = entries!![index]
+            if (entry.place == NUX_MACHINE_PLACE_CLIENT &&
+                entry.entrySurface == NUX_MACHINE_ENTRY_SURFACE_CLIENT
+            ) {
+                sawClientEntry = true
+                if (startEntryRequiresServerAnswers(index)) {
+                    return true
+                }
+            }
+        }
+        // Fail closed when a plan declares no client-surface event start entries.
+        return !sawClientEntry
+    }
+
+    override fun requiresServerGateOnStart(event: String): Boolean {
+        val status = intArrayOf(NUX_MACHINE_OK)
+        val entries = api.startEvents(requireHandle(), status)
+        checkStatus(status[0], "startEvents")
+        var sawMatchingClientEntry = false
+        for (index in entries.orEmpty().indices) {
+            val entry = entries!![index]
+            if (entry.place == NUX_MACHINE_PLACE_CLIENT &&
+                entry.entrySurface == NUX_MACHINE_ENTRY_SURFACE_CLIENT &&
+                entry.event == event
+            ) {
+                sawMatchingClientEntry = true
+                if (startEntryRequiresServerAnswers(index)) {
+                    return true
+                }
+            }
+        }
+        // Fail closed when no client-surface start entry matches [event].
+        return !sawMatchingClientEntry
+    }
+
+    /**
+     * Returns whether the [startIndex]-th event start entry may depend on server answers
+     * (`nux_machine_start_entry_requires_server_answers`). Fails closed (`true`) when
+     * the runtime ABI does not export the symbol (`NUX_MACHINE_JNI_UNAVAILABLE`).
+     */
+    fun startEntryRequiresServerAnswers(startIndex: Int): Boolean {
+        if (startIndex < 0) {
+            throw NuxMachineError.Fault(
+                "Nux machine startEntryRequiresServerAnswers failed with status=$NUX_MACHINE_OUT_OF_RANGE",
+            )
+        }
+        val status = intArrayOf(NUX_MACHINE_OK)
+        val requires = api.startEntryRequiresServerAnswers(requireHandle(), startIndex, status)
+        if (status[0] == NUX_MACHINE_JNI_UNAVAILABLE) {
+            return true
+        }
+        checkStatus(status[0], "startEntryRequiresServerAnswers")
+        return requires
     }
 
     override fun startEntryClientReads(startIndex: Int): IntArray {
@@ -1700,6 +1870,18 @@ internal class NuxMachineNativeSession internal constructor(
         }
     }
 
+    /**
+     * Returns sorted, deduplicated original global asset ordinals (`0 until sceneAssets().size`)
+     * required by [route] (including routes reachable via `Presentation::in_scene()` transitions:
+     * `fade`, `none`, and `custom`), via `nux_machine_scene_screen_assets`.
+     */
+    fun sceneScreenAssets(route: String): IntArray {
+        val status = intArrayOf(NUX_MACHINE_OK)
+        val raw = api.sceneScreenAssets(requireHandle(), route.encodeToByteArray(), status)
+        checkStatus(status[0], "sceneScreenAssets")
+        return raw?.copyOf() ?: IntArray(0)
+    }
+
     fun sceneHoldsWrites(shown: NuxMachineShown): Boolean {
         val status = intArrayOf(NUX_MACHINE_OK)
         val holds = api.sceneHoldsWrites(requireHandle(), shown.journey, shown.instance, status)
@@ -2000,10 +2182,45 @@ internal class NuxMachineNativeSession internal constructor(
             api: NuxMachineNativeApi = JniNuxMachineNativeApi,
         ): NuxMachineNativeSession = openInternal(plan, standalone = false, api = api)
 
+        fun open(
+            plan: NuxMachineNativePlan,
+        ): NuxMachineNativeSession = plan.openSession()
+
         fun openStandalone(
             plan: ByteArray,
             api: NuxMachineNativeApi = JniNuxMachineNativeApi,
         ): NuxMachineNativeSession = openInternal(plan, standalone = true, api = api)
+
+        fun openStandalone(
+            plan: NuxMachineNativePlan,
+        ): NuxMachineNativeSession = plan.openStandaloneSession()
+
+        internal fun openFromPlanHandle(
+            planHandle: Long,
+            standalone: Boolean,
+            api: NuxMachineNativeApi,
+        ): NuxMachineNativeSession {
+            if (!api.isAvailable) {
+                throw NuxMachineError.Fault("libnux_machine_capi is unavailable")
+            }
+            val planNameOut = LongArray(1)
+            val refusalsOut = arrayOfNulls<String>(1)
+            val statusOut = intArrayOf(NUX_MACHINE_OK)
+            val handle = if (standalone) {
+                api.sessionOpenPlanStandalone(planHandle, planNameOut, refusalsOut, statusOut)
+            } else {
+                api.sessionOpenPlan(planHandle, planNameOut, refusalsOut, statusOut)
+            }
+            val opName = if (standalone) "sessionOpenPlanStandalone" else "sessionOpenPlan"
+            if (statusOut[0] == NUX_MACHINE_REFUSED) {
+                throw NuxMachineError.BytesRefused(
+                    refusalsOut[0]?.takeIf(String::isNotBlank) ?: "Nux machine refused plan",
+                )
+            }
+            checkStatus(statusOut[0], opName)
+            if (handle == 0L) throw NuxMachineError.Fault("$opName returned null handle")
+            return NuxMachineNativeSession(handle, planNameOut[0], api)
+        }
 
         private fun openInternal(
             plan: ByteArray,
@@ -2048,6 +2265,7 @@ internal class NuxMachineNativeSession internal constructor(
             NUX_MACHINE_REPLY_DOES_NOT_FIT -> "reply_does_not_fit"
             NUX_MACHINE_BYTES_REFUSED -> "bytes_refused"
             NUX_MACHINE_DISK_REFUSED -> "disk_refused"
+            NUX_MACHINE_NOT_A_PLAN -> "not_a_plan"
             else -> "status_$status"
         }
 
@@ -2071,12 +2289,125 @@ internal class NuxMachineNativeSession internal constructor(
     }
 }
 
+/**
+ * Thread-safe wrapper over an immutable decoded native `NuxMachinePlan` handle
+ * (`nux_machine_plan_open` / `nux_machine_plan_free`). Synchronizes handle access
+ * and teardown so `nux_machine_plan_free` can never race with concurrent readers
+ * or session opens (`NUX_MACHINE_BUSY`). Sessions spawned via [openSession] or
+ * [openStandaloneSession] retain their own native `Arc<Plan>` and safely outlive
+ * [close].
+ */
+internal class NuxMachineNativePlan private constructor(
+    private var handle: Long,
+    override val planName: Long,
+    private val api: NuxMachineNativeApi,
+) : NuxMachinePlan {
+    private val lock = Any()
+
+    private inline fun <T> withHandle(block: (Long) -> T): T = synchronized(lock) {
+        val current = handle
+        if (current == 0L) {
+            throw NuxMachineError.Ended("Nux machine plan is closed")
+        }
+        block(current)
+    }
+
+    override fun startEvents(): List<NuxMachinePlanStart> = withHandle { current ->
+        val status = intArrayOf(NUX_MACHINE_OK)
+        val raw = api.planStartEvents(current, status)
+        NuxMachineNativeSession.checkStatus(status[0], "planStartEvents")
+        raw.orEmpty().map { item ->
+            NuxMachinePlanStart(
+                event = item.event,
+                isServer = item.place == NUX_MACHINE_PLACE_SERVER,
+                requiresServerAnswers = item.requiresServerAnswers,
+            )
+        }
+    }
+
+    override fun startEntryRequiresServerAnswers(startIndex: Int): Boolean = withHandle { current ->
+        if (startIndex < 0) {
+            throw NuxMachineError.Fault(
+                "Nux machine planStartEntryRequiresServerAnswers failed with status=$NUX_MACHINE_OUT_OF_RANGE",
+            )
+        }
+        val status = intArrayOf(NUX_MACHINE_OK)
+        val requires = api.planStartEntryRequiresServerAnswers(current, startIndex, status)
+        if (status[0] == NUX_MACHINE_JNI_UNAVAILABLE) {
+            return@withHandle true
+        }
+        NuxMachineNativeSession.checkStatus(status[0], "planStartEntryRequiresServerAnswers")
+        requires
+    }
+
+    override fun openSession(): NuxMachineNativeSession = withHandle { current ->
+        NuxMachineNativeSession.openFromPlanHandle(current, standalone = false, api = api)
+    }
+
+    override fun openStandaloneSession(): NuxMachineNativeSession = withHandle { current ->
+        NuxMachineNativeSession.openFromPlanHandle(current, standalone = true, api = api)
+    }
+
+    override fun close() {
+        synchronized(lock) {
+            val current = handle
+            if (current == 0L) return
+            val status = api.planFree(current)
+            if (status != NUX_MACHINE_BUSY) {
+                handle = 0L
+            }
+        }
+    }
+
+    companion object {
+        fun open(
+            plan: ByteArray,
+            api: NuxMachineNativeApi = JniNuxMachineNativeApi,
+        ): NuxMachineNativePlan = openInternal(plan, api, nullOnUnavailable = false)
+            ?: throw NuxMachineError.Fault("Native Nux machine bridge unavailable during planOpen")
+
+        fun openOrNullIfUnavailable(
+            plan: ByteArray,
+            api: NuxMachineNativeApi = JniNuxMachineNativeApi,
+        ): NuxMachineNativePlan? = openInternal(plan, api, nullOnUnavailable = true)
+
+        private fun openInternal(
+            plan: ByteArray,
+            api: NuxMachineNativeApi,
+            nullOnUnavailable: Boolean,
+        ): NuxMachineNativePlan? {
+            if (!api.isAvailable) {
+                if (nullOnUnavailable) return null
+                throw NuxMachineError.Fault("libnux_machine_capi is unavailable")
+            }
+            val planNameOut = LongArray(1)
+            val refusalsOut = arrayOfNulls<String>(1)
+            val statusOut = intArrayOf(NUX_MACHINE_OK)
+            val handle = api.planOpen(plan, planNameOut, refusalsOut, statusOut)
+            if (statusOut[0] == NUX_MACHINE_JNI_UNAVAILABLE && nullOnUnavailable) {
+                return null
+            }
+            if (statusOut[0] == NUX_MACHINE_REFUSED) {
+                throw NuxMachineError.BytesRefused(
+                    refusalsOut[0]?.takeIf(String::isNotBlank) ?: "Nux machine refused plan",
+                )
+            }
+            NuxMachineNativeSession.checkStatus(statusOut[0], "planOpen")
+            if (handle == 0L) throw NuxMachineError.Fault("planOpen returned null handle")
+            return NuxMachineNativePlan(handle, planNameOut[0], api)
+        }
+    }
+}
+
 /** [NuxMachineSessionFactory] opening real native [NuxMachineNativeSession]s. */
 internal class NuxMachineNativeSessionFactory(
     private val api: NuxMachineNativeApi = JniNuxMachineNativeApi,
 ) : NuxMachineSessionFactory {
     override fun open(plan: ByteArray): NuxMachineSession =
         NuxMachineNativeSession.open(plan, api)
+
+    override fun openPlan(plan: ByteArray): NuxMachinePlan? =
+        NuxMachineNativePlan.openOrNullIfUnavailable(plan, api)
 
     fun openStandalone(plan: ByteArray): NuxMachineNativeSession =
         NuxMachineNativeSession.openStandalone(plan, api)

@@ -588,6 +588,7 @@ internal class NuxieCore(
                         onSessionReady = onSessionReady,
                     )
                 },
+                startupMetrics = startupMetrics,
             )
             // Serialize initial identity + runner.begin on the FIFO facade lane before
             // SdkLifecycle publishes `graph` so an immediate post-setup `identify()` or

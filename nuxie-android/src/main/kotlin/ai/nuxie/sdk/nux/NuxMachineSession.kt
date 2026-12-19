@@ -16,10 +16,17 @@ internal interface NuxMachineSession : AutoCloseable {
     fun startEvents(): Set<String>
 
     /**
-     * Whether this plan declares server-placed starts or server resources requiring
+     * Whether this plan declares server-placed starts or server dependencies requiring
      * launch-time server currency before starting on a client event.
      */
     fun requiresServerGateOnStart(): Boolean = false
+
+    /**
+     * Per-event compiler-derived server-dependency classification
+     * (`nux_machine_start_entry_requires_server_answers`). Defaults to
+     * [requiresServerGateOnStart] for pure-JVM test fakes.
+     */
+    fun requiresServerGateOnStart(event: String): Boolean = requiresServerGateOnStart()
 
     /** Client ReadIds that start entry [startIndex] waits on (`nux_machine_start_entry_client_reads`). */
     fun startEntryClientReads(startIndex: Int): IntArray = IntArray(0)
@@ -176,9 +183,43 @@ internal data class NuxMachineCallArrivalJson(
     val argumentsJson: String,
 )
 
+/** One event start entry enumerated from a shared decoded [NuxMachinePlan]. */
+internal data class NuxMachinePlanStart(
+    val event: String,
+    val isServer: Boolean,
+    val requiresServerAnswers: Boolean,
+)
+
+/**
+ * Shared immutable decoded `plan.bin` handle (`NuxMachinePlan`) that can inspect
+ * start metadata and spawn multiple [NuxMachineSession]s without re-decoding
+ * raw plan bytes.
+ */
+internal interface NuxMachinePlan : AutoCloseable {
+    val planName: Long
+
+    fun startEvents(): List<NuxMachinePlanStart>
+
+    fun startEntryRequiresServerAnswers(startIndex: Int): Boolean
+
+    fun openSession(): NuxMachineSession
+
+    fun openStandaloneSession(): NuxMachineSession
+
+    override fun close()
+}
+
 /** Opens a [NuxMachineSession] for a verified plan blob. */
 internal fun interface NuxMachineSessionFactory {
     fun open(plan: ByteArray): NuxMachineSession
+
+    /**
+     * Optional shared-plan decode path (`nux_machine_plan_open`): decodes and validates
+     * [plan] once so entry probing and subsequent [NuxMachineSession] opens reuse the
+     * immutable parsed plan without re-decoding `plan.bin`. Returns `null` when the
+     * factory does not expose a separate plan handle.
+     */
+    fun openPlan(plan: ByteArray): NuxMachinePlan? = null
 }
 
 /** Identifier of one outgoing mutation call on a Nux machine session (`NuxMachineCallId`). */

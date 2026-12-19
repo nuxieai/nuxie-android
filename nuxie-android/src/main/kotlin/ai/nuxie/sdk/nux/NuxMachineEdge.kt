@@ -326,6 +326,24 @@ internal class NuxMachineEdge(
         val onBeforeReport: (() -> Unit)? = null,
     )
 
+    private data class SceneAssetCatalog(
+        val recordsEmpty: Boolean,
+        val assets: List<NuxieMachineSceneAsset>,
+    )
+
+    private data class ScreenAssetScope(
+        val ordinals: IntArray,
+        val ordinalSet: Set<Int>,
+        val assets: List<NuxieMachineSceneAsset>,
+    )
+
+    private data class AssetReadinessCheck(
+        val failures: List<NuxMachineAssetFailure>,
+        val pendingPaths: List<String>,
+        val hadRelevantAssets: Boolean,
+        val remainingSyncBudgetBytes: Long,
+    )
+
     private data class DeferredUiCallback(
         val doing: String,
         val critical: Boolean = false,
@@ -386,8 +404,12 @@ internal class NuxMachineEdge(
     private val failedPlaceholderPictures = LinkedHashMap<String, NuxMachineAssetFailureReason>()
     private var onlineEpoch: Long = 0L
     private var cachedSceneRecords: ByteArray? = null
+    private var cachedSceneAssetCatalog: SceneAssetCatalog? = null
+    private val routeAssetOrdinalsCache = HashMap<String, IntArray>()
     private val fetchingAssets = LinkedHashSet<String>()
     private val fetchingShaderAssets = LinkedHashSet<String>()
+    private val prefetchingAssets = LinkedHashSet<String>()
+    private val prefetchingShaderAssets = LinkedHashSet<String>()
 
     private var ownedRenderer: NuxieAndroidVulkanRenderer? = null
     private var boundRenderer: NuxieAndroidVulkanRenderer? = null
@@ -772,19 +794,21 @@ internal class NuxMachineEdge(
     }
 
     private fun retryMissingPlaceholderPictures() {
-        if (pages.values.none { it.openedFromEmptySurface }) return
-        val assets = runCatching { session.sceneAssets() }.getOrElse { emptyList() }
-        for (asset in assets) {
-            if (asset is NuxieMachineSceneAsset.Picture &&
-                asset.path.isNotEmpty() &&
-                asset.width > 0 &&
-                asset.height > 0 &&
-                asset.path !in suppliedBytes &&
-                asset.path !in failedPlaceholderPictures &&
-                fetchingAssets.add(asset.path)
-            ) {
-                pendingAssetDispatches.add {
-                    launchAssetFetch(asset.path, AssetFetchKind.PLACEHOLDER_PICTURE)
+        val openEmptyPages = pages.values.filter { it.openedFromEmptySurface }
+        if (openEmptyPages.isEmpty()) return
+        for (page in openEmptyPages) {
+            for (asset in page.assetsByOrdinal.values) {
+                if (asset is NuxieMachineSceneAsset.Picture &&
+                    asset.path.isNotEmpty() &&
+                    asset.width > 0 &&
+                    asset.height > 0 &&
+                    asset.path !in suppliedBytes &&
+                    asset.path !in failedPlaceholderPictures &&
+                    fetchingAssets.add(asset.path)
+                ) {
+                    pendingAssetDispatches.add {
+                        launchAssetFetch(asset.path, AssetFetchKind.PLACEHOLDER_PICTURE)
+                    }
                 }
             }
         }
@@ -2031,6 +2055,8 @@ internal class NuxMachineEdge(
                             knownPlaces.clear()
                             fetchingAssets.clear()
                             fetchingShaderAssets.clear()
+                            prefetchingAssets.clear()
+                            prefetchingShaderAssets.clear()
                             detachedSurfaces.clear()
                             scene3dAudio.release()
                             val failedDetachRenderer = closeAllPagesAndSurfaces()
@@ -2064,6 +2090,8 @@ internal class NuxMachineEdge(
                     knownPlaces.clear()
                     fetchingAssets.clear()
                     fetchingShaderAssets.clear()
+                    prefetchingAssets.clear()
+                    prefetchingShaderAssets.clear()
                     detachedSurfaces.clear()
                     reportedNaturalSizes.clear()
                     val snapshot = pages.values.toList()
@@ -2208,6 +2236,8 @@ internal class NuxMachineEdge(
                 knownPlaces.clear()
                 fetchingAssets.clear()
                 fetchingShaderAssets.clear()
+                prefetchingAssets.clear()
+                prefetchingShaderAssets.clear()
                 detachedSurfaces.clear()
                 reportedNaturalSizes.clear()
                 // Never touch thread-affine native handles off-lane after the runtime worker stops,
@@ -3303,17 +3333,204 @@ internal class NuxMachineEdge(
         }
         val missingPages = shown.filter { it.isPage && it.shown !in pages }
         if (missingPages.isNotEmpty()) {
-            val assets = session.sceneAssets()
-            val isEmptySurface = sceneRecordsCached().isEmpty()
-            if (checkAssetsAndStartDownloads(assets, isEmptySurface, hostRows)) {
-                for (presented in missingPages) {
-                    if (faulted != null) return
-                    openPage(presented, assets)
+            val catalog = sceneAssetCatalogCached()
+            var remainingSyncBudgetBytes = MAX_SYNC_TURN_BYTES
+            val aggregatedFailures = LinkedHashMap<String, NuxMachineAssetFailureReason>()
+            val aggregatedPending = LinkedHashSet<String>()
+            var sawAnyScopedAsset = false
+            for (presented in missingPages) {
+                if (faulted != null) return
+                val scope = resolveScreenAssetScope(presented.route, catalog)
+                val check = checkAssetsAndStartDownloads(
+                    assets = scope.assets,
+                    isEmptySurface = catalog.recordsEmpty,
+                    initialSyncBudgetBytes = remainingSyncBudgetBytes,
+                )
+                remainingSyncBudgetBytes = check.remainingSyncBudgetBytes
+                if (check.hadRelevantAssets) {
+                    sawAnyScopedAsset = true
                 }
+                if (check.failures.isNotEmpty()) {
+                    for (failure in check.failures) {
+                        if (failure.path !in aggregatedFailures) {
+                            aggregatedFailures[failure.path] = failure.reason
+                        }
+                    }
+                    continue
+                }
+                if (check.pendingPaths.isNotEmpty()) {
+                    aggregatedPending.addAll(check.pendingPaths)
+                    continue
+                }
+                openPage(presented, catalog, scope)
+            }
+            if (faulted != null) return
+            when {
+                aggregatedFailures.isNotEmpty() -> {
+                    emitAssetsState(
+                        NuxMachineAssets.Failed(
+                            aggregatedFailures.entries.map { (path, reason) ->
+                                NuxMachineAssetFailure(path, reason)
+                            },
+                        ),
+                        hostRows,
+                    )
+                }
+                aggregatedPending.isNotEmpty() -> {
+                    emitAssetsState(NuxMachineAssets.Waiting(aggregatedPending.toList()), hostRows)
+                }
+                sawAnyScopedAsset ||
+                    lastAssetsState is NuxMachineAssets.Waiting ||
+                    lastAssetsState is NuxMachineAssets.Failed -> {
+                    emitAssetsState(NuxMachineAssets.Ready, hostRows)
+                }
+            }
+            if (aggregatedFailures.isEmpty() && aggregatedPending.isEmpty() && pages.isNotEmpty()) {
+                scheduleOffScreenAssetPrefetch(catalog)
             }
         }
         releaseSharedRendererBindingIfIdleLocked()
         syncVideoSuspension(shown)
+    }
+
+    private fun sceneAssetCatalogCached(): SceneAssetCatalog {
+        cachedSceneAssetCatalog?.let { return it }
+        val recordsEmpty = sceneRecordsCached().isEmpty()
+        val assets = session.sceneAssets().sortedBy { it.ordinal }
+        return SceneAssetCatalog(recordsEmpty = recordsEmpty, assets = assets).also {
+            cachedSceneAssetCatalog = it
+        }
+    }
+
+    private fun resolveScreenAssetScope(
+        route: String,
+        catalog: SceneAssetCatalog,
+    ): ScreenAssetScope {
+        val allAssets = catalog.assets
+        if (allAssets.isEmpty()) {
+            return ScreenAssetScope(IntArray(0), emptySet(), emptyList())
+        }
+        val assetsByOrdinal = HashMap<Int, NuxieMachineSceneAsset>(allAssets.size)
+        for (asset in allAssets) {
+            assetsByOrdinal[asset.ordinal] = asset
+        }
+        val allOrdinals by lazy { allAssets.map { it.ordinal }.sorted().toIntArray() }
+        val ordinals = routeAssetOrdinalsCache[route] ?: run {
+            val resolved = if (!catalog.recordsEmpty) {
+                allOrdinals
+            } else {
+                try {
+                    val raw = session.sceneScreenAssets(route)
+                    val validated = LinkedHashSet<Int>(raw.size)
+                    var valid = true
+                    for (ordinal in raw) {
+                        if (ordinal !in assetsByOrdinal) {
+                            valid = false
+                            break
+                        }
+                        validated.add(ordinal)
+                    }
+                    if (valid) {
+                        validated.toIntArray().also { it.sort() }
+                    } else {
+                        allOrdinals
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (ended: NuxMachineError.Ended) {
+                    throw ended
+                } catch (_: Throwable) {
+                    // Fail closed on unknown route (OUT_OF_RANGE), legacy ABI (JNI_UNAVAILABLE),
+                    // or dynamic fallback error: require all declared scene assets.
+                    allOrdinals
+                }
+            }
+            routeAssetOrdinalsCache[route] = resolved
+            resolved
+        }
+        val scopedAssets = ArrayList<NuxieMachineSceneAsset>(ordinals.size)
+        val ordinalSet = HashSet<Int>(ordinals.size)
+        for (ordinal in ordinals) {
+            val asset = assetsByOrdinal[ordinal]
+            if (asset != null) {
+                ordinalSet.add(ordinal)
+                scopedAssets.add(asset)
+            }
+        }
+        return ScreenAssetScope(
+            ordinals = ordinals,
+            ordinalSet = ordinalSet,
+            assets = scopedAssets,
+        )
+    }
+
+    private fun scheduleOffScreenAssetPrefetch(catalog: SceneAssetCatalog) {
+        if (!catalog.recordsEmpty || catalog.assets.isEmpty()) return
+        val activeOrdinals = HashSet<Int>()
+        for (page in pages.values) {
+            activeOrdinals.addAll(page.assetsByOrdinal.keys)
+        }
+        for (asset in catalog.assets) {
+            if (asset.ordinal in activeOrdinals) continue
+            when (asset) {
+                is NuxieMachineSceneAsset.PlatformFont -> Unit
+                is NuxieMachineSceneAsset.Shader -> {
+                    val path = asset.path
+                    if (path.isNotEmpty() &&
+                        path !in suppliedShaderBytes &&
+                        path !in fetchingShaderAssets &&
+                        prefetchingShaderAssets.add(path)
+                    ) {
+                        pendingAssetDispatches.add { launchAssetFetch(path, AssetFetchKind.PREFETCH_SHADER) }
+                    }
+                }
+                is NuxieMachineSceneAsset.Model3d -> {
+                    val path = asset.path
+                    if (path.isNotEmpty() &&
+                        path !in suppliedBytes &&
+                        path !in fetchingAssets &&
+                        prefetchingAssets.add(path)
+                    ) {
+                        pendingAssetDispatches.add { launchAssetFetch(path, AssetFetchKind.PREFETCH_MODEL3D) }
+                    }
+                }
+                is NuxieMachineSceneAsset.Video -> {
+                    val path = asset.path
+                    if (path.isNotEmpty() &&
+                        path !in suppliedFiles &&
+                        path !in suppliedBytes &&
+                        path !in fetchingAssets &&
+                        prefetchingAssets.add(path)
+                    ) {
+                        pendingAssetDispatches.add { launchAssetFetch(path, AssetFetchKind.PREFETCH_VIDEO) }
+                    }
+                }
+                is NuxieMachineSceneAsset.Picture,
+                is NuxieMachineSceneAsset.Font,
+                is NuxieMachineSceneAsset.Script,
+                is NuxieMachineSceneAsset.Audio -> {
+                    val path = assetPath(asset)
+                    if (!path.isNullOrEmpty() &&
+                        path !in suppliedBytes &&
+                        path !in fetchingAssets &&
+                        prefetchingAssets.add(path)
+                    ) {
+                        pendingAssetDispatches.add { launchAssetFetch(path, AssetFetchKind.PREFETCH_BYTES) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun assetPath(asset: NuxieMachineSceneAsset): String? = when (asset) {
+        is NuxieMachineSceneAsset.PlatformFont -> null
+        is NuxieMachineSceneAsset.Picture -> asset.path
+        is NuxieMachineSceneAsset.Font -> asset.path
+        is NuxieMachineSceneAsset.Video -> asset.path
+        is NuxieMachineSceneAsset.Script -> asset.path
+        is NuxieMachineSceneAsset.Shader -> asset.path
+        is NuxieMachineSceneAsset.Model3d -> asset.path
+        is NuxieMachineSceneAsset.Audio -> asset.path
     }
 
     private fun syncVideoSuspension(shown: List<NuxMachinePresented>) {
@@ -3340,8 +3557,8 @@ internal class NuxMachineEdge(
     private fun checkAssetsAndStartDownloads(
         assets: List<NuxieMachineSceneAsset>,
         isEmptySurface: Boolean,
-        hostRows: MutableList<NuxMachineHostRow>,
-    ): Boolean {
+        initialSyncBudgetBytes: Long,
+    ): AssetReadinessCheck {
         val requiredNonShaderPaths = assets.mapNotNull { asset ->
             when (asset) {
                 is NuxieMachineSceneAsset.Picture -> {
@@ -3379,7 +3596,7 @@ internal class NuxMachineEdge(
 
         // Synchronous warm-disk-cache hydration BEFORE emitting Waiting or launching async jobs,
         // bounded by MAX_SYNC_TURN_BYTES per turn so warm reads never stall the rendering lane.
-        var remainingSyncBudgetBytes = MAX_SYNC_TURN_BYTES
+        var remainingSyncBudgetBytes = initialSyncBudgetBytes
         for (path in requiredNonShaderPaths) {
             if (remainingSyncBudgetBytes <= 0L) break
             if (path !in suppliedBytes && path !in failedAssets && path !in fetchingAssets) {
@@ -3464,31 +3681,23 @@ internal class NuxMachineEdge(
                 }
             }
         }
-        if (requiredFailures.isNotEmpty()) {
-            emitAssetsState(NuxMachineAssets.Failed(requiredFailures), hostRows)
-            return false
-        }
         val pendingRequired = buildList {
             val seen = HashSet<String>()
             for (path in requiredNonShaderPaths) {
-                if (path !in suppliedBytes && seen.add(path)) add(path)
+                if (path !in suppliedBytes && path !in failedAssets && seen.add(path)) add(path)
             }
             for (path in shaderPaths) {
-                if (path !in suppliedShaderBytes && seen.add(path)) add(path)
+                if (path !in suppliedShaderBytes && path !in failedShaderAssets && seen.add(path)) add(path)
             }
         }
-        if (pendingRequired.isNotEmpty()) {
-            emitAssetsState(NuxMachineAssets.Waiting(pendingRequired), hostRows)
-            return false
-        }
-        if (requiredNonShaderPaths.isNotEmpty() || shaderPaths.isNotEmpty() ||
-            placeholderPicturePaths.isNotEmpty() ||
-            lastAssetsState is NuxMachineAssets.Waiting ||
-            lastAssetsState is NuxMachineAssets.Failed
-        ) {
-            emitAssetsState(NuxMachineAssets.Ready, hostRows)
-        }
-        return true
+        return AssetReadinessCheck(
+            failures = requiredFailures,
+            pendingPaths = pendingRequired,
+            hadRelevantAssets = requiredNonShaderPaths.isNotEmpty() ||
+                shaderPaths.isNotEmpty() ||
+                placeholderPicturePaths.isNotEmpty(),
+            remainingSyncBudgetBytes = remainingSyncBudgetBytes,
+        )
     }
 
     private enum class AssetFetchKind {
@@ -3497,6 +3706,10 @@ internal class NuxMachineEdge(
         MODEL3D,
         SHADER,
         VIDEO,
+        PREFETCH_BYTES,
+        PREFETCH_MODEL3D,
+        PREFETCH_SHADER,
+        PREFETCH_VIDEO,
     }
 
     private fun launchAssetFetch(path: String, kind: AssetFetchKind) {
@@ -3527,6 +3740,23 @@ internal class NuxMachineEdge(
                     AssetFetchKind.PLACEHOLDER_PICTURE -> {
                         fetchedBytes = byteSource.bytes(path)
                     }
+                    AssetFetchKind.PREFETCH_VIDEO -> {
+                        val diskFile = byteSource.prefetchFile(path)
+                        if (diskFile != null) {
+                            fetchedFile = diskFile
+                        } else {
+                            fetchedBytes = byteSource.prefetchBytes(path)
+                        }
+                    }
+                    AssetFetchKind.PREFETCH_MODEL3D -> {
+                        fetchedBytes = byteSource.prefetchModel3dBytes(path)
+                    }
+                    AssetFetchKind.PREFETCH_SHADER -> {
+                        fetchedBytes = byteSource.prefetchShaderBytes(path)
+                    }
+                    AssetFetchKind.PREFETCH_BYTES -> {
+                        fetchedBytes = byteSource.prefetchBytes(path)
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 return@launch
@@ -3547,6 +3777,67 @@ internal class NuxMachineEdge(
         }
     }
 
+    private fun hotSwapOpenPlaceholderPictures(path: String, bytes: ByteArray) {
+        if (bytes.isEmpty()) return
+        for (page in pages.values) {
+            if (!page.openedFromEmptySurface) continue
+            val picture = page.assetsByOrdinal.values.firstOrNull {
+                it is NuxieMachineSceneAsset.Picture && it.path == path
+            } as? NuxieMachineSceneAsset.Picture ?: continue
+            try {
+                page.file.updateImage(
+                    name = path,
+                    bytes = bytes,
+                    width = picture.width.toFloat(),
+                    height = picture.height.toFloat(),
+                )
+                page.needsStep = true
+                page.needsRender = true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                NuxieLog.w(
+                    "NuxMachineEdge",
+                    "Failed to hot-swap placeholder picture",
+                    error,
+                    NuxieLog.sensitive("assetPath", path),
+                )
+            }
+        }
+    }
+
+    private fun updateOpenVideoPlayback(
+        path: String,
+        file: File?,
+        bytes: ByteArray?,
+        fetchFailed: Boolean,
+    ) {
+        for (page in pages.values) {
+            val playback = page.videoPlayback ?: continue
+            val usesVideo = page.assetsByOrdinal.values.any {
+                it is NuxieMachineSceneAsset.Video && it.path == path
+            }
+            if (!usesVideo) continue
+            if (fetchFailed) {
+                playback.updateSource(path, file = null, fetchFailed = true)
+            } else if (file != null || bytes != null) {
+                val resolvedFile = file ?: bytes?.let { data ->
+                    val dir = videoCacheDirectory
+                    val temp = if (dir != null) {
+                        dir.mkdirs()
+                        File.createTempFile("nux-video-late-", ".bin", dir)
+                    } else {
+                        File.createTempFile("nux-video-late-", ".bin")
+                    }
+                    temp.writeBytes(data)
+                    page.trackTempFile(temp)
+                    temp
+                }
+                playback.updateSource(path, file = resolvedFile, fetchFailed = false)
+            }
+        }
+    }
+
     private suspend fun onAssetFetchFinished(
         path: String,
         kind: AssetFetchKind,
@@ -3556,83 +3847,86 @@ internal class NuxMachineEdge(
         startedOnlineEpoch: Long,
         nowMillis: Long,
     ) = inTurn {
-        if (kind == AssetFetchKind.SHADER) {
-            fetchingShaderAssets.remove(path)
-            if (failureReason != null) {
-                failedShaderAssets[path] = failureReason
-            } else if (bytes != null) {
-                suppliedShaderBytes[path] = bytes
+        val isPrefetch = kind == AssetFetchKind.PREFETCH_BYTES ||
+            kind == AssetFetchKind.PREFETCH_MODEL3D ||
+            kind == AssetFetchKind.PREFETCH_SHADER ||
+            kind == AssetFetchKind.PREFETCH_VIDEO
+        when (kind) {
+            AssetFetchKind.PREFETCH_SHADER -> {
+                prefetchingShaderAssets.remove(path)
+                if (failureReason != null) {
+                    return@inTurn
+                }
+                if (bytes != null) {
+                    suppliedShaderBytes[path] = bytes
+                }
             }
-        } else if (kind == AssetFetchKind.PLACEHOLDER_PICTURE) {
-            fetchingAssets.remove(path)
-            if (failureReason != null) {
-                if (onlineEpoch > startedOnlineEpoch) {
-                    // Connectivity returned while this fetch was in flight; re-enqueue
-                    // immediately for open empty-surface pages instead of caching failure.
-                    if (pages.values.any { it.openedFromEmptySurface } && fetchingAssets.add(path)) {
-                        pendingAssetDispatches.add {
-                            launchAssetFetch(path, AssetFetchKind.PLACEHOLDER_PICTURE)
+            AssetFetchKind.PREFETCH_BYTES,
+            AssetFetchKind.PREFETCH_MODEL3D,
+            AssetFetchKind.PREFETCH_VIDEO -> {
+                prefetchingAssets.remove(path)
+                if (failureReason != null) {
+                    return@inTurn
+                }
+                if (file != null) suppliedFiles[path] = file
+                if (bytes != null) {
+                    suppliedBytes[path] = bytes
+                    hotSwapOpenPlaceholderPictures(path, bytes)
+                }
+                if (file != null || bytes != null) {
+                    updateOpenVideoPlayback(path, file = file, bytes = bytes, fetchFailed = false)
+                }
+            }
+            AssetFetchKind.SHADER -> {
+                fetchingShaderAssets.remove(path)
+                if (failureReason != null) {
+                    if (path !in suppliedShaderBytes) {
+                        failedShaderAssets[path] = failureReason
+                    }
+                } else if (bytes != null) {
+                    suppliedShaderBytes[path] = bytes
+                }
+            }
+            AssetFetchKind.PLACEHOLDER_PICTURE -> {
+                fetchingAssets.remove(path)
+                if (failureReason != null) {
+                    if (onlineEpoch > startedOnlineEpoch) {
+                        val stillReferenced = pages.values.any { page ->
+                            page.openedFromEmptySurface &&
+                                page.assetsByOrdinal.values.any {
+                                    it is NuxieMachineSceneAsset.Picture && it.path == path
+                                }
                         }
+                        if (stillReferenced && fetchingAssets.add(path)) {
+                            pendingAssetDispatches.add {
+                                launchAssetFetch(path, AssetFetchKind.PLACEHOLDER_PICTURE)
+                            }
+                        }
+                    } else {
+                        failedPlaceholderPictures[path] = failureReason
+                    }
+                } else if (bytes != null && bytes.isNotEmpty()) {
+                    suppliedBytes[path] = bytes
+                    hotSwapOpenPlaceholderPictures(path, bytes)
+                }
+            }
+            AssetFetchKind.REQUIRED,
+            AssetFetchKind.MODEL3D,
+            AssetFetchKind.VIDEO -> {
+                fetchingAssets.remove(path)
+                if (failureReason != null) {
+                    if (path !in suppliedBytes && path !in suppliedFiles) {
+                        failedAssets[path] = failureReason
+                        updateOpenVideoPlayback(path, file = null, bytes = null, fetchFailed = true)
                     }
                 } else {
-                    failedPlaceholderPictures[path] = failureReason
-                }
-            } else if (bytes != null && bytes.isNotEmpty()) {
-                suppliedBytes[path] = bytes
-                // Hot-swap the newly downloaded picture bytes directly onto every live
-                // CSS-mode PageRuntime referencing this path (running on NuxieRuntimeLane).
-                for (page in pages.values) {
-                    if (!page.openedFromEmptySurface) continue
-                    val picture = page.assetsByOrdinal.values.firstOrNull {
-                        it is NuxieMachineSceneAsset.Picture && it.path == path
-                    } as? NuxieMachineSceneAsset.Picture ?: continue
-                    try {
-                        page.file.updateImage(
-                            name = path,
-                            bytes = bytes,
-                            width = picture.width.toFloat(),
-                            height = picture.height.toFloat(),
-                        )
-                        page.needsStep = true
-                        page.needsRender = true
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: Throwable) {
-                        NuxieLog.w(
-                            "NuxMachineEdge",
-                            "Failed to hot-swap placeholder picture",
-                            error,
-                            NuxieLog.sensitive("assetPath", path),
-                        )
+                    if (file != null) suppliedFiles[path] = file
+                    if (bytes != null) {
+                        suppliedBytes[path] = bytes
+                        hotSwapOpenPlaceholderPictures(path, bytes)
                     }
-                }
-            }
-        } else {
-            fetchingAssets.remove(path)
-            if (failureReason != null) {
-                failedAssets[path] = failureReason
-                for (page in pages.values) {
-                    page.videoPlayback?.updateSource(path, file = null, fetchFailed = true)
-                }
-            } else {
-                if (file != null) suppliedFiles[path] = file
-                if (bytes != null) suppliedBytes[path] = bytes
-                if (pages.isNotEmpty() && (file != null || bytes != null)) {
-                    for (page in pages.values) {
-                        val playback = page.videoPlayback ?: continue
-                        val resolvedFile = file ?: bytes?.let { data ->
-                            val dir = videoCacheDirectory
-                            val temp = if (dir != null) {
-                                dir.mkdirs()
-                                File.createTempFile("nux-video-late-", ".bin", dir)
-                            } else {
-                                File.createTempFile("nux-video-late-", ".bin")
-                            }
-                            temp.writeBytes(data)
-                            page.trackTempFile(temp)
-                            temp
-                        }
-                        playback.updateSource(path, file = resolvedFile, fetchFailed = false)
+                    if (pages.isNotEmpty() && (file != null || bytes != null)) {
+                        updateOpenVideoPlayback(path, file = file, bytes = bytes, fetchFailed = false)
                     }
                 }
             }
@@ -3640,6 +3934,12 @@ internal class NuxMachineEdge(
         try {
             val previousOpenCount = pages.size
             val shown = session.readPresented()
+            if (isPrefetch && shown.none { it.isPage && it.shown !in pages }) {
+                if (pages.values.any { it.needsRender }) {
+                    emitUiCallback { onNeedsFrame() }
+                }
+                return@inTurn
+            }
             val hostRows = mutableListOf<NuxMachineHostRow>()
             reconcilePagesAndAssets(shown, hostRows)
             if (faulted == null) {
@@ -3777,10 +4077,11 @@ internal class NuxMachineEdge(
 
     private fun openPage(
         presented: NuxMachinePresented,
-        assets: List<NuxieMachineSceneAsset>,
+        catalog: SceneAssetCatalog,
+        scope: ScreenAssetScope,
     ) {
         val records = sceneRecordsCached()
-        val openedEmpty = records.isEmpty()
+        val openedEmpty = catalog.recordsEmpty
         val artboardIndex = session.sceneArtboard(presented.shown)
         val canvasArgb = session.sceneCanvas(presented.shown)
         val knownPlace = knownPlaces[presented.shown]
@@ -3800,7 +4101,7 @@ internal class NuxMachineEdge(
         val videoSources = mutableListOf<NuxieMachineVideoSource>()
         val tempFiles = mutableListOf<File>()
 
-        for (asset in assets) {
+        for (asset in scope.assets) {
             when (asset) {
                 is NuxieMachineSceneAsset.PlatformFont -> {
                     val bytes = platformFontBytes(asset.italic)
@@ -3875,9 +4176,10 @@ internal class NuxMachineEdge(
             val emptyFile = runtime.newEmptyFile(renderer, initialWidth, initialHeight)
                 ?: throw NuxMachineEdgeFault("engine.open", "Failed to create empty surface for ${presented.route}")
             try {
-                // Register all declared assets in exact machine ordinal order before
-                // creating the artboard/player (UNIV-8360 P2 #8).
-                registerEmptySurfaceAssets(emptyFile, assets, external)
+                // Register included assets in exact original global ordinal order, reserving
+                // lightweight 1x1 empty image placeholders for preceding off-screen/audio slots
+                // so every engine asset ID matches its original machine ordinal.
+                registerEmptySurfaceAssets(emptyFile, catalog.assets, scope, external)
                 emptyFile
             } catch (error: Throwable) {
                 runCatching { emptyFile.close() }
@@ -3889,7 +4191,7 @@ internal class NuxMachineEdge(
                 ?: throw NuxMachineEdgeFault("engine.open", "No renderer available to import ${presented.route}")
             val expected = runtime.inspectFileAssets(records)
                 ?: throw NuxMachineEdgeFault("engine.open", "Failed to inspect assets for ${presented.route}")
-            val unnamed = expected.firstOrNull { it.ordinal >= assets.size }
+            val unnamed = expected.firstOrNull { it.ordinal >= catalog.assets.size }
             if (unnamed != null) {
                 throw NuxMachineEdgeFault(
                     "edge.unsupplied-asset",
@@ -3963,7 +4265,7 @@ internal class NuxMachineEdge(
                 player = player,
                 canvasArgb = canvasArgb,
                 videoPlayback = videoPlayback,
-                assetsByOrdinal = assets.associateBy { it.ordinal },
+                assetsByOrdinal = scope.assets.associateBy { it.ordinal },
                 tempFiles = tempFiles,
             ).apply {
                 openedFromEmptySurface = openedEmpty
@@ -3988,10 +4290,24 @@ internal class NuxMachineEdge(
 
     private fun registerEmptySurfaceAssets(
         file: NuxieRuntimeFile,
-        assets: List<NuxieMachineSceneAsset>,
+        allAssets: List<NuxieMachineSceneAsset>,
+        scope: ScreenAssetScope,
         external: Map<Int, ByteArray>,
     ) {
-        for (asset in assets.sortedBy { it.ordinal }) {
+        val maxIncludedOrdinal = scope.ordinals.maxOrNull() ?: return
+        var reservedPrefix = "__nux_reserved_slot_"
+        while (allAssets.any { assetPath(it)?.startsWith(reservedPrefix) == true }) {
+            reservedPrefix += "_"
+        }
+        for (asset in allAssets.sortedBy { it.ordinal }) {
+            if (asset.ordinal > maxIncludedOrdinal) break
+            if (asset.ordinal !in scope.ordinalSet) {
+                // Reserve the exact original global ordinal slot with a zero-decode 1x1
+                // empty placeholder so subsequent in-scope fonts/images/videos/models keep
+                // their original machine ordinals without fetching or decoding off-screen media.
+                file.registerImage("$reservedPrefix${asset.ordinal}", ByteArray(0), 1f, 1f)
+                continue
+            }
             when (asset) {
                 is NuxieMachineSceneAsset.PlatformFont -> {
                     val bytes = external[asset.ordinal]
@@ -4043,8 +4359,13 @@ internal class NuxMachineEdge(
                     file.registerModel3d(asset.path, bytes)
                 }
                 is NuxieMachineSceneAsset.Audio -> {
-                    // Audio clips are played by `Scene3dAudioPlayer` on the host
-                    // from `"scene3d.audio"` commands and are never registered on `nux::File`.
+                    // Audio clips are played by `Scene3dAudioPlayer` on the host from
+                    // `"scene3d.audio"` commands, never registered as audio on `nux::File`.
+                    // Reserve the slot when higher-ordinal assets follow so their engine IDs
+                    // stay aligned 1-to-1 with their global machine ordinals.
+                    if (asset.ordinal < maxIncludedOrdinal) {
+                        file.registerImage("$reservedPrefix${asset.ordinal}", ByteArray(0), 1f, 1f)
+                    }
                 }
                 is NuxieMachineSceneAsset.Video -> {
                     if (asset.path.isEmpty()) {
@@ -4687,6 +5008,8 @@ internal class NuxMachineEdge(
         knownPlaces.clear()
         fetchingAssets.clear()
         fetchingShaderAssets.clear()
+        prefetchingAssets.clear()
+        prefetchingShaderAssets.clear()
         detachedSurfaces.clear()
         val droppedDrawn = synchronized(pointerLock) {
             pendingVideoWakePages.clear()

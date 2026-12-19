@@ -141,10 +141,14 @@ internal class FakeNuxMachineSession(
     }
 
     var requiresServerGate: Boolean = false
+    val requiresServerGateByEvent = LinkedHashMap<String, Boolean>()
 
     override fun startEvents(): Set<String> = starts
 
     override fun requiresServerGateOnStart(): Boolean = requiresServerGate
+
+    override fun requiresServerGateOnStart(event: String): Boolean =
+        requiresServerGateByEvent[event] ?: requiresServerGate
 
     override fun recordOpen(): Boolean {
         checkNotEnded()

@@ -31,6 +31,7 @@ internal class NuxStartupMetrics(
         val tFirstVblankPainted: Long? = null,
         val warmCacheShimmerShown: Boolean = false,
         val syncRoundTripsBeforePaint: Int = 0,
+        val blockingSyncWaitsBeforePaint: Int = 0,
         val negotiatedProtocol: String? = null,
     ) {
         /** Elapsed milliseconds from [t0Configure] to [tCacheHydrated], or `null` if unavailable. */
@@ -65,6 +66,7 @@ internal class NuxStartupMetrics(
     private var tFirstVblankPainted: Long? = null
     private var warmCacheShimmerShown: Boolean = false
     private var syncRoundTripsBeforePaint: Int = 0
+    private var blockingSyncWaitsBeforePaint: Int = 0
     private var hadWarmCatalogAtHydration: Boolean = false
     private var negotiatedProtocol: String? = null
 
@@ -118,6 +120,18 @@ internal class NuxStartupMetrics(
             }
             if (tFirstVblankPainted == null) {
                 syncRoundTripsBeforePaint += 1
+            }
+        }
+    }
+
+    /**
+     * Records a queued Experience start that had to wait for `/v1/sync` currency before
+     * first paint (`blocking_sync_waits_before_paint`, separate from background wire syncs).
+     */
+    fun recordBlockingSyncWait() {
+        synchronized(lock) {
+            if (tFirstVblankPainted == null) {
+                blockingSyncWaitsBeforePaint += 1
             }
         }
     }
@@ -200,6 +214,7 @@ internal class NuxStartupMetrics(
             tFirstVblankPainted = null
             warmCacheShimmerShown = false
             syncRoundTripsBeforePaint = 0
+            blockingSyncWaitsBeforePaint = 0
             hadWarmCatalogAtHydration = false
             negotiatedProtocol = null
         }
@@ -216,6 +231,7 @@ internal class NuxStartupMetrics(
         tFirstVblankPainted = tFirstVblankPainted,
         warmCacheShimmerShown = warmCacheShimmerShown,
         syncRoundTripsBeforePaint = syncRoundTripsBeforePaint,
+        blockingSyncWaitsBeforePaint = blockingSyncWaitsBeforePaint,
         negotiatedProtocol = negotiatedProtocol,
     )
 
@@ -231,6 +247,7 @@ internal class NuxStartupMetrics(
             NuxieLog.status("firstVblankPaintMs", snapshot.firstVblankPaintDurationMillis ?: -1L),
             NuxieLog.status("warmCacheShimmerShown", if (snapshot.warmCacheShimmerShown) 1 else 0),
             NuxieLog.status("syncRoundTripsBeforePaint", snapshot.syncRoundTripsBeforePaint),
+            NuxieLog.status("blockingSyncWaitsBeforePaint", snapshot.blockingSyncWaitsBeforePaint),
             NuxieLog.status("transportProtocolVersion", protocolVersionCode(snapshot.negotiatedProtocol)),
         )
     }

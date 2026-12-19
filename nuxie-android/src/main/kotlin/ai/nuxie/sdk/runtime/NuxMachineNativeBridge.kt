@@ -90,6 +90,26 @@ internal object NuxMachineNativeBridge {
     external fun nativeSceneWriterTableComplete(): Boolean
     external fun nativeSupportsScenePress(): Boolean
 
+    external fun nativePlanOpen(
+        plan: ByteArray,
+        planNameOut: LongArray,
+        refusalsOut: Array<String?>,
+        statusOut: IntArray,
+    ): Long
+
+    external fun nativePlanFree(planHandle: Long): Int
+
+    external fun nativePlanStartEvents(
+        planHandle: Long,
+        statusOut: IntArray,
+    ): Array<NativeMachinePlanStartEvent>?
+
+    external fun nativePlanStartEntryRequiresServerAnswers(
+        planHandle: Long,
+        startIndex: Int,
+        statusOut: IntArray,
+    ): Boolean
+
     external fun nativeSessionOpen(
         plan: ByteArray,
         planNameOut: LongArray,
@@ -97,8 +117,22 @@ internal object NuxMachineNativeBridge {
         statusOut: IntArray,
     ): Long
 
+    external fun nativeSessionOpenPlan(
+        planHandle: Long,
+        planNameOut: LongArray,
+        refusalsOut: Array<String?>,
+        statusOut: IntArray,
+    ): Long
+
     external fun nativeSessionOpenStandalone(
         plan: ByteArray,
+        planNameOut: LongArray,
+        refusalsOut: Array<String?>,
+        statusOut: IntArray,
+    ): Long
+
+    external fun nativeSessionOpenPlanStandalone(
+        planHandle: Long,
         planNameOut: LongArray,
         refusalsOut: Array<String?>,
         statusOut: IntArray,
@@ -112,6 +146,11 @@ internal object NuxMachineNativeBridge {
     external fun nativeStartEvents(handle: Long, statusOut: IntArray): Array<NativeMachineStartEvent>?
     external fun nativeStartEntryClientReads(handle: Long, startIndex: Int, statusOut: IntArray): IntArray?
     external fun nativeStartEntrySurface(handle: Long, startIndex: Int, statusOut: IntArray): Int
+    external fun nativeStartEntryRequiresServerAnswers(
+        handle: Long,
+        startIndex: Int,
+        statusOut: IntArray,
+    ): Boolean
     external fun nativeRecordOpen(handle: Long, statusOut: IntArray): Boolean
     external fun nativeIsWaitingWebSurface(handle: Long, statusOut: IntArray): Boolean
     external fun nativeWebSurfaceResume(
@@ -253,6 +292,11 @@ internal object NuxMachineNativeBridge {
     external fun nativeSceneArtboard(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Int
     external fun nativeSceneCanvas(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Int
     external fun nativeSceneAssets(handle: Long, statusOut: IntArray): Array<NativeMachineSceneAsset>?
+    external fun nativeSceneScreenAssets(
+        handle: Long,
+        routeUtf8: ByteArray,
+        statusOut: IntArray,
+    ): IntArray?
     external fun nativeSceneHoldsWrites(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Boolean
     external fun nativeSceneAttachDriver(
         sessionHandle: Long,

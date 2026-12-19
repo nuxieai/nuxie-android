@@ -935,6 +935,146 @@ class NuxMachineNativeSessionTest {
         assertEquals(1, cancelFault!!.rows.size)
         session.close()
     }
+
+    @Test
+    fun nativePlanHandleLifecycleStartMetadataAndSessionReuse() {
+        val api = RecordingMachineNativeApi().apply {
+            planOpenStatus = NUX_MACHINE_OK
+            planStartEventsResult = arrayOf(
+                NativeMachinePlanStartEvent("quick_open", NUX_MACHINE_PLACE_CLIENT, requiresServerAnswers = false),
+                NativeMachinePlanStartEvent("promo_open", NUX_MACHINE_PLACE_CLIENT, requiresServerAnswers = true),
+                NativeMachinePlanStartEvent("server_push", NUX_MACHINE_PLACE_SERVER, requiresServerAnswers = true),
+            )
+            planStartRequiresServerByIndex[0] = false
+            planStartRequiresServerByIndex[1] = true
+            planStartRequiresServerByIndex[2] = true
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("quick_open", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+                NativeMachineStartEvent("promo_open", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+                NativeMachineStartEvent("server_push", NUX_MACHINE_PLACE_SERVER, NUX_MACHINE_ENTRY_SURFACE_SERVER),
+            )
+            startEntryRequiresServerStatus = NUX_MACHINE_OK
+            startEntryRequiresServerByIndex[0] = false
+            startEntryRequiresServerByIndex[1] = true
+            startEntryRequiresServerByIndex[2] = true
+        }
+
+        val factory = NuxMachineNativeSessionFactory(api)
+        val plan = factory.openPlan(byteArrayOf(1, 2, 3))
+        assertNotNull("Expected shared NuxMachinePlan handle when ABI exports plan_open", plan)
+        assertEquals(1, api.planOpenCount)
+        assertEquals(0, api.sessionOpenCount)
+        assertEquals(77L, plan!!.planName)
+
+        val planStarts = plan.startEvents()
+        assertEquals(3, planStarts.size)
+        assertEquals("quick_open", planStarts[0].event)
+        assertFalse(planStarts[0].isServer)
+        assertFalse(planStarts[0].requiresServerAnswers)
+        assertEquals("promo_open", planStarts[1].event)
+        assertFalse(planStarts[1].isServer)
+        assertTrue(planStarts[1].requiresServerAnswers)
+        assertEquals("server_push", planStarts[2].event)
+        assertTrue(planStarts[2].isServer)
+        assertTrue(planStarts[2].requiresServerAnswers)
+
+        assertFalse(plan.startEntryRequiresServerAnswers(0))
+        assertTrue(plan.startEntryRequiresServerAnswers(1))
+
+        val session1 = plan.openSession() as NuxMachineNativeSession
+        val session2 = plan.openStandaloneSession() as NuxMachineNativeSession
+        assertEquals(1, api.sessionOpenPlanCount)
+        assertEquals(1, api.sessionOpenPlanStandaloneCount)
+        assertEquals(0, api.sessionOpenCount)
+        assertFalse(session1.requiresServerGateOnStart("quick_open"))
+        assertTrue(session1.requiresServerGateOnStart("promo_open"))
+        assertTrue("Unknown event must fail closed", session1.requiresServerGateOnStart("missing_event"))
+        assertTrue("Plan-wide requiresServerGateOnStart must return true if any client entry needs server", session1.requiresServerGateOnStart())
+
+        // Busy free keeps handle alive until retry succeeds; double close is idempotent.
+        api.nextPlanFreeStatus = NUX_MACHINE_BUSY
+        plan.close()
+        assertEquals(1, api.planFreeCount)
+        assertFalse(plan.startEntryRequiresServerAnswers(0))
+
+        api.nextPlanFreeStatus = NUX_MACHINE_OK
+        plan.close()
+        plan.close()
+        assertEquals(2, api.planFreeCount)
+
+        val closedErr = runCatching { plan.openSession() }.exceptionOrNull()
+        assertTrue("Opening session from closed plan must throw Ended, got: $closedErr", closedErr is NuxMachineError.Ended)
+
+        // Sessions opened before plan.close() remain usable.
+        assertFalse(session1.startEntryRequiresServerAnswers(0))
+        session1.close()
+        session2.close()
+    }
+
+    @Test
+    fun nativePlanOpenRefusalAndUnavailableFallback() {
+        val refusedApi = RecordingMachineNativeApi().apply {
+            planOpenStatus = NUX_MACHINE_REFUSED
+            nextOpenRefusal = "corrupt plan bytes"
+        }
+        val factoryRefused = NuxMachineNativeSessionFactory(refusedApi)
+        val refusal = runCatching { factoryRefused.openPlan(byteArrayOf(0xFF.toByte())) }.exceptionOrNull()
+        assertTrue("Plan refusal must throw BytesRefused, got: $refusal", refusal is NuxMachineError.BytesRefused)
+        assertEquals("corrupt plan bytes", refusal?.message)
+
+        val legacyApi = RecordingMachineNativeApi().apply {
+            planOpenStatus = NUX_MACHINE_JNI_UNAVAILABLE
+        }
+        assertNull(
+            "openPlan must return null on older runtime lacking nux_machine_plan_open",
+            NuxMachineNativeSessionFactory(legacyApi).openPlan(byteArrayOf(1)),
+        )
+    }
+
+    @Test
+    fun nativeStartEntryRequiresServerAnswersAndSceneScreenAssetsContracts() {
+        val api = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("open", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+                NativeMachineStartEvent("web_only", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_WEB),
+            )
+            startEntryRequiresServerStatus = NUX_MACHINE_JNI_UNAVAILABLE
+            sceneScreenAssetsStatus = NUX_MACHINE_OK
+            sceneScreenAssetsByRoute["first"] = intArrayOf(0, 2)
+            sceneScreenAssetsByRoute["empty"] = IntArray(0)
+        }
+        NuxMachineNativeSession.open(byteArrayOf(1), api).use { session ->
+            // Legacy runtime without symbol fails closed.
+            assertTrue(session.startEntryRequiresServerAnswers(0))
+            assertTrue(session.requiresServerGateOnStart("open"))
+            assertTrue(session.requiresServerGateOnStart())
+
+            // When ABI exposes symbol and returns false for client entry, client-ready fast-launch unlocks.
+            api.startEntryRequiresServerStatus = NUX_MACHINE_OK
+            api.startEntryRequiresServerByIndex[0] = false
+            assertFalse(session.startEntryRequiresServerAnswers(0))
+            assertFalse(session.requiresServerGateOnStart("open"))
+            assertFalse(session.requiresServerGateOnStart())
+            // Web-surface entry does not count as a native client-surface entry -> fails closed.
+            assertTrue(session.requiresServerGateOnStart("web_only"))
+
+            // Negative index throws Fault.
+            assertTrue(runCatching { session.startEntryRequiresServerAnswers(-1) }.exceptionOrNull() is NuxMachineError.Fault)
+
+            // Per-screen assets.
+            assertArrayEquals(intArrayOf(0, 2), session.sceneScreenAssets("first"))
+            assertArrayEquals(IntArray(0), session.sceneScreenAssets("empty"))
+            assertTrue(
+                "Unknown route must throw Fault (OUT_OF_RANGE)",
+                runCatching { session.sceneScreenAssets("unknown_route") }.exceptionOrNull() is NuxMachineError.Fault,
+            )
+            api.sceneScreenAssetsStatus = NUX_MACHINE_JNI_UNAVAILABLE
+            assertTrue(
+                "Unavailable sceneScreenAssets must throw Fault",
+                runCatching { session.sceneScreenAssets("first") }.exceptionOrNull() is NuxMachineError.Fault,
+            )
+        }
+    }
 }
 
 internal class RecordingMachineNativeApi : NuxMachineNativeApi {
@@ -944,6 +1084,16 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
 
     var nextOpenStatus: Int = NUX_MACHINE_OK
     var nextOpenRefusal: String? = null
+    var planOpenStatus: Int = NUX_MACHINE_JNI_UNAVAILABLE
+    var nextPlanFreeStatus: Int = NUX_MACHINE_OK
+    var planOpenCount: Int = 0
+    var planFreeCount: Int = 0
+    var sessionOpenCount: Int = 0
+    var sessionOpenPlanCount: Int = 0
+    var sessionOpenPlanStandaloneCount: Int = 0
+    var planStartEventsResult: Array<NativeMachinePlanStartEvent> = emptyArray()
+    var planStartRequiresServerByIndex: MutableMap<Int, Boolean> = LinkedHashMap()
+    var planStartRequiresServerStatus: Int = NUX_MACHINE_OK
     var openedStandalone: Boolean = false
     var resourceInfosResult: Array<NativeMachineResourceInfo> = emptyArray()
     var resumeResult: Boolean = false
@@ -956,6 +1106,11 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
     var startEntryClientReadsStatus: Int = NUX_MACHINE_OK
     var startEntrySurfaceByIndex: MutableMap<Int, Int> = LinkedHashMap()
     var startEntrySurfaceStatus: Int = NUX_MACHINE_OK
+    var startEntryRequiresServerByIndex: MutableMap<Int, Boolean> = LinkedHashMap()
+    var startEntryRequiresServerStatus: Int = NUX_MACHINE_JNI_UNAVAILABLE
+    var sceneScreenAssetsByRoute: MutableMap<String, IntArray> = LinkedHashMap()
+    var sceneScreenAssetsStatus: Int = NUX_MACHINE_JNI_UNAVAILABLE
+    val sceneScreenAssetsRequestedRoutes = mutableListOf<String>()
     var isWaitingWebSurfaceResult: Boolean = false
     var isWaitingWebSurfaceStatus: Int = NUX_MACHINE_OK
     var nextWebSurfaceResumeStatus: Int = NUX_MACHINE_OK
@@ -1033,12 +1188,52 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
     var presentationReleaseStatus: Int = NUX_MACHINE_OK
     var freeCount: Int = 0
 
+    override fun planOpen(
+        plan: ByteArray,
+        planNameOut: LongArray,
+        refusalsOut: Array<String?>,
+        statusOut: IntArray,
+    ): Long {
+        planOpenCount++
+        statusOut[0] = planOpenStatus
+        if (planOpenStatus != NUX_MACHINE_OK) {
+            refusalsOut[0] = nextOpenRefusal
+            return 0L
+        }
+        planNameOut[0] = 77L
+        return 2001L
+    }
+
+    override fun planFree(planHandle: Long): Int {
+        planFreeCount++
+        return nextPlanFreeStatus
+    }
+
+    override fun planStartEvents(
+        planHandle: Long,
+        statusOut: IntArray,
+    ): Array<NativeMachinePlanStartEvent>? {
+        statusOut[0] = NUX_MACHINE_OK
+        return planStartEventsResult
+    }
+
+    override fun planStartEntryRequiresServerAnswers(
+        planHandle: Long,
+        startIndex: Int,
+        statusOut: IntArray,
+    ): Boolean {
+        statusOut[0] = planStartRequiresServerStatus
+        if (planStartRequiresServerStatus != NUX_MACHINE_OK) return true
+        return planStartRequiresServerByIndex[startIndex] ?: true
+    }
+
     override fun sessionOpen(
         plan: ByteArray,
         planNameOut: LongArray,
         refusalsOut: Array<String?>,
         statusOut: IntArray,
     ): Long {
+        sessionOpenCount++
         statusOut[0] = nextOpenStatus
         if (nextOpenStatus != NUX_MACHINE_OK) {
             refusalsOut[0] = nextOpenRefusal
@@ -1046,6 +1241,39 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
         }
         planNameOut[0] = 42L
         return 1001L
+    }
+
+    override fun sessionOpenPlan(
+        planHandle: Long,
+        planNameOut: LongArray,
+        refusalsOut: Array<String?>,
+        statusOut: IntArray,
+    ): Long {
+        sessionOpenPlanCount++
+        statusOut[0] = nextOpenStatus
+        if (nextOpenStatus != NUX_MACHINE_OK) {
+            refusalsOut[0] = nextOpenRefusal
+            return 0L
+        }
+        planNameOut[0] = 77L
+        return 1002L
+    }
+
+    override fun sessionOpenPlanStandalone(
+        planHandle: Long,
+        planNameOut: LongArray,
+        refusalsOut: Array<String?>,
+        statusOut: IntArray,
+    ): Long {
+        openedStandalone = true
+        sessionOpenPlanStandaloneCount++
+        statusOut[0] = nextOpenStatus
+        if (nextOpenStatus != NUX_MACHINE_OK) {
+            refusalsOut[0] = nextOpenRefusal
+            return 0L
+        }
+        planNameOut[0] = 77L
+        return 1003L
     }
 
     override fun sessionFree(handle: Long): Int {
@@ -1066,6 +1294,16 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
     override fun startEntrySurface(handle: Long, startIndex: Int, statusOut: IntArray): Int {
         statusOut[0] = startEntrySurfaceStatus
         return startEntrySurfaceByIndex[startIndex] ?: NUX_MACHINE_ENTRY_SURFACE_CLIENT
+    }
+
+    override fun startEntryRequiresServerAnswers(
+        handle: Long,
+        startIndex: Int,
+        statusOut: IntArray,
+    ): Boolean {
+        statusOut[0] = startEntryRequiresServerStatus
+        if (startEntryRequiresServerStatus != NUX_MACHINE_OK) return true
+        return startEntryRequiresServerByIndex[startIndex] ?: true
     }
 
     override fun isWaitingWebSurface(handle: Long, statusOut: IntArray): Boolean {
@@ -1409,6 +1647,26 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
     override fun sceneAssets(handle: Long, statusOut: IntArray): Array<NativeMachineSceneAsset> {
         statusOut[0] = NUX_MACHINE_OK
         return sceneAssetsResult
+    }
+
+    override fun sceneScreenAssets(
+        handle: Long,
+        routeUtf8: ByteArray,
+        statusOut: IntArray,
+    ): IntArray? {
+        val route = routeUtf8.decodeToString()
+        sceneScreenAssetsRequestedRoutes.add(route)
+        if (sceneScreenAssetsStatus != NUX_MACHINE_OK) {
+            statusOut[0] = sceneScreenAssetsStatus
+            return null
+        }
+        val ordinals = sceneScreenAssetsByRoute[route]
+        if (ordinals == null) {
+            statusOut[0] = NUX_MACHINE_OUT_OF_RANGE
+            return null
+        }
+        statusOut[0] = NUX_MACHINE_OK
+        return ordinals.copyOf()
     }
 
     override fun sceneHoldsWrites(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Boolean {

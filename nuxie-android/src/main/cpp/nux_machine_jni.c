@@ -14,13 +14,29 @@
 
 // Dynamically resolved function table for `libnux_machine_capi`.
 typedef struct {
+  uint32_t (*plan_open)(const uint8_t *plan, size_t plan_len, NuxMachinePlan **out_plan,
+                        uint64_t *out_plan_name, uint8_t *refusals, size_t refusals_capacity,
+                        size_t *out_refusals_len);
+  uint32_t (*plan_free)(NuxMachinePlan *plan);
+  uint32_t (*plan_start_count)(const NuxMachinePlan *plan, size_t *out_count);
+  uint32_t (*plan_start_event)(const NuxMachinePlan *plan, size_t index, NuxMachineStr *out_event,
+                               uint32_t *out_place);
+  uint32_t (*plan_start_entry_requires_server_answers)(const NuxMachinePlan *plan,
+                                                       size_t start_index, bool *out_requires);
   uint32_t (*session_open)(const uint8_t *plan, size_t plan_len, NuxMachineSession **out_session,
                            uint64_t *out_plan_name, uint8_t *refusals, size_t refusals_capacity,
                            size_t *out_refusals_len);
+  uint32_t (*session_open_plan)(const NuxMachinePlan *plan, NuxMachineSession **out_session,
+                                uint64_t *out_plan_name, uint8_t *refusals,
+                                size_t refusals_capacity, size_t *out_refusals_len);
   uint32_t (*session_open_standalone)(const uint8_t *plan, size_t plan_len,
                                       NuxMachineSession **out_session, uint64_t *out_plan_name,
                                       uint8_t *refusals, size_t refusals_capacity,
                                       size_t *out_refusals_len);
+  uint32_t (*session_open_plan_standalone)(const NuxMachinePlan *plan,
+                                           NuxMachineSession **out_session, uint64_t *out_plan_name,
+                                           uint8_t *refusals, size_t refusals_capacity,
+                                           size_t *out_refusals_len);
   uint32_t (*take_round_refusal)(NuxMachineSession *session, uint32_t *out_status);
   uint32_t (*session_free)(NuxMachineSession *session);
   uint32_t (*start_count)(const NuxMachineSession *session, size_t *out_count);
@@ -30,6 +46,8 @@ typedef struct {
                                        uint32_t *out_read_ids, size_t capacity, size_t *out_count);
   uint32_t (*start_entry_surface)(const NuxMachineSession *session, size_t start_index,
                                   uint32_t *out_surface);
+  uint32_t (*start_entry_requires_server_answers)(const NuxMachineSession *session,
+                                                  size_t start_index, bool *out_requires);
   uint32_t (*resume)(NuxMachineSession *session, int64_t now, bool *out_resumed);
   uint32_t (*start_with)(NuxMachineSession *session, NuxMachineStr event,
                          const NuxMachineNamedValue *values, size_t value_count, int64_t now,
@@ -155,6 +173,8 @@ typedef struct {
                           NuxMachineStr *out_path);
   uint32_t (*scene_asset_dimensions)(const NuxMachineSession *session, size_t position,
                                      uint32_t *out_width, uint32_t *out_height);
+  uint32_t (*scene_screen_assets)(const NuxMachineSession *session, NuxMachineStr route,
+                                  size_t *out_ordinals, size_t capacity, size_t *out_count);
   uint32_t (*set_now)(NuxMachineSession *session, int64_t now);
   uint32_t (*scene_holds_writes)(const NuxMachineSession *session, uint64_t journey,
                                  uint64_t instance, bool *out_holds);
@@ -260,14 +280,24 @@ static void *lookup_symbol(void *handle, const char *name) {
 static bool populate_machine_api_locked(void *handle) {
   MachineApi api;
   memset(&api, 0, sizeof(api));
+  RESOLVE_OPT(handle, api.plan_open, "nux_machine_plan_open");
+  RESOLVE_OPT(handle, api.plan_free, "nux_machine_plan_free");
+  RESOLVE_OPT(handle, api.plan_start_count, "nux_machine_plan_start_count");
+  RESOLVE_OPT(handle, api.plan_start_event, "nux_machine_plan_start_event");
+  RESOLVE_OPT(handle, api.plan_start_entry_requires_server_answers,
+              "nux_machine_plan_start_entry_requires_server_answers");
   RESOLVE_REQ(handle, api.session_open, "nux_machine_session_open");
+  RESOLVE_OPT(handle, api.session_open_plan, "nux_machine_session_open_plan");
   RESOLVE_OPT(handle, api.session_open_standalone, "nux_machine_session_open_standalone");
+  RESOLVE_OPT(handle, api.session_open_plan_standalone, "nux_machine_session_open_plan_standalone");
   RESOLVE_OPT(handle, api.take_round_refusal, "nux_machine_take_round_refusal");
   RESOLVE_REQ(handle, api.session_free, "nux_machine_session_free");
   RESOLVE_REQ(handle, api.start_count, "nux_machine_start_count");
   RESOLVE_REQ(handle, api.start_event, "nux_machine_start_event");
   RESOLVE_OPT(handle, api.start_entry_client_reads, "nux_machine_start_entry_client_reads");
   RESOLVE_REQ(handle, api.start_entry_surface, "nux_machine_start_entry_surface");
+  RESOLVE_OPT(handle, api.start_entry_requires_server_answers,
+              "nux_machine_start_entry_requires_server_answers");
   RESOLVE_OPT(handle, api.resume, "nux_machine_resume");
   RESOLVE_REQ(handle, api.start_with, "nux_machine_start_with");
   RESOLVE_REQ(handle, api.declined_reason, "nux_machine_declined_reason");
@@ -341,6 +371,7 @@ static bool populate_machine_api_locked(void *handle) {
   RESOLVE_REQ(handle, api.scene_asset_count, "nux_machine_scene_asset_count");
   RESOLVE_REQ(handle, api.scene_asset, "nux_machine_scene_asset");
   RESOLVE_OPT(handle, api.scene_asset_dimensions, "nux_machine_scene_asset_dimensions");
+  RESOLVE_OPT(handle, api.scene_screen_assets, "nux_machine_scene_screen_assets");
   RESOLVE_REQ(handle, api.set_now, "nux_machine_set_now");
   RESOLVE_REQ(handle, api.scene_holds_writes, "nux_machine_scene_holds_writes");
   RESOLVE_REQ(handle, api.scene_driver, "nux_machine_scene_driver");
@@ -522,6 +553,14 @@ static jstring copy_utf8_string(JNIEnv *env, NuxMachineStr str) {
   (*env)->DeleteLocalRef(env, string_class);
   (*env)->DeleteLocalRef(env, bytes);
   return result;
+}
+
+static NuxMachinePlan *from_plan_handle(jlong handle) {
+  return (NuxMachinePlan *)(uintptr_t)handle;
+}
+
+static jlong to_plan_handle(NuxMachinePlan *plan) {
+  return (jlong)(uintptr_t)plan;
 }
 
 static SessionBox *from_box_handle(jlong handle) {
@@ -854,8 +893,257 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSupportsScenePress(
 }
 
 // ============================================================================
-// Session lifecycle
+// Shared plan & session lifecycle
 // ============================================================================
+
+JNIEXPORT jlong JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativePlanOpen(
+    JNIEnv *env, jobject self, jbyteArray plan_bytes,
+    jlongArray plan_name_out, jobjectArray refusals_out, jintArray status_out) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->plan_open == NULL || api->plan_free == NULL) {
+    set_status_out(env, status_out, NUX_MACHINE_JNI_UNAVAILABLE);
+    return 0;
+  }
+  if (plan_bytes == NULL) {
+    set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+    return 0;
+  }
+
+  jsize plan_len = (*env)->GetArrayLength(env, plan_bytes);
+  jbyte *plan_ptr = plan_len > 0 ? (*env)->GetByteArrayElements(env, plan_bytes, NULL) : NULL;
+  if (plan_len > 0 && plan_ptr == NULL) {
+    set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+    return 0;
+  }
+
+  const size_t refusal_cap = 64u * 1024u;
+  uint8_t *refusal_buf = calloc(refusal_cap, 1);
+  size_t refusal_len = 0;
+  NuxMachinePlan *plan = NULL;
+  uint64_t plan_name = 0;
+
+  uint32_t status = api->plan_open(
+      (const uint8_t *)plan_ptr, (size_t)plan_len,
+      &plan, &plan_name, refusal_buf, refusal_buf != NULL ? refusal_cap : 0u, &refusal_len);
+
+  if (plan_ptr != NULL) (*env)->ReleaseByteArrayElements(env, plan_bytes, plan_ptr, JNI_ABORT);
+
+  if (status == NUX_MACHINE_REFUSED && refusals_out != NULL &&
+      (*env)->GetArrayLength(env, refusals_out) > 0 && refusal_buf != NULL && refusal_len > 0) {
+    size_t copy_len = refusal_len < refusal_cap ? refusal_len : refusal_cap;
+    NuxMachineStr str = {refusal_buf, copy_len};
+    jstring text = copy_utf8_string(env, str);
+    if (text != NULL) {
+      (*env)->SetObjectArrayElement(env, refusals_out, 0, text);
+      (*env)->DeleteLocalRef(env, text);
+      clear_jni_exception(env);
+    }
+  }
+  free(refusal_buf);
+
+  set_status_out(env, status_out, status);
+  if (status != NUX_MACHINE_OK || plan == NULL) return 0;
+
+  if (plan_name_out != NULL && (*env)->GetArrayLength(env, plan_name_out) > 0) {
+    jlong jname = (jlong)plan_name;
+    (*env)->SetLongArrayRegion(env, plan_name_out, 0, 1, &jname);
+    clear_jni_exception(env);
+  }
+  return to_plan_handle(plan);
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativePlanFree(
+    JNIEnv *env, jobject self, jlong plan_handle) {
+  (void)env;
+  (void)self;
+  if (plan_handle == 0) return NUX_MACHINE_OK;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->plan_free == NULL) return NUX_MACHINE_JNI_UNAVAILABLE;
+  return (jint)api->plan_free(from_plan_handle(plan_handle));
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativePlanStartEvents(
+    JNIEnv *env, jobject self, jlong plan_handle, jintArray status_out) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->plan_start_count == NULL || api->plan_start_event == NULL) {
+    set_status_out(env, status_out, NUX_MACHINE_JNI_UNAVAILABLE);
+    return NULL;
+  }
+  if (plan_handle == 0) {
+    set_status_out(env, status_out, NUX_MACHINE_NOT_A_PLAN);
+    return NULL;
+  }
+  const NuxMachinePlan *plan = from_plan_handle(plan_handle);
+  size_t count = 0;
+  uint32_t status = api->plan_start_count(plan, &count);
+  if (status != NUX_MACHINE_OK || count > (size_t)INT32_MAX) {
+    set_status_out(env, status_out, status != NUX_MACHINE_OK ? status : NUX_MACHINE_OUT_OF_RANGE);
+    return NULL;
+  }
+  jclass cls = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativeMachinePlanStartEvent");
+  if (clear_jni_exception(env) || cls == NULL) {
+    set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
+  jmethodID ctor = (*env)->GetMethodID(env, cls, "<init>", "(Ljava/lang/String;IZ)V");
+  jobjectArray out = (ctor != NULL) ? (*env)->NewObjectArray(env, (jsize)count, cls, NULL) : NULL;
+  if (clear_jni_exception(env) || out == NULL) {
+    (*env)->DeleteLocalRef(env, cls);
+    set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
+  for (size_t i = 0; i < count; i++) {
+    NuxMachineStr ev = {NULL, 0};
+    uint32_t place = 0;
+    status = api->plan_start_event(plan, i, &ev, &place);
+    if (status != NUX_MACHINE_OK) {
+      (*env)->DeleteLocalRef(env, out);
+      (*env)->DeleteLocalRef(env, cls);
+      set_status_out(env, status_out, status);
+      return NULL;
+    }
+    jstring jname = copy_utf8_string(env, ev);
+    if (clear_jni_exception(env) || jname == NULL) {
+      if (jname != NULL) (*env)->DeleteLocalRef(env, jname);
+      (*env)->DeleteLocalRef(env, out);
+      (*env)->DeleteLocalRef(env, cls);
+      set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+      return NULL;
+    }
+    bool requires = true;
+    if (api->plan_start_entry_requires_server_answers != NULL) {
+      status = api->plan_start_entry_requires_server_answers(plan, i, &requires);
+      if (status != NUX_MACHINE_OK) {
+        (*env)->DeleteLocalRef(env, jname);
+        (*env)->DeleteLocalRef(env, out);
+        (*env)->DeleteLocalRef(env, cls);
+        set_status_out(env, status_out, status);
+        return NULL;
+      }
+    }
+    jobject item = (*env)->NewObject(
+        env, cls, ctor, jname, (jint)place, requires ? JNI_TRUE : JNI_FALSE);
+    (*env)->DeleteLocalRef(env, jname);
+    if (clear_jni_exception(env) || item == NULL) {
+      if (item != NULL) (*env)->DeleteLocalRef(env, item);
+      (*env)->DeleteLocalRef(env, out);
+      (*env)->DeleteLocalRef(env, cls);
+      set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+      return NULL;
+    }
+    (*env)->SetObjectArrayElement(env, out, (jsize)i, item);
+    (*env)->DeleteLocalRef(env, item);
+  }
+  (*env)->DeleteLocalRef(env, cls);
+  set_status_out(env, status_out, NUX_MACHINE_OK);
+  return out;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativePlanStartEntryRequiresServerAnswers(
+    JNIEnv *env, jobject self, jlong plan_handle, jint start_index, jintArray status_out) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->plan_start_entry_requires_server_answers == NULL) {
+    set_status_out(env, status_out, NUX_MACHINE_JNI_UNAVAILABLE);
+    return JNI_TRUE;
+  }
+  if (plan_handle == 0) {
+    set_status_out(env, status_out, NUX_MACHINE_NOT_A_PLAN);
+    return JNI_TRUE;
+  }
+  if (start_index < 0) {
+    set_status_out(env, status_out, NUX_MACHINE_OUT_OF_RANGE);
+    return JNI_TRUE;
+  }
+  bool requires = true;
+  uint32_t status = api->plan_start_entry_requires_server_answers(
+      from_plan_handle(plan_handle), (size_t)start_index, &requires);
+  set_status_out(env, status_out, status);
+  if (status != NUX_MACHINE_OK) return JNI_TRUE;
+  return requires ? JNI_TRUE : JNI_FALSE;
+}
+
+static jlong session_open_plan_common(
+    JNIEnv *env, bool standalone, jlong plan_handle,
+    jlongArray plan_name_out, jobjectArray refusals_out, jintArray status_out) {
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL ||
+      (standalone ? api->session_open_plan_standalone == NULL : api->session_open_plan == NULL)) {
+    set_status_out(env, status_out, NUX_MACHINE_JNI_UNAVAILABLE);
+    return 0;
+  }
+  if (plan_handle == 0) {
+    set_status_out(env, status_out, NUX_MACHINE_NOT_A_PLAN);
+    return 0;
+  }
+
+  const size_t refusal_cap = 64u * 1024u;
+  uint8_t *refusal_buf = calloc(refusal_cap, 1);
+  size_t refusal_len = 0;
+  NuxMachineSession *session = NULL;
+  uint64_t plan_name = 0;
+  const NuxMachinePlan *plan = from_plan_handle(plan_handle);
+
+  uint32_t status = standalone
+      ? api->session_open_plan_standalone(
+            plan, &session, &plan_name, refusal_buf, refusal_buf != NULL ? refusal_cap : 0u,
+            &refusal_len)
+      : api->session_open_plan(
+            plan, &session, &plan_name, refusal_buf, refusal_buf != NULL ? refusal_cap : 0u,
+            &refusal_len);
+
+  if (status == NUX_MACHINE_REFUSED && refusals_out != NULL &&
+      (*env)->GetArrayLength(env, refusals_out) > 0 && refusal_buf != NULL && refusal_len > 0) {
+    size_t copy_len = refusal_len < refusal_cap ? refusal_len : refusal_cap;
+    NuxMachineStr str = {refusal_buf, copy_len};
+    jstring text = copy_utf8_string(env, str);
+    if (text != NULL) {
+      (*env)->SetObjectArrayElement(env, refusals_out, 0, text);
+      (*env)->DeleteLocalRef(env, text);
+      clear_jni_exception(env);
+    }
+  }
+  free(refusal_buf);
+
+  set_status_out(env, status_out, status);
+  if (status != NUX_MACHINE_OK || session == NULL) return 0;
+
+  SessionBox *box = calloc(1, sizeof(*box));
+  if (box == NULL) {
+    api->session_free(session);
+    set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+    return 0;
+  }
+  box->session = session;
+  if (plan_name_out != NULL && (*env)->GetArrayLength(env, plan_name_out) > 0) {
+    jlong jname = (jlong)plan_name;
+    (*env)->SetLongArrayRegion(env, plan_name_out, 0, 1, &jname);
+    clear_jni_exception(env);
+  }
+  return to_box_handle(box);
+}
+
+JNIEXPORT jlong JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSessionOpenPlan(
+    JNIEnv *env, jobject self, jlong plan_handle,
+    jlongArray plan_name_out, jobjectArray refusals_out, jintArray status_out) {
+  (void)self;
+  return session_open_plan_common(env, false, plan_handle, plan_name_out, refusals_out, status_out);
+}
+
+JNIEXPORT jlong JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSessionOpenPlanStandalone(
+    JNIEnv *env, jobject self, jlong plan_handle,
+    jlongArray plan_name_out, jobjectArray refusals_out, jintArray status_out) {
+  (void)self;
+  return session_open_plan_common(env, true, plan_handle, plan_name_out, refusals_out, status_out);
+}
 
 static jlong session_open_common(
     JNIEnv *env, bool standalone, jbyteArray plan_bytes,
@@ -1145,6 +1433,31 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeStartEntryClientReads(
   }
   set_status_out(env, status_out, NUX_MACHINE_OK);
   return out;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeStartEntryRequiresServerAnswers(
+    JNIEnv *env, jobject self, jlong handle, jint start_index, jintArray status_out) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->start_entry_requires_server_answers == NULL) {
+    set_status_out(env, status_out, NUX_MACHINE_JNI_UNAVAILABLE);
+    return JNI_TRUE;
+  }
+  if (handle == 0) {
+    set_status_out(env, status_out, NUX_MACHINE_NOT_A_SESSION);
+    return JNI_TRUE;
+  }
+  if (start_index < 0) {
+    set_status_out(env, status_out, NUX_MACHINE_OUT_OF_RANGE);
+    return JNI_TRUE;
+  }
+  bool requires = true;
+  uint32_t status = api->start_entry_requires_server_answers(
+      from_box_handle(handle)->session, (size_t)start_index, &requires);
+  set_status_out(env, status_out, status);
+  if (status != NUX_MACHINE_OK) return JNI_TRUE;
+  return requires ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -2785,6 +3098,100 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSceneAssets(
     (*env)->DeleteLocalRef(env, item);
   }
   (*env)->DeleteLocalRef(env, cls);
+  set_status_out(env, status_out, NUX_MACHINE_OK);
+  return out;
+}
+
+JNIEXPORT jintArray JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSceneScreenAssets(
+    JNIEnv *env, jobject self, jlong handle, jbyteArray route_utf8, jintArray status_out) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->scene_screen_assets == NULL) {
+    set_status_out(env, status_out, NUX_MACHINE_JNI_UNAVAILABLE);
+    return NULL;
+  }
+  if (handle == 0) {
+    set_status_out(env, status_out, NUX_MACHINE_NOT_A_SESSION);
+    return NULL;
+  }
+  if (route_utf8 == NULL) {
+    set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
+  jsize route_len = (*env)->GetArrayLength(env, route_utf8);
+  jbyte *route_ptr = route_len > 0 ? (*env)->GetByteArrayElements(env, route_utf8, NULL) : NULL;
+  if (route_len > 0 && route_ptr == NULL) {
+    set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
+  static const uint8_t empty_route = 0;
+  NuxMachineStr route = {
+      route_len > 0 ? (const uint8_t *)route_ptr : &empty_route,
+      (size_t)route_len,
+  };
+  SessionBox *box = from_box_handle(handle);
+  size_t count = 0;
+  uint32_t status = api->scene_screen_assets(box->session, route, NULL, 0, &count);
+  if (status != NUX_MACHINE_OK || count > (size_t)INT32_MAX) {
+    if (route_ptr != NULL) (*env)->ReleaseByteArrayElements(env, route_utf8, route_ptr, JNI_ABORT);
+    set_status_out(env, status_out, status != NUX_MACHINE_OK ? status : NUX_MACHINE_OUT_OF_RANGE);
+    return NULL;
+  }
+  if (count == 0) {
+    if (route_ptr != NULL) (*env)->ReleaseByteArrayElements(env, route_utf8, route_ptr, JNI_ABORT);
+    jintArray empty = (*env)->NewIntArray(env, 0);
+    if (clear_jni_exception(env) || empty == NULL) {
+      set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+      return NULL;
+    }
+    set_status_out(env, status_out, NUX_MACHINE_OK);
+    return empty;
+  }
+  size_t *raw_ordinals = (size_t *)calloc(count, sizeof(size_t));
+  jint *j_ordinals = (jint *)calloc(count, sizeof(jint));
+  if (raw_ordinals == NULL || j_ordinals == NULL) {
+    free(raw_ordinals);
+    free(j_ordinals);
+    if (route_ptr != NULL) (*env)->ReleaseByteArrayElements(env, route_utf8, route_ptr, JNI_ABORT);
+    set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
+  size_t filled_count = 0;
+  status = api->scene_screen_assets(box->session, route, raw_ordinals, count, &filled_count);
+  if (route_ptr != NULL) (*env)->ReleaseByteArrayElements(env, route_utf8, route_ptr, JNI_ABORT);
+  if (status != NUX_MACHINE_OK) {
+    free(raw_ordinals);
+    free(j_ordinals);
+    set_status_out(env, status_out, status);
+    return NULL;
+  }
+  size_t copy_len = filled_count < count ? filled_count : count;
+  for (size_t i = 0; i < copy_len; i++) {
+    if (raw_ordinals[i] > (size_t)INT32_MAX) {
+      free(raw_ordinals);
+      free(j_ordinals);
+      set_status_out(env, status_out, NUX_MACHINE_OUT_OF_RANGE);
+      return NULL;
+    }
+    j_ordinals[i] = (jint)raw_ordinals[i];
+  }
+  free(raw_ordinals);
+  jintArray out = (*env)->NewIntArray(env, (jsize)copy_len);
+  if (clear_jni_exception(env) || out == NULL) {
+    free(j_ordinals);
+    set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
+  if (copy_len > 0) {
+    (*env)->SetIntArrayRegion(env, out, 0, (jsize)copy_len, j_ordinals);
+  }
+  free(j_ordinals);
+  if (clear_jni_exception(env)) {
+    (*env)->DeleteLocalRef(env, out);
+    set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
   set_status_out(env, status_out, NUX_MACHINE_OK);
   return out;
 }

@@ -701,18 +701,28 @@ class NuxFastLaunchBootstrapTest {
     }
 
     @Test
-    fun nativeRequiresServerGateOnStartFailsClosedUntilAbiClassifiesEntryDependencies() {
+    fun nativeRequiresServerGateOnStartUsesCompilerDerivedClassificationAndFailsClosedWhenUnavailable() {
         val delegate = RecordingMachineNativeApi().apply {
             startEventsResult = arrayOf(
-                NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+                NativeMachineStartEvent("client_only", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+                NativeMachineStartEvent("assigned_exp", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
             )
             resourceInfosResult = emptyArray()
+            startEntryRequiresServerStatus = NUX_MACHINE_JNI_UNAVAILABLE
         }
         NuxMachineNativeSession.open(byteArrayOf(1), delegate).use { session ->
-            assertTrue(
-                "Native sessions must stay fail-closed until ABI exposes entry condition/action/task server dependencies",
-                session.requiresServerGateOnStart(),
-            )
+            // When ABI does not export nux_machine_start_entry_requires_server_answers, stay fail-closed.
+            assertTrue(session.requiresServerGateOnStart())
+            assertTrue(session.requiresServerGateOnStart("client_only"))
+            assertTrue(session.requiresServerGateOnStart("assigned_exp"))
+
+            // When PR 2.1 ABI classifies entries, client-only unlocks fast-launch while assigned() stays server-gated.
+            delegate.startEntryRequiresServerStatus = NUX_MACHINE_OK
+            delegate.startEntryRequiresServerByIndex[0] = false
+            delegate.startEntryRequiresServerByIndex[1] = true
+            assertFalse(session.requiresServerGateOnStart("client_only"))
+            assertTrue(session.requiresServerGateOnStart("assigned_exp"))
+            assertTrue("Plan-wide summary stays true when any client entry requires server answers", session.requiresServerGateOnStart())
         }
     }
 
@@ -5015,5 +5025,300 @@ class NuxFastLaunchBootstrapTest {
         assertEquals(1, session.answersReceived.size)
         assertArrayEquals(mixedCat2AnswerBytes, session.answersReceived.single())
         device.end()
+    }
+
+    @Test
+    fun sharedPlanHandleReusedAcrossHostOpenDeviceLaunchAndRenewAndFreedOnTeardown() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(10_000L)
+        val planBytes = "shared-plan-v1".encodeToByteArray()
+        val pub = samplePublication(experienceId = "exp_shared_plan", planBytes = planBytes)
+
+        val planOpenCount = AtomicInteger(0)
+        val planCloseCount = AtomicInteger(0)
+        val planSessionOpenCount = AtomicInteger(0)
+        val rawSessionOpenCount = AtomicInteger(0)
+        val createdSessions = mutableListOf<FakeNuxMachineSession>()
+
+        val factory = object : NuxMachineSessionFactory {
+            override fun open(plan: ByteArray): NuxMachineSession {
+                rawSessionOpenCount.incrementAndGet()
+                return FakeNuxMachineSession(starts = setOf("go")).also { createdSessions.add(it) }
+            }
+
+            override fun openPlan(plan: ByteArray): NuxMachinePlan {
+                planOpenCount.incrementAndGet()
+                return object : NuxMachinePlan {
+                    override val planName: Long = 101L
+                    var closed = false
+                    override fun startEvents(): List<NuxMachinePlanStart> = listOf(
+                        NuxMachinePlanStart("go", isServer = false, requiresServerAnswers = false),
+                    )
+                    override fun startEntryRequiresServerAnswers(startIndex: Int): Boolean = false
+                    override fun openSession(): NuxMachineSession {
+                        check(!closed) { "Attempted to open session on closed plan" }
+                        planSessionOpenCount.incrementAndGet()
+                        return FakeNuxMachineSession(starts = setOf("go")).also { createdSessions.add(it) }
+                    }
+                    override fun openStandaloneSession(): NuxMachineSession = openSession()
+                    override fun close() {
+                        if (!closed) {
+                            closed = true
+                            planCloseCount.incrementAndGet()
+                        }
+                    }
+                }
+            }
+        }
+
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_shared")
+        val services = testServices(tempDir, syncChannel = syncChannel, ioDispatcher = dispatcher)
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val host = NuxHost(
+            sessionFactory = factory,
+            presenterFactory = { req -> FakeNuxRecordPresenter(req) },
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+        host.begin(services)
+        host.personIs(1L, "user_shared")
+        host.profile(listOf(pub), URI("https://cdn.nuxie.test/nux/"), person = 1L, admission = 1L)
+        // Drive listing directly via syncChannel snapshot so Sync-backed NuxHost lists it.
+        val (signedEntry, _) = signDevEntry("exp_shared_plan", "v1", planBytes)
+        val syncChannelWithKeys = FakeNuxSyncChannel(
+            initialDistinctId = "user_shared",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        host.end()
+
+        planOpenCount.set(0)
+        planCloseCount.set(0)
+        planSessionOpenCount.set(0)
+        rawSessionOpenCount.set(0)
+        createdSessions.clear()
+
+        val services2 = testServices(File(tempDir, "shared2"), syncChannel = syncChannelWithKeys, ioDispatcher = dispatcher)
+        assertNotNull(services2.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+        val host2 = NuxHost(
+            sessionFactory = factory,
+            presenterFactory = { req -> FakeNuxRecordPresenter(req) },
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+        host2.begin(services2)
+        host2.personIs(1L, "user_shared")
+        syncChannelWithKeys.emitSnapshot(
+            published = SyncPublished(tag = "tag-shared-1", experiences = listOf(signedEntry)),
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+        )
+        runCurrent()
+
+        assertEquals("Plan bytes must be decoded exactly ONCE", 1, planOpenCount.get())
+        assertEquals("Initial host open and device creation must share 1 session", 1, planSessionOpenCount.get())
+        assertEquals("Raw plan.bin open(plan) must NOT be called when openPlan succeeds", 0, rawSessionOpenCount.get())
+        assertEquals("Shared plan must stay alive while listed and device is active", 0, planCloseCount.get())
+
+        // Simulate session fault followed by foreground return triggering renew(): must reuse shared plan with ZERO raw plan decodes!
+        host2.fault("exp_shared_plan")
+        host2.presence(false)
+        host2.presence(true)
+        advanceUntilIdle()
+        assertEquals("Plan must still only have been decoded ONCE after renew()", 1, planOpenCount.get())
+        assertEquals("renew() must open a replacement session via shared plan", 2, planSessionOpenCount.get())
+        assertEquals(0, rawSessionOpenCount.get())
+        assertEquals(0, planCloseCount.get())
+
+        host2.end()
+        assertEquals("Shared plan handle must be freed cleanly once host and device end", 1, planCloseCount.get())
+    }
+
+    @Test
+    fun mixedEventPlanFastLaunchesClientReadyEventWithZeroBlockingWaitsWhileAssignedEventStaysServerGated() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(20_000L)
+        val planBytes = "mixed-entry-plan-v1".encodeToByteArray()
+        val (signedEntry, pub) = signDevEntry("exp_mixed_entries", "v1", planBytes)
+
+        val syncGate = CompletableDeferred<Unit>()
+        val syncChannel = FakeNuxSyncChannel(
+            initialDistinctId = "user_mixed_entries",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        syncChannel.syncHandler = { _, _, _ ->
+            syncGate.await()
+            syncChannel.currentState()
+        }
+        val metrics = NuxStartupMetrics(elapsedNanos = { 100L }, epochMillis = { clock.get() })
+        metrics.markConfigureStarted(atNanos = 100L, atEpochMillis = 20_000L)
+        metrics.markCacheHydrated(hasWarmCatalog = true, atNanos = 200L)
+
+        val services = testServices(
+            File(tempDir, "mixed-entries"),
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        ).copy(startupMetrics = metrics)
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val startedEvents = mutableListOf<String>()
+        val presenters = mutableListOf<FakeNuxRecordPresenter>()
+        val host = NuxHost(
+            sessionFactory = { _ ->
+                FakeNuxMachineSession(starts = setOf("quick_open", "assigned_open")).apply {
+                    requiresServerGate = true
+                    requiresServerGateByEvent["quick_open"] = false
+                    requiresServerGateByEvent["assigned_open"] = true
+                }
+            },
+            presenterFactory = { req ->
+                FakeNuxRecordPresenter(req).also { presenter ->
+                    presenters.add(presenter)
+                }
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(1L, "user_mixed_entries")
+        syncChannel.emitSnapshot(
+            published = SyncPublished(tag = "tag-mixed-entries-1", experiences = listOf(signedEntry)),
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+        )
+        runCurrent()
+
+        // 1. Client-ready event (`quick_open`) fast-launches immediately on warm cache with 0 blocking sync waits!
+        host.offer(NuxEvent("quick_open", atMillis = 20_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertEquals(1, host.recordsStarted)
+        assertEquals(NuxRecordStatus.OPEN, presenters.single().status)
+        assertEquals(0, metrics.snapshot().blockingSyncWaitsBeforePaint)
+        startedEvents.add((presenters.single().startedWith as NuxRecordStart.Event).name)
+        assertEquals(listOf("quick_open"), startedEvents)
+
+        // End the first record cleanly so the experience can queue `assigned_open`.
+        presenters.single().updateStatus(NuxRecordStatus.ENDED)
+        runCurrent()
+
+        // 2. Server-gated `assigned()` event (`assigned_open`) stays strictly fail-closed before live sync
+        //    AND even after launchAskWait deadline expires!
+        host.offer(NuxEvent("assigned_open", atMillis = 20_200L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertEquals(1, host.recordsStarted)
+        assertEquals(1, metrics.snapshot().blockingSyncWaitsBeforePaint)
+
+        advanceTimeBy(1_500L)
+        runCurrent()
+        assertEquals(
+            "assigned() experiment entry must remain fail-closed when launchAskWait expires without live answer",
+            1,
+            host.recordsStarted,
+        )
+
+        // 3. Delivering live server answer admits `assigned_open` cleanly.
+        val answerBytes = byteArrayOf(0x01, 0x02, 0x03)
+        syncChannel.emitSnapshot(
+            published = SyncPublished(tag = "tag-mixed-entries-1", experiences = listOf(signedEntry)),
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+            answers = mapOf(
+                "exp_mixed_entries" to SyncPlanAnswer(
+                    plan = pub.plan.sha256,
+                    answer = SyncHex.encode(answerBytes),
+                ),
+            ),
+            answersSyncSequence = 1uL,
+            answersWereOpen = true,
+            answersPublishedTag = "tag-mixed-entries-1",
+        )
+        syncGate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(2, host.recordsStarted)
+        assertEquals("assigned_open", (presenters.last().startedWith as NuxRecordStart.Event).name)
+
+        host.end()
+    }
+
+    @Test
+    fun clientReadyWarmLaunchDoesNotBypassServerReconciliationWhenPersistedDiskHasUnacknowledgedPriorStart() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(30_000L)
+        val planBytes = "unack-prior-start-plan".encodeToByteArray()
+        val (signedEntry, pub) = signDevEntry("exp_unack_prior", "v1", planBytes)
+
+        val syncGate = CompletableDeferred<Unit>()
+        val syncChannel = FakeNuxSyncChannel(
+            initialDistinctId = "user_unack",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        syncChannel.syncHandler = { _, _, _ ->
+            syncGate.await()
+            syncChannel.currentState()
+        }
+        val metrics = NuxStartupMetrics(elapsedNanos = { 100L }, epochMillis = { clock.get() })
+        val dir = File(tempDir, "unack-prior")
+        val services = testServices(dir, syncChannel = syncChannel, ioDispatcher = dispatcher)
+            .copy(startupMetrics = metrics)
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        // Seed persisted disk from a prior killed process whose installId matches the active install.
+        val installId = syncChannel.installState().installId
+        val kept = NuxDisk.Kept(person = 1L, experience = "exp_unack_prior", plan = pub.plan.sha256)
+        val seedDisk = NuxDisk(File(dir, "disk"))
+        seedDisk.write(bytes = "persisted-unacked-start".encodeToByteArray(), asKept = kept)
+        seedDisk.describe(kept = kept, sessionId = "prior-session-1", installId = installId)
+        seedDisk.close()
+
+        val host = NuxHost(
+            sessionFactory = { _ ->
+                FakeNuxMachineSession(starts = setOf("go")).apply {
+                    requiresServerGate = false
+                    // Simulate restored persisted disk holding an unacknowledged Said::Start:
+                    // heldCopy() is null (never persisted in disk bytes) while askIfCurrent() is null!
+                    onRestore = { session, _ ->
+                        session.heldCopyValue = null
+                        session.askPayload = null
+                    }
+                }
+            },
+            presenterFactory = { req -> FakeNuxRecordPresenter(req) },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(1L, "user_unack")
+        syncChannel.emitSnapshot(
+            published = SyncPublished(tag = "tag-unack-1", experiences = listOf(signedEntry)),
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+        )
+        runCurrent()
+
+        val device = host.device("exp_unack_prior")
+        assertNotNull(device)
+        assertFalse(device!!.hasPersistedHeldCopyOnLaunch)
+        assertTrue(
+            "Persisted disk with askIfCurrent() == null must flag unacknowledged prior start",
+            device.hasUnacknowledgedPriorStartOnLaunch,
+        )
+        assertTrue(device.hasPersistedPendingStateOnLaunch)
+
+        // Even though the plan is client-ready and warm-cached, the unacknowledged prior start
+        // must prevent Frame-0 fast-launch bypass before launchAskWait / reconciliation!
+        host.offer(NuxEvent("go", atMillis = 30_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertEquals(0, host.recordsStarted)
+        assertEquals(1, metrics.snapshot().blockingSyncWaitsBeforePaint)
+
+        syncGate.complete(Unit)
+        host.end()
     }
 }

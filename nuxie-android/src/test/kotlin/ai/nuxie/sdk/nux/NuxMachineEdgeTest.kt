@@ -3,6 +3,7 @@ package ai.nuxie.sdk.nux
 import ai.nuxie.sdk.runtime.ExpectedFileAsset
 import ai.nuxie.sdk.runtime.ExperienceVideoDecoderPool
 import ai.nuxie.sdk.runtime.FileAssetKind
+import ai.nuxie.sdk.runtime.NUX_MACHINE_ASSET_AUDIO
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ASSET_FONT
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ASSET_MODEL3D
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ASSET_PICTURE
@@ -14,7 +15,9 @@ import ai.nuxie.sdk.runtime.NUX_MACHINE_BUSY
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ENTRY_SURFACE_CLIENT
 import ai.nuxie.sdk.runtime.NUX_MACHINE_FAILURE_OFFLINE
 import ai.nuxie.sdk.runtime.NUX_MACHINE_FAULTED
+import ai.nuxie.sdk.runtime.NUX_MACHINE_JNI_UNAVAILABLE
 import ai.nuxie.sdk.runtime.NUX_MACHINE_OK
+import ai.nuxie.sdk.runtime.NUX_MACHINE_OUT_OF_RANGE
 import ai.nuxie.sdk.runtime.NUX_MACHINE_PLACE_CLIENT
 import ai.nuxie.sdk.runtime.NUX_MACHINE_PLACE_SERVER
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ROW_CALL
@@ -3392,6 +3395,204 @@ class NuxMachineEdgeTest {
         advanceUntilIdle()
         assertEquals(1, edge.openPageCount)
         assertEquals(mapOf("assets/f1.ttf" to 1, "assets/f2.ttf" to 1, "assets/f3.ttf" to 1), syncProbes)
+
+        edge.close()
+    }
+
+    @Test
+    fun screen1AssetScopingExcludesScreen2ModelAndFontPreservesGlobalOrdinalsAndPrefetchesAtP2() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val machineApi = RecordingMachineNativeApi().apply {
+            sceneRecordsResult = ByteArray(0)
+            presentedResult = arrayOf(presented(1L, 70L, "screen1"))
+            // Ordinal 0 belongs ONLY to Screen 2 (.glb), ordinal 1 is Screen 1's font,
+            // ordinal 2 is Screen 1's in-scene Custom overlay picture, ordinal 3 is Screen 2's font.
+            sceneAssetsResult = arrayOf(
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_MODEL3D, "assets/screen2_globe.glb"),
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_FONT, "assets/screen1_display.ttf"),
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_PICTURE, "assets/custom_overlay.png", width = 120, height = 120),
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_FONT, "assets/screen2_body.ttf"),
+            )
+            sceneScreenAssetsStatus = NUX_MACHINE_OK
+            // Screen 1 requires ONLY ordinals [1, 2] (including in-scene Custom overlay picture).
+            sceneScreenAssetsByRoute["screen1"] = intArrayOf(1, 2)
+            // Screen 2 requires ordinals [0, 3].
+            sceneScreenAssetsByRoute["screen2_sheet"] = intArrayOf(0, 3)
+        }
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), machineApi)
+        val fakeRuntime = FakeTypedRuntimeNative()
+        val syncLookups = mutableListOf<String>()
+        val criticalFetches = mutableListOf<String>()
+        val model3dFetches = mutableListOf<String>()
+        val prefetchModel3dGate = CompletableDeferred<ByteArray>()
+        val prefetchFontGate = CompletableDeferred<ByteArray>()
+        val p0Model3dGate = CompletableDeferred<ByteArray>()
+        val p0FontGate = CompletableDeferred<ByteArray>()
+        val prefetchedPaths = mutableListOf<String>()
+        val assetStates = mutableListOf<NuxMachineAssets>()
+
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override fun cachedBytesSync(path: String): ByteArray? {
+                    syncLookups.add(path)
+                    return when (path) {
+                        "assets/screen1_display.ttf" -> byteArrayOf(1, 2, 3)
+                        "assets/custom_overlay.png" -> byteArrayOf(4, 5, 6, 7)
+                        else -> null
+                    }
+                }
+                override fun cachedModel3dBytesSync(path: String): ByteArray? {
+                    syncLookups.add(path)
+                    return null
+                }
+                override suspend fun bytes(path: String): ByteArray {
+                    criticalFetches.add(path)
+                    return byteArrayOf(9)
+                }
+                override suspend fun criticalBytes(path: String): ByteArray {
+                    criticalFetches.add(path)
+                    return if (path == "assets/screen2_body.ttf") p0FontGate.await() else byteArrayOf(9)
+                }
+                override suspend fun model3dBytes(path: String): ByteArray {
+                    model3dFetches.add(path)
+                    return p0Model3dGate.await()
+                }
+                override suspend fun prefetchBytes(path: String): ByteArray {
+                    prefetchedPaths.add(path)
+                    return prefetchFontGate.await()
+                }
+                override suspend fun prefetchModel3dBytes(path: String): ByteArray {
+                    prefetchedPaths.add(path)
+                    return prefetchModel3dGate.await()
+                }
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = {},
+            onReport = { report ->
+                if (report is NuxMachineEdgeReport.Delivered) {
+                    report.rows.filterIsInstance<NuxMachineHostRow.Assets>().forEach { assetStates.add(it.assets) }
+                }
+            },
+            runtime = NuxieRuntime(fakeRuntime),
+            dispatcher = dispatcher,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1_000L)
+        runCurrent()
+
+        // 1. Screen 1 mounts immediately with Ready and ZERO Waiting shimmer!
+        assertEquals(1, edge.openPageCount)
+        assertEquals(listOf<NuxMachineAssets>(NuxMachineAssets.Ready), assetStates)
+        // 2. Tier-0 cached*Sync NEVER touched Screen 2's .glb or Screen 2's font!
+        assertEquals(listOf("assets/screen1_display.ttf", "assets/custom_overlay.png"), syncLookups)
+        // 3. Global ordinals preserved: ordinal 0 got a zero-decode 1x1 reserved placeholder so
+        //    ordinal 1 (screen1_display.ttf) stays at engine ID 1 and ordinal 2 (custom_overlay.png)
+        //    stays at engine ID 2, while trailing ordinal 3 was not registered at all!
+        assertEquals(
+            listOf(
+                "newEmptyFile",
+                "image:__nux_reserved_slot_0:0",
+                "font:assets/screen1_display.ttf:3",
+                "image:assets/custom_overlay.png:4",
+                "newArtboard:default",
+                "newPlayer",
+            ),
+            fakeRuntime.emptySurfaceOps,
+        )
+        assertEquals(setOf(1, 2), edge.pageRuntime(NuxMachineShown(1L, 70L))?.assetsByOrdinal?.keys)
+        // 4. Off-screen Screen-2 assets scheduled in background P2 prefetch!
+        assertEquals(listOf("assets/screen2_globe.glb", "assets/screen2_body.ttf"), prefetchedPaths)
+
+        // 5. P2 prefetch failure MUST NOT fail Screen 1 or poison failedAssets!
+        prefetchModel3dGate.completeExceptionally(java.io.IOException("transient p2 timeout"))
+        prefetchFontGate.completeExceptionally(java.io.IOException("transient p2 timeout"))
+        runCurrent()
+        assertEquals(listOf<NuxMachineAssets>(NuxMachineAssets.Ready), assetStates)
+        assertEquals(1, edge.openPageCount)
+
+        // 6. Navigating to Screen 2 promotes its .glb & font to P0 blocking fetches and opens Screen 2 once ready!
+        machineApi.presentedResult = arrayOf(
+            presented(1L, 70L, "screen1"),
+            presented(1L, 71L, "screen2_sheet"),
+        )
+        edge.wake(nowMillis = 2_000L)
+        runCurrent()
+        assertEquals(1, edge.openPageCount)
+        assertEquals(listOf("assets/screen2_globe.glb"), model3dFetches)
+        assertEquals(listOf("assets/screen2_body.ttf"), criticalFetches)
+        assertTrue(assetStates.last() is NuxMachineAssets.Waiting)
+
+        p0Model3dGate.complete(byteArrayOf(0x67, 0x6C, 0x54, 0x46))
+        p0FontGate.complete(byteArrayOf(0x00, 0x01, 0x00, 0x00))
+        advanceUntilIdle()
+        assertEquals(2, edge.openPageCount)
+        assertEquals(NuxMachineAssets.Ready, assetStates.last())
+        assertEquals(setOf(0, 3), edge.pageRuntime(NuxMachineShown(1L, 71L))?.assetsByOrdinal?.keys)
+
+        edge.close()
+    }
+
+    @Test
+    fun screenAssetScopingFailsClosedToAllAssetsOnUnknownRouteOrUnavailableAbiAndPreservesAudioOrdinalSlot() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val machineApi = RecordingMachineNativeApi().apply {
+            sceneRecordsResult = ByteArray(0)
+            presentedResult = arrayOf(presented(1L, 72L, "dynamic_unknown"))
+            sceneAssetsResult = arrayOf(
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_AUDIO, "sfx/chime.wav"),
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_FONT, "assets/body.ttf"),
+            )
+            // Route missing from map -> returns NUX_MACHINE_OUT_OF_RANGE.
+            sceneScreenAssetsStatus = NUX_MACHINE_OK
+        }
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), machineApi)
+        val fakeRuntime = FakeTypedRuntimeNative()
+        val syncLookups = mutableListOf<String>()
+
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override fun cachedBytesSync(path: String): ByteArray? {
+                    syncLookups.add(path)
+                    return byteArrayOf(1, 2, 3, 4)
+                }
+                override suspend fun bytes(path: String): ByteArray = byteArrayOf(1, 2, 3, 4)
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = {},
+            onReport = {},
+            runtime = NuxieRuntime(fakeRuntime),
+            dispatcher = dispatcher,
+        )
+
+        edge.start("open", emptyMap(), nowMillis = 1_000L)
+        advanceUntilIdle()
+
+        // Unknown route failed closed to ALL assets, AND Audio at ordinal 0 reserved slot 0
+        // so Font at ordinal 1 retains exact engine ID 1!
+        assertEquals(1, edge.openPageCount)
+        assertEquals(listOf("sfx/chime.wav", "assets/body.ttf"), syncLookups)
+        assertEquals(
+            listOf(
+                "newEmptyFile",
+                "image:__nux_reserved_slot_0:0",
+                "font:assets/body.ttf:4",
+                "newArtboard:default",
+                "newPlayer",
+            ),
+            fakeRuntime.emptySurfaceOps,
+        )
 
         edge.close()
     }
