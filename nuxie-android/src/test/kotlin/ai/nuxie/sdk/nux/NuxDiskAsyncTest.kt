@@ -916,6 +916,7 @@ class NuxDiskAsyncTest {
                     state.value.copy(
                         stateSequence = 10uL,
                         answersSyncSequence = 10uL,
+                        answersPublishedTag = state.value.published?.tag,
                         answers = mapOf(
                             publication.experienceId to SyncPlanAnswer(
                                 plan = publication.plan.sha256,
@@ -940,6 +941,7 @@ class NuxDiskAsyncTest {
             val edgeStarted = CompletableDeferred<Unit>()
             val machineApi = RecordingMachineNativeApi().apply {
                 startEventsResult = arrayOf(NativeMachineStartEvent(event = "go", place = NUX_MACHINE_PLACE_CLIENT))
+                askIfCurrentResult = nuxAskBytes(hasCopy = false)
                 diskBytes = "durable-on-host-end".encodeToByteArray()
                 tracksResult = arrayOf(NativeMachineTrack(1L, 0, 1L, 1000L, "drain_track", "{}"))
             }

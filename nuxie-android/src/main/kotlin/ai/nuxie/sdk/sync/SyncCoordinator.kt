@@ -413,11 +413,11 @@ internal class SyncCoordinator(
         }
     }
 
-    private fun publish(snapshot: SyncStateSnapshot) {
+    private fun publish(snapshot: SyncStateSnapshot): SyncStateSnapshot {
         val storeVersion = snapshot.storeCommitVersion
         synchronized(stateLock) {
             if (storeVersion > 0uL && storeVersion < lastPublishedStoreVersion) {
-                return
+                return lastPublishedSnapshot ?: snapshot
             }
             if (storeVersion > lastPublishedStoreVersion) {
                 lastPublishedStoreVersion = storeVersion
@@ -434,6 +434,7 @@ internal class SyncCoordinator(
             for (channel in subscribers.values) {
                 channel.trySend(stamped)
             }
+            return stamped
         }
     }
 
@@ -1022,7 +1023,7 @@ internal class SyncCoordinator(
             // ingestion + reconciliation + state publication atomically under NonCancellable so
             // caller cancellation never leaves disk and observers diverged and NuxHost sees
             // inlined plan/code blobs already on disk on Frame 0 before scheduling CDN fetches.
-            val (applied, reconciled) = withContext(NonCancellable) {
+            val (applied, reconciled, publishedSnapshot) = withContext(NonCancellable) {
                 checkGeneration(generation)
                 val inlineBlobs = response.blobs
                 val blobHandler = if (!inlineBlobs.isNullOrEmpty()) currentInlineBlobHandler() else null
@@ -1048,9 +1049,9 @@ internal class SyncCoordinator(
                     if (blobHandler != null && !inlineBlobs.isNullOrEmpty()) {
                         runCatching { blobHandler(inlineBlobs, committed.snapshot) }
                     }
-                    publish(committed.snapshot)
+                    val stamped = publish(committed.snapshot)
                     startupMetrics?.markSyncFinished()
-                    committed to committed.promotedEventCount
+                    Triple(committed, committed.promotedEventCount, stamped)
                 } finally {
                     if (ingestionFence != null) {
                         synchronized(stateLock) {
@@ -1066,7 +1067,7 @@ internal class SyncCoordinator(
             currentCoroutineContext().ensureActive()
 
             if (isEmptyBootstrapOnly) {
-                return WireRoundOutcome.Done(applied.snapshot)
+                return WireRoundOutcome.Done(publishedSnapshot)
             }
 
             // Reset one-shot 413 `omitHave` flag now that this round succeeded.
@@ -1084,7 +1085,7 @@ internal class SyncCoordinator(
                 loop.gapRetries = 0
                 return WireRoundOutcome.ContinueLoop
             }
-            WireRoundOutcome.Done(applied.snapshot)
+            WireRoundOutcome.Done(publishedSnapshot)
         } catch (error: NuxieSyncApiError) {
             checkGeneration(generation)
             recordRetryAfter(error)

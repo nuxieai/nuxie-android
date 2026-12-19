@@ -39,6 +39,7 @@ import ai.nuxie.sdk.sync.NuxieSyncApiError
 import ai.nuxie.sdk.sync.SyncBootstrapRequest
 import ai.nuxie.sdk.sync.SyncCoordinator
 import ai.nuxie.sdk.sync.SyncCoordinatorConfiguration
+import ai.nuxie.sdk.sync.SyncFacts
 import ai.nuxie.sdk.sync.SyncHex
 import ai.nuxie.sdk.sync.SyncInlineBlob
 import ai.nuxie.sdk.sync.SyncPlanAnswer
@@ -2282,6 +2283,599 @@ class NuxFastLaunchBootstrapTest {
             listOf("exp_second"),
             startedIds,
         )
+        host.end()
+    }
+
+    @Test
+    fun regionRedirect421SetHomeRevokesAdmissionAndBlocksGatedStartUntilNewRegionSyncs() = runBlocking {
+        val devRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true)
+        val planBytes = "region-421-plan".encodeToByteArray()
+        val planSha = sha256Hex(planBytes)
+        val (signedEntry, pub) = signDevEntry("exp_region", "ver_1", planBytes)
+        val regionAAnswer = byteArrayOf(0x11)
+        val regionBAnswer = byteArrayOf(0x22)
+        val euOrigin = URL("https://eu.nuxie.test")
+
+        val store = SyncStore(
+            databaseFile = File(tempDir, "region-421.db"),
+            initialDistinctId = "user_region",
+            publicationTrustRoots = devRoots,
+            defaultPublicationEnvironment = "test",
+        )
+        val installId = store.installState().installId
+        val syncAttempt = AtomicInteger(0)
+        val regionBSyncStarted = CountDownLatch(1)
+        val allowRegionBSync = CountDownLatch(1)
+        val observedHosts = CopyOnWriteArrayList<String>()
+        val transport = FakeTransport().apply {
+            respond = { req ->
+                observedHosts.add(req.url.host)
+                val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+                when (syncAttempt.incrementAndGet()) {
+                    1 -> {
+                        val body = buildJsonObject {
+                            put("taken", 0)
+                            put("now", nowIso)
+                            put("id", "user_region")
+                            put("revision", 1)
+                            put("asset_base_url", "https://cdn.nuxie.test")
+                            put(
+                                "published",
+                                SyncPublished(tag = "tag-region", experiences = listOf(signedEntry)).toJsonObject(),
+                            )
+                            put(
+                                "answers",
+                                buildJsonObject {
+                                    put(
+                                        "exp_region",
+                                        buildJsonObject {
+                                            put("plan", planSha)
+                                            put("answer", SyncHex.encode(regionAAnswer))
+                                        },
+                                    )
+                                },
+                            )
+                        }.toString().encodeToByteArray()
+                        HttpTransport.Response(200, body)
+                    }
+                    2 -> {
+                        // Return HTTP 421 Moved -> SyncCoordinator calls SyncStore.setHome(euOrigin),
+                        // publishes the reset snapshot (answersSyncSequence = 0, answers = {}),
+                        // and retries against eu.nuxie.test.
+                        HttpTransport.Response(
+                            421,
+                            """{"region":2,"home":"https://eu.nuxie.test","error":"moved"}""".encodeToByteArray(),
+                        )
+                    }
+                    else -> {
+                        regionBSyncStarted.countDown()
+                        assertTrue(allowRegionBSync.await(5, TimeUnit.SECONDS))
+                        val body = buildJsonObject {
+                            put("taken", 0)
+                            put("now", nowIso)
+                            put("id", "user_region")
+                            put("revision", 2)
+                            put(
+                                "answers",
+                                buildJsonObject {
+                                    put(
+                                        "exp_region",
+                                        buildJsonObject {
+                                            put("plan", planSha)
+                                            put("answer", SyncHex.encode(regionBAnswer))
+                                        },
+                                    )
+                                },
+                            )
+                        }.toString().encodeToByteArray()
+                        HttpTransport.Response(200, body)
+                    }
+                }
+            }
+        }
+        val coordinator = SyncCoordinator(
+            api = NuxieSyncApi(apiKey = "pk_test_421", baseUrl = URL("https://us.nuxie.test"), transport = transport),
+            store = store,
+        )
+        val channel = DefaultNuxSyncChannel(coordinator = coordinator, publicationTrustRoots = devRoots)
+        val actorExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val actorDispatcher = actorExecutor.asCoroutineDispatcher()
+        val services = testServices(
+            directory = tempDir,
+            httpTransport = FakeHttpAssetTransport().apply { failAll = true },
+            syncChannel = channel,
+            install = installId,
+            ioDispatcher = actorDispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val startedIds = CopyOnWriteArrayList<String>()
+        val seenAnswers = CopyOnWriteArrayList<ByteArray>()
+        val host = NuxHost(
+            sessionFactory = {
+                FakeNuxMachineSession(starts = setOf("go")).apply {
+                    requiresServerGate = true
+                    askPayload = nuxAskBytes(hasCopy = false)
+                    onAnswer = { _, bytes -> seenAnswers.add(bytes.copyOf()) }
+                }
+            },
+            presenterFactory = { req ->
+                startedIds.add(req.publication.experienceId)
+                FakeNuxRecordPresenter(req)
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = actorDispatcher,
+            ioDispatcher = actorDispatcher,
+            clockMillis = { 80_000L },
+        )
+
+        try {
+            host.begin(services)
+            host.personIs(person = 1L, distinctId = "user_region")
+            coordinator.sync(open = true)
+
+            withTimeout(5_000L) {
+                while (host.device("exp_region")?.let { withContext(actorDispatcher) { it.liveAnswerAdmitted } } != true) {
+                    delay(10L)
+                }
+            }
+            val device = requireNotNull(host.device("exp_region"))
+            assertEquals(1, seenAnswers.size)
+            assertArrayEquals(regionAAnswer, seenAnswers.single())
+
+            // Trigger a sync that receives HTTP 421 Moved -> SyncStore.setHome(euOrigin) resets
+            // answersSyncSequence to 0 and publishes before retrying against eu.nuxie.test.
+            val redirectSyncJob = launch(Dispatchers.IO) {
+                coordinator.sync(open = true)
+            }
+            assertTrue(regionBSyncStarted.await(5, TimeUnit.SECONDS))
+
+            val resetState = coordinator.state.value
+            assertEquals(euOrigin.toExternalForm(), resetState.home?.toExternalForm())
+            assertEquals(0uL, resetState.answersSyncSequence)
+            assertTrue(resetState.answers.isEmpty())
+            assertTrue(resetState.pendingRegionFactsReset)
+            assertFalse(resetState.recordsFromDiskHydration)
+
+            // Idempotent setHome with same home preserves state cleanly without losing flags.
+            val idempotent = store.setHome(euOrigin, installId = installId)
+            assertFalse(idempotent.didChange)
+            assertEquals(resetState.pendingReconciledSync, idempotent.snapshot.pendingReconciledSync)
+
+            // Wait until NuxHost delivers the 421 reset snapshot to NuxDevice and verify revocation.
+            withTimeout(5_000L) {
+                while (withContext(actorDispatcher) { device.liveAnswerAdmitted }) {
+                    delay(10L)
+                }
+            }
+            assertFalse(
+                "421 setHome reset must revoke liveAnswerAdmitted",
+                withContext(actorDispatcher) { device.liveAnswerAdmitted },
+            )
+
+            // Server-gated start MUST remain blocked while Region B sync has not yet landed.
+            host.offer(NuxEvent("go", atMillis = 80_100L, values = emptyMap(), person = 1L))
+            delay(100L)
+            assertEquals(
+                "Server-gated experience must stay blocked after 421 reset until new-region sync lands",
+                emptyList<String>(),
+                startedIds.toList(),
+            )
+
+            // Release Region B sync: liveAnswerAdmitted recovers and the queued gated experience starts.
+            allowRegionBSync.countDown()
+            redirectSyncJob.join()
+            withTimeout(5_000L) {
+                while (startedIds.isEmpty()) {
+                    delay(10L)
+                }
+            }
+            assertTrue(withContext(actorDispatcher) { device.liveAnswerAdmitted })
+            assertEquals(listOf("exp_region"), startedIds.toList())
+            assertArrayEquals(regionBAnswer, seenAnswers.last())
+            assertEquals(listOf("us.nuxie.test", "us.nuxie.test", "eu.nuxie.test"), observedHosts.toList())
+        } finally {
+            allowRegionBSync.countDown()
+            host.end()
+            actorExecutor.shutdownNow()
+            coordinator.close()
+            store.close()
+        }
+    }
+
+    @Test
+    fun regionRedirect421FencesPreResetQueuedDeferredAndInFlightAnswers() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val planBytes = "fence-421-plan".encodeToByteArray()
+        val planSha = sha256Hex(planBytes)
+        val session = FakeNuxMachineSession(starts = setOf("go")).apply {
+            requiresServerGate = true
+            askPayload = nuxAskBytes(hasCopy = false)
+        }
+        val firstAskGate = CompletableDeferred<SyncStateSnapshot>()
+        val syncCalls = AtomicInteger(0)
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_421_fence")
+        val published = SyncPublished(tag = "tag-421", experiences = emptyList())
+        syncChannel.syncHandler = { _, forceFull, _ ->
+            when (syncCalls.incrementAndGet()) {
+                1 -> firstAskGate.await()
+                else -> {
+                    if (forceFull) {
+                        throw RuntimeException("simulated post-421 offline retry")
+                    }
+                    syncChannel.state.value
+                }
+            }
+        }
+
+        val device = NuxDevice(
+            kept = NuxDisk.Kept(person = 1L, experience = "exp_421", plan = planSha),
+            openSession = { session },
+            deviceSync = syncChannel,
+            disk = NuxDisk(File(tempDir, "nux-disk-421-fence")),
+            tracks = null,
+            refusal = NuxRefusal(),
+            askWaitMillis = 5_000L,
+            appHere = { true },
+            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+            allowedDeviceDistinctIds = { setOf("user_421_fence") },
+            actorDispatcher = dispatcher,
+        )
+
+        // 1. Launch starts an in-flight pre-redirect ask; while it is in flight, a pre-redirect
+        //    external snapshot is deferred (`deferredExternalAnswer`).
+        device.launch()
+        runCurrent()
+
+        val deferredPreResetSnap = syncChannel.emitSnapshot(
+            published = published,
+            answers = mapOf("exp_421" to SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(byteArrayOf(0xAA.toByte())))),
+            answersSyncSequence = 1uL,
+            answersPublishedTag = published.tag,
+            stateSequenceOverride = 2uL,
+        )
+        device.receiveSyncSnapshot(deferredPreResetSnap)
+        runCurrent()
+
+        // 2. A 421 region redirect arrives at stateSequence=3 before the in-flight ask finishes.
+        val resetSnap = syncChannel.emitSnapshot(
+            published = published,
+            home = URL("https://eu.nuxie.test"),
+            pendingRegionFactsReset = true,
+            records = emptyList(),
+            answers = emptyMap(),
+            answersSyncSequence = 0uL,
+            answersPublishedTag = null,
+            stateSequenceOverride = 3uL,
+        )
+        device.receiveSyncSnapshot(resetSnap)
+        runCurrent()
+
+        // Complete the pre-redirect ask with a pre-redirect snapshot (stateSequence=2 < 3).
+        firstAskGate.complete(
+            deferredPreResetSnap.copy(
+                answers = mapOf("exp_421" to SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(byteArrayOf(0xBB.toByte())))),
+                answersSyncSequence = 2uL,
+                stateSequence = 2uL,
+            ),
+        )
+        advanceUntilIdle()
+
+        assertTrue(
+            "Neither deferred nor in-flight pre-421 answers may reach the session",
+            session.answersReceived.isEmpty(),
+        )
+        assertFalse("Pre-421 responses must never admit liveAnswerAdmitted", device.liveAnswerAdmitted)
+
+        // 3. Queue an external answer behind a held lane, then deliver another 421 redirect before
+        //    the lane releases: the generation fence must drop the queued external answer too!
+        val laneEntered = CompletableDeferred<Unit>()
+        val releaseLane = CompletableDeferred<Unit>()
+        val holdJob = launch(dispatcher) {
+            device.holdingLane {
+                laneEntered.complete(Unit)
+                releaseLane.await()
+            }
+        }
+        laneEntered.await()
+
+        val queuedPreResetSnap = syncChannel.emitSnapshot(
+            published = published,
+            home = URL("https://eu.nuxie.test"),
+            pendingRegionFactsReset = false,
+            answers = mapOf("exp_421" to SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(byteArrayOf(0xCC.toByte())))),
+            answersSyncSequence = 3uL,
+            answersPublishedTag = published.tag,
+            stateSequenceOverride = 4uL,
+        )
+        device.receiveSyncSnapshot(queuedPreResetSnap)
+        runCurrent()
+
+        val secondResetSnap = syncChannel.emitSnapshot(
+            published = published,
+            home = URL("https://ap.nuxie.test"),
+            pendingRegionFactsReset = true,
+            records = emptyList(),
+            answers = emptyMap(),
+            answersSyncSequence = 0uL,
+            answersPublishedTag = null,
+            stateSequenceOverride = 5uL,
+        )
+        device.receiveSyncSnapshot(secondResetSnap)
+        runCurrent()
+
+        releaseLane.complete(Unit)
+        holdJob.join()
+        advanceUntilIdle()
+
+        assertTrue(
+            "Queued pre-421 external answer blocked on lane must be dropped by generation fence",
+            session.answersReceived.isEmpty(),
+        )
+        assertFalse(device.liveAnswerAdmitted)
+
+        // 4. A fresh post-redirect snapshot (stateSequence=6 >= 5) admits cleanly!
+        val postRedirectSnap = syncChannel.emitSnapshot(
+            published = published,
+            home = URL("https://ap.nuxie.test"),
+            pendingRegionFactsReset = false,
+            answers = mapOf("exp_421" to SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(byteArrayOf(0xDD.toByte())))),
+            answersSyncSequence = 1uL,
+            answersPublishedTag = published.tag,
+            stateSequenceOverride = 6uL,
+        )
+        device.receiveSyncSnapshot(postRedirectSnap)
+        advanceUntilIdle()
+
+        assertEquals(1, session.answersReceived.size)
+        assertArrayEquals(byteArrayOf(0xDD.toByte()), session.answersReceived.single())
+        assertTrue(device.liveAnswerAdmitted)
+        device.end()
+    }
+
+    @Test
+    fun renewPreservesAnswerSequenceFloorSoPreFaultSnapshotsCannotReAdmit() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val planSha = sha256Hex("renew-floor-plan".encodeToByteArray())
+        val published = SyncPublished(tag = "tag-renew", experiences = emptyList())
+        val sessions = mutableListOf<FakeNuxMachineSession>()
+        val preFaultAnswer = SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(byteArrayOf(0x11)))
+        val postFaultAnswer = SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(byteArrayOf(0x22)))
+
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_renew")
+        val preFaultSnapshot = syncChannel.emitSnapshot(
+            published = published,
+            answers = mapOf("exp_renew" to preFaultAnswer),
+            answersSyncSequence = 5uL,
+            answersPublishedTag = published.tag,
+            stateSequenceOverride = 2uL,
+        ).copy(answersWereOpen = true)
+
+        var syncCalls = 0
+        var forceFullCalls = 0
+        var postRenewFailForcedRetry = true
+        syncChannel.syncHandler = { _, forceFull, _ ->
+            syncCalls += 1
+            if (forceFull) forceFullCalls += 1
+            when {
+                syncCalls == 1 -> preFaultSnapshot
+                !forceFull -> {
+                    // Simulate a `still_open` shortcut returning the pre-fault cached snapshot (seq=5).
+                    preFaultSnapshot.copy(stateSequence = 3uL)
+                }
+                postRenewFailForcedRetry -> {
+                    // Simulate a failed/offline forced full sync after renew so seq=5 must not admit!
+                    throw RuntimeException("simulated post-renew sync failure")
+                }
+                else -> {
+                    syncChannel.emitSnapshot(
+                        published = published,
+                        answers = mapOf("exp_renew" to postFaultAnswer),
+                        answersSyncSequence = 6uL,
+                        answersPublishedTag = published.tag,
+                        stateSequenceOverride = 8uL,
+                    ).copy(answersWereOpen = true)
+                }
+            }
+        }
+
+        val device = NuxDevice(
+            kept = NuxDisk.Kept(person = 1L, experience = "exp_renew", plan = planSha),
+            openSession = {
+                FakeNuxMachineSession(starts = setOf("go")).apply {
+                    requiresServerGate = true
+                    askPayload = nuxAskBytes(hasCopy = false)
+                }.also { sessions.add(it) }
+            },
+            deviceSync = syncChannel,
+            disk = NuxDisk(File(tempDir, "nux-disk-renew-floor")),
+            tracks = null,
+            refusal = NuxRefusal(),
+            askWaitMillis = 1_000L,
+            appHere = { true },
+            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+            allowedDeviceDistinctIds = { setOf("user_renew") },
+            actorDispatcher = dispatcher,
+        )
+
+        // 1. Initial launch sync admits seq=5 on session #1.
+        device.launch()
+        advanceUntilIdle()
+        assertEquals(1, sessions.size)
+        assertTrue(device.liveAnswerAdmitted)
+        assertEquals(1, sessions[0].answersReceived.size)
+        assertArrayEquals(byteArrayOf(0x11), sessions[0].answersReceived.single())
+
+        // 2. Fault session #1 and trigger renew() via reconnected():
+        //    - Renew must NOT reuse the cached pre-fault snapshot (seq=5)
+        //    - When `still_open` returns seq=5 <= floor(5), ask retries with forceFullSync=true
+        //    - Because forced retry fails, session #2 must NOT admit liveAnswerAdmitted!
+        device.fault()
+        advanceUntilIdle()
+        device.reconnected()
+        advanceUntilIdle()
+
+        assertEquals(2, sessions.size)
+        assertTrue("Renew must retry with forceFullSync when sync returns pre-fault sequence", forceFullCalls >= 1)
+        assertTrue("Pre-fault seq=5 answer must NOT be applied to renewed session #2", sessions[1].answersReceived.isEmpty())
+        assertFalse("Renewed session must stay fail-closed without a newer sync", device.liveAnswerAdmitted)
+
+        // 3. Simulate SyncStore.applyFacts republishing the pre-fault cached snapshot (seq=5) at a
+        //    higher stateSequence (4uL): the preserved floor MUST reject it!
+        val applyFactsRepublish = syncChannel.emitSnapshot(
+            published = published,
+            answers = mapOf("exp_renew" to preFaultAnswer),
+            answersSyncSequence = 5uL,
+            answersPublishedTag = published.tag,
+            stateSequenceOverride = 4uL,
+        ).copy(facts = SyncFacts(revision = 9L))
+        device.receiveSyncSnapshot(applyFactsRepublish)
+        advanceUntilIdle()
+
+        assertTrue(
+            "applyFacts republishing pre-fault answersSyncSequence=5 must NOT apply on renewed session",
+            sessions[1].answersReceived.isEmpty(),
+        )
+        assertFalse("applyFacts republishing pre-fault snapshot must NOT re-admit", device.liveAnswerAdmitted)
+
+        // 4. Fault session #2 BEFORE it ever receives an answer: the floor (5uL) MUST survive a
+        //    second renewal and still block seq=5!
+        device.fault()
+        advanceUntilIdle()
+        device.reconnected()
+        advanceUntilIdle()
+        assertEquals(3, sessions.size)
+        val secondRepublish = syncChannel.emitSnapshot(
+            published = published,
+            answers = mapOf("exp_renew" to preFaultAnswer),
+            answersSyncSequence = 5uL,
+            answersPublishedTag = published.tag,
+            stateSequenceOverride = 5uL,
+        )
+        device.receiveSyncSnapshot(secondRepublish)
+        advanceUntilIdle()
+        assertTrue(sessions[2].answersReceived.isEmpty())
+        assertFalse(device.liveAnswerAdmitted)
+
+        // 5. Once a strictly newer sync (answersSyncSequence=6 > 5) completes, session #3 admits cleanly!
+        postRenewFailForcedRetry = false
+        device.reconnected()
+        advanceUntilIdle()
+        assertEquals(1, sessions[2].answersReceived.size)
+        assertArrayEquals(byteArrayOf(0x22), sessions[2].answersReceived.single())
+        assertTrue(device.liveAnswerAdmitted)
+
+        device.end()
+    }
+
+    @Test
+    fun unsentStartNullAskIfCurrentSettlesWithoutGrantingFreshStartAdmission() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(90_000L)
+        val planBytes = "unsent-start-plan".encodeToByteArray()
+        val pub = samplePublication("exp_unsent", planBytes)
+        val published = syncPublishedOf(listOf(pub), tag = "tag-unsent")
+        val freshAnswerBytes = byteArrayOf(0x42)
+
+        val session = FakeNuxMachineSession(starts = setOf("go")).apply {
+            requiresServerGate = true
+            // Unacknowledged prior start on disk: `askIfCurrent()` returns null until `taken(1)`.
+            askPayload = null
+            queuedReports.add(
+                NuxMachineReportSaid(
+                    number = 1uL,
+                    kind = NuxMachineSaidKind.START,
+                    bytes = byteArrayOf(0x50, 0x52, 0x4D, 0x43, 0x01, 0x05, 0x03),
+                ),
+            )
+            onTaken = { s, through ->
+                if (through >= 1uL) {
+                    s.askPayload = nuxAskBytes(hasCopy = false)
+                }
+            }
+        }
+
+        var postSyncShouldFail = true
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_unsent")
+        syncChannel.syncHandler = { _, _, _ ->
+            if (postSyncShouldFail) {
+                throw RuntimeException("simulated offline while posting unsent start")
+            }
+            for (enqueued in syncChannel.enqueuedReports) {
+                syncChannel.takenReports.add(
+                    "${enqueued.sessionId}|${enqueued.experience}|${enqueued.plan}|${enqueued.reportNumber}",
+                )
+            }
+            syncChannel.emitSnapshot(
+                published = published,
+                answers = mapOf(
+                    "exp_unsent" to SyncPlanAnswer(
+                        plan = pub.plan.sha256,
+                        answer = SyncHex.encode(freshAnswerBytes),
+                    ),
+                ),
+                answersSyncSequence = 2uL,
+                answersPublishedTag = published.tag,
+                stateSequenceOverride = 2uL,
+            ).copy(answersWereOpen = true)
+        }
+
+        val services = testServices(
+            directory = tempDir,
+            httpTransport = FakeHttpAssetTransport().apply { failAll = true },
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val startedIds = mutableListOf<String>()
+        val host = NuxHost(
+            sessionFactory = { session },
+            presenterFactory = { req ->
+                startedIds.add(req.publication.experienceId)
+                FakeNuxRecordPresenter(req)
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(person = 1L, distinctId = "user_unsent")
+        syncChannel.emitSnapshot(published = published, stateSequenceOverride = 1uL)
+        advanceUntilIdle()
+
+        val device = requireNotNull(host.device("exp_unsent"))
+        assertTrue("Null askIfCurrent() must still settle asked cleanly", device.asked)
+        assertFalse(
+            "Null askIfCurrent() on a cloud session with unsent starts must NOT grant liveAnswerAdmitted",
+            device.liveAnswerAdmitted,
+        )
+
+        // Offering a server-gated event must stay blocked while the unsent start is unacknowledged.
+        clock.set(90_100L)
+        host.offer(NuxEvent("go", atMillis = 90_100L, values = emptyMap(), person = 1L))
+        advanceUntilIdle()
+        assertEquals(
+            "Server-gated experience must NOT start when askIfCurrent() returned null",
+            emptyList<String>(),
+            startedIds,
+        )
+        assertTrue(session.takenThroughLog.isEmpty())
+
+        // Once connectivity recovers, reconnecting posts and retires the unsent start, re-enables
+        // askIfCurrent(), delivers the live server answer, and starts the queued gated experience!
+        postSyncShouldFail = false
+        device.reconnected()
+        advanceUntilIdle()
+
+        assertEquals(listOf(1uL), session.takenThroughLog)
+        assertEquals(1, session.answersReceived.size)
+        assertArrayEquals(freshAnswerBytes, session.answersReceived.single())
+        assertTrue(device.liveAnswerAdmitted)
+        assertEquals(listOf("exp_unsent"), startedIds)
+
         host.end()
     }
 }
