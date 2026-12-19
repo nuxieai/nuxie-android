@@ -1371,10 +1371,7 @@ internal class SyncStore(
                         answersWereOpen = false,
                         answersSyncSequence = 0uL,
                         facts = null,
-                    ).apply {
-                        pendingReconciledSync = cachedState.pendingReconciledSync
-                        promotedReconciliationMaxSeq = cachedState.promotedReconciliationMaxSeq
-                    }
+                    ).withReconciliationFrom(cachedState)
                     val stateData = SyncJsonCodec.encodeToBytes(next.toJsonObject())
                     db.prepare("UPDATE install_meta SET last_taken = ?, next_n = ?, state_json = ? WHERE id = 1;")
                         .use { stmt ->
@@ -1413,7 +1410,9 @@ internal class SyncStore(
             CommittedGap(isContiguous = isContiguous, install = installAfter, state = updatedState)
         }
         cachedInstall = committed.install
-        val committedState = committed.state?.let(::commitCachedStateLocked)
+        val committedState = committed.state?.let {
+            commitCachedStateLocked(it, recordsConfirmedByLiveSync = true)
+        }
         GapAckResult(isContiguous = committed.isContiguous, updatedSnapshot = committedState)
     }
 
@@ -1845,22 +1844,22 @@ internal class SyncStore(
                     answersPublishedTag = null,
                     answersWereOpen = false,
                     answersSyncSequence = 0uL,
-                ).apply {
-                    pendingReconciledSync = cachedState.pendingReconciledSync
-                    promotedReconciliationMaxSeq = cachedState.promotedReconciliationMaxSeq
-                }
+                ).withReconciliationFrom(cachedState)
                 persistStateLocked(db, updated)
                 updated
             } else {
                 cachedState.copy(installId = installId).apply {
                     storeCommitVersion = cachedState.storeCommitVersion
                     recordsFromDiskHydration = cachedState.recordsFromDiskHydration
-                }
+                }.withReconciliationFrom(cachedState)
             }
             HomeUpdateResult(snapshot = next, didChange = changed)
         }
         if (result.didChange) {
-            HomeUpdateResult(snapshot = commitCachedStateLocked(result.snapshot), didChange = true)
+            HomeUpdateResult(
+                snapshot = commitCachedStateLocked(result.snapshot, recordsConfirmedByLiveSync = true),
+                didChange = true,
+            )
         } else {
             result
         }

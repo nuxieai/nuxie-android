@@ -437,6 +437,8 @@ internal class FakeNuxSyncChannel(
             _state.value.answersPublishedTag
         },
         isTombstoned: Boolean = _state.value.isTombstoned,
+        home: URL? = _state.value.home,
+        pendingRegionFactsReset: Boolean = _state.value.pendingRegionFactsReset,
         installOverride: SyncInstallState = install,
         stateSequenceOverride: ULong? = null,
     ): SyncStateSnapshot {
@@ -448,6 +450,7 @@ internal class FakeNuxSyncChannel(
             stateSequence = seq,
             facts = _state.value.facts,
             published = published,
+            home = home,
             assetBaseUrl = assetBaseUrl,
             records = records,
             answers = answers,
@@ -456,6 +459,7 @@ internal class FakeNuxSyncChannel(
             answersOmittedHave = answersOmittedHave,
             answersPublishedTag = answersPublishedTag,
             isTombstoned = isTombstoned,
+            pendingRegionFactsReset = pendingRegionFactsReset,
         )
         _state.value = snap
         updates.tryEmit(snap)

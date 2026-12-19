@@ -1327,10 +1327,13 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
         return NUX_MACHINE_OK
     }
 
+    var askIfCurrentResult: ByteArray? = null
+
     override fun askIfCurrent(handle: Long, asksOut: BooleanArray, statusOut: IntArray): ByteArray? {
-        asksOut[0] = false
+        val payload = askIfCurrentResult
+        asksOut[0] = payload != null
         statusOut[0] = NUX_MACHINE_OK
-        return null
+        return payload?.copyOf()
     }
 
     override fun answer(handle: Long, bytes: ByteArray): Int = NUX_MACHINE_OK
