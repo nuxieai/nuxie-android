@@ -77,6 +77,7 @@ import java.util.zip.GZIPOutputStream
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -87,6 +88,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -2045,62 +2047,71 @@ class NuxFastLaunchBootstrapTest {
         val firstAnswerHex = SyncHex.encode(byteArrayOf(0x01))
         val secondAnswerHex = SyncHex.encode(byteArrayOf(0x02))
 
-        val firstResponseSent = CountDownLatch(1)
+        val firstSyncSent = CountDownLatch(1)
+        val secondSyncArrived = CountDownLatch(1)
         val releaseSecondResponse = CountDownLatch(1)
         val syncCalls = AtomicInteger(0)
+        val secondSyncBody = java.util.concurrent.atomic.AtomicReference<String?>(null)
 
         val transport = FakeTransport().apply {
-            respond = { _ ->
-                val call = syncCalls.incrementAndGet()
-                val nowIso = SyncTimestamp.format(System.currentTimeMillis())
-                if (call == 1) {
-                    firstResponseSent.countDown()
-                    val publishedJson = SyncPublished(
-                        tag = "tag-reconcile",
-                        countedEvents = listOf("purchase_intent"),
-                        experiences = listOf(signedEntry),
-                    ).toJsonObject()
-                    val body = buildJsonObject {
-                        put("taken", 0)
-                        put("now", nowIso)
-                        put("id", "anon_reconcile")
-                        put("revision", 1)
-                        put("published", publishedJson)
-                        put(
-                            "answers",
-                            buildJsonObject {
-                                put(
-                                    "exp_reconcile",
-                                    buildJsonObject {
-                                        put("plan", planSha)
-                                        put("answer", firstAnswerHex)
-                                    },
-                                )
-                            },
-                        )
-                    }.toString().encodeToByteArray()
-                    HttpTransport.Response(200, body)
+            respond = { req ->
+                val path = req.url.path
+                if (path.endsWith("/v1/events")) {
+                    HttpTransport.Response(200, """{"accepted":1}""".encodeToByteArray())
                 } else {
-                    assertTrue(releaseSecondResponse.await(5, TimeUnit.SECONDS))
-                    val body = buildJsonObject {
-                        put("taken", 1)
-                        put("now", nowIso)
-                        put("id", "anon_reconcile")
-                        put("revision", 2)
-                        put(
-                            "answers",
-                            buildJsonObject {
-                                put(
-                                    "exp_reconcile",
-                                    buildJsonObject {
-                                        put("plan", planSha)
-                                        put("answer", secondAnswerHex)
-                                    },
-                                )
-                            },
-                        )
-                    }.toString().encodeToByteArray()
-                    HttpTransport.Response(200, body)
+                    val call = syncCalls.incrementAndGet()
+                    val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+                    if (call == 1) {
+                        firstSyncSent.countDown()
+                        val publishedJson = SyncPublished(
+                            tag = "tag-reconcile",
+                            countedEvents = listOf("purchase_intent"),
+                            experiences = listOf(signedEntry),
+                        ).toJsonObject()
+                        val body = buildJsonObject {
+                            put("taken", 0)
+                            put("now", nowIso)
+                            put("id", "anon_reconcile")
+                            put("revision", 1)
+                            put("published", publishedJson)
+                            put(
+                                "answers",
+                                buildJsonObject {
+                                    put(
+                                        "exp_reconcile",
+                                        buildJsonObject {
+                                            put("plan", planSha)
+                                            put("answer", firstAnswerHex)
+                                        },
+                                    )
+                                },
+                            )
+                        }.toString().encodeToByteArray()
+                        HttpTransport.Response(200, body)
+                    } else {
+                        secondSyncBody.set(req.body?.decodeToString())
+                        secondSyncArrived.countDown()
+                        assertTrue(releaseSecondResponse.await(5, TimeUnit.SECONDS))
+                        val body = buildJsonObject {
+                            put("taken", 1)
+                            put("now", nowIso)
+                            put("id", "anon_reconcile")
+                            put("revision", 2)
+                            put(
+                                "answers",
+                                buildJsonObject {
+                                    put(
+                                        "exp_reconcile",
+                                        buildJsonObject {
+                                            put("plan", planSha)
+                                            put("answer", secondAnswerHex)
+                                        },
+                                    )
+                                },
+                            )
+                        }.toString().encodeToByteArray()
+                        HttpTransport.Response(200, body)
+                    }
                 }
             }
         }
@@ -2119,25 +2130,36 @@ class NuxFastLaunchBootstrapTest {
             coordinator = coordinator,
             publicationTrustRoots = devRoots,
         )
+        val actorExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val actorDispatcher = actorExecutor.asCoroutineDispatcher()
+        val askReachedSync = CountDownLatch(1)
+        val gatingChannel = object : NuxSyncChannel by channel {
+            override suspend fun sync(open: Boolean?, forceFullSync: Boolean): SyncStateSnapshot {
+                askReachedSync.countDown()
+                return channel.sync(open = open, forceFullSync = forceFullSync)
+            }
+        }
         val seenAnswers = CopyOnWriteArrayList<ByteArray>()
-        val device = NuxDevice(
-            kept = NuxDisk.Kept(person = 1L, experience = "exp_reconcile", plan = planSha),
-            openSession = {
-                FakeNuxMachineSession(starts = setOf("go")).apply {
-                    askPayload = byteArrayOf(7, 7)
-                    onAnswer = { _, bytes -> seenAnswers.add(bytes.copyOf()) }
-                }
-            },
-            deviceSync = channel,
-            disk = NuxDisk(directory = File(tempDir, "reconcile-disk")),
-            tracks = null,
-            refusal = NuxRefusal(),
-            askWaitMillis = 5_000L,
-            appHere = { true },
-            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
-            allowedDeviceDistinctIds = { setOf("anon_reconcile") },
-            actorDispatcher = Dispatchers.Default,
-        )
+        val device = withContext(actorDispatcher) {
+            NuxDevice(
+                kept = NuxDisk.Kept(person = 1L, experience = "exp_reconcile", plan = planSha),
+                openSession = {
+                    FakeNuxMachineSession(starts = setOf("go")).apply {
+                        askPayload = byteArrayOf(7, 7)
+                        onAnswer = { _, bytes -> seenAnswers.add(bytes.copyOf()) }
+                    }
+                },
+                deviceSync = gatingChannel,
+                disk = NuxDisk(directory = File(tempDir, "reconcile-disk")),
+                tracks = null,
+                refusal = NuxRefusal(),
+                askWaitMillis = 5_000L,
+                appHere = { true },
+                worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+                allowedDeviceDistinctIds = { setOf("anon_reconcile") },
+                actorDispatcher = actorDispatcher,
+            )
+        }
         try {
             // Queue an unclassified event before the first published catalog arrives.
             coordinator.trackEvent(name = "purchase_intent", expectedDistinctId = "anon_reconcile")
@@ -2145,35 +2167,40 @@ class NuxFastLaunchBootstrapTest {
             val syncJob = launch(Dispatchers.IO) {
                 coordinator.sync(open = true)
             }
-            assertTrue(firstResponseSent.await(5, TimeUnit.SECONDS))
-            // Wait until the first round has promoted `purchase_intent` and published the intermediate snapshot.
-            withTimeout(5_000L) {
-                while (coordinator.state.value.published == null) {
-                    delay(10L)
-                }
-            }
+            assertTrue(firstSyncSent.await(5, TimeUnit.SECONDS))
+            // Wait until the 2nd `/v1/sync` carrying the promoted event is actively in flight and held.
+            assertTrue(secondSyncArrived.await(5, TimeUnit.SECONDS))
+            assertTrue(
+                "Follow-up /v1/sync must carry the promoted counted event",
+                secondSyncBody.get()?.contains("purchase_intent") == true,
+            )
 
             assertTrue(
                 "Intermediate snapshot must signal pendingReconciledSync while follow-up is held",
                 channel.hasPendingReconciledSync() && coordinator.state.value.pendingReconciledSync,
             )
 
-            // Deliver the intermediate snapshot and start asking while the 2nd response is STILL held:
-            // NuxDevice MUST NOT reuse the pre-event 0x01 answer!
-            device.receiveSyncSnapshot(coordinator.state.value)
-            device.presence(true)
-            delay(150L)
+            // Deliver the intermediate snapshot and start asking on the actor dispatcher while
+            // the 2nd response is STILL held: NuxDevice MUST bypass reuse of 0x01 and enter sync().
+            withContext(actorDispatcher) {
+                device.receiveSyncSnapshot(coordinator.state.value)
+                device.presence(true)
+            }
+            assertTrue("Ask must bypass pre-reconciliation bootstrap snapshot and wait on sync()", askReachedSync.await(5, TimeUnit.SECONDS))
+            val admittedWhileHeld = withContext(actorDispatcher) { device.liveAnswerAdmitted }
             assertTrue(
                 "Pre-reconciliation answer (0x01) must NOT be admitted while follow-up sync is held",
-                seenAnswers.isEmpty() && !device.liveAnswerAdmitted,
+                seenAnswers.isEmpty() && !admittedWhileHeld,
             )
 
             // Release the 2nd reconciled response: now the final 0x02 answer is admitted cleanly!
             releaseSecondResponse.countDown()
             syncJob.join()
-            device.receiveSyncSnapshot(coordinator.state.value)
+            withContext(actorDispatcher) {
+                device.receiveSyncSnapshot(coordinator.state.value)
+            }
             withTimeout(5_000L) {
-                while (!device.liveAnswerAdmitted) {
+                while (!withContext(actorDispatcher) { device.liveAnswerAdmitted }) {
                     delay(10L)
                 }
             }
@@ -2182,9 +2209,77 @@ class NuxFastLaunchBootstrapTest {
             assertArrayEquals(byteArrayOf(0x02), seenAnswers.single())
         } finally {
             releaseSecondResponse.countDown()
-            device.end()
+            withContext(actorDispatcher) {
+                device.end()
+            }
+            actorExecutor.shutdownNow()
             coordinator.close()
             store.close()
         }
+    }
+
+    @Test
+    fun unansweredServerGatedExperienceDoesNotStarveLaterEligibleExperience() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(70_000L)
+        val planBytesA = "gated-starve-a".encodeToByteArray()
+        val planBytesB = "gated-starve-b".encodeToByteArray()
+        val pubA = samplePublication("exp_first", planBytesA)
+        val pubB = samplePublication("exp_second", planBytesB)
+
+        val transport = FakeHttpAssetTransport().apply { failAll = true }
+        val liveAnswerB = SyncPlanAnswer(
+            plan = pubB.plan.sha256,
+            answer = SyncHex.encode(byteArrayOf(0x22)),
+        )
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_queue")
+        syncChannel.syncHandler = { _, _, _ ->
+            SyncStateSnapshot(
+                installId = syncChannel.state.value.installId,
+                distinctId = "user_queue",
+                published = syncPublishedOf(listOf(pubA, pubB)),
+                answers = mapOf("exp_second" to liveAnswerB),
+                answersSyncSequence = 1uL,
+                answersWereOpen = true,
+            )
+        }
+        val services = testServices(tempDir, httpTransport = transport, syncChannel = syncChannel, ioDispatcher = dispatcher)
+        assertNotNull(services.files.ingestVerifiedBlob(pubA.plan.sha256, planBytesA, planBytesA.size.toLong(), durable = true))
+        assertNotNull(services.files.ingestVerifiedBlob(pubB.plan.sha256, planBytesB, planBytesB.size.toLong(), durable = true))
+
+        val startedIds = mutableListOf<String>()
+        val host = NuxHost(
+            sessionFactory = {
+                FakeNuxMachineSession(starts = setOf("go")).apply {
+                    requiresServerGate = true
+                    askPayload = byteArrayOf(5)
+                }
+            },
+            presenterFactory = { req ->
+                startedIds.add(req.publication.experienceId)
+                FakeNuxRecordPresenter(req)
+            },
+            askWaitMillis = 100L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(person = 1L, distinctId = "user_queue")
+        syncChannel.emitSnapshot(published = syncPublishedOf(listOf(pubA, pubB)))
+        runCurrent()
+
+        clock.set(70_100L)
+        host.offer(NuxEvent("go", atMillis = 70_100L, values = emptyMap(), person = 1L))
+        advanceTimeBy(250L)
+        runCurrent()
+
+        assertEquals(
+            "An unanswered gated Experience must NOT starve a subsequent eligible Experience",
+            listOf("exp_second"),
+            startedIds,
+        )
+        host.end()
     }
 }

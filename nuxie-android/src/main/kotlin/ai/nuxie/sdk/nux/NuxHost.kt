@@ -743,8 +743,10 @@ internal class NuxHost(
 
         val openRecords = records.filter { !it.closing }
         if (openRecords.none { it.phase is RecordPhase.Starting }) {
-            val next = openRecords.firstOrNull { it.phase is RecordPhase.Queued }
-            if (next != null && canStartQueuedRecord(next)) {
+            val next = openRecords.firstOrNull {
+                it.phase is RecordPhase.Queued && canStartQueuedRecord(it)
+            }
+            if (next != null) {
                 if (!start(next, activeServices)) {
                     if (next.fromCopy) {
                         devices[next.kept]?.clearLastOfferedCopy()

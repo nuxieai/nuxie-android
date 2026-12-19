@@ -154,9 +154,17 @@ internal class SyncCoordinator(
     private var lastPublishedSnapshot: SyncStateSnapshot? = null
     private var pendingBlobIngestion: CompletableDeferred<Unit>? = null
     private var pendingReconciledSync: Boolean = false
+    private var promotedReconciliationBarrierAnswersSeq: ULong = 0uL
     private val _state = MutableStateFlow(store.snapshotSync())
 
     fun hasPendingReconciledSync(): Boolean = synchronized(stateLock) { pendingReconciledSync }
+
+    private fun markPromotedReconciliationLocked(barrierAnswersSeq: ULong) {
+        pendingReconciledSync = true
+        if (barrierAnswersSeq > promotedReconciliationBarrierAnswersSeq) {
+            promotedReconciliationBarrierAnswersSeq = barrierAnswersSeq
+        }
+    }
 
     /** Reactive state snapshot stream with synchronous `.value` access. */
     val state: StateFlow<SyncStateSnapshot> = _state.asStateFlow()
@@ -381,6 +389,7 @@ internal class SyncCoordinator(
                             source.copy(stateSequence = lastPublishedStateSequence).apply {
                                 storeCommitVersion = source.storeCommitVersion
                                 recordsFromDiskHydration = source.recordsFromDiskHydration
+                                pendingReconciledSync = this@SyncCoordinator.pendingReconciledSync
                             }
                         }
                         channel.trySend(initial)
@@ -423,7 +432,7 @@ internal class SyncCoordinator(
             val stamped = snapshot.copy(stateSequence = lastPublishedStateSequence).apply {
                 storeCommitVersion = storeVersion
                 recordsFromDiskHydration = snapshot.recordsFromDiskHydration
-                pendingReconciledSync = snapshot.pendingReconciledSync
+                pendingReconciledSync = this@SyncCoordinator.pendingReconciledSync
             }
             lastPublishedSnapshot = stamped
             _state.value = stamped
@@ -964,7 +973,8 @@ internal class SyncCoordinator(
         }
         val nuxActive = hasHaveProvider || wireHave.isNotEmpty()
         val needsAnswersRefresh = !wireOmittedHave && (
-            batch.state.answersOmittedHave ||
+            hasPendingReconciledSync() ||
+                batch.state.answersOmittedHave ||
                 haveMap != batch.state.answersHave ||
                 (nuxActive && batch.state.answersSyncSequence == 0uL) ||
                 ((nuxActive || effectiveOpen) &&
@@ -1021,14 +1031,13 @@ internal class SyncCoordinator(
                 checkGeneration(generation)
                 val inlineBlobs = response.blobs
                 val blobHandler = if (!inlineBlobs.isNullOrEmpty()) currentInlineBlobHandler() else null
-                val ingestionFence = if (blobHandler != null && !inlineBlobs.isNullOrEmpty()) {
-                    CompletableDeferred<Unit>().also { fence ->
-                        synchronized(stateLock) {
-                            pendingBlobIngestion = fence
-                        }
+                // Always fence snapshot reads across SQLite commit, optional inline blob ingestion,
+                // counted-event reconciliation, and state publication so readers never observe an
+                // uncommitted reconciliation flag even when no inline blobs were present.
+                val ingestionFence = CompletableDeferred<Unit>().also { fence ->
+                    synchronized(stateLock) {
+                        pendingBlobIngestion = fence
                     }
-                } else {
-                    null
                 }
                 try {
                     val committed = store.applySyncResponseAndAcknowledge(
@@ -1044,30 +1053,29 @@ internal class SyncCoordinator(
                     }
                     val promoted = runCatching { store.reconcileEdgeEventsWithPublished() }.getOrDefault(0)
                     val remainingAfterReconcile = store.pendingSyncItemCount()
-                    val madeProgress = batch.items.lastOrNull()?.let { response.taken >= it.n } ?: false
-                    val shouldFollowUpOpen = loop.omitHaveNeedsOpenFollowUp && open
-                    val willContinueReconcile =
-                        (remainingAfterReconcile > 0 && (madeProgress || isBootstrapEmptySync || promoted > 0)) ||
-                            (shouldFollowUpOpen && remainingAfterReconcile == 0)
-                    val pendingFlag = synchronized(stateLock) {
-                        if (!isEmptyBootstrapOnly) {
-                            pendingReconciledSync = willContinueReconcile
+                    synchronized(stateLock) {
+                        if (promoted > 0) {
+                            markPromotedReconciliationLocked(committed.snapshot.answersSyncSequence)
+                        } else if (pendingReconciledSync &&
+                            !isEmptyBootstrapOnly &&
+                            remainingAfterReconcile == 0 &&
+                            !committed.snapshot.answersOmittedHave &&
+                            committed.snapshot.answersSyncSequence > promotedReconciliationBarrierAnswersSeq
+                        ) {
+                            pendingReconciledSync = false
+                            promotedReconciliationBarrierAnswersSeq = 0uL
                         }
-                        pendingReconciledSync
                     }
-                    committed.snapshot.pendingReconciledSync = pendingFlag
                     publish(committed.snapshot)
                     startupMetrics?.markSyncFinished()
                     committed to promoted
                 } finally {
-                    if (ingestionFence != null) {
-                        synchronized(stateLock) {
-                            if (pendingBlobIngestion === ingestionFence) {
-                                pendingBlobIngestion = null
-                            }
+                    synchronized(stateLock) {
+                        if (pendingBlobIngestion === ingestionFence) {
+                            pendingBlobIngestion = null
                         }
-                        ingestionFence.complete(Unit)
                     }
+                    ingestionFence.complete(Unit)
                 }
             }
             loop.totalAcknowledgedEvents += applied.acknowledgedEventCount
@@ -1234,12 +1242,17 @@ internal class SyncCoordinator(
                         etag = fetched.etag,
                         installId = install.installId,
                     )
+                    if (updated.published != null) {
+                        val promoted = store.reconcileEdgeEventsWithPublished()
+                        if (promoted > 0) {
+                            synchronized(stateLock) {
+                                markPromotedReconciliationLocked(updated.answersSyncSequence)
+                            }
+                        }
+                        classifiedViaEdge = true
+                    }
                     if (didApply) {
                         publish(updated)
-                    }
-                    if (updated.published != null) {
-                        store.reconcileEdgeEventsWithPublished()
-                        classifiedViaEdge = true
                     }
                 }
             } catch (cancelled: CancellationException) {
@@ -1258,7 +1271,13 @@ internal class SyncCoordinator(
                     emptyBootstrapOnly = true,
                     generation = generation,
                 )
-                store.reconcileEdgeEventsWithPublished()
+                val promoted = store.reconcileEdgeEventsWithPublished()
+                if (promoted > 0) {
+                    val currentAnswersSeq = store.snapshot().answersSyncSequence
+                    synchronized(stateLock) {
+                        markPromotedReconciliationLocked(currentAnswersSeq)
+                    }
+                }
             }
         }
 
@@ -1674,7 +1693,12 @@ internal class SyncCoordinator(
                             etag = result.etag,
                             installId = install.installId,
                         )
-                        runCatching { store.reconcileEdgeEventsWithPublished() }
+                        val promoted = runCatching { store.reconcileEdgeEventsWithPublished() }.getOrDefault(0)
+                        if (promoted > 0) {
+                            synchronized(stateLock) {
+                                markPromotedReconciliationLocked(updated.answersSyncSequence)
+                            }
+                        }
                         publish(updated)
                         updated.published
                     }
@@ -1722,10 +1746,15 @@ internal class SyncCoordinator(
                 }
                 checkGeneration(generation)
                 if (didApply) {
-                    publish(snapshot)
-                    withContext(NonCancellable) {
-                        runCatching { store.reconcileEdgeEventsWithPublished() }
+                    val promoted = withContext(NonCancellable) {
+                        runCatching { store.reconcileEdgeEventsWithPublished() }.getOrDefault(0)
                     }
+                    if (promoted > 0) {
+                        synchronized(stateLock) {
+                            markPromotedReconciliationLocked(snapshot.answersSyncSequence)
+                        }
+                    }
+                    publish(snapshot)
                 }
                 currentCoroutineContext().ensureActive()
                 snapshot.published
@@ -2027,6 +2056,7 @@ internal class SyncCoordinator(
             installGeneration += 1uL
             syncRetryNotBeforeMillis = null
             pendingReconciledSync = false
+            promotedReconciliationBarrierAnswersSeq = 0uL
             // Stop foreground state immediately so no new iterations start, while deferring
             // cancellation of waitJob/heartbeatJob until after the durable SQLite tombstone
             // commits so a foreground 410 does not cancel itself before persisting the wipe.
@@ -2094,6 +2124,7 @@ internal class SyncCoordinator(
                     synchronized(stateLock) {
                         locallyTombstoned = false
                         pendingReconciledSync = false
+                        promotedReconciliationBarrierAnswersSeq = 0uL
                         pendingTombstoneInstallId = null
                         outboxVersion += 1uL
                     }
