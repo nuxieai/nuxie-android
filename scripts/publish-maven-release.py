@@ -3,7 +3,6 @@
 import argparse
 import base64
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -54,8 +53,6 @@ def save(path, value, exclusive=False):
 def prepare(version, public_key, fingerprint, directory):
     if os.environ.get('NUX_RUNTIME_USE_LOCAL') != '0':
         raise ValueError('Release preparation requires NUX_RUNTIME_USE_LOCAL=0 for the public pinned runtime')
-    if os.environ.get('NUX_MACHINE_USE_LOCAL', '') not in ('', '0'):
-        raise ValueError('Release preparation cannot use NUX_MACHINE_USE_LOCAL; unset it or set NUX_MACHINE_USE_LOCAL=0')
     head = tagged_source(version)
     if not os.environ.get('NUXIE_SIGNING_KEY'):
         raise ValueError('NUXIE_SIGNING_KEY is required for release preparation')
@@ -183,25 +180,16 @@ def qualify_public(receipt_path):
         raise ValueError('Invalid deployment version')
     repository = 'https://repo.maven.apache.org/maven2'
     prefix = f'ai/nuxie/nuxie-android/{version}/nuxie-android-{version}'
-    aar_has_machine = None
     with zipfile.ZipFile(archive_path) as archive:
         for suffix in ('.aar', '.pom', '.module', '-sources.jar', '-javadoc.jar'):
             path = prefix + suffix
             expected = archive.read(path)
-            if suffix == '.aar':
-                try:
-                    with zipfile.ZipFile(io.BytesIO(expected)) as aar_archive:
-                        aar_has_machine = 'jni/arm64-v8a/libnux_machine_capi.so' in aar_archive.namelist()
-                except zipfile.BadZipFile:
-                    pass
             with urllib.request.urlopen(repository + '/' + path, timeout=60) as response:
                 actual = response.read()
             if hashlib.sha256(actual).digest() != hashlib.sha256(expected).digest():
                 raise ValueError(f'Public artifact differs from the qualified candidate: {path}')
     consumer_cmd = [sys.executable, str(ROOT / 'scripts/test-maven-consumer.py'), '--version', version,
                     '--repository', repository]
-    if aar_has_machine is not None:
-        consumer_cmd.append('--expect-machine' if aar_has_machine else '--no-expect-machine')
     with (receipt_path.parent / 'public-consumer.log').open('w') as log:
         subprocess.run(consumer_cmd, cwd=ROOT, check=True, stdout=log, stderr=subprocess.STDOUT)
     receipt['publicConsumerQualified'] = True

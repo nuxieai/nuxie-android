@@ -224,17 +224,15 @@ def module_metadata(version, directory):
                                                    "attributes": {"org.gradle.status": "release"}}, "variants": variants}
 
 
-def verify_native(aar_path, ndk, *, include_machine=False):
-    expected_libraries = ["libc++_shared.so", "libnux_capi.so", "libnuxie_runtime_android.so"]
-    if include_machine:
-        expected_libraries.append("libnux_machine_capi.so")
+def verify_native(aar_path, ndk):
+    expected_libraries = ["libnux_capi.so", "libnuxie_runtime_android.so"]
     command = [sys.executable, str(ROOT / "scripts/verify-android-release.py"), "elf-archive", str(aar_path)]
     for abi in ("arm64-v8a", "x86_64"):
         command += ["--expected-abi", abi]
     for name in expected_libraries:
         command += ["--expected-library", name]
-    if not include_machine:
-        command += ["--forbidden-library", "libnux_machine_capi.so"]
+    for forbidden in ("libc++_shared.so", "libnux_machine_capi.so"):
+        command += ["--forbidden-library", forbidden]
     subprocess.run(command, check=True)
     readers = list((ndk / "toolchains/llvm/prebuilt").glob("*/bin/llvm-readelf"))
     if len(readers) != 1:
@@ -252,13 +250,6 @@ def verify_native(aar_path, ndk, *, include_machine=False):
                 needed = re.findall(r"\(NEEDED\).*?\[(.*?)\]", dynamic)
                 if "libnux_capi.so" not in needed or any("/" in value for value in needed):
                     raise ValueError("JNI adapter must link the runtime by its portable library name")
-                if include_machine:
-                    machine_path = Path(temporary) / (abi + "-machine.so")
-                    machine_path.write_bytes(archive.read(f"jni/{abi}/libnux_machine_capi.so"))
-                    machine_dynamic = subprocess.check_output([str(readers[0]), "--dynamic", str(machine_path)], text=True)
-                    machine_needed = re.findall(r"\(NEEDED\).*?\[(.*?)\]", machine_dynamic)
-                    if any("/" in value for value in machine_needed):
-                        raise ValueError("NuxMachine library must link dependencies by portable library names")
 
 
 def verify_manifest(aar_path):
@@ -373,36 +364,21 @@ def publish_directory(staging, destination):
         shutil.rmtree(backup)
 
 
-def validate_machine_prepare_env(release_prepare):
-    machine_local = os.environ.get("NUX_MACHINE_USE_LOCAL", "")
-    if machine_local not in ("", "0", "1"):
-        raise ValueError("NUX_MACHINE_USE_LOCAL must be unset, 1 or 0")
-    if release_prepare and machine_local == "1":
-        raise ValueError("Signed or source-addressed Maven preparation cannot use NUX_MACHINE_USE_LOCAL=1; unset NUX_MACHINE_USE_LOCAL or set NUX_MACHINE_USE_LOCAL=0")
-
-
 def prepare(args):
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?", args.maven_version):
         raise ValueError("Expected a Maven version without path characters")
     release_prepare = bool(args.sign or re.search(r"-[0-9a-f]{40}$", args.maven_version))
     if release_prepare and os.environ.get("NUX_RUNTIME_USE_LOCAL") != "0":
         raise ValueError("Signed or source-addressed Maven preparation requires NUX_RUNTIME_USE_LOCAL=0 for the published pinned runtime")
-    validate_machine_prepare_env(release_prepare)
     revision, dirty = source_identity(args.maven_version, args.sign)
     _, ndk = toolchain()
     bazel("build", *TARGETS.values())
     inputs = {suffix: artifact(label) for suffix, label in TARGETS.items()}
     provenance = json.loads(artifact("@nuxie_runtime_android//:provenance.json").read_text())
-    machine_provenance = json.loads(artifact("@nuxie_machine_android//:provenance.json").read_text())
     if provenance["mode"] != "published" and release_prepare:
         raise ValueError("Signed or source-addressed Maven preparation requires the published pinned runtime")
-    machine_mode = machine_provenance.get("mode")
-    if machine_mode not in ("none", "published", "local"):
-        raise ValueError(f"Unexpected NuxMachine provenance mode: {machine_mode!r}")
-    if machine_mode == "local" and release_prepare:
-        raise ValueError("Signed or source-addressed Maven preparation cannot use a locally staged NuxMachine")
     verify_api(inputs[".aar"])
-    verify_native(inputs[".aar"], ndk, include_machine=machine_mode != "none")
+    verify_native(inputs[".aar"], ndk)
     license_data = (ROOT / "LICENSE").read_bytes()
     if source_identity(args.maven_version, args.sign) != (revision, dirty):
         raise ValueError("SDK source identity changed during preparation")
@@ -420,8 +396,6 @@ def prepare(args):
         if args.sign:
             if provenance["mode"] != "published":
                 raise ValueError("Signed releases must use the published pinned runtime")
-            if machine_mode == "local":
-                raise ValueError("Signed releases cannot use a locally staged NuxMachine")
             sign(staging, products)
         for path in list(staging.iterdir()):
             for algorithm in ("md5", "sha1", "sha256", "sha512"):
@@ -442,8 +416,6 @@ def prepare(args):
             manifest = {"schemaVersion": 1, "sdk": "android", "sourceRevision": revision,
                         "sourceDirty": dirty, "runtime": provenance,
                         "maven": {"groupId": GROUP, "artifactId": ARTIFACT, "version": args.maven_version, "repository": "."}, "artifacts": records}
-            if machine_mode != "none":
-                manifest["machine"] = machine_provenance
             temporary_manifest = output / ".sdk-artifacts.json.tmp"
             temporary_manifest.write_text(json.dumps(manifest, indent=2) + "\n")
             temporary_manifest.replace(output / "sdk-artifacts.json")
@@ -508,11 +480,8 @@ def pool_dispatch(args):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from pool import dispatch
     if (os.environ.get('_NUXIE_POOL_NESTED') == '1' or os.environ.get('NUXIE_HOMELAB') == '0'
-            or os.environ.get('NUXIE_EXECUTION') == 'local' or os.environ.get('NUXIE_CI_RUNNER_POLICY_VERSION') == '2'
-            or os.environ.get('NUX_MACHINE_USE_LOCAL', '') not in ('', '0')): return None
+            or os.environ.get('NUXIE_EXECUTION') == 'local' or os.environ.get('NUXIE_CI_RUNNER_POLICY_VERSION') == '2'): return None
     if args.command == 'prepare':
-        release_prepare = bool(args.sign or re.search(r"-[0-9a-f]{40}$", args.maven_version))
-        validate_machine_prepare_env(release_prepare)
         identity = source_identity(args.maven_version, args.sign)
         state = ROOT / '.nuxie'; state.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=state, prefix='sdk-prepare-') as temporary:
@@ -547,11 +516,8 @@ def publish_prepared(args, incoming, identity):
         raise ValueError('Prepared SDK source identity mismatch')
     if receipt.get('maven', {}).get('version') != args.maven_version:
         raise ValueError('Prepared Maven version mismatch')
-    release_prepare = bool(args.sign or re.search(r"-[0-9a-f]{40}$", args.maven_version))
     if args.sign and receipt.get('runtime', {}).get('mode') != 'published':
         raise ValueError('Signed releases must use the published pinned runtime')
-    if release_prepare and receipt.get('machine', {}).get('mode') == 'local':
-        raise ValueError('Signed or source-addressed Maven preparation cannot use a locally staged NuxMachine')
     coordinate = Path('ai/nuxie/nuxie-android') / args.maven_version
     for item in receipt['artifacts']:
         relative = Path(item['path'])
@@ -632,8 +598,7 @@ def main():
             bazel("build", "//:sdk_aar", "//:example_app_debug", "//:sdk_instrumentation_apk")
             sdk_aar_path = artifact("//:sdk_aar")
             verify_api(sdk_aar_path)
-            machine_provenance = json.loads(artifact("@nuxie_machine_android//:provenance.json").read_text())
-            verify_native(sdk_aar_path, ndk, include_machine=machine_provenance.get("mode") != "none")
+            verify_native(sdk_aar_path, ndk)
             # These are independent compatibility oracles for the reviewed
             # public API dump, Android lint policy and AGP packaging contract.
             gradle(":nuxie-android:test", ":nuxie-android:apiCheck", ":nuxie-android:lint", ":nuxie-compose:test", ":nuxie-compose:apiCheck", ":nuxie-compose:lint", ":example-app:assembleDebug", "verifyAndroidReleaseArtifacts")

@@ -167,7 +167,6 @@ def dispatch(mode, arguments, *, output=None, command=None, input_files=None, en
 def _dispatch(mode, arguments, *, output=None, command=None, input_files=None, environment=None, selected_platform=None, selected_device=None, _stack=None):
     if (os.environ.get('_NUXIE_POOL_NESTED') == '1' or os.environ.get('NUXIE_HOMELAB') == '0'
             or os.environ.get('NUXIE_EXECUTION') == 'local' or os.environ.get('NUXIE_CI_RUNNER_POLICY_VERSION') == '2'
-            or os.environ.get('NUX_MACHINE_USE_LOCAL', '') not in ('', '0')
             or '--help' in arguments or '-h' in arguments): return None
     if mode == 'gradle':
         tasks = gradle_tasks(arguments)
@@ -176,7 +175,7 @@ def _dispatch(mode, arguments, *, output=None, command=None, input_files=None, e
         if caller_gradle_context(arguments): return None
         # These explicitly address the caller's dependency cache or Maven home.
         if '--offline' in arguments or any(task.endswith('ToMavenLocal') for task in tasks): return None
-        if (tasks and all(value in ('clean', 'fetch', 'runtimeFetch', 'machineFetch') for value in tasks)) or '--stop' in arguments: return None
+        if (tasks and all(value in ('clean', 'fetch', 'runtimeFetch') for value in tasks)) or '--stop' in arguments: return None
     helper = Path.home() / '.local/share/nuxie-homelab/sdk-task.py'
     configured = (Path.home() / '.config/nuxie/homelab-cluster.json').is_file()
     if not helper.is_file():
@@ -244,9 +243,8 @@ def _dispatch(mode, arguments, *, output=None, command=None, input_files=None, e
                 input_files[name] = source
         repository = ROOT / 'build/maven-repository'
         if repository.is_dir(): input_files['build/maven-repository'] = repository
-        if any(a.rsplit(':', 1)[-1] in ('fetch', 'runtimeFetch', 'machineFetch') for a in args):
+        if any(a.rsplit(':', 1)[-1] in ('fetch', 'runtimeFetch') for a in args):
             names['runtime/prebuilt'] = ROOT / 'runtime/prebuilt'
-            names['runtime/machine-prebuilt'] = ROOT / 'runtime/machine-prebuilt'
         if any(a.rsplit(':', 1)[-1] == 'apiDump' for a in args):
             names['nuxie-android/api/nuxie-android.api'] = ROOT / 'nuxie-android/api/nuxie-android.api'
             names['nuxie-compose/api/nuxie-compose.api'] = ROOT / 'nuxie-compose/api/nuxie-compose.api'

@@ -71,10 +71,7 @@ android {
 
   // runtimeFetch verifies the staged engine in runtime/prebuilt by default.
   // Set NUX_RUNTIME_USE_LOCAL=0 to fetch the pin in runtime/artifact.json.
-  // machineFetch packages libnux_machine_capi.so from runtime/machine-prebuilt
-  // when runtime/machine-artifact.json is pinned or NUX_MACHINE_USE_LOCAL=1.
   val runtimePrebuilt = rootProject.file("runtime/prebuilt")
-  val machinePrebuilt = rootProject.file("runtime/machine-prebuilt")
   externalNativeBuild {
     cmake {
       path = file("src/main/cpp/CMakeLists.txt")
@@ -83,7 +80,6 @@ android {
   }
   sourceSets.getByName("main") {
     jniLibs.srcDir(runtimePrebuilt.resolve("jniLibs"))
-    jniLibs.srcDir(machinePrebuilt.resolve("jniLibs"))
   }
   sourceSets.getByName("test") {
     // Give the dedicated host-only source tree friend access to SDK internals
@@ -142,10 +138,6 @@ val releaseSigningKey = providers.environmentVariable("NUXIE_SIGNING_KEY")
 fun requirePublishedRuntime() {
   check(providers.environmentVariable("NUX_RUNTIME_USE_LOCAL").orNull == "0") {
     "Release publishing requires NUX_RUNTIME_USE_LOCAL=0 for the pinned runtime."
-  }
-  val machineLocal = providers.environmentVariable("NUX_MACHINE_USE_LOCAL").orNull.orEmpty()
-  check(machineLocal == "" || machineLocal == "0") {
-    "Release publishing cannot use NUX_MACHINE_USE_LOCAL=$machineLocal; unset NUX_MACHINE_USE_LOCAL or set NUX_MACHINE_USE_LOCAL=0."
   }
 }
 tasks.withType<AbstractPublishToMaven>().configureEach {

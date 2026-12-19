@@ -61,10 +61,10 @@ write_artifact_set() {
   local digest
 
   local artifacts=(
+    'THIRD_PARTY_NOTICES.md'
     'include/nux_capi.generated.h'
-    'jniLibs/arm64-v8a/libc++_shared.so'
+    'include/nux_machine.h'
     'jniLibs/arm64-v8a/libnux_capi.so'
-    'jniLibs/x86_64/libc++_shared.so'
     'jniLibs/x86_64/libnux_capi.so'
   )
 

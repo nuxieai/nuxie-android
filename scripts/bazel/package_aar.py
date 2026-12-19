@@ -8,8 +8,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 
 ABIS = ("arm64-v8a", "x86_64")
-RUNTIME_LIBRARIES = ("libc++_shared.so", "libnux_capi.so")
-MACHINE_LIBRARIES = ("libnux_machine_capi.so",)
+RUNTIME_LIBRARIES = ("libnux_capi.so",)
 
 
 def write_zip(output, entries):
@@ -21,7 +20,7 @@ def write_zip(output, entries):
             archive.writestr(info, data)
 
 
-def aar(base, lint, consumer_rules, shims, runtime, output, machine=()):
+def aar(base, lint, consumer_rules, shims, runtime, output):
     with zipfile.ZipFile(base) as archive:
         entries = {name: archive.read(name) for name in archive.namelist() if not name.endswith("/")}
     for name in ("AndroidManifest.xml", "classes.jar", "R.txt"):
@@ -46,18 +45,6 @@ def aar(base, lint, consumer_rules, shims, runtime, output, machine=()):
         actual.add(name)
     if actual != expected:
         raise ValueError(f"Incomplete pinned runtime library set: {sorted(expected - actual)}")
-    if machine:
-        expected_machine = {f"{abi}/{name}" for abi in ABIS for name in MACHINE_LIBRARIES}
-        actual_machine = set()
-        for path in machine:
-            path = Path(path)
-            name = path.parent.name + "/" + path.name
-            if name not in expected_machine or name in actual_machine:
-                raise ValueError(f"Unexpected or duplicate machine library: {name}")
-            entries["jni/" + name] = path.read_bytes()
-            actual_machine.add(name)
-        if actual_machine != expected_machine:
-            raise ValueError(f"Incomplete machine library set: {sorted(expected_machine - actual_machine)}")
     shim_paths = {}
     for item in shims:
         abi, path = item.split("=", 1)
@@ -91,7 +78,6 @@ def main():
     for name in ("base", "lint", "consumer-rules", "output"):
         archive.add_argument("--" + name, type=Path, required=True)
     archive.add_argument("--runtime", action="append", default=[])
-    archive.add_argument("--machine", action="append", default=[])
     archive.add_argument("--shim", action="append", default=[])
     source = commands.add_parser("sources")
     source.add_argument("--output", type=Path, required=True)
@@ -112,7 +98,7 @@ def main():
     directory.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "aar":
-        aar(args.base, args.lint, args.consumer_rules, args.shim, args.runtime, args.output, machine=args.machine)
+        aar(args.base, args.lint, args.consumer_rules, args.shim, args.runtime, args.output)
     elif args.command == "sources":
         sources(args.sources, args.output)
     elif args.command == "directory":

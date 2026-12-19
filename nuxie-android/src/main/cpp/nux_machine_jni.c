@@ -408,7 +408,12 @@ static const MachineApi *ensure_machine_api(void) {
   if (!g_machine_api.ready && !g_machine_probed) {
     g_machine_probed = true;
     if (!populate_machine_api_locked(g_machine_handle)) {
-      void *loaded = dlopen("libnux_machine_capi.so", RTLD_NOW | RTLD_LOCAL);
+#ifdef __ANDROID__
+      // Android packages unified nux-capi + nux-machine-capi into libnux_capi.so.
+      void *loaded = dlopen("libnux_capi.so", RTLD_NOLOAD | RTLD_LAZY);
+      if (loaded == NULL) {
+        loaded = dlopen("libnux_capi.so", RTLD_NOW | RTLD_LOCAL);
+      }
       if (loaded != NULL) {
         if (populate_machine_api_locked(loaded)) {
           g_machine_handle = loaded;
@@ -416,6 +421,7 @@ static const MachineApi *ensure_machine_api(void) {
           dlclose(loaded);
         }
       }
+#endif
     }
   }
   const MachineApi *result = g_machine_api.ready ? &g_machine_api : NULL;

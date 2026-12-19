@@ -46,7 +46,7 @@ def pipeline(environment=None):
             lane['concurrency_method'] = 'eager'
             lane['env'] = {'NUXIE_CI_RUNNER_POLICY_VERSION': '2',
                            'NUXIE_CI_RUNNER_PROFILE': 'macos-apple' if apple else 'linux-portable' if lane.get('key') == 'portable' else 'linux-native',
-                           'NUX_RUNTIME_USE_LOCAL': '0', 'NUX_MACHINE_USE_LOCAL': '0',
+                           'NUX_RUNTIME_USE_LOCAL': '0',
                            'NUXIE_BAZEL_REMOTE_CACHE_MODE': 'off', 'NUXIE_BAZEL_REMOTE_CACHE_WRITER_JSON': '',
                            'NUXIE_BAZEL_REMOTE_CACHE_CREDENTIAL_FILE': '', 'NUXIE_BAZEL_REMOTE_CACHE_ELIGIBLE': '0',
                            'CMAKE_BUILD_PARALLEL_LEVEL': '1', 'GRADLE_OPTS': '-Dorg.gradle.daemon=false -Dorg.gradle.parallel=false -Dorg.gradle.workers.max=1 '

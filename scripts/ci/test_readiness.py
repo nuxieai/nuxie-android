@@ -29,7 +29,6 @@ with open(os.environ['COMMAND_LOG'], 'a') as output:
         'command': Path(sys.argv[0]).name,
         'args': sys.argv[1:],
         'runtime_local': os.environ.get('NUX_RUNTIME_USE_LOCAL'),
-        'machine_local': os.environ.get('NUX_MACHINE_USE_LOCAL'),
     }) + '\\n')
 if sys.argv[1:2] == ['-c']: print('0.1.0')
 '''
@@ -42,12 +41,11 @@ if sys.argv[1:2] == ['-c']: print('0.1.0')
             environment = dict(os.environ, PATH=str(root / 'bin') + os.pathsep + os.environ['PATH'],
                                JAVA_HOME=str(root / 'java'), ANDROID_HOME=str(root / 'android'), COMMAND_LOG=str(log))
             environment.pop('NUX_RUNTIME_USE_LOCAL', None)
-            environment.pop('NUX_MACHINE_USE_LOCAL', None)
             environment.update(lane['env'])
             result = subprocess.run(['bash', '-c', lane['command']], cwd=root, env=environment, text=True, capture_output=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
             commands = [json.loads(line) for line in log.read_text().splitlines()]
-            self.assertTrue(all(item['runtime_local'] == '0' and item['machine_local'] == '0' for item in commands))
+            self.assertTrue(all(item['runtime_local'] == '0' for item in commands))
             self.assertEqual([item['args'] for item in commands if item['command'] == 'sdk.sh'],
                              [['test'], ['build'], ['example'], ['instrumentation'], ['prepare', '--output', 'build/maven-repository']])
             gradle = [item['args'] for item in commands if item['command'] == 'gradlew']

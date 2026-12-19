@@ -288,7 +288,7 @@ class BazelSdkPackagingTests(unittest.TestCase):
         with zipfile.ZipFile(output) as archive:
             names = {name for name in archive.namelist() if name.endswith(".so")}
             self.assertEqual(names, {f"jni/{abi}/{name}" for abi in ("arm64-v8a", "x86_64")
-                                     for name in ("libnux_capi.so", "libc++_shared.so", "libnuxie_runtime_android.so")})
+                                     for name in ("libnux_capi.so", "libnuxie_runtime_android.so")})
             self.assertEqual(archive.read("classes.jar"), b"compiled SDK jar")
             self.assertEqual(archive.read("proguard.txt"), (ROOT / "nuxie-android/consumer-rules.pro").read_bytes())
             self.assertEqual(archive.read("lint.jar"), b"compiled lint jar")
@@ -382,9 +382,6 @@ class BazelSdkPackagingTests(unittest.TestCase):
         provenance = self.directory / "provenance.json"
         provenance.write_text(json.dumps({"mode": "published", "sourceRevision": "b" * 40}))
         inputs["@nuxie_runtime_android//:provenance.json"] = provenance
-        machine_provenance = self.directory / "machine-provenance.json"
-        machine_provenance.write_text(json.dumps({"mode": "none"}))
-        inputs["@nuxie_machine_android//:provenance.json"] = machine_provenance
         output = self.directory / "prepared"
         args = SimpleNamespace(output=output, maven_version="0.2.0-" + "a" * 40, sign=False)
         with patch.object(sdk, "source_identity", return_value=("a" * 40, False)), \
