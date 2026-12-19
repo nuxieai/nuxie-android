@@ -147,6 +147,7 @@ internal data class NuxExperienceServices(
     val tracks: NuxTrackService? = null,
     val syncChannel: NuxSyncChannel? = null,
     val webSurfaceOpener: NuxWebSurfaceOpener? = null,
+    val startupMetrics: NuxStartupMetrics? = null,
 )
 
 /**

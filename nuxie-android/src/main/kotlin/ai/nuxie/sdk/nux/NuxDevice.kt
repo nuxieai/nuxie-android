@@ -523,6 +523,7 @@ internal class NuxDevice(
     private val actorDispatcher: CoroutineDispatcher,
     private val clockMillis: () -> Long = { System.currentTimeMillis() },
     private val wallClock: () -> NuxClock = { NuxClock() },
+    private val onEnded: (() -> Unit)? = null,
 ) {
     data class CopyIdentity(
         val id: ULong,
@@ -569,6 +570,7 @@ internal class NuxDevice(
         val session: NuxMachineSession,
         val sessionId: String,
         val hasPersistedHeldCopy: Boolean = false,
+        val hasUnacknowledgedPriorStart: Boolean = false,
     )
 
     private data class PendingUnretiredReports(
@@ -892,8 +894,27 @@ internal class NuxDevice(
     var ended: Boolean = false
         private set
 
+    private var endedCallbackInvoked: Boolean = false
+
     /** True when launch restored a persisted disk carrying an active server-held copy. */
     val hasPersistedHeldCopyOnLaunch: Boolean
+
+    /**
+     * True when launch restored a persisted disk carrying an unacknowledged prior start
+     * (`askIfCurrent() == null`), requiring server reconciliation before fast-launch bypass.
+     */
+    val hasUnacknowledgedPriorStartOnLaunch: Boolean
+
+    /**
+     * Dynamic flag true while a persisted unacknowledged prior start (on launch or [renew])
+     * has not yet reconciled with a live post-retirement server answer.
+     */
+    var awaitingPriorStartReconciliation: Boolean
+        private set
+
+    /** True when launch restored persisted state requiring server reconciliation before fast-launch. */
+    val hasPersistedPendingStateOnLaunch: Boolean
+        get() = hasPersistedHeldCopyOnLaunch || hasUnacknowledgedPriorStartOnLaunch
 
     var onAsked: (() -> Unit)? = null
     var onCopy: ((ByteArray, CopyIdentity?) -> Boolean)? = null
@@ -906,6 +927,8 @@ internal class NuxDevice(
         session = opened.session
         sessionId = opened.sessionId
         hasPersistedHeldCopyOnLaunch = opened.hasPersistedHeldCopy
+        hasUnacknowledgedPriorStartOnLaunch = opened.hasUnacknowledgedPriorStart
+        awaitingPriorStartReconciliation = opened.hasUnacknowledgedPriorStart
         fence = NuxDiskFence(
             sessionId = opened.sessionId,
             installId = deviceInstallId,
@@ -937,6 +960,7 @@ internal class NuxDevice(
         val created = openSession()
         var resolvedSessionId: String? = null
         var hasPersistedHeldCopy = false
+        var hasUnacknowledgedPriorStart = false
         try {
             val persisted = disk.read(kept)
             if (persisted != null) {
@@ -951,6 +975,7 @@ internal class NuxDevice(
                         created.restore(persisted)
                         resolvedSessionId = about?.sessionId
                         hasPersistedHeldCopy = runCatching { created.heldCopy() != null }.getOrDefault(false)
+                        hasUnacknowledgedPriorStart = runCatching { created.askIfCurrent() == null }.getOrDefault(false)
                         tracks?.let { activeTracks ->
                             runCatching { created.tracks() }.getOrNull()?.let { keptTracks ->
                                 if (keptTracks.isNotEmpty()) {
@@ -990,6 +1015,7 @@ internal class NuxDevice(
                 session = created,
                 sessionId = resolvedSessionId ?: UUID.randomUUID().toString().lowercase(Locale.ROOT),
                 hasPersistedHeldCopy = hasPersistedHeldCopy,
+                hasUnacknowledgedPriorStart = hasUnacknowledgedPriorStart,
             )
         } catch (error: Throwable) {
             runCatching { created.close() }
@@ -1184,6 +1210,10 @@ internal class NuxDevice(
         fence.close()
         if (edge == null) {
             runCatching { session.close() }
+        }
+        if (!endedCallbackInvoked) {
+            endedCallbackInvoked = true
+            runCatching { onEnded?.invoke() }
         }
     }
 
@@ -2281,6 +2311,7 @@ internal class NuxDevice(
         if (resetEpoch > admittedResetEpoch ||
             (resetEpoch == admittedResetEpoch && syncSequence >= admittedAnswerSequence)
         ) {
+            awaitingPriorStartReconciliation = false
             admittedAnswerSequence = syncSequence
             admittedStateSequence = if (resetEpoch > admittedResetEpoch) {
                 stateSequence
@@ -3725,6 +3756,7 @@ internal class NuxDevice(
             )
             session = reopened.session
             sessionId = reopened.sessionId
+            awaitingPriorStartReconciliation = reopened.hasUnacknowledgedPriorStart
             fence.updateSessionId(reopened.sessionId)
             // Machine-held server answers are memory-only and are not restored
             // from disk; clear prior live-answer admission for the replacement

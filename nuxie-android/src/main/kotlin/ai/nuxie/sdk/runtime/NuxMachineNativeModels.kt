@@ -49,6 +49,7 @@ internal const val NUX_MACHINE_KEY_INVALID = 41
 internal const val NUX_MACHINE_SERVER_UNAVAILABLE = 42
 internal const val NUX_MACHINE_UNKNOWN_RESOURCE = 43
 internal const val NUX_MACHINE_RESOURCE_DOES_NOT_FIT = 44
+internal const val NUX_MACHINE_NOT_A_PLAN = 45
 internal const val NUX_MACHINE_JNI_UNAVAILABLE = 1000
 
 // Row kinds.
@@ -161,6 +162,12 @@ internal data class NativeMachineStartEvent(
     } else {
         NUX_MACHINE_ENTRY_SURFACE_CLIENT
     },
+)
+
+internal data class NativeMachinePlanStartEvent(
+    val event: String,
+    val place: Int,
+    val requiresServerAnswers: Boolean,
 )
 
 internal data class NativeMachineResourceInfo(
