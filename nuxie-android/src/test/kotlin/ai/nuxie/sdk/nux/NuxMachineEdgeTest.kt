@@ -97,7 +97,7 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class NuxMachineEdgeTest {
 
-    private open class FakeTypedRuntimeNative : NuxieTypedRuntimeNative {
+    internal open class FakeTypedRuntimeNative : NuxieTypedRuntimeNative {
         override val isAvailable: Boolean = true
         var emptyFileCalls = 0
         var importFileCalls = 0
