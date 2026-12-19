@@ -2065,9 +2065,10 @@ internal class SyncStore(
                         rawState.copy(
                             publishedETag = null,
                             verifiedTrustRootFingerprint = trustRootFingerprint,
-                        )
+                        ).withReconciliationFrom(rawState)
                     } else if (cachedPublished != null && rawState.verifiedTrustRootFingerprint != trustRootFingerprint) {
                         rawState.copy(verifiedTrustRootFingerprint = trustRootFingerprint)
+                            .withReconciliationFrom(rawState)
                     } else {
                         rawState
                     }
@@ -2082,7 +2083,7 @@ internal class SyncStore(
                         published = null,
                         publishedETag = null,
                         preserveCachedDisksUntilSync = true,
-                    )
+                    ).withReconciliationFrom(rawState)
                     Triple(
                         install,
                         withheld,
@@ -2113,7 +2114,7 @@ internal class SyncStore(
                         answersPublishedTag = nextAnswersTag,
                         preserveCachedDisksUntilSync = rawState.preserveCachedDisksUntilSync || dropped,
                         verifiedTrustRootFingerprint = trustRootFingerprint,
-                    )
+                    ).withReconciliationFrom(rawState)
                     if (cachedPublished.droppedDuringDecode || sanitized != rawState) {
                         persistStateLocked(db, sanitized)
                     }
@@ -2154,7 +2155,7 @@ internal class SyncStore(
                         published = verifiedHead,
                         publishedETag = null,
                         preserveCachedDisksUntilSync = true,
-                    )
+                    ).withReconciliationFrom(rawState)
                     Triple(
                         install,
                         provisional,
@@ -2248,7 +2249,7 @@ internal class SyncStore(
             answersPublishedTag = nextAnswersTag,
             preserveCachedDisksUntilSync = rawState.preserveCachedDisksUntilSync || verified.hasDroppedEntries,
             verifiedTrustRootFingerprint = trustRootFingerprint,
-        )
+        ).withReconciliationFrom(base)
         if (cachedPublished.droppedDuringDecode || sanitized != base || sanitized != rawState) {
             runCatching {
                 db.immediateTransaction {
@@ -2738,9 +2739,10 @@ internal class SyncStore(
                             preserveCachedDisksUntilSync = true,
                         )
                 } else {
-                    (runCatching { SyncStateSnapshot.fromJson(SyncJsonCodec.parseObject(stateBlob)) }.getOrNull()
-                        ?: SyncStateSnapshot(installId = install.installId, isTombstoned = install.isTombstoned))
-                        .copy(published = null, publishedETag = null, preserveCachedDisksUntilSync = true)
+                    val fallback = runCatching { SyncStateSnapshot.fromJson(SyncJsonCodec.parseObject(stateBlob)) }.getOrNull()
+                        ?: SyncStateSnapshot(installId = install.installId, isTombstoned = install.isTombstoned)
+                    fallback.copy(published = null, publishedETag = null, preserveCachedDisksUntilSync = true)
+                        .withReconciliationFrom(fallback)
                 }
             } else {
                 null
@@ -2749,7 +2751,7 @@ internal class SyncStore(
             val state = decodedState.copy(
                 installId = install.installId,
                 isTombstoned = install.isTombstoned,
-            )
+            ).withReconciliationFrom(decodedState)
             return install to state
         }
 

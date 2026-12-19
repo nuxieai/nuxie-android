@@ -592,6 +592,8 @@ internal class NuxDevice(
         val distinctId: String,
         val installId: UUID?,
         val publishedTag: String?,
+        val publishedHasDroppedEntries: Boolean,
+        val publishedIsProvisional: Boolean,
         val answersPublishedTag: String?,
         val wasPendingReconciled: Boolean,
     )
@@ -682,32 +684,47 @@ internal class NuxDevice(
      * channel / no currency ask applies). Unlike [asked], this stays `false` when launch
      * waiting settles due to timeout or sync failure so server-gated starts fail closed.
      */
-    private var admittedWithoutServerAsk: Boolean = false
+    private var admittedNoAskPending: Boolean = false
     private var admittedAnswerSequence: ULong = 0uL
     private var admittedCatalogTag: String? = null
+    private var admittedDistinctId: String? = null
     private var reconciliationBarrierSequence: ULong = 0uL
     private var latestObservedCatalogTag: String? = null
 
     /**
-     * Whether a live, catalog-current, post-reconciliation server answer has been admitted for
-     * the current machine session (or no sync channel / no server currency ask applies).
-     * Unlike [asked], this stays `false` after timeout, sync failure, session renewal, catalog
-     * tag advancement, or while promoted counted events await reconciliation.
+     * Whether a live, catalog-current, identity-scoped, post-reconciliation server answer has
+     * been admitted for the current machine session (or no sync channel / no server ask applies).
      */
     val liveAnswerAdmitted: Boolean
         get() {
-            if (admittedWithoutServerAsk) return true
-            if (admittedAnswerSequence == 0uL) return false
-            if (admittedAnswerSequence <= reconciliationBarrierSequence) return false
             val sync = deviceSync ?: return true
             val current = sync.state.value
             if (current.pendingReconciledSync || sync.hasPendingReconciledSync()) return false
+            if (admittedNoAskPending) return true
+            if (admittedAnswerSequence == 0uL) return false
+            if (admittedAnswerSequence <= reconciliationBarrierSequence) return false
+            val distinctId = admittedDistinctId
+            if (distinctId != null && !acceptsDeviceIdentity(distinctId)) return false
             val currentTag = current.published?.tag ?: latestObservedCatalogTag
             if (currentTag != null && admittedCatalogTag != null && admittedCatalogTag != currentTag) {
                 return false
             }
             return true
         }
+
+    private fun isCatalogAnswerProvenanceCurrent(
+        publishedTag: String?,
+        hasDroppedEntries: Boolean,
+        isProvisional: Boolean,
+        answersPublishedTag: String?,
+    ): Boolean {
+        if (publishedTag == null) return true
+        if (answersPublishedTag == publishedTag) return true
+        // Origin mixed-catalog sync clears `answersPublishedTag` when an unrelated malformed
+        // sibling is dropped (`published-experience-admission.json`), whereas a provisional Edge
+        // catalog inheriting an earlier untagged answer must fail closed.
+        return answersPublishedTag == null && hasDroppedEntries && !isProvisional
+    }
 
     val hasDeviceSync: Boolean
         get() = deviceSync != null
@@ -1159,10 +1176,16 @@ internal class NuxDevice(
         val reconciliationPending = snapshot.pendingReconciledSync ||
             sync.hasPendingReconciledSync() ||
             snapshot.answersSyncSequence <= reconciliationBarrierSequence
-        val catalogStale = snapshot.published?.tag != null &&
-            snapshot.answersPublishedTag != null &&
-            snapshot.answersPublishedTag != snapshot.published.tag
-        val allowFreshStartAdmission = !reconciliationPending && !catalogStale
+        if (reconciliationPending) {
+            admittedNoAskPending = false
+        }
+        val catalogCurrent = isCatalogAnswerProvenanceCurrent(
+            publishedTag = snapshot.published?.tag,
+            hasDroppedEntries = snapshot.published?.hasDroppedEntries == true,
+            isProvisional = snapshot.published?.isProvisional == true,
+            answersPublishedTag = snapshot.answersPublishedTag,
+        )
+        val allowFreshStartAdmission = !reconciliationPending && catalogCurrent
         val mayCarryActiveCopyInvalidation =
             edge != null || snapshot.answersHave[kept.experience] != null || hasPersistedHeldCopyOnLaunch
         val hasUsableAnswer = (allowFreshStartAdmission || mayCarryActiveCopyInvalidation) &&
@@ -1185,6 +1208,8 @@ internal class NuxDevice(
                         distinctId = snapDistinctId,
                         installId = snapshot.installId,
                         publishedTag = snapshot.published?.tag,
+                        publishedHasDroppedEntries = snapshot.published?.hasDroppedEntries == true,
+                        publishedIsProvisional = snapshot.published?.isProvisional == true,
                         answersPublishedTag = snapshot.answersPublishedTag,
                         wasPendingReconciled = snapshot.pendingReconciledSync,
                     )
@@ -1200,6 +1225,8 @@ internal class NuxDevice(
                     distinctId = snapDistinctId,
                     installId = snapshot.installId,
                     publishedTag = snapshot.published?.tag,
+                    publishedHasDroppedEntries = snapshot.published?.hasDroppedEntries == true,
+                    publishedIsProvisional = snapshot.published?.isProvisional == true,
                     answersPublishedTag = snapshot.answersPublishedTag,
                     wasPendingReconciled = snapshot.pendingReconciledSync,
                 )
@@ -1227,6 +1254,8 @@ internal class NuxDevice(
                         distinctId = pendingAnswer.distinctId,
                         installId = pendingAnswer.installId,
                         publishedTag = pendingAnswer.publishedTag,
+                        publishedHasDroppedEntries = pendingAnswer.publishedHasDroppedEntries,
+                        publishedIsProvisional = pendingAnswer.publishedIsProvisional,
                         answersPublishedTag = pendingAnswer.answersPublishedTag,
                         wasPendingReconciled = pendingAnswer.wasPendingReconciled,
                     )
@@ -1244,6 +1273,8 @@ internal class NuxDevice(
                     distinctId = pendingAnswer.distinctId,
                     installId = pendingAnswer.installId,
                     publishedTag = pendingAnswer.publishedTag,
+                    publishedHasDroppedEntries = pendingAnswer.publishedHasDroppedEntries,
+                    publishedIsProvisional = pendingAnswer.publishedIsProvisional,
                     answersPublishedTag = pendingAnswer.answersPublishedTag,
                     wasPendingReconciled = pendingAnswer.wasPendingReconciled,
                 )
@@ -1339,10 +1370,12 @@ internal class NuxDevice(
             val heldBeforeAsk = askSnapshot.second
             if (askBytes == null) {
                 if (askTicket != ticket) return false
-                markLiveAnswerAdmitted()
+                markLiveAnswerAdmitted(noAskPending = true)
                 askSettled()
                 return true
             }
+            // The machine resumed asking for currency: expire any prior temporary no-ask admission.
+            admittedNoAskPending = false
             if (askTicket != ticket) return false
             val open = appHere()
             // Reuse an already-fresh live `/v1/sync` snapshot (e.g. Frame-0 single bootstrap sync)
@@ -1456,10 +1489,13 @@ internal class NuxDevice(
             val fetchedReconciliationPending = snapshot.pendingReconciledSync ||
                 sync.hasPendingReconciledSync() ||
                 snapshot.answersSyncSequence <= reconciliationBarrierSequence
-            val fetchedCatalogStale = snapshot.published?.tag != null &&
-                snapshot.answersPublishedTag != null &&
-                snapshot.answersPublishedTag != snapshot.published.tag
-            val fetchedAllowsFreshStart = !fetchedReconciliationPending && !fetchedCatalogStale
+            val fetchedCatalogCurrent = isCatalogAnswerProvenanceCurrent(
+                publishedTag = snapshot.published?.tag,
+                hasDroppedEntries = snapshot.published?.hasDroppedEntries == true,
+                isProvisional = snapshot.published?.isProvisional == true,
+                answersPublishedTag = snapshot.answersPublishedTag,
+            )
+            val fetchedAllowsFreshStart = !fetchedReconciliationPending && fetchedCatalogCurrent
             if (!snapshot.isTombstoned &&
                 !(!fetchedAllowsFreshStart && heldBeforeAsk == null) &&
                 snapshot.distinctId != null &&
@@ -1521,6 +1557,7 @@ internal class NuxDevice(
                     markLiveAnswerAdmitted(
                         syncSequence = snapshot.answersSyncSequence,
                         catalogTag = snapshot.published?.tag,
+                        distinctId = snapshot.distinctId,
                     )
                 }
                 letGoIfDone()
@@ -1572,6 +1609,8 @@ internal class NuxDevice(
                     distinctId = deferred.distinctId,
                     installId = deferred.installId,
                     publishedTag = deferred.publishedTag,
+                    publishedHasDroppedEntries = deferred.publishedHasDroppedEntries,
+                    publishedIsProvisional = deferred.publishedIsProvisional,
                     answersPublishedTag = deferred.answersPublishedTag,
                     wasPendingReconciled = deferred.wasPendingReconciled,
                 )
@@ -1588,6 +1627,8 @@ internal class NuxDevice(
                     distinctId = deferred.distinctId,
                     installId = deferred.installId,
                     publishedTag = deferred.publishedTag,
+                    publishedHasDroppedEntries = deferred.publishedHasDroppedEntries,
+                    publishedIsProvisional = deferred.publishedIsProvisional,
                     answersPublishedTag = deferred.answersPublishedTag,
                     wasPendingReconciled = deferred.wasPendingReconciled,
                 )
@@ -1654,24 +1695,37 @@ internal class NuxDevice(
         distinctId: String,
         installId: UUID?,
         publishedTag: String?,
+        publishedHasDroppedEntries: Boolean,
+        publishedIsProvisional: Boolean,
         answersPublishedTag: String?,
         wasPendingReconciled: Boolean,
     ) {
         fun canAdmitFreshStartNow(): Boolean {
             if (wasPendingReconciled) return false
             if (syncSequence <= reconciliationBarrierSequence) return false
+            if (!acceptsDeviceIdentity(distinctId)) return false
             val sync = deviceSync
             if (sync != null) {
                 val current = sync.state.value
                 if (current.pendingReconciledSync || sync.hasPendingReconciledSync()) return false
                 val currentTag = current.published?.tag ?: latestObservedCatalogTag
                 if (currentTag != null && publishedTag != null && publishedTag != currentTag) return false
-                if (currentTag != null && answersPublishedTag != null && answersPublishedTag != currentTag) return false
+                if (!isCatalogAnswerProvenanceCurrent(
+                        publishedTag = currentTag ?: publishedTag,
+                        hasDroppedEntries = current.published?.hasDroppedEntries ?: publishedHasDroppedEntries,
+                        isProvisional = current.published?.isProvisional ?: publishedIsProvisional,
+                        answersPublishedTag = answersPublishedTag,
+                    )
+                ) {
+                    return false
+                }
             }
-            if (publishedTag != null && answersPublishedTag != null && answersPublishedTag != publishedTag) {
-                return false
-            }
-            return true
+            return isCatalogAnswerProvenanceCurrent(
+                publishedTag = publishedTag,
+                hasDroppedEntries = publishedHasDroppedEntries,
+                isProvisional = publishedIsProvisional,
+                answersPublishedTag = answersPublishedTag,
+            )
         }
         fun scopeStillValid(): Boolean {
             if (ended || refused || askUnderWay || standing != NuxCallDeliveryGate.Standing.SETTLED) {
@@ -1721,6 +1775,7 @@ internal class NuxDevice(
                         markLiveAnswerAdmitted(
                             syncSequence = syncSequence,
                             catalogTag = publishedTag,
+                            distinctId = distinctId,
                         )
                     }
                 }
@@ -1753,13 +1808,20 @@ internal class NuxDevice(
         }
     }
 
-    private fun markLiveAnswerAdmitted(syncSequence: ULong? = null, catalogTag: String? = null) {
+    private fun markLiveAnswerAdmitted(
+        syncSequence: ULong? = null,
+        catalogTag: String? = null,
+        distinctId: String? = null,
+        noAskPending: Boolean = false,
+    ) {
         val wasAdmitted = liveAnswerAdmitted
-        if (syncSequence == null) {
-            admittedWithoutServerAsk = true
-        } else if (syncSequence >= admittedAnswerSequence) {
+        if (noAskPending) {
+            admittedNoAskPending = true
+        } else if (syncSequence != null && syncSequence >= admittedAnswerSequence) {
+            admittedNoAskPending = false
             admittedAnswerSequence = syncSequence
             admittedCatalogTag = catalogTag
+            admittedDistinctId = distinctId
         }
         if (!wasAdmitted && liveAnswerAdmitted && asked) {
             onAsked?.invoke()
@@ -3136,9 +3198,10 @@ internal class NuxDevice(
             session = reopened.session
             sessionId = reopened.sessionId
             fence.updateSessionId(reopened.sessionId)
-            admittedWithoutServerAsk = false
+            admittedNoAskPending = false
             admittedAnswerSequence = 0uL
             admittedCatalogTag = null
+            admittedDistinctId = null
             lastAppliedAnswer = null
             latestReceivedAnswerSequence = 0uL
             deferredExternalAnswer = null

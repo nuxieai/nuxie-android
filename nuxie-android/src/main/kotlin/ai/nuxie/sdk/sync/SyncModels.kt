@@ -1761,6 +1761,11 @@ internal data class SyncStateSnapshot(
      */
     internal var promotedReconciliationMaxSeq: Long = 0L
 
+    internal fun withReconciliationFrom(source: SyncStateSnapshot): SyncStateSnapshot = apply {
+        pendingReconciledSync = source.pendingReconciledSync
+        promotedReconciliationMaxSeq = source.promotedReconciliationMaxSeq
+    }
+
     val isGone: Boolean
         get() = isTombstoned
 
