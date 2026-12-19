@@ -350,7 +350,6 @@ val runtimeFetch by tasks.registering {
   // the task's content-integrity freshness check instead.
 
   doLast {
-    cleanupRetiredMachinePrebuilt()
     val budget = readJsonObject(runtimeSizeBudget)
     val maximumBytes = (budget["maximumBytes"] as? Number)?.toLong()?.takeIf { it > 0L }
       ?: throw GradleException("runtime/size-budget.json must contain a positive 'maximumBytes' number.")
@@ -365,6 +364,7 @@ val runtimeFetch by tasks.registering {
     }
     if (selection.result.get().exitValue != 0) throw GradleException(selection.standardError.asText.get().trim())
     if (selection.standardOutput.asText.get().trim() == "local") {
+      cleanupRetiredMachinePrebuilt()
       logger.lifecycle("Using locally staged Nuxie runtime from runtime/prebuilt/.")
       return@doLast
     }
@@ -408,6 +408,7 @@ val runtimeFetch by tasks.registering {
       maximumBytes,
     )
     if (reuseFailure == null) {
+      cleanupRetiredMachinePrebuilt()
       logger.lifecycle("Using verified Nuxie runtime $release from runtime/prebuilt/.")
       return@doLast
     }
@@ -477,6 +478,7 @@ val runtimeFetch by tasks.registering {
         throw error
       }
       deleteRecursively(backupDirectory)
+      cleanupRetiredMachinePrebuilt()
       logger.lifecycle(
         "Verified and extracted Nuxie runtime $release " +
           "(${artifactSize(prebuiltPath, requiredRuntimeArtifacts, "Runtime")} / $maximumBytes bytes).",
