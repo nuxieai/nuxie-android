@@ -15,8 +15,6 @@ import zipfile
 def bundle(repository, version, public_key, fingerprint, output):
     if os.environ.get('NUX_RUNTIME_USE_LOCAL') != '0':
         raise ValueError('Release bundles require NUX_RUNTIME_USE_LOCAL=0 for the public pinned runtime')
-    if os.environ.get('NUX_MACHINE_USE_LOCAL', '') not in ('', '0'):
-        raise ValueError('Release bundles cannot use NUX_MACHINE_USE_LOCAL; unset it or set NUX_MACHINE_USE_LOCAL=0')
     if not re.fullmatch(r'\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?', version):
         raise ValueError('Expected a release version, such as 0.1.0 or 0.1.0-alpha.1')
     if version.endswith('-SNAPSHOT'):

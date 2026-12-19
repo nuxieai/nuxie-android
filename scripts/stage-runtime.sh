@@ -69,11 +69,11 @@ if [[ "${BUILD_SOURCE_REVISION}" != "${SOURCE_REVISION}" ]]; then
 fi
 
 SOURCE_ARTIFACTS=(
+  "${RUNTIME_PREBUILT}/THIRD_PARTY_NOTICES.md"
   "${RUNTIME_PREBUILT}/include/nux_capi.generated.h"
+  "${RUNTIME_PREBUILT}/include/nux_machine.h"
   "${RUNTIME_PREBUILT}/jniLibs/arm64-v8a/libnux_capi.so"
-  "${RUNTIME_PREBUILT}/jniLibs/arm64-v8a/libc++_shared.so"
   "${RUNTIME_PREBUILT}/jniLibs/x86_64/libnux_capi.so"
-  "${RUNTIME_PREBUILT}/jniLibs/x86_64/libc++_shared.so"
 )
 for artifact in "${SOURCE_ARTIFACTS[@]}"; do
   if [[ ! -f "${artifact}" ]]; then
@@ -99,17 +99,17 @@ recover_on_exit() {
 }
 trap recover_on_exit EXIT
 
-cp "${SOURCE_ARTIFACTS[0]}" "${STAGED}/include/nux_capi.generated.h"
-cp "${SOURCE_ARTIFACTS[1]}" "${STAGED}/jniLibs/arm64-v8a/libnux_capi.so"
-cp "${SOURCE_ARTIFACTS[2]}" "${STAGED}/jniLibs/arm64-v8a/libc++_shared.so"
-cp "${SOURCE_ARTIFACTS[3]}" "${STAGED}/jniLibs/x86_64/libnux_capi.so"
-cp "${SOURCE_ARTIFACTS[4]}" "${STAGED}/jniLibs/x86_64/libc++_shared.so"
+cp "${SOURCE_ARTIFACTS[0]}" "${STAGED}/THIRD_PARTY_NOTICES.md"
+cp "${SOURCE_ARTIFACTS[1]}" "${STAGED}/include/nux_capi.generated.h"
+cp "${SOURCE_ARTIFACTS[2]}" "${STAGED}/include/nux_machine.h"
+cp "${SOURCE_ARTIFACTS[3]}" "${STAGED}/jniLibs/arm64-v8a/libnux_capi.so"
+cp "${SOURCE_ARTIFACTS[4]}" "${STAGED}/jniLibs/x86_64/libnux_capi.so"
 
 REQUIRED_ARTIFACTS=(
+  "THIRD_PARTY_NOTICES.md"
   "include/nux_capi.generated.h"
-  "jniLibs/arm64-v8a/libc++_shared.so"
+  "include/nux_machine.h"
   "jniLibs/arm64-v8a/libnux_capi.so"
-  "jniLibs/x86_64/libc++_shared.so"
   "jniLibs/x86_64/libnux_capi.so"
 )
 for relative_path in "${REQUIRED_ARTIFACTS[@]}"; do
@@ -137,6 +137,8 @@ if [[ -e "${DEST}" ]]; then mv -- "${DEST}" "${BACKUP}"; fi
 mv -- "${STAGED}" "${DEST}"
 mv -- "${LOCAL_PROVENANCE}" "${RUNTIME_DIR}/local-artifact.json"
 rm -rf -- "${BACKUP}"
+# Remove any retired pre-cutover machine-prebuilt directory.
+rm -rf -- "${RUNTIME_DIR}/machine-prebuilt" "${RUNTIME_DIR}/local-machine-artifact.json"
 trap - EXIT
 
-echo "Staged nux_capi prebuilts (with libc++_shared.so) from ${SRC}."
+echo "Staged unified nux_capi prebuilts from ${SRC}."

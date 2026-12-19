@@ -21,8 +21,8 @@ cc_binary(
         "nuxie-android/src/main/cpp/nuxie_jni_attachment.c",
     ] + glob(["nuxie-android/src/main/cpp/*.h"]),
     defines = ["NUX_CAPI_ANDROID_VULKAN", "NUX_CAPI_ANDROID_AUTHORED_WGSL"],
-    copts = ["-O2"],
-    linkopts = ["-landroid", "-ljnigraphics", "-llog", "-Wl,-z,max-page-size=16384", "-Wl,-soname,libnuxie_runtime_android.so"],
+    copts = ["-Oz"],
+    linkopts = ["-landroid", "-ljnigraphics", "-llog", "-Wl,-z,max-page-size=16384", "-Wl,--strip-all", "-Wl,-soname,libnuxie_runtime_android.so"],
     linkshared = True,
     deps = ["@nuxie_runtime_android//:capi"],
     target_compatible_with = ["@platforms//os:android"],
@@ -73,7 +73,6 @@ sdk_aar(
     lint = ":lint",
     shim = ":libnuxie_runtime_android.so",
     runtime = "@nuxie_runtime_android//:jni_libraries",
-    machine = "@nuxie_machine_android//:jni_libraries",
     consumer_rules = "nuxie-android/consumer-rules.pro",
 )
 

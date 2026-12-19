@@ -6,64 +6,13 @@ of a remotely published release; no project dependency or manual SDK dependency
 list is used. Requires Python 3.11+ and the Android SDK.
 """
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
-import re
-import sys
 import subprocess
 import tomllib
-import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
-
-
-def declared_sdk_version(root):
-    values = re.findall(r'^version = "([^"]+)"$', (root / 'build.gradle.kts').read_text(), re.MULTILINE)
-    if len(values) != 1:
-        raise RuntimeError('Expected one canonical SDK version in build.gradle.kts')
-    return values[0]
-
-
-def _file_sha256(path):
-    hasher = hashlib.sha256()
-    with path.open('rb') as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-            hasher.update(chunk)
-    return hasher.hexdigest()
-
-
-def resolve_expect_machine(root, version, repository, explicit=None):
-    if explicit is not None:
-        return explicit
-    if repository.startswith('file:'):
-        repo_dir = Path(urllib.parse.unquote(urllib.parse.urlsplit(repository).path))
-        receipt_path = repo_dir / 'sdk-artifacts.json'
-        if receipt_path.is_file():
-            receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
-            if receipt.get('maven', {}).get('version') == version:
-                aar_rel = f'ai/nuxie/nuxie-android/{version}/nuxie-android-{version}.aar'
-                aar_path = repo_dir / aar_rel
-                aar_entry = next(
-                    (item for item in receipt.get('artifacts', []) if item.get('path') == aar_rel),
-                    None,
-                )
-                if (
-                    aar_entry is not None
-                    and aar_path.is_file()
-                    and aar_path.stat().st_size == aar_entry.get('size')
-                    and _file_sha256(aar_path) == aar_entry.get('sha256')
-                ):
-                    return receipt.get('machine', {}).get('mode') in ('published', 'local')
-    if version == declared_sdk_version(root):
-        sys.path.insert(0, str(root / 'scripts/bazel'))
-        import machine_artifacts
-        return machine_artifacts.validate_pin(root / 'runtime/machine-artifact.json')
-    raise RuntimeError(
-        'Pass --expect-machine or --no-expect-machine when qualifying a non-current Maven version '
-        'without a matching local sdk-artifacts.json receipt'
-    )
 
 
 def main():
@@ -71,14 +20,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--version', required=True)
     parser.add_argument('--repository', default=(root / 'build/maven-repository').as_uri())
-    parser.add_argument('--expect-machine', action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args()
     from pool import dispatch
     dispatch_args = ['--version', args.version, '--repository', args.repository]
-    if args.expect_machine is True:
-        dispatch_args.append('--expect-machine')
-    elif args.expect_machine is False:
-        dispatch_args.append('--no-expect-machine')
     status = dispatch('script-test-maven-consumer', dispatch_args)
     if status is not None: raise SystemExit(status)
 
@@ -153,9 +97,7 @@ def main():
     apk = fixture / 'build/outputs/apk/release/nuxie-maven-consumer-release-unsigned.apk'
     with zipfile.ZipFile(apk) as archive:
         native = {name for name in archive.namelist() if name.startswith('lib/') and name.endswith('.so')}
-    expected_libraries = ['libnux_capi.so', 'libnuxie_runtime_android.so', 'libc++_shared.so']
-    if resolve_expect_machine(root, args.version, args.repository, args.expect_machine):
-        expected_libraries.append('libnux_machine_capi.so')
+    expected_libraries = ['libnux_capi.so', 'libnuxie_runtime_android.so']
     expected = {f'lib/{abi}/{library}' for abi in ('arm64-v8a', 'x86_64')
                 for library in expected_libraries}
     if native != expected:

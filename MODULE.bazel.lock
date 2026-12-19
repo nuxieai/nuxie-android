@@ -250,16 +250,12 @@
   "moduleExtensions": {
     "//scripts/bazel:repositories.bzl%runtime_artifacts": {
       "general": {
-        "bzlTransitiveDigest": "RnFSDE526uOHujCE4/OdIc+4MdRybuDX5KeFV/wbk/w=",
+        "bzlTransitiveDigest": "IREqhsZ73DK9hj8lEaxQpUs8h2gqq3owsE98QJ475LU=",
         "usagesDigest": "CK2w7mehsvNIxA5MrWZ8MbMERzPhSnJH/BZVQBLHVZA=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
           "nuxie_runtime_android": {
             "repoRuleId": "@@//scripts/bazel:repositories.bzl%_runtime",
-            "attributes": {}
-          },
-          "nuxie_machine_android": {
-            "repoRuleId": "@@//scripts/bazel:repositories.bzl%_machine",
             "attributes": {}
           },
           "nuxie_runtime_host": {

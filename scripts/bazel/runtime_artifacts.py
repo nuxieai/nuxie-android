@@ -13,10 +13,10 @@ import urllib.parse
 import zipfile
 
 FILES = (
+    "THIRD_PARTY_NOTICES.md",
     "include/nux_capi.generated.h",
-    "jniLibs/arm64-v8a/libc++_shared.so",
+    "include/nux_machine.h",
     "jniLibs/arm64-v8a/libnux_capi.so",
-    "jniLibs/x86_64/libc++_shared.so",
     "jniLibs/x86_64/libnux_capi.so",
 )
 
@@ -194,7 +194,7 @@ def digest(path):
 def inspect_tree(tree, maximum):
     actual = {path.relative_to(tree).as_posix() for path in tree.rglob("*") if path.is_file()}
     if actual - {".artifact-checksum"} != set(FILES):
-        raise ValueError("Runtime tree must contain exactly its generated header and four pinned ABI libraries")
+        raise ValueError("Runtime tree must contain exactly THIRD_PARTY_NOTICES.md, both C headers, and both ABI libnux_capi.so libraries")
     size = sum((tree / name).stat().st_size for name in FILES)
     if size > maximum or any((tree / name).stat().st_size == 0 for name in FILES):
         raise ValueError("Runtime artifact tree is empty or exceeds runtime/size-budget.json")

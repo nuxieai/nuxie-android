@@ -93,18 +93,12 @@ val runtimeDirectory = layout.projectDirectory.dir("runtime").asFile
 val runtimeArtifactPin = runtimeDirectory.resolve("artifact.json")
 val runtimeSizeBudget = runtimeDirectory.resolve("size-budget.json")
 val runtimePrebuilt = runtimeDirectory.resolve("prebuilt")
-val machineArtifactPin = runtimeDirectory.resolve("machine-artifact.json")
-val machineSizeBudget = runtimeDirectory.resolve("machine-size-budget.json")
-val machinePrebuilt = runtimeDirectory.resolve("machine-prebuilt")
-val machineLocalProvenance = runtimeDirectory.resolve("local-machine-artifact.json")
-val machineVerifier = layout.projectDirectory.file("scripts/bazel/machine_artifacts.py").asFile
 val releaseVerifier = layout.projectDirectory.file("scripts/verify-android-release.py").asFile
 val runtimeArtifactTests by tasks.registering(Exec::class) {
   group = "verification"
-  description = "Checks runtime and NuxMachine selection, provenance and release publishing boundaries."
+  description = "Checks runtime selection, provenance and release publishing boundaries."
   commandLine(
     "python3", "-m", "unittest", "scripts/tests/test_runtime_artifacts.py",
-    "scripts/tests/test_machine_artifacts.py",
     "scripts/tests/test_publish_maven_release.py", "scripts/tests/test_bazel_sdk.py",
   )
 }
@@ -112,16 +106,11 @@ project(":nuxie-android").tasks.withType<Test>().configureEach {
   dependsOn(runtimeArtifactTests)
 }
 val requiredRuntimeArtifacts = setOf(
+  "THIRD_PARTY_NOTICES.md",
   "include/nux_capi.generated.h",
-  "jniLibs/arm64-v8a/libc++_shared.so",
-  "jniLibs/arm64-v8a/libnux_capi.so",
-  "jniLibs/x86_64/libc++_shared.so",
-  "jniLibs/x86_64/libnux_capi.so",
-)
-val requiredMachineArtifacts = setOf(
   "include/nux_machine.h",
-  "jniLibs/arm64-v8a/libnux_machine_capi.so",
-  "jniLibs/x86_64/libnux_machine_capi.so",
+  "jniLibs/arm64-v8a/libnux_capi.so",
+  "jniLibs/x86_64/libnux_capi.so",
 )
 
 fun readJsonObject(file: File): Map<*, *> {
@@ -340,32 +329,14 @@ fun cachedRuntimeValidationFailure(
   directoryLabel = "runtime/prebuilt/",
 )
 
-fun selectMachineMode(): String {
-  val selection = providers.exec {
-    commandLine(
-      "python3", machineVerifier, "select",
-      "--tree", machinePrebuilt,
-      "--provenance", machineLocalProvenance,
-      "--pin", machineArtifactPin,
-      "--budget", machineSizeBudget,
-      "--toolchain", androidToolchainFile,
-    )
-    isIgnoreExitValue = true
-  }
-  if (selection.result.get().exitValue != 0) {
-    val detail = selection.standardError.asText.get().trim()
-      .ifEmpty { "NuxMachine artifact selection failed." }
-    throw GradleException(detail)
-  }
-  return selection.standardOutput.asText.get().trim()
-}
-
-fun <T> withMachineInstallLock(action: () -> T): T {
-  val lockPath = runtimeDirectory.resolve(".machine-install.lock").toPath()
-  Files.createDirectories(lockPath.parent)
-  return FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { channel ->
-    channel.lock().use { action() }
-  }
+fun cleanupRetiredMachinePrebuilt() {
+  deleteRecursively(runtimeDirectory.resolve("machine-prebuilt").toPath())
+  Files.deleteIfExists(runtimeDirectory.resolve("local-machine-artifact.json").toPath())
+  installSiblings(".machine-prebuilt-", ".tmp").forEach(::deleteRecursively)
+  installSiblings(".machine-prebuilt-", ".backup").forEach(::deleteRecursively)
+  installSiblings(".local-machine-artifact-", ".tmp").forEach(Files::deleteIfExists)
+  installSiblings(".local-machine-artifact-", ".backup").forEach(Files::deleteIfExists)
+  installSiblings(".machine-", ".zip").forEach(Files::deleteIfExists)
 }
 
 val runtimeFetch by tasks.registering {
@@ -379,6 +350,7 @@ val runtimeFetch by tasks.registering {
   // the task's content-integrity freshness check instead.
 
   doLast {
+    cleanupRetiredMachinePrebuilt()
     val budget = readJsonObject(runtimeSizeBudget)
     val maximumBytes = (budget["maximumBytes"] as? Number)?.toLong()?.takeIf { it > 0L }
       ?: throw GradleException("runtime/size-budget.json must contain a positive 'maximumBytes' number.")
@@ -521,172 +493,6 @@ val runtimeFetch by tasks.registering {
       // A backup is removed on successful install (or consumed by a
       // successful restore). If restoration itself fails, leave it in place
       // so the previous prebuilt remains recoverable.
-    }
-  }
-}
-
-val machineFetch by tasks.registering {
-  group = "runtime"
-  description = "Verifies staged local NuxMachine, fetches the pinned release when configured, or removes stale local NuxMachine files when unpinned."
-  inputs.file(machineArtifactPin)
-  inputs.file(machineSizeBudget)
-
-  doLast {
-    withMachineInstallLock {
-      val budget = readJsonObject(machineSizeBudget)
-      val maximumBytes = (budget["maximumBytes"] as? Number)?.toLong()?.takeIf { it > 0L }
-        ?: throw GradleException("runtime/machine-size-budget.json must contain a positive 'maximumBytes' number.")
-
-      when (val mode = selectMachineMode()) {
-        "none" -> {
-          deleteRecursively(machinePrebuilt.toPath())
-          Files.deleteIfExists(machineLocalProvenance.toPath())
-          installSiblings(".machine-prebuilt-", ".tmp").forEach(::deleteRecursively)
-          installSiblings(".machine-prebuilt-", ".backup").forEach(::deleteRecursively)
-          installSiblings(".local-machine-artifact-", ".tmp").forEach(Files::deleteIfExists)
-          installSiblings(".local-machine-artifact-", ".backup").forEach(Files::deleteIfExists)
-          installSiblings(".machine-", ".zip").forEach(Files::deleteIfExists)
-          logger.lifecycle("NuxMachine is unpinned; ensured runtime/machine-prebuilt/ is absent.")
-          return@withMachineInstallLock
-        }
-        "local" -> {
-          logger.lifecycle("Using locally staged NuxMachine from runtime/machine-prebuilt/.")
-          return@withMachineInstallLock
-        }
-        "published" -> Unit
-        else -> throw GradleException("Unexpected NuxMachine selection mode: $mode")
-      }
-
-      val pinVerification = providers.exec {
-        commandLine(
-          "python3", machineVerifier, "verify-pin",
-          "--pin", machineArtifactPin, "--require-pinned", "--print-json",
-        )
-        isIgnoreExitValue = true
-      }
-      if (pinVerification.result.get().exitValue != 0) {
-        val detail = pinVerification.standardError.asText.get().trim()
-          .ifEmpty { "runtime/machine-artifact.json pin validation failed." }
-        throw GradleException(detail)
-      }
-      val pin = runCatching { JsonSlurper().parseText(pinVerification.standardOutput.asText.get()) as? Map<*, *> }
-        .getOrNull()
-        ?: throw GradleException("runtime/machine-artifact.json must contain a JSON object.")
-      val release = requiredString(pin, "release", machineArtifactPin)
-      val url = requiredString(pin, "url", machineArtifactPin)
-      val expectedChecksum = requiredString(pin, "checksum", machineArtifactPin)
-      if (!expectedChecksum.matches(Regex("[0-9a-f]{64}"))) {
-        throw GradleException("runtime/machine-artifact.json checksum must be a lowercase SHA-256 digest.")
-      }
-      val pinnedUrl = runCatching { URI(url).toURL() }.getOrElse {
-        throw GradleException("runtime/machine-artifact.json url must be a valid absolute URL.", it)
-      }
-
-      val prebuiltPath = machinePrebuilt.toPath()
-      recoverDirectoryInstall(prebuiltPath, ".machine-prebuilt-", "runtime/machine-prebuilt/") { candidate ->
-        cachedArtifactValidationFailure(
-          directory = candidate,
-          expectedArchiveChecksum = expectedChecksum,
-          maximumBytes = maximumBytes,
-          requiredFiles = requiredMachineArtifacts,
-          label = "NuxMachine",
-          directoryLabel = "runtime/machine-prebuilt/",
-        )
-      }
-
-      val reuseFailure = cachedArtifactValidationFailure(
-        directory = prebuiltPath,
-        expectedArchiveChecksum = expectedChecksum,
-        maximumBytes = maximumBytes,
-        requiredFiles = requiredMachineArtifacts,
-        label = "NuxMachine",
-        directoryLabel = "runtime/machine-prebuilt/",
-      )
-      if (reuseFailure == null) {
-        Files.deleteIfExists(machineLocalProvenance.toPath())
-        logger.lifecycle("Using verified NuxMachine $release from runtime/machine-prebuilt/.")
-        return@withMachineInstallLock
-      }
-      logger.lifecycle("Cached NuxMachine cannot be reused ($reuseFailure); refetching $release.")
-
-      val token = "${System.currentTimeMillis()}-${UUID.randomUUID()}"
-      val downloadedZip = runtimeDirectory.resolve(".machine-$token.zip").toPath()
-      val extractedDirectory = runtimeDirectory.resolve(".machine-prebuilt-$token.tmp").toPath()
-      val backupDirectory = runtimeDirectory.resolve(".machine-prebuilt-$token.backup").toPath()
-
-      try {
-        logger.lifecycle("Downloading pinned NuxMachine $release.")
-        pinnedUrl.openConnection().apply {
-          connectTimeout = 30_000
-          readTimeout = 60_000
-        }.getInputStream().buffered().use { input ->
-          Files.newOutputStream(downloadedZip).buffered().use(input::copyTo)
-        }
-
-        val actualChecksum = sha256(downloadedZip)
-        if (actualChecksum != expectedChecksum) {
-          throw GradleException(
-            "NuxMachine checksum mismatch for $release: expected $expectedChecksum, got $actualChecksum. " +
-              "The archive was not extracted.",
-          )
-        }
-
-        val extractResult = providers.exec {
-          commandLine(
-            "python3", machineVerifier, "extract",
-            "--archive", downloadedZip.toFile(),
-            "--output", extractedDirectory.toFile(),
-            "--budget", machineSizeBudget,
-          )
-          isIgnoreExitValue = true
-        }
-        if (extractResult.result.get().exitValue != 0) {
-          val detail = extractResult.standardError.asText.get().trim()
-            .ifEmpty { "NuxMachine archive extraction failed." }
-          throw GradleException(detail)
-        }
-
-        verifyArtifactSet(extractedDirectory, maximumBytes, requiredMachineArtifacts, "NuxMachine")
-        val elfCheck = providers.exec {
-          commandLine(
-            "python3", releaseVerifier, "elf",
-            extractedDirectory.resolve("jniLibs/arm64-v8a/libnux_machine_capi.so").toFile(),
-            extractedDirectory.resolve("jniLibs/x86_64/libnux_machine_capi.so").toFile(),
-          )
-          isIgnoreExitValue = true
-        }
-        if (elfCheck.result.get().exitValue != 0) {
-          val detail = elfCheck.standardError.asText.get().trim()
-            .ifEmpty { "NuxMachine ELF 16 KiB verification failed." }
-          throw GradleException(detail)
-        }
-        writeChecksumManifest(extractedDirectory, expectedChecksum, requiredMachineArtifacts)
-
-        if (Files.exists(prebuiltPath)) atomicMoveDirectory(prebuiltPath, backupDirectory)
-        try {
-          atomicMoveDirectory(extractedDirectory, prebuiltPath)
-        } catch (error: Exception) {
-          if (Files.exists(backupDirectory) && !Files.exists(prebuiltPath)) {
-            atomicMoveDirectory(backupDirectory, prebuiltPath)
-          }
-          throw error
-        }
-        deleteRecursively(backupDirectory)
-        Files.deleteIfExists(machineLocalProvenance.toPath())
-        logger.lifecycle(
-          "Verified and extracted NuxMachine $release " +
-            "(${artifactSize(prebuiltPath, requiredMachineArtifacts, "NuxMachine")} / $maximumBytes bytes).",
-        )
-      } catch (error: Exception) {
-        throw GradleException(
-          "Cached NuxMachine failed integrity validation ($reuseFailure), and the verified refetch of " +
-            "$release failed: ${error.message}. Refusing to use unverified NuxMachine contents.",
-          error,
-        )
-      } finally {
-        Files.deleteIfExists(downloadedZip)
-        deleteRecursively(extractedDirectory)
-      }
     }
   }
 }
@@ -919,8 +725,8 @@ val runtimeBoundary by tasks.registering {
 project(":runtime") {
   tasks.register("fetch") {
     group = "runtime"
-    description = "Verifies the staged local runtime and NuxMachine, or fetches the explicitly selected pinned releases."
-    dependsOn(runtimeFetch, machineFetch)
+    description = "Verifies the staged local runtime, or fetches the explicitly selected pinned release."
+    dependsOn(runtimeFetch)
   }
   tasks.register("boundary") {
     group = "verification"
@@ -953,24 +759,13 @@ val releaseVerifierTests = layout.projectDirectory.file("scripts/tests/test_veri
 val baseExpectedNativeInventoryArguments = listOf(
   "--expected-abi", "arm64-v8a",
   "--expected-abi", "x86_64",
-  "--expected-library", "libc++_shared.so",
   "--expected-library", "libnux_capi.so",
   "--expected-library", "libnuxie_runtime_android.so",
+  "--forbidden-library", "libc++_shared.so",
+  "--forbidden-library", "libnux_machine_capi.so",
 )
 
-fun expectedNativeInventoryArguments(): List<String> {
-  val mode = selectMachineMode()
-  return buildList {
-    addAll(baseExpectedNativeInventoryArguments)
-    if (mode == "local" || mode == "published") {
-      add("--expected-library")
-      add("libnux_machine_capi.so")
-    } else {
-      add("--forbidden-library")
-      add("libnux_machine_capi.so")
-    }
-  }
-}
+fun expectedNativeInventoryArguments(): List<String> = baseExpectedNativeInventoryArguments
 
 fun configuredAndroidSdk(): File {
   val environmentPath = sequenceOf("ANDROID_SDK_ROOT", "ANDROID_HOME")

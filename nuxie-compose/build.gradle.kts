@@ -98,10 +98,6 @@ fun requirePublishedRuntime() {
   check(providers.environmentVariable("NUX_RUNTIME_USE_LOCAL").orNull == "0") {
     "Release publishing requires NUX_RUNTIME_USE_LOCAL=0 for the pinned runtime."
   }
-  val machineLocal = providers.environmentVariable("NUX_MACHINE_USE_LOCAL").orNull.orEmpty()
-  check(machineLocal == "" || machineLocal == "0") {
-    "Release publishing cannot use NUX_MACHINE_USE_LOCAL=$machineLocal; unset NUX_MACHINE_USE_LOCAL or set NUX_MACHINE_USE_LOCAL=0."
-  }
 }
 tasks.withType<AbstractPublishToMaven>().configureEach {
   doFirst { requirePublishedRuntime() }

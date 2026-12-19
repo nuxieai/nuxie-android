@@ -1,9 +1,0 @@
-{
-  "release": "nux-machine-v0.13.0",
-  "url": "https://github.com/nuxieai/nuxie-android/releases/download/nux-machine-v0.13.0/NuxMachineAndroid.zip",
-  "checksum": "a64ca29fd43cfc6bf5ba8790bf3e6a9b603e4c86061867f08e03ab2b7b884de0",
-  "abis": [
-    "arm64-v8a",
-    "x86_64"
-  ]
-}
