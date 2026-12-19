@@ -123,10 +123,14 @@ def main():
         write_zip(args.output, entries)
     elif args.command == "native-aar":
         with zipfile.ZipFile(args.input) as archive:
-            entries = {name: archive.read(name) for name in archive.namelist() if name.startswith("jni/")}
+            entries = {name: archive.read(name) for name in archive.namelist() if name.startswith("jni/") or name == "THIRD_PARTY_NOTICES.md"}
         empty = io.BytesIO()
-        with zipfile.ZipFile(empty, "w"):
-            pass
+        with zipfile.ZipFile(empty, "w", zipfile.ZIP_DEFLATED) as jar:
+            if "THIRD_PARTY_NOTICES.md" in entries:
+                info = zipfile.ZipInfo("META-INF/NUX_THIRD_PARTY_NOTICES.md", (1980, 1, 1, 0, 0, 0))
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o100644 << 16
+                jar.writestr(info, entries["THIRD_PARTY_NOTICES.md"])
         entries["classes.jar"] = empty.getvalue()
         entries["AndroidManifest.xml"] = b'<manifest package="ai.nuxie.sdk.nativebridge" />'
         entries["R.txt"] = b""

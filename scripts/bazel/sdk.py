@@ -224,11 +224,11 @@ def module_metadata(version, directory):
                                                    "attributes": {"org.gradle.status": "release"}}, "variants": variants}
 
 
-def required_machine_symbols():
+def required_runtime_symbols():
     source = (ROOT / "nuxie-android/src/main/cpp/nux_machine_jni.c").read_text(encoding="utf-8")
-    symbols = set(re.findall(r'RESOLVE_REQ\([^,]+,[^,]+,\s*"(nux_machine_[A-Za-z0-9_]+)"\)', source))
+    symbols = set(re.findall(r'RESOLVE_REQ\([^,]+,[^,]+,\s*"(nux_[A-Za-z0-9_]+)"\)', source))
     if not symbols:
-        raise ValueError("Failed to parse required nux_machine_* symbols from nux_machine_jni.c")
+        raise ValueError("Failed to parse required dynamically resolved nux_* symbols from nux_machine_jni.c")
     return symbols
 
 
@@ -246,7 +246,7 @@ def verify_native(aar_path, ndk):
     readers = list((ndk / "toolchains/llvm/prebuilt").glob("*/bin/llvm-readelf"))
     if len(readers) != 1:
         raise ValueError("Expected one readelf in the pinned NDK")
-    required_machine = required_machine_symbols()
+    required_runtime = required_runtime_symbols()
     with tempfile.TemporaryDirectory(prefix="nuxie-sdk-elf-") as temporary:
         with zipfile.ZipFile(aar_path) as archive:
             expected = {f"jni/{abi}/{name}" for abi in ("arm64-v8a", "x86_64")
@@ -285,10 +285,10 @@ def verify_native(aar_path, ndk):
                     parts = line.split()
                     if len(parts) >= 8 and parts[6] != "UND":
                         exported.add(parts[7].split("@", 1)[0])
-                missing_machine = sorted(required_machine - exported)
-                if missing_machine:
+                missing_runtime = sorted(required_runtime - exported)
+                if missing_runtime:
                     raise ValueError(
-                        f"Unified runtime for {abi} is missing required NuxMachine exports: {missing_machine[:5]}"
+                        f"Unified runtime for {abi} is missing required dynamic exports: {missing_runtime[:5]}"
                     )
 
 
