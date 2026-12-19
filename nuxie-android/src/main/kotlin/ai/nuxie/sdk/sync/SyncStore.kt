@@ -186,6 +186,7 @@ internal class SyncStore(
     private var storeCommitVersion: ULong = 0uL
     private var catalogCommitVersion: ULong = 0uL
     private var nextAnswersSyncSequence: ULong = 0uL
+    private var answersResetEpoch: ULong = 0uL
 
     /**
      * Session-scoped sticky fallback flag switched atomically inside [promoteAllEdgeEventsToSync]
@@ -1302,6 +1303,7 @@ internal class SyncStore(
                 promotedEvents = promotedInTxn.first,
                 recordsConfirmed = response.records != null || identityChanged,
                 catalogReplaced = verifiedPublished != null,
+                identityChanged = identityChanged,
             )
         }
         cachedInstall = committed.install
@@ -1310,6 +1312,7 @@ internal class SyncStore(
             recordsConfirmedByLiveSync = committed.recordsConfirmed,
             catalogReplaced = committed.catalogReplaced,
             preserveReconciliation = false,
+            bumpAnswersResetEpoch = committed.identityChanged,
         )
         nextAnswersSyncSequence = committed.answersSeq
         SyncApplyResult(
@@ -1411,7 +1414,11 @@ internal class SyncStore(
         }
         cachedInstall = committed.install
         val committedState = committed.state?.let {
-            commitCachedStateLocked(it, recordsConfirmedByLiveSync = true)
+            commitCachedStateLocked(
+                it,
+                recordsConfirmedByLiveSync = true,
+                bumpAnswersResetEpoch = true,
+            )
         }
         GapAckResult(isContiguous = committed.isContiguous, updatedSnapshot = committedState)
     }
@@ -1851,13 +1858,18 @@ internal class SyncStore(
                 cachedState.copy(installId = installId).apply {
                     storeCommitVersion = cachedState.storeCommitVersion
                     recordsFromDiskHydration = cachedState.recordsFromDiskHydration
+                    answersResetEpoch = cachedState.answersResetEpoch
                 }.withReconciliationFrom(cachedState)
             }
             HomeUpdateResult(snapshot = next, didChange = changed)
         }
         if (result.didChange) {
             HomeUpdateResult(
-                snapshot = commitCachedStateLocked(result.snapshot, recordsConfirmedByLiveSync = true),
+                snapshot = commitCachedStateLocked(
+                    result.snapshot,
+                    recordsConfirmedByLiveSync = true,
+                    bumpAnswersResetEpoch = true,
+                ),
                 didChange = true,
             )
         } else {
@@ -1940,7 +1952,12 @@ internal class SyncStore(
             InstallResetResult(install = freshInstall, state = freshState)
         }
         cachedInstall = result.install
-        val committedState = commitCachedStateLocked(result.state, catalogReplaced = true, preserveReconciliation = false)
+        val committedState = commitCachedStateLocked(
+            result.state,
+            catalogReplaced = true,
+            preserveReconciliation = false,
+            bumpAnswersResetEpoch = true,
+        )
         InstallResetResult(install = result.install, state = committedState)
     }
     }
@@ -1971,6 +1988,7 @@ internal class SyncStore(
         val promotedEvents: Int,
         val recordsConfirmed: Boolean,
         val catalogReplaced: Boolean,
+        val identityChanged: Boolean = false,
     )
 
     private data class CommittedGap(
@@ -2272,12 +2290,17 @@ internal class SyncStore(
         recordsConfirmedByLiveSync: Boolean = false,
         catalogReplaced: Boolean = false,
         preserveReconciliation: Boolean = true,
+        bumpAnswersResetEpoch: Boolean = false,
     ): SyncStateSnapshot {
         storeCommitVersion += 1uL
         if (catalogReplaced) {
             catalogCommitVersion += 1uL
         }
+        if (bumpAnswersResetEpoch || state.isTombstoned) {
+            answersResetEpoch += 1uL
+        }
         state.storeCommitVersion = storeCommitVersion
+        state.answersResetEpoch = answersResetEpoch
         state.recordsFromDiskHydration = if (recordsConfirmedByLiveSync || state.isTombstoned) {
             false
         } else {

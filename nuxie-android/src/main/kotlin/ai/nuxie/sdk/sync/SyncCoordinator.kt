@@ -235,6 +235,7 @@ internal class SyncCoordinator(
                     return snap.copy(stateSequence = seqBefore).apply {
                         storeCommitVersion = snap.storeCommitVersion
                         recordsFromDiskHydration = snap.recordsFromDiskHydration
+                        answersResetEpoch = snap.answersResetEpoch
                         pendingReconciledSync = snap.pendingReconciledSync
                         promotedReconciliationMaxSeq = snap.promotedReconciliationMaxSeq
                     }
@@ -382,6 +383,7 @@ internal class SyncCoordinator(
                             source.copy(stateSequence = lastPublishedStateSequence).apply {
                                 storeCommitVersion = source.storeCommitVersion
                                 recordsFromDiskHydration = source.recordsFromDiskHydration
+                                answersResetEpoch = source.answersResetEpoch
                                 pendingReconciledSync = source.pendingReconciledSync
                                 promotedReconciliationMaxSeq = source.promotedReconciliationMaxSeq
                             }
@@ -426,6 +428,7 @@ internal class SyncCoordinator(
             val stamped = snapshot.copy(stateSequence = lastPublishedStateSequence).apply {
                 storeCommitVersion = storeVersion
                 recordsFromDiskHydration = snapshot.recordsFromDiskHydration
+                answersResetEpoch = snapshot.answersResetEpoch
                 pendingReconciledSync = snapshot.pendingReconciledSync
                 promotedReconciliationMaxSeq = snapshot.promotedReconciliationMaxSeq
             }
