@@ -131,14 +131,41 @@ python3 "${SCRIPT_DIR}/verify-android-release.py" elf \
   "${STAGED}/jniLibs/x86_64/libnux_capi.so"
 RUNTIME_MANIFEST="${RUNTIME_BUILD}/NuxAndroid.json"
 if [[ -f "${RUNTIME_MANIFEST}" ]]; then
-  python3 - "${RUNTIME_MANIFEST}" "${STAGED}" <<'PY'
+  python3 - "${RUNTIME_MANIFEST}" "${STAGED}" "${SOURCE_REVISION}" "${RUNTIME_BUILD_INPUTS}" <<'PY'
 import hashlib, json, pathlib, sys
 manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 staged = pathlib.Path(sys.argv[2])
+expected_rev = sys.argv[3]
+build_inputs_sha = hashlib.sha256(pathlib.Path(sys.argv[4]).read_bytes()).hexdigest()
+if manifest.get("buildSourceRevision") != expected_rev:
+    raise SystemExit(
+        f"Producer NuxAndroid.json buildSourceRevision ({manifest.get('buildSourceRevision')}) "
+        f"differs from checkout HEAD ({expected_rev})."
+    )
+if manifest.get("buildInputsHash") != build_inputs_sha:
+    raise SystemExit(
+        f"Producer NuxAndroid.json buildInputsHash ({manifest.get('buildInputsHash')}) "
+        f"differs from NuxAndroid-BUILD_INPUTS.json ({build_inputs_sha})."
+    )
 entries = manifest.get("artifact", {}).get("files", [])
-if not isinstance(entries, list) or not entries:
-    raise SystemExit("Producer NuxAndroid.json is missing artifact.files inventory.")
-expected = {entry["path"]: entry["sha256"] for entry in entries}
+required_paths = {
+    "THIRD_PARTY_NOTICES.md",
+    "include/nux_capi.generated.h",
+    "include/nux_machine.h",
+    "jniLibs/arm64-v8a/libnux_capi.so",
+    "jniLibs/x86_64/libnux_capi.so",
+}
+if not isinstance(entries, list) or len(entries) != len(required_paths):
+    raise SystemExit("Producer NuxAndroid.json must list exactly the five unified runtime files.")
+expected = {}
+for entry in entries:
+    path = entry.get("path")
+    sha = entry.get("sha256")
+    if path in expected or path not in required_paths or not isinstance(sha, str):
+        raise SystemExit(f"Producer NuxAndroid.json contains duplicate or unexpected entry: {path!r}")
+    expected[path] = sha
+if set(expected) != required_paths:
+    raise SystemExit(f"Producer NuxAndroid.json inventory mismatch: {sorted(expected)}")
 for rel, want in expected.items():
     actual = hashlib.sha256((staged / rel).read_bytes()).hexdigest()
     if actual != want:
