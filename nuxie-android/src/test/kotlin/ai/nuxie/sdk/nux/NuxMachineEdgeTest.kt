@@ -3677,4 +3677,82 @@ class NuxMachineEdgeTest {
         advanceUntilIdle()
         edge.close()
     }
+
+    @Test
+    fun failedOffScreenDiskPrefetchDoesNotSpinRetryAcrossFramesUntilOnlineOrRefresh() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val machineApi = RecordingMachineNativeApi().apply {
+            sceneRecordsResult = ByteArray(0)
+            presentedResult = arrayOf(presented(1L, 90L, "screen1"))
+            sceneAssetsResult = arrayOf(
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_FONT, "assets/screen1_font.ttf"),
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_MODEL3D, "assets/screen2_heavy.glb"),
+            )
+            sceneScreenAssetsStatus = NUX_MACHINE_OK
+            sceneScreenAssetsByRoute["screen1"] = intArrayOf(0)
+            sceneScreenAssetsByRoute["screen2"] = intArrayOf(1)
+        }
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), machineApi)
+        var shouldFailPrefetch = true
+        val prefetchAttempts = mutableListOf<String>()
+
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override fun cachedBytesSync(path: String): ByteArray? =
+                    if (path == "assets/screen1_font.ttf") byteArrayOf(0, 1, 0, 0) else null
+
+                override suspend fun bytes(path: String): ByteArray = byteArrayOf(0, 1, 0, 0)
+
+                override suspend fun prefetchToDisk(path: String) {
+                    prefetchAttempts.add(path)
+                    if (shouldFailPrefetch) {
+                        throw java.io.IOException("offline")
+                    }
+                }
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = {},
+            onReport = {},
+            runtime = NuxieRuntime(FakeTypedRuntimeNative()),
+            dispatcher = dispatcher,
+        )
+
+        // Screen 1 opens immediately and tries off-screen P2 prefetch once (fails offline).
+        edge.start("open", emptyMap(), nowMillis = 1_000L)
+        advanceUntilIdle()
+        assertEquals(1, edge.openPageCount)
+        assertEquals(listOf("assets/screen2_heavy.glb"), prefetchAttempts)
+
+        // Subsequent animation frames / wakes on Screen 1 MUST NOT trigger a retry storm!
+        repeat(5) { idx ->
+            edge.stepPage(NuxMachineShown(1L, 90L), elapsedSeconds = 1.0 / 60.0, nowMillis = 1_100L + idx * 16L)
+            edge.wake(nowMillis = 1_200L + idx * 16L)
+        }
+        advanceUntilIdle()
+        assertEquals(
+            "Failed off-screen P2 prefetch must not retry on every frame/wake while offline",
+            1,
+            prefetchAttempts.size,
+        )
+
+        // Reconnecting (Online(true)) clears failedPrefetchAssets and retries once cleanly.
+        shouldFailPrefetch = false
+        edge.world(NuxMachineWorldWord.Online(true), nowMillis = 2_000L)
+        advanceUntilIdle()
+        assertEquals(2, prefetchAttempts.size)
+
+        // Once succeeded, further wakes or Online(true) do not re-prefetch an already warm asset.
+        edge.world(NuxMachineWorldWord.Online(true), nowMillis = 2_500L)
+        edge.wake(nowMillis = 2_600L)
+        advanceUntilIdle()
+        assertEquals(2, prefetchAttempts.size)
+
+        edge.close()
+    }
 }
