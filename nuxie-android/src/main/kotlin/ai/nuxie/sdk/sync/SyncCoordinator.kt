@@ -153,7 +153,10 @@ internal class SyncCoordinator(
     private var lastPublishedStoreVersion: ULong = 0uL
     private var lastPublishedSnapshot: SyncStateSnapshot? = null
     private var pendingBlobIngestion: CompletableDeferred<Unit>? = null
+    private var pendingReconciledSync: Boolean = false
     private val _state = MutableStateFlow(store.snapshotSync())
+
+    fun hasPendingReconciledSync(): Boolean = synchronized(stateLock) { pendingReconciledSync }
 
     /** Reactive state snapshot stream with synchronous `.value` access. */
     val state: StateFlow<SyncStateSnapshot> = _state.asStateFlow()
@@ -232,6 +235,7 @@ internal class SyncCoordinator(
                     return snap.copy(stateSequence = seqBefore).apply {
                         storeCommitVersion = snap.storeCommitVersion
                         recordsFromDiskHydration = snap.recordsFromDiskHydration
+                        pendingReconciledSync = this@SyncCoordinator.pendingReconciledSync
                     }
                 } else {
                     val published = lastPublishedSnapshot
@@ -419,6 +423,7 @@ internal class SyncCoordinator(
             val stamped = snapshot.copy(stateSequence = lastPublishedStateSequence).apply {
                 storeCommitVersion = storeVersion
                 recordsFromDiskHydration = snapshot.recordsFromDiskHydration
+                pendingReconciledSync = snapshot.pendingReconciledSync
             }
             lastPublishedSnapshot = stamped
             _state.value = stamped
@@ -1038,6 +1043,19 @@ internal class SyncCoordinator(
                         runCatching { blobHandler(inlineBlobs, committed.snapshot) }
                     }
                     val promoted = runCatching { store.reconcileEdgeEventsWithPublished() }.getOrDefault(0)
+                    val remainingAfterReconcile = store.pendingSyncItemCount()
+                    val madeProgress = batch.items.lastOrNull()?.let { response.taken >= it.n } ?: false
+                    val shouldFollowUpOpen = loop.omitHaveNeedsOpenFollowUp && open
+                    val willContinueReconcile =
+                        (remainingAfterReconcile > 0 && (madeProgress || isBootstrapEmptySync || promoted > 0)) ||
+                            (shouldFollowUpOpen && remainingAfterReconcile == 0)
+                    val pendingFlag = synchronized(stateLock) {
+                        if (!isEmptyBootstrapOnly) {
+                            pendingReconciledSync = willContinueReconcile
+                        }
+                        pendingReconciledSync
+                    }
+                    committed.snapshot.pendingReconciledSync = pendingFlag
                     publish(committed.snapshot)
                     startupMetrics?.markSyncFinished()
                     committed to promoted
@@ -2008,6 +2026,7 @@ internal class SyncCoordinator(
             pendingTombstoneInstallId = installId
             installGeneration += 1uL
             syncRetryNotBeforeMillis = null
+            pendingReconciledSync = false
             // Stop foreground state immediately so no new iterations start, while deferring
             // cancellation of waitJob/heartbeatJob until after the durable SQLite tombstone
             // commits so a foreground 410 does not cancel itself before persisting the wipe.
@@ -2074,6 +2093,7 @@ internal class SyncCoordinator(
                     )
                     synchronized(stateLock) {
                         locallyTombstoned = false
+                        pendingReconciledSync = false
                         pendingTombstoneInstallId = null
                         outboxVersion += 1uL
                     }

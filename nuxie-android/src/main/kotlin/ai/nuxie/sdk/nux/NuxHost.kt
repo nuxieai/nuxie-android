@@ -761,15 +761,20 @@ internal class NuxHost(
 
     private fun canStartQueuedRecord(record: NuxRecord): Boolean {
         val device = devices[record.kept] ?: return true
-        if (device.asked) return true
         val opened = record.experience.opened ?: return false
         val queued = record.phase as? RecordPhase.Queued ?: return false
+        if (queued.beginning is NuxRecordStart.Copy) {
+            return device.asked
+        }
+        if (opened.requiresServerGate && device.hasDeviceSync) {
+            return device.liveAnswerAdmitted
+        }
+        if (device.asked) return true
         // Warm-cached client-triggered experiences without an unresolved server gate or
         // persisted server-held copy start immediately on Frame 0 instead of stalling up to
         // `launchAskWait`; server currency reconciles reactively when `/v1/sync` lands.
         return queued.beginning is NuxRecordStart.Event &&
             opened.fromWarmCache &&
-            !opened.requiresServerGate &&
             !device.hasPersistedHeldCopyOnLaunch
     }
 

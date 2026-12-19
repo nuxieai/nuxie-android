@@ -80,6 +80,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -697,38 +698,18 @@ class NuxFastLaunchBootstrapTest {
     }
 
     @Test
-    fun nativeRequiresServerGateOnStartFailsClosedWhenMetadataUnavailable() {
-        var resourceStatus = NUX_MACHINE_JNI_UNAVAILABLE
+    fun nativeRequiresServerGateOnStartFailsClosedUntilAbiClassifiesEntryDependencies() {
         val delegate = RecordingMachineNativeApi().apply {
             startEventsResult = arrayOf(
                 NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
             )
+            resourceInfosResult = emptyArray()
         }
-        val api = object : NuxMachineNativeApi by delegate {
-            override fun resourceInfos(handle: Long, statusOut: IntArray): Array<NativeMachineResourceInfo> {
-                statusOut[0] = resourceStatus
-                return delegate.resourceInfosResult
-            }
-        }
-        NuxMachineNativeSession.open(byteArrayOf(1), api).use { session ->
-            assertTrue("Missing resourceInfos metadata must fail closed", session.requiresServerGateOnStart())
-
-            // Affirmatively OK with zero server resources -> returns false!
-            resourceStatus = NUX_MACHINE_OK
-            delegate.resourceInfosResult = emptyArray()
-            assertFalse("Client-only starts and zero server resources should return false", session.requiresServerGateOnStart())
-
-            // Server resource declared -> returns true!
-            delegate.resourceInfosResult = arrayOf(
-                NativeMachineResourceInfo(
-                    name = "tier",
-                    valueKind = 3,
-                    optional = false,
-                    place = NUX_MACHINE_PLACE_SERVER,
-                    hostSettable = false,
-                ),
+        NuxMachineNativeSession.open(byteArrayOf(1), delegate).use { session ->
+            assertTrue(
+                "Native sessions must stay fail-closed until ABI exposes entry condition/action/task server dependencies",
+                session.requiresServerGateOnStart(),
             )
-            assertTrue("Declared server resource must require server gate", session.requiresServerGateOnStart())
         }
     }
 
@@ -1974,6 +1955,236 @@ class NuxFastLaunchBootstrapTest {
             assertArrayEquals(goodPlan, repaired.readBytes())
         } finally {
             files.close()
+        }
+    }
+
+    @Test
+    fun serverGatedStartRemainsBlockedOnTimeoutAndSyncFailureUntilLiveAnswerAdmitted() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(60_000L)
+        val planBytes = "server-gated-timeout-plan".encodeToByteArray()
+        val pub = samplePublication("exp_gated", planBytes)
+
+        val transport = FakeHttpAssetTransport().apply { failAll = true }
+        val syncAttempt = AtomicInteger(0)
+        val gateRelease = CompletableDeferred<Unit>()
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_gated")
+        syncChannel.syncHandler = { _, _, _ ->
+            when (syncAttempt.incrementAndGet()) {
+                1 -> {
+                    // First ask stalls past launchAskWait, then rejects!
+                    gateRelease.await()
+                    throw RuntimeException("simulated sync failure")
+                }
+                else -> syncChannel.state.value
+            }
+        }
+        val services = testServices(tempDir, httpTransport = transport, syncChannel = syncChannel, ioDispatcher = dispatcher)
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val startedIds = mutableListOf<String>()
+        val host = NuxHost(
+            sessionFactory = {
+                FakeNuxMachineSession(starts = setOf("go")).apply {
+                    requiresServerGate = true
+                    askPayload = byteArrayOf(1, 2, 3)
+                }
+            },
+            presenterFactory = { req ->
+                startedIds.add(req.publication.experienceId)
+                FakeNuxRecordPresenter(req)
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(person = 1L, distinctId = "user_gated")
+        syncChannel.emitSnapshot(published = syncPublishedOf(listOf(pub)))
+        runCurrent()
+
+        clock.set(60_100L)
+        host.offer(NuxEvent("go", atMillis = 60_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertEquals("Server-gated experience must wait before deadline", emptyList<String>(), startedIds)
+
+        // Advance well past launchAskWait deadline: timeout sets `asked`, NOT `liveAnswerAdmitted`!
+        advanceTimeBy(1_500L)
+        runCurrent()
+        assertEquals("Server-gated experience must stay blocked after launchAskWait timeout", emptyList<String>(), startedIds)
+
+        // Reject the in-flight sync: failure must NOT admit the server-gated start either!
+        gateRelease.complete(Unit)
+        runCurrent()
+        assertEquals("Server-gated experience must stay blocked after rejected sync", emptyList<String>(), startedIds)
+
+        // When a subsequent live answer arrives, the queued server-gated record starts immediately!
+        val liveAnswer = SyncPlanAnswer(
+            plan = pub.plan.sha256,
+            answer = SyncHex.encode(byteArrayOf(9, 8, 7)),
+        )
+        syncChannel.emitSnapshot(
+            published = syncPublishedOf(listOf(pub)),
+            answers = mapOf("exp_gated" to liveAnswer),
+            answersSyncSequence = 2uL,
+        )
+        runCurrent()
+        assertEquals(listOf("exp_gated"), startedIds)
+
+        host.end()
+    }
+
+    @Test
+    fun countedEventReconciliationBlocksBootstrapAnswerReuseUntilFollowUpCompletes() = runBlocking {
+        val devRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true)
+        val planBytes = "reconcile-barrier-plan".encodeToByteArray()
+        val planSha = sha256Hex(planBytes)
+        val (signedEntry, _) = signDevEntry("exp_reconcile", "ver_1", planBytes)
+        val firstAnswerHex = SyncHex.encode(byteArrayOf(0x01))
+        val secondAnswerHex = SyncHex.encode(byteArrayOf(0x02))
+
+        val firstResponseSent = CountDownLatch(1)
+        val releaseSecondResponse = CountDownLatch(1)
+        val syncCalls = AtomicInteger(0)
+
+        val transport = FakeTransport().apply {
+            respond = { _ ->
+                val call = syncCalls.incrementAndGet()
+                val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+                if (call == 1) {
+                    firstResponseSent.countDown()
+                    val publishedJson = SyncPublished(
+                        tag = "tag-reconcile",
+                        countedEvents = listOf("purchase_intent"),
+                        experiences = listOf(signedEntry),
+                    ).toJsonObject()
+                    val body = buildJsonObject {
+                        put("taken", 0)
+                        put("now", nowIso)
+                        put("id", "anon_reconcile")
+                        put("revision", 1)
+                        put("published", publishedJson)
+                        put(
+                            "answers",
+                            buildJsonObject {
+                                put(
+                                    "exp_reconcile",
+                                    buildJsonObject {
+                                        put("plan", planSha)
+                                        put("answer", firstAnswerHex)
+                                    },
+                                )
+                            },
+                        )
+                    }.toString().encodeToByteArray()
+                    HttpTransport.Response(200, body)
+                } else {
+                    assertTrue(releaseSecondResponse.await(5, TimeUnit.SECONDS))
+                    val body = buildJsonObject {
+                        put("taken", 1)
+                        put("now", nowIso)
+                        put("id", "anon_reconcile")
+                        put("revision", 2)
+                        put(
+                            "answers",
+                            buildJsonObject {
+                                put(
+                                    "exp_reconcile",
+                                    buildJsonObject {
+                                        put("plan", planSha)
+                                        put("answer", secondAnswerHex)
+                                    },
+                                )
+                            },
+                        )
+                    }.toString().encodeToByteArray()
+                    HttpTransport.Response(200, body)
+                }
+            }
+        }
+
+        val store = SyncStore(
+            databaseFile = File(tempDir, "reconcile-barrier.db"),
+            initialDistinctId = "anon_reconcile",
+            publicationTrustRoots = devRoots,
+            defaultPublicationEnvironment = "test",
+        )
+        val coordinator = SyncCoordinator(
+            api = NuxieSyncApi(apiKey = "pk_test_reconcile", baseUrl = URL("https://sdk.nuxie.test"), transport = transport),
+            store = store,
+        )
+        val channel = DefaultNuxSyncChannel(
+            coordinator = coordinator,
+            publicationTrustRoots = devRoots,
+        )
+        val seenAnswers = CopyOnWriteArrayList<ByteArray>()
+        val device = NuxDevice(
+            kept = NuxDisk.Kept(person = 1L, experience = "exp_reconcile", plan = planSha),
+            openSession = {
+                FakeNuxMachineSession(starts = setOf("go")).apply {
+                    askPayload = byteArrayOf(7, 7)
+                    onAnswer = { _, bytes -> seenAnswers.add(bytes.copyOf()) }
+                }
+            },
+            deviceSync = channel,
+            disk = NuxDisk(directory = File(tempDir, "reconcile-disk")),
+            tracks = null,
+            refusal = NuxRefusal(),
+            askWaitMillis = 5_000L,
+            appHere = { true },
+            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+            allowedDeviceDistinctIds = { setOf("anon_reconcile") },
+            actorDispatcher = Dispatchers.Default,
+        )
+        try {
+            // Queue an unclassified event before the first published catalog arrives.
+            coordinator.trackEvent(name = "purchase_intent", expectedDistinctId = "anon_reconcile")
+
+            val syncJob = launch(Dispatchers.IO) {
+                coordinator.sync(open = true)
+            }
+            assertTrue(firstResponseSent.await(5, TimeUnit.SECONDS))
+            // Wait until the first round has promoted `purchase_intent` and published the intermediate snapshot.
+            withTimeout(5_000L) {
+                while (coordinator.state.value.published == null) {
+                    delay(10L)
+                }
+            }
+
+            assertTrue(
+                "Intermediate snapshot must signal pendingReconciledSync while follow-up is held",
+                channel.hasPendingReconciledSync() && coordinator.state.value.pendingReconciledSync,
+            )
+
+            // Deliver the intermediate snapshot and start asking while the 2nd response is STILL held:
+            // NuxDevice MUST NOT reuse the pre-event 0x01 answer!
+            device.receiveSyncSnapshot(coordinator.state.value)
+            device.presence(true)
+            delay(150L)
+            assertTrue(
+                "Pre-reconciliation answer (0x01) must NOT be admitted while follow-up sync is held",
+                seenAnswers.isEmpty() && !device.liveAnswerAdmitted,
+            )
+
+            // Release the 2nd reconciled response: now the final 0x02 answer is admitted cleanly!
+            releaseSecondResponse.countDown()
+            syncJob.join()
+            device.receiveSyncSnapshot(coordinator.state.value)
+            withTimeout(5_000L) {
+                while (!device.liveAnswerAdmitted) {
+                    delay(10L)
+                }
+            }
+            assertFalse(channel.hasPendingReconciledSync())
+            assertEquals(1, seenAnswers.size)
+            assertArrayEquals(byteArrayOf(0x02), seenAnswers.single())
+        } finally {
+            releaseSecondResponse.countDown()
+            device.end()
+            coordinator.close()
+            store.close()
         }
     }
 }

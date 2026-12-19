@@ -674,6 +674,17 @@ internal class NuxDevice(
     var asked: Boolean = false
         private set
 
+    /**
+     * Whether a live server currency answer has been admitted for this device (or no sync
+     * channel / no currency ask applies). Unlike [asked], this stays `false` when launch
+     * waiting settles due to timeout or sync failure so server-gated starts fail closed.
+     */
+    var liveAnswerAdmitted: Boolean = false
+        private set
+
+    val hasDeviceSync: Boolean
+        get() = deviceSync != null
+
     var ended: Boolean = false
         private set
 
@@ -1108,7 +1119,8 @@ internal class NuxDevice(
         val needsReportRetirement = pendingUnretiredReports != null
         val planAnswer = snapshot.answers[kept.experience]
         val answerBytes = planAnswer?.answerBytes
-        val hasUsableAnswer = snapshot.answersSyncSequence > 0uL &&
+        val hasUsableAnswer = !snapshot.pendingReconciledSync &&
+            snapshot.answersSyncSequence > 0uL &&
             !snapshot.answersOmittedHave &&
             planAnswer != null &&
             planAnswer.plan == kept.plan &&
@@ -1242,6 +1254,7 @@ internal class NuxDevice(
         if (sync == null) {
             if (askTicket == claimed.ticket) {
                 askUnderWay = false
+                markLiveAnswerAdmitted()
                 askSettled()
             }
             return true
@@ -1268,6 +1281,7 @@ internal class NuxDevice(
             val heldBeforeAsk = askSnapshot.second
             if (askBytes == null) {
                 if (askTicket != ticket) return false
+                markLiveAnswerAdmitted()
                 askSettled()
                 return true
             }
@@ -1280,6 +1294,8 @@ internal class NuxDevice(
             if (askTicket != ticket) return false
             val liveAnswer = liveSnapshot.answers[kept.experience]
             val canReuseLiveSnapshot = !liveSnapshot.isTombstoned &&
+                !liveSnapshot.pendingReconciledSync &&
+                !sync.hasPendingReconciledSync() &&
                 !liveSnapshot.answersOmittedHave &&
                 liveSnapshot.distinctId != null &&
                 acceptsDeviceIdentity(liveSnapshot.distinctId) &&
@@ -1431,6 +1447,7 @@ internal class NuxDevice(
                     latestReceivedAnswerSequence = snapshot.answersSyncSequence
                 }
                 owesAsk = false
+                markLiveAnswerAdmitted()
                 letGoIfDone()
             } else if (planAnswer != null && planAnswer.plan != kept.plan) {
                 NuxieLog.i(
@@ -1598,6 +1615,7 @@ internal class NuxDevice(
                         latestReceivedAnswerSequence = syncSequence
                     }
                     owesAsk = false
+                    markLiveAnswerAdmitted()
                 }
                 applied
             }
@@ -1625,6 +1643,15 @@ internal class NuxDevice(
         waited = actorScope.launch(NuxDeviceLaneElement(entered = false)) {
             delay(waitMillis)
             askSettled()
+        }
+    }
+
+    private fun markLiveAnswerAdmitted() {
+        if (!liveAnswerAdmitted) {
+            liveAnswerAdmitted = true
+            if (asked) {
+                onAsked?.invoke()
+            }
         }
     }
 
