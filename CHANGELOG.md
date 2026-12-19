@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.12.1
+
+Updates the embedded runtime to [nux-android-v0.14.0](https://github.com/nuxieai/nux/releases/tag/nux-android-v0.14.0).
+
+**Breaking standalone bundle format change (`PRMP` v30 → v33):** `NuxBundleManifest.SUPPORTED_PLAN_FORMAT` is updated from `30` to `33` to match `nux-android-v0.14.0`. Standalone `.nux` bundles built for `0.12.0` (`planFormat: 30`) will be rejected by manifest and binary-header validation. Consumers using standalone bundles must rebuild with a PRMP v33-compatible `nux` compiler (`0.14.0+`), re-sign signed bundles, and increment the bundle `version` when anti-rollback protection is enabled (since `NuxAntiRollbackStore` rejects modified manifests at the same version).
+
+Nux Android 0.14.0
+
+Source: `611beb370e111ac9f621fcf730e29c3c3b309b46`
+C ABI runtime: `0.14.0@611beb370e111ac9f621fcf730e29c3c3b309b46`
+
+Pinned release cut:
+
+- Rust 1.94.1
+- Bazel 9.3.0 (`//crates/nux-capi:nux-capi__android__cdylib`)
+- Android NDK 29.0.14206865
+- Android API 23
+- ABIs: arm64-v8a, x86_64
+- Features: android-authored-wgsl, android-vulkan, machine, scripting
+- Luau bytecode versions: 3..=11
+
+Archive bytes: 7975580
+Expanded bytes: 15464675
+Archive SHA-256: `9f536ee2fcdfe8f17a8656d9789c02cd0d6b0e1b6645ddb69b25c03f820159d6`
+
 ## 0.12.0
 
 - Adds standalone zero-cloud Nux + Primer runtime APIs (`NuxLoader`, `NuxSurfaceView`, `NuxActivity`, `NuxPresenter`, `NuxPresentationHandle`, `NuxTrustPolicy`, `NuxSessionConfiguration`) for running compiled `.nux` bundles from APK assets, local disk, or self-hosted HTTPS URLs without a Nuxie API key or cloud calls.

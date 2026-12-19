@@ -76,7 +76,7 @@ class NuxManifestAndValueTest {
 
     @Test
     fun manifestParsesStrictV2SchemaValidatesPolicyExpiryShaderSpecAndPlanHeader() {
-        val planBytes = byteArrayOf(0x50, 0x52, 0x4D, 0x50, 30, 0, 1, 2, 3, 4)
+        val planBytes = byteArrayOf(0x50, 0x52, 0x4D, 0x50, 33, 0, 1, 2, 3, 4)
         val planSha = NuxBundleSignatureVerifier.sha256Hex(planBytes)
         val shaderBytes = "fn main() {}".encodeToByteArray()
         val shaderSha = NuxBundleSignatureVerifier.sha256Hex(shaderBytes)
@@ -88,7 +88,7 @@ class NuxManifestAndValueTest {
               "mode": "standalone",
               "createdAt": "2026-12-01T00:00:00Z",
               "expiresAt": "2026-12-31T23:59:59Z",
-              "minRuntime": {"planFormat": 30, "engineApi": 4},
+              "minRuntime": {"planFormat": 33, "engineApi": 4},
               "program": {"key": "plan.bin", "sha256": "$planSha", "sizeBytes": ${planBytes.size}},
               "assets": [
                 {
@@ -142,9 +142,9 @@ class NuxManifestAndValueTest {
         )
 
         NuxBundleManifest.validatePlanHeader(planBytes)
-        val badFormat = byteArrayOf(0x50, 0x52, 0x4D, 0x50, 29, 0)
+        val badFormat = byteArrayOf(0x50, 0x52, 0x4D, 0x50, 32, 0)
         assertTrue(runCatching { NuxBundleManifest.validatePlanHeader(badFormat) }.exceptionOrNull() is NuxError.UnsupportedPlanFormat)
-        val badMagic = byteArrayOf(0x00, 0x00, 0x00, 0x00, 30, 0)
+        val badMagic = byteArrayOf(0x00, 0x00, 0x00, 0x00, 33, 0)
         assertTrue(runCatching { NuxBundleManifest.validatePlanHeader(badMagic) }.exceptionOrNull() is NuxError.InvalidManifest)
 
         // Reject duplicate keys, non-integer version token, non-canonical expiresAt, and missing shaderSpec.

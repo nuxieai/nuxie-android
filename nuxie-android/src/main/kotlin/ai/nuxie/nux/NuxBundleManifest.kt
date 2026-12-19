@@ -106,7 +106,7 @@ data class NuxBundleManifest(
     fun asset(path: String): NuxManifestAsset? = assetsByPath[path]
 
     /**
-     * Enforces runtime compatibility (`planFormat == 30`, `engineApi <= 4`) and
+     * Enforces runtime compatibility (`planFormat == 33`, `engineApi <= 4`) and
      * signed trust policy constraints (`bundleId`, `minimumVersion`, `expiresAt`).
      */
     fun validatePolicy(
@@ -159,7 +159,7 @@ data class NuxBundleManifest(
 
     companion object {
         const val SUPPORTED_SCHEMA = "nux.bundle.v2"
-        const val SUPPORTED_PLAN_FORMAT = 30
+        const val SUPPORTED_PLAN_FORMAT = 33
         const val SUPPORTED_ENGINE_API = 4
         const val MAX_MANIFEST_BYTES = 1024 * 1024
         const val MAX_FILE_BYTES = 32L * 1024L * 1024L
@@ -307,7 +307,7 @@ data class NuxBundleManifest(
             )
         }
 
-        /** Validates that [planBytes] begins with the `"PRMP"` format-30 header. */
+        /** Validates that [planBytes] begins with the `"PRMP"` format-33 header. */
         internal fun validatePlanHeader(planBytes: ByteArray) {
             if (planBytes.size < PLAN_PREFIX_LENGTH) {
                 throw NuxError.InvalidManifest("plan.bin is shorter than 6-byte PRMP header")
