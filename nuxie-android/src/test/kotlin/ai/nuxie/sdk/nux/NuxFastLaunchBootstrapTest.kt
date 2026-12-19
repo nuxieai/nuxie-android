@@ -2878,4 +2878,484 @@ class NuxFastLaunchBootstrapTest {
 
         host.end()
     }
+
+    @Test
+    fun handoffRenewalFailureDoesNotLoopGatedRefreshes() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(100_000L)
+        val planBytes = "handoff-loop-plan".encodeToByteArray()
+        val pub = samplePublication("exp_handoff_loop", planBytes)
+        val published = syncPublishedOf(listOf(pub), tag = "tag-handoff-loop")
+
+        val sessions = mutableListOf<FakeNuxMachineSession>()
+        val syncAttempts = AtomicInteger(0)
+        var failAfterInitial = false
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_loop")
+        syncChannel.syncHandler = { _, _, _ ->
+            val attempt = syncAttempts.incrementAndGet()
+            if (attempt == 1) {
+                syncChannel.emitSnapshot(
+                    published = published,
+                    answers = mapOf(
+                        "exp_handoff_loop" to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(byteArrayOf(0x01)),
+                        ),
+                    ),
+                    answersSyncSequence = 1uL,
+                    answersPublishedTag = published.tag,
+                    stateSequenceOverride = 2uL,
+                ).copy(answersWereOpen = true)
+            } else if (failAfterInitial) {
+                delay(10L)
+                throw RuntimeException("simulated post-renewal sync failure")
+            } else {
+                syncChannel.state.value
+            }
+        }
+
+        val services = testServices(
+            directory = tempDir,
+            httpTransport = FakeHttpAssetTransport().apply { failAll = true },
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val startedCount = AtomicInteger(0)
+        val host = NuxHost(
+            sessionFactory = {
+                FakeNuxMachineSession(starts = setOf("go")).apply {
+                    requiresServerGate = true
+                    askPayload = nuxAskBytes(hasCopy = false)
+                }.also { sessions.add(it) }
+            },
+            presenterFactory = { req ->
+                startedCount.incrementAndGet()
+                FakeNuxRecordPresenter(req)
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(person = 1L, distinctId = "user_loop")
+        syncChannel.emitSnapshot(published = published, stateSequenceOverride = 1uL)
+        advanceUntilIdle()
+
+        val device = requireNotNull(host.device("exp_handoff_loop"))
+        assertTrue(device.liveAnswerAdmitted)
+        assertEquals(1, syncAttempts.get())
+
+        // Fault session #1 right before offering the gated start so `device.free(presenter)`
+        // triggers `renew()`, revoking admission during handoff while subsequent syncs fail.
+        failAfterInitial = true
+        sessions[0].endedByFault = true
+        clock.set(100_100L)
+        host.offer(NuxEvent("go", atMillis = 100_100L, values = emptyMap(), person = 1L))
+        advanceTimeBy(500L)
+        advanceUntilIdle()
+
+        assertEquals(2, sessions.size)
+        assertFalse(device.liveAnswerAdmitted)
+        assertTrue(
+            "Failed gated refresh after handoff renewal must NOT enter an unbounded retry loop (got ${syncAttempts.get()} attempts)",
+            syncAttempts.get() <= 3,
+        )
+        host.end()
+    }
+
+    @Test
+    fun renewSequenceFloorIncludesUnobservedPublishedState() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val planSha = sha256Hex("renew-unobserved-plan".encodeToByteArray())
+        val published = SyncPublished(tag = "tag-unobserved", experiences = emptyList())
+        val sessions = mutableListOf<FakeNuxMachineSession>()
+        val seq5Answer = SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(byteArrayOf(0x05)))
+        val seq6Answer = SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(byteArrayOf(0x06)))
+        val seq7Answer = SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(byteArrayOf(0x07)))
+
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_unobs")
+        val seq5Snap = syncChannel.emitSnapshot(
+            published = published,
+            answers = mapOf("exp_unobs" to seq5Answer),
+            answersSyncSequence = 5uL,
+            answersPublishedTag = published.tag,
+            stateSequenceOverride = 1uL,
+        ).copy(answersWereOpen = true)
+
+        var forceFullCount = 0
+        var syncCall = 0
+        syncChannel.syncHandler = { _, forceFull, _ ->
+            syncCall += 1
+            if (forceFull) forceFullCount += 1
+            when {
+                syncCall == 1 -> seq5Snap
+                !forceFull -> {
+                    // Simulate `still_open` returning the pre-renewal published seq=6 snapshot.
+                    syncChannel.state.value
+                }
+                else -> {
+                    syncChannel.emitSnapshot(
+                        published = published,
+                        answers = mapOf("exp_unobs" to seq7Answer),
+                        answersSyncSequence = 7uL,
+                        answersPublishedTag = published.tag,
+                        stateSequenceOverride = 4uL,
+                    ).copy(answersWereOpen = true)
+                }
+            }
+        }
+
+        val device = NuxDevice(
+            kept = NuxDisk.Kept(person = 1L, experience = "exp_unobs", plan = planSha),
+            openSession = {
+                FakeNuxMachineSession(starts = setOf("go")).apply {
+                    requiresServerGate = true
+                    askPayload = nuxAskBytes(hasCopy = false)
+                }.also { sessions.add(it) }
+            },
+            deviceSync = syncChannel,
+            disk = NuxDisk(File(tempDir, "nux-disk-unobs")),
+            tracks = null,
+            refusal = NuxRefusal(),
+            askWaitMillis = 1_000L,
+            appHere = { true },
+            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+            allowedDeviceDistinctIds = { setOf("user_unobs") },
+            actorDispatcher = dispatcher,
+        )
+
+        device.launch()
+        advanceUntilIdle()
+        assertEquals(1, sessions.size)
+        assertArrayEquals(byteArrayOf(0x05), sessions[0].answersReceived.single())
+
+        // Publish seq=6 into syncChannel.state WITHOUT delivering it to device.receiveSyncSnapshot()
+        // before fault/renew occurs.
+        val seq6Snap = syncChannel.emitSnapshot(
+            published = published,
+            answers = mapOf("exp_unobs" to seq6Answer),
+            answersSyncSequence = 6uL,
+            answersPublishedTag = published.tag,
+            stateSequenceOverride = 2uL,
+        )
+        device.fault()
+        advanceUntilIdle()
+        device.reconnected()
+        advanceUntilIdle()
+
+        assertEquals(2, sessions.size)
+        assertEquals(
+            "Renew must include unobserved published seq=6 in its floor and force a full sync",
+            1,
+            forceFullCount,
+        )
+        assertEquals(1, sessions[1].answersReceived.size)
+        assertArrayEquals(byteArrayOf(0x07), sessions[1].answersReceived.single())
+        assertTrue(device.liveAnswerAdmitted)
+
+        // Late delivery of seq=6 must also be ignored.
+        device.receiveSyncSnapshot(seq6Snap)
+        advanceUntilIdle()
+        assertEquals(1, sessions[1].answersReceived.size)
+        device.end()
+    }
+
+    @Test
+    fun failedLaunchAskPreservesDeferredLiveAnswerForGatedStart() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(110_000L)
+        val planBytes = "deferred-preserve-plan".encodeToByteArray()
+        val pub = samplePublication("exp_deferred", planBytes)
+        val published = syncPublishedOf(listOf(pub), tag = "tag-deferred")
+        val deferredBytes = byteArrayOf(0x55)
+
+        val launchAskGate = CompletableDeferred<Unit>()
+        val syncAttempts = AtomicInteger(0)
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_deferred")
+        syncChannel.syncHandler = { _, _, _ ->
+            if (syncAttempts.incrementAndGet() == 1) {
+                launchAskGate.await()
+            }
+            throw RuntimeException("simulated sync failure")
+        }
+
+        val services = testServices(
+            directory = tempDir,
+            httpTransport = FakeHttpAssetTransport().apply { failAll = true },
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val startedIds = mutableListOf<String>()
+        val session = FakeNuxMachineSession(starts = setOf("go")).apply {
+            requiresServerGate = true
+            askPayload = nuxAskBytes(hasCopy = false)
+        }
+        val host = NuxHost(
+            sessionFactory = { session },
+            presenterFactory = { req ->
+                startedIds.add(req.publication.experienceId)
+                FakeNuxRecordPresenter(req)
+            },
+            askWaitMillis = 5_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(person = 1L, distinctId = "user_deferred")
+        syncChannel.emitSnapshot(published = published, stateSequenceOverride = 1uL)
+        runCurrent()
+
+        // Queue gated start while launch ask is in flight.
+        clock.set(110_100L)
+        host.offer(NuxEvent("go", atMillis = 110_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertEquals(emptyList<String>(), startedIds)
+
+        // A valid live answer arrives via stateUpdates while the launch ask is still in flight,
+        // so NuxDevice defers it.
+        syncChannel.emitSnapshot(
+            published = published,
+            answers = mapOf(
+                "exp_deferred" to SyncPlanAnswer(
+                    plan = pub.plan.sha256,
+                    answer = SyncHex.encode(deferredBytes),
+                ),
+            ),
+            answersSyncSequence = 2uL,
+            answersPublishedTag = published.tag,
+            stateSequenceOverride = 2uL,
+        )
+        runCurrent()
+
+        // Now fail the launch ask (and all future network syncs): the deferred live answer MUST
+        // be drained and admitted before any refresh can clobber it!
+        launchAskGate.complete(Unit)
+        advanceUntilIdle()
+
+        val device = requireNotNull(host.device("exp_deferred"))
+        assertTrue("Deferred live answer must admit liveAnswerAdmitted after failed launch ask", device.liveAnswerAdmitted)
+        assertEquals(1, session.answersReceived.size)
+        assertArrayEquals(deferredBytes, session.answersReceived.single())
+        assertEquals(listOf("exp_deferred"), startedIds)
+        assertEquals("Draining deferred answer should avoid redundant refresh syncs", 1, syncAttempts.get())
+        host.end()
+    }
+
+    @Test
+    fun retiringUnsentStartAndEndingReAsksWhenHeldCopyIsReleased() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(120_000L)
+        val planBytes = "retire-held-copy-plan".encodeToByteArray()
+        val pub = samplePublication("exp_retire_copy", planBytes)
+        val published = syncPublishedOf(listOf(pub), tag = "tag-retire-copy")
+        val oldCopyAnswerBytes = byteArrayOf(0x61)
+        val freshEmptyCopyAnswerBytes = byteArrayOf(0x62)
+        val heldCopy = NuxMachineHeldCopy(id = 77uL, generation = 1u, entry = 0u)
+
+        val session = FakeNuxMachineSession(starts = setOf("go")).apply {
+            requiresServerGate = true
+            askPayload = null
+            heldCopyValue = heldCopy
+            queuedReports.add(
+                NuxMachineReportSaid(
+                    number = 1uL,
+                    kind = NuxMachineSaidKind.START,
+                    bytes = byteArrayOf(0x50, 0x52, 0x4D, 0x43, 0x01, 0x05, 0x03),
+                ),
+            )
+            queuedReports.add(
+                NuxMachineReportSaid(
+                    number = 2uL,
+                    kind = NuxMachineSaidKind.ENDING,
+                    bytes = byteArrayOf(0x50, 0x52, 0x4D, 0x43, 0x01, 0x05, 0x08),
+                ),
+            )
+            onTaken = { s, through ->
+                if (through >= 2uL) {
+                    s.heldCopyValue = null
+                    s.askPayload = nuxAskBytes(hasCopy = false)
+                }
+            }
+        }
+
+        val syncCalls = AtomicInteger(0)
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_retire")
+        syncChannel.syncHandler = { _, _, _ ->
+            when (syncCalls.incrementAndGet()) {
+                1 -> {
+                    // Posting sync retires both reports, but its response was evaluated for the
+                    // pre-retirement held copy (copy 77, gen 1).
+                    for (enqueued in syncChannel.enqueuedReports) {
+                        syncChannel.takenReports.add(
+                            "${enqueued.sessionId}|${enqueued.experience}|${enqueued.plan}|${enqueued.reportNumber}",
+                        )
+                    }
+                    syncChannel.emitSnapshot(
+                        published = published,
+                        answers = mapOf(
+                            "exp_retire_copy" to SyncPlanAnswer(
+                                plan = pub.plan.sha256,
+                                answer = SyncHex.encode(oldCopyAnswerBytes),
+                            ),
+                        ),
+                        answersHave = mapOf(
+                            "exp_retire_copy" to HeldCopy(
+                                experience = "exp_retire_copy",
+                                id = 77uL,
+                                generation = 1u,
+                                entry = 0u,
+                            ),
+                        ),
+                        answersSyncSequence = 2uL,
+                        answersPublishedTag = published.tag,
+                        stateSequenceOverride = 2uL,
+                    ).copy(answersWereOpen = true)
+                }
+                else -> {
+                    // Follow-up currency ask runs with empty held copy and receives a fresh answer!
+                    syncChannel.emitSnapshot(
+                        published = published,
+                        answers = mapOf(
+                            "exp_retire_copy" to SyncPlanAnswer(
+                                plan = pub.plan.sha256,
+                                answer = SyncHex.encode(freshEmptyCopyAnswerBytes),
+                            ),
+                        ),
+                        answersHave = emptyMap(),
+                        answersSyncSequence = 3uL,
+                        answersPublishedTag = published.tag,
+                        stateSequenceOverride = 3uL,
+                    ).copy(answersWereOpen = true)
+                }
+            }
+        }
+
+        val services = testServices(
+            directory = tempDir,
+            httpTransport = FakeHttpAssetTransport().apply { failAll = true },
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val startedIds = mutableListOf<String>()
+        val host = NuxHost(
+            sessionFactory = { session },
+            presenterFactory = { req ->
+                startedIds.add(req.publication.experienceId)
+                FakeNuxRecordPresenter(req)
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(person = 1L, distinctId = "user_retire")
+        syncChannel.emitSnapshot(published = published, stateSequenceOverride = 1uL)
+        clock.set(120_100L)
+        host.offer(NuxEvent("go", atMillis = 120_100L, values = emptyMap(), person = 1L))
+        advanceUntilIdle()
+
+        val device = requireNotNull(host.device("exp_retire_copy"))
+        assertEquals(listOf(2uL), session.takenThroughLog)
+        assertNull(session.heldCopyValue)
+        assertTrue(
+            "Device must schedule a follow-up currency ask after retirement releases the held copy",
+            syncCalls.get() >= 2,
+        )
+        assertEquals(1, session.answersReceived.size)
+        assertArrayEquals(freshEmptyCopyAnswerBytes, session.answersReceived.single())
+        assertTrue(device.liveAnswerAdmitted)
+        assertEquals(listOf("exp_retire_copy"), startedIds)
+        host.end()
+    }
+
+    @Test
+    fun delayedPreAnswer421ResetDoesNotInvalidateNewerDirectAskOrDuplicateDelivery() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val planSha = sha256Hex("delayed-reset-plan".encodeToByteArray())
+        val published = SyncPublished(tag = "tag-delayed", experiences = emptyList())
+        val regionBAnswer = byteArrayOf(0x7B)
+        val session = FakeNuxMachineSession(starts = setOf("go")).apply {
+            requiresServerGate = true
+            askPayload = nuxAskBytes(hasCopy = false)
+        }
+
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_delayed")
+        val resetSnap = SyncStateSnapshot(
+            installId = syncChannel.state.value.installId,
+            distinctId = "user_delayed",
+            stateSequence = 3uL,
+            published = published,
+            home = URL("https://eu.nuxie.test"),
+            pendingRegionFactsReset = true,
+            records = emptyList(),
+            answers = emptyMap(),
+            answersSyncSequence = 0uL,
+        )
+        val regionBSnap = SyncStateSnapshot(
+            installId = syncChannel.state.value.installId,
+            distinctId = "user_delayed",
+            stateSequence = 4uL,
+            published = published,
+            home = URL("https://eu.nuxie.test"),
+            pendingRegionFactsReset = false,
+            records = emptyList(),
+            answers = mapOf(
+                "exp_delayed" to SyncPlanAnswer(
+                    plan = planSha,
+                    answer = SyncHex.encode(regionBAnswer),
+                ),
+            ),
+            answersSyncSequence = 2uL,
+            answersPublishedTag = published.tag,
+            answersWereOpen = true,
+        )
+        syncChannel.syncHandler = { _, _, _ -> regionBSnap }
+
+        val device = NuxDevice(
+            kept = NuxDisk.Kept(person = 1L, experience = "exp_delayed", plan = planSha),
+            openSession = { session },
+            deviceSync = syncChannel,
+            disk = NuxDisk(File(tempDir, "nux-disk-delayed")),
+            tracks = null,
+            refusal = NuxRefusal(),
+            askWaitMillis = 1_000L,
+            appHere = { true },
+            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+            allowedDeviceDistinctIds = { setOf("user_delayed") },
+            actorDispatcher = dispatcher,
+        )
+
+        // Direct askViaDeviceSync() returns and applies Region B (stateSequence=4, answersSyncSequence=2)
+        // BEFORE the streamed 421 reset (stateSequence=3) and Region B retry (stateSequence=4) arrive.
+        device.launch()
+        advanceUntilIdle()
+        assertTrue(device.liveAnswerAdmitted)
+        assertEquals(1, session.answersReceived.size)
+        assertArrayEquals(regionBAnswer, session.answersReceived.single())
+
+        // Delayed streamed 421 reset (stateSequence=3 < 4) and retry (stateSequence=4) now arrive.
+        device.receiveSyncSnapshot(resetSnap)
+        device.receiveSyncSnapshot(regionBSnap)
+        advanceUntilIdle()
+
+        assertTrue("Delayed pre-answer 421 reset must NOT invalidate newer applied answer", device.liveAnswerAdmitted)
+        assertEquals(
+            "Delayed reset + retry must NOT deliver Region B answer a second time",
+            1,
+            session.answersReceived.size,
+        )
+        device.end()
+    }
 }
