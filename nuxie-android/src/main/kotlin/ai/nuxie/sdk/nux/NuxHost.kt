@@ -769,7 +769,7 @@ internal class NuxHost(
             return device.asked
         }
         if (opened.requiresServerGate && device.hasDeviceSync) {
-            return device.liveAnswerAdmitted && !device.hasPendingReconciledSync
+            return device.liveAnswerAdmitted
         }
         if (device.asked) return true
         // Warm-cached client-triggered experiences without an unresolved server gate or
@@ -1082,6 +1082,26 @@ internal class NuxHost(
                 return@launch
             }
             if (!record.closing && !device.ended) {
+                val isEventStart = offered == null && queued.beginning is NuxRecordStart.Event
+                if (isEventStart && opened.requiresServerGate && device.hasDeviceSync && !device.liveAnswerAdmitted) {
+                    NuxieLog.i(
+                        LOG_TAG,
+                        "Re-queuing server-gated record because live answer admission was revoked during device handoff",
+                        null,
+                        NuxieLog.sensitive("experienceId", record.id),
+                    )
+                    presenter.onStatusChanged = null
+                    presenter.onScreenClaimChanged = null
+                    presenter.end()
+                    record.presenter = null
+                    record.device = null
+                    record.phase = queued
+                    record.startJob = null
+                    record.startReturned = false
+                    device.refreshCurrencyForGatedStart()
+                    settle()
+                    return@launch
+                }
                 val startBeginning = if (offered != null && refreshedCopyBytes != null) {
                     NuxRecordStart.Copy(refreshedCopyBytes)
                 } else {
@@ -1096,8 +1116,10 @@ internal class NuxHost(
         }
         startJob.invokeOnCompletion {
             actorScope.launch {
-                record.startReturned = true
-                settle()
+                if (record.startJob === startJob) {
+                    record.startReturned = true
+                    settle()
+                }
             }
         }
         record.startJob = startJob

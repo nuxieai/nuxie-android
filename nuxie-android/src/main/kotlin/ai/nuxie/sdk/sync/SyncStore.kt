@@ -93,6 +93,7 @@ internal sealed class PrepareSyncBatchResult {
 internal data class SyncApplyResult(
     val snapshot: SyncStateSnapshot,
     val acknowledgedEventCount: Int,
+    val promotedEventCount: Int = 0,
 )
 
 internal data class GapAckResult(
@@ -1000,6 +1001,7 @@ internal class SyncStore(
         omittedHave: Boolean,
         sentPublishedTag: String?,
         wasOpen: Boolean,
+        isEmptyBootstrapOnly: Boolean = false,
     ): SyncApplyResult = onWriter { db ->
         assertActiveLocked(expectedInstallId = installId, expectedDistinctIds = null)
         val verifiedPublished = response.published?.let {
@@ -1251,6 +1253,25 @@ internal class SyncStore(
                 assetBaseUrl = nextAssetBaseUrl,
             )
 
+            val promotedInTxn = nextPublished?.let { pub ->
+                reconcileEdgeEventsLocked(db, pub.countedEvents.toSet(), baseDistinctId = response.id)
+            } ?: (0 to 0L)
+            val candidateMaxSeq = maxOf(cachedState.promotedReconciliationMaxSeq, promotedInTxn.second)
+            val hasUnackedPromoted = hasUnackedPromotedEventsLocked(db, candidateMaxSeq)
+            val (nextPendingReconciled, nextPromotedMaxSeq) = when {
+                promotedInTxn.second > 0L -> true to candidateMaxSeq
+                cachedState.pendingReconciledSync -> {
+                    if (!hasUnackedPromoted && !isEmptyBootstrapOnly && response.answers != null && !omittedHave) {
+                        false to 0L
+                    } else {
+                        true to candidateMaxSeq
+                    }
+                }
+                else -> false to 0L
+            }
+            nextState.pendingReconciledSync = nextPendingReconciled
+            nextState.promotedReconciliationMaxSeq = nextPromotedMaxSeq
+
             // 3. Persist install_meta + state_json in the same transaction.
             val stateData = SyncJsonCodec.encodeToBytes(nextState.toJsonObject())
             db.prepare(
@@ -1278,6 +1299,7 @@ internal class SyncStore(
                 state = nextState,
                 answersSeq = updatedAnswersSeq,
                 ackedEvents = ackedEventCount,
+                promotedEvents = promotedInTxn.first,
                 recordsConfirmed = response.records != null || identityChanged,
                 catalogReplaced = verifiedPublished != null,
             )
@@ -1287,9 +1309,14 @@ internal class SyncStore(
             committed.state,
             recordsConfirmedByLiveSync = committed.recordsConfirmed,
             catalogReplaced = committed.catalogReplaced,
+            preserveReconciliation = false,
         )
         nextAnswersSyncSequence = committed.answersSeq
-        SyncApplyResult(snapshot = committedState, acknowledgedEventCount = committed.ackedEvents)
+        SyncApplyResult(
+            snapshot = committedState,
+            acknowledgedEventCount = committed.ackedEvents,
+            promotedEventCount = committed.promotedEvents,
+        )
     }
 
     /**
@@ -1344,7 +1371,10 @@ internal class SyncStore(
                         answersWereOpen = false,
                         answersSyncSequence = 0uL,
                         facts = null,
-                    )
+                    ).apply {
+                        pendingReconciledSync = cachedState.pendingReconciledSync
+                        promotedReconciliationMaxSeq = cachedState.promotedReconciliationMaxSeq
+                    }
                     val stateData = SyncJsonCodec.encodeToBytes(next.toJsonObject())
                     db.prepare("UPDATE install_meta SET last_taken = ?, next_n = ?, state_json = ? WHERE id = 1;")
                         .use { stmt ->
@@ -1413,12 +1443,38 @@ internal class SyncStore(
     suspend fun reconcileEdgeEventsWithPublished(): Int = onWriter { db ->
         val published = cachedState.published ?: return@onWriter 0
         val counted = published.countedEvents.toSet()
-        db.immediateTransaction {
-            reconcileEdgeEventsLocked(db, counted)
+        val (count, updatedSnapshot) = db.immediateTransaction {
+            val (promotedCount, maxPromotedSeq) = reconcileEdgeEventsLocked(db, counted)
+            if (maxPromotedSeq > 0L) {
+                val updated = cachedState.copy().apply {
+                    pendingReconciledSync = true
+                    promotedReconciliationMaxSeq = maxOf(cachedState.promotedReconciliationMaxSeq, maxPromotedSeq)
+                }
+                persistStateLocked(db, updated)
+                promotedCount to updated
+            } else {
+                promotedCount to null
+            }
+        }
+        if (updatedSnapshot != null) {
+            commitCachedStateLocked(updatedSnapshot, preserveReconciliation = false)
+        }
+        count
+    }
+
+    private fun hasUnackedPromotedEventsLocked(db: SQLiteConnection, maxSeq: Long): Boolean {
+        if (maxSeq <= 0L) return false
+        return db.prepare("SELECT 1 FROM outbox_log WHERE needs_sync = 1 AND seq <= ? LIMIT 1;").use { stmt ->
+            stmt.bindLong(1, maxSeq)
+            stmt.step()
         }
     }
 
-    private fun reconcileEdgeEventsLocked(db: SQLiteConnection, counted: Set<String>): Int {
+    private fun reconcileEdgeEventsLocked(
+        db: SQLiteConnection,
+        counted: Set<String>,
+        baseDistinctId: String = cachedState.distinctId ?: cachedInstall.initialDistinctId,
+    ): Pair<Int, Long> {
         val identityTimeline = loadPendingIdentityTimelineLocked(db)
         val promoteSeqs = ArrayList<Long>()
         val markClassifiedSeqs = ArrayList<Long>()
@@ -1436,7 +1492,11 @@ internal class SyncStore(
                 val eventName = if (stmt.isNull(1)) "" else stmt.getText(1)
                 val captureDistinctId = if (stmt.isNull(2)) "" else stmt.getText(2)
                 val classified = stmt.getLong(3) != 0L
-                val expectedAtSeq = distinctIdAtSyncPosition(seq = seq, timeline = identityTimeline)
+                val expectedAtSeq = distinctIdAtSyncPosition(
+                    seq = seq,
+                    timeline = identityTimeline,
+                    baseDistinctId = baseDistinctId,
+                )
                 if (eventName in counted && captureDistinctId == expectedAtSeq) {
                     promoteSeqs.add(seq)
                 } else if (!classified) {
@@ -1466,7 +1526,7 @@ internal class SyncStore(
                 }
             }
         }
-        return promoteSeqs.size
+        return promoteSeqs.size to (promoteSeqs.maxOrNull() ?: 0L)
     }
 
     /**
@@ -1569,7 +1629,10 @@ internal class SyncStore(
                 lastServerNowLocalAtMillis = nextServerNowLocalAt,
                 facts = nextFacts,
                 pendingRegionFactsReset = nextPendingReset,
-            )
+            ).apply {
+                pendingReconciledSync = cachedState.pendingReconciledSync
+                promotedReconciliationMaxSeq = cachedState.promotedReconciliationMaxSeq
+            }
             persistStateLocked(db, next)
             FactsApplyResult(snapshot = next, didUpdate = factsUpdated || clockUpdated)
         }
@@ -1599,12 +1662,15 @@ internal class SyncStore(
         }
         val next = db.immediateTransaction {
             assertActiveLocked(expectedInstallId = installId, expectedDistinctIds = null)
-            val updated = cachedState.copy(published = updatedPublished, publishedETag = null)
+            val (_, maxPromotedSeq) = reconcileEdgeEventsLocked(db, mergedCounted)
+            val updated = cachedState.copy(published = updatedPublished, publishedETag = null).apply {
+                promotedReconciliationMaxSeq = maxOf(cachedState.promotedReconciliationMaxSeq, maxPromotedSeq)
+                pendingReconciledSync = cachedState.pendingReconciledSync || maxPromotedSeq > 0L
+            }
             persistStateLocked(db, updated)
-            updated.promotedEdgeEvents = reconcileEdgeEventsLocked(db, mergedCounted)
             updated
         }
-        return commitCachedStateLocked(next, catalogReplaced = true) to true
+        return commitCachedStateLocked(next, catalogReplaced = true, preserveReconciliation = false) to true
     }
 
     /**
@@ -1694,11 +1760,13 @@ internal class SyncStore(
                 assetBaseUrl = assetBase,
                 verifiedTrustRootFingerprint = trustRootFingerprint,
             )
+            val (_, maxPromotedSeq) = reconcileEdgeEventsLocked(db, finalPublished.countedEvents.toSet())
+            updated.promotedReconciliationMaxSeq = maxOf(cachedState.promotedReconciliationMaxSeq, maxPromotedSeq)
+            updated.pendingReconciledSync = cachedState.pendingReconciledSync || maxPromotedSeq > 0L
             persistStateLocked(db, updated)
-            updated.promotedEdgeEvents = reconcileEdgeEventsLocked(db, finalPublished.countedEvents.toSet())
             updated
         }
-        commitCachedStateLocked(next, catalogReplaced = true) to true
+        commitCachedStateLocked(next, catalogReplaced = true, preserveReconciliation = false) to true
     }
 
     suspend fun applyPublished(
@@ -1751,11 +1819,13 @@ internal class SyncStore(
                 assetBaseUrl = assetBase,
                 verifiedTrustRootFingerprint = trustRootFingerprint,
             )
+            val (_, maxPromotedSeq) = reconcileEdgeEventsLocked(db, finalPublished.countedEvents.toSet())
+            updated.promotedReconciliationMaxSeq = maxOf(cachedState.promotedReconciliationMaxSeq, maxPromotedSeq)
+            updated.pendingReconciledSync = cachedState.pendingReconciledSync || maxPromotedSeq > 0L
             persistStateLocked(db, updated)
-            updated.promotedEdgeEvents = reconcileEdgeEventsLocked(db, finalPublished.countedEvents.toSet())
             updated
         }
-        commitCachedStateLocked(next, catalogReplaced = true)
+        commitCachedStateLocked(next, catalogReplaced = true, preserveReconciliation = false)
     }
 
     suspend fun setHome(home: URL, installId: UUID): HomeUpdateResult = onWriter { db ->
@@ -1775,7 +1845,10 @@ internal class SyncStore(
                     answersPublishedTag = null,
                     answersWereOpen = false,
                     answersSyncSequence = 0uL,
-                )
+                ).apply {
+                    pendingReconciledSync = cachedState.pendingReconciledSync
+                    promotedReconciliationMaxSeq = cachedState.promotedReconciliationMaxSeq
+                }
                 persistStateLocked(db, updated)
                 updated
             } else {
@@ -1814,7 +1887,7 @@ internal class SyncStore(
         }
         if (committed != null) {
             cachedInstall = committed.first
-            commitCachedStateLocked(committed.second, catalogReplaced = true)
+            commitCachedStateLocked(committed.second, catalogReplaced = true, preserveReconciliation = false)
         } else {
             null
         }
@@ -1868,7 +1941,7 @@ internal class SyncStore(
             InstallResetResult(install = freshInstall, state = freshState)
         }
         cachedInstall = result.install
-        val committedState = commitCachedStateLocked(result.state, catalogReplaced = true)
+        val committedState = commitCachedStateLocked(result.state, catalogReplaced = true, preserveReconciliation = false)
         InstallResetResult(install = result.install, state = committedState)
     }
     }
@@ -1896,6 +1969,7 @@ internal class SyncStore(
         val state: SyncStateSnapshot,
         val answersSeq: ULong,
         val ackedEvents: Int,
+        val promotedEvents: Int,
         val recordsConfirmed: Boolean,
         val catalogReplaced: Boolean,
     )
@@ -2197,6 +2271,7 @@ internal class SyncStore(
         state: SyncStateSnapshot,
         recordsConfirmedByLiveSync: Boolean = false,
         catalogReplaced: Boolean = false,
+        preserveReconciliation: Boolean = true,
     ): SyncStateSnapshot {
         storeCommitVersion += 1uL
         if (catalogReplaced) {
@@ -2207,6 +2282,10 @@ internal class SyncStore(
             false
         } else {
             cachedState.recordsFromDiskHydration
+        }
+        if (preserveReconciliation && !state.isTombstoned) {
+            state.pendingReconciledSync = cachedState.pendingReconciledSync
+            state.promotedReconciliationMaxSeq = cachedState.promotedReconciliationMaxSeq
         }
         cachedState = state
         return state
@@ -2423,8 +2502,9 @@ internal class SyncStore(
     private fun distinctIdAtSyncPosition(
         seq: Long,
         timeline: List<IdentityTimelineEntry>,
+        baseDistinctId: String = cachedState.distinctId ?: cachedInstall.initialDistinctId,
     ): String {
-        var active = cachedState.distinctId ?: cachedInstall.initialDistinctId
+        var active = baseDistinctId
         for (entry in timeline) {
             if (entry.hasWireN || entry.seq < seq) {
                 active = entry.distinctId

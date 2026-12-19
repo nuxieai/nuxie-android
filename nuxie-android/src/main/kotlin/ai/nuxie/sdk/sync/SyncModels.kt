@@ -1749,19 +1749,17 @@ internal data class SyncStateSnapshot(
     internal var recordsFromDiskHydration: Boolean = false
 
     /**
-     * In-memory flag (excluded from `equals`/`hashCode`/`toJsonObject`) marking that
-     * [SyncCoordinator] promoted counted events or scheduled an immediate follow-up sync
-     * after this round, so [NuxDevice] must wait for the reconciled snapshot before reusing
-     * bootstrap answers.
+     * Persisted flag (excluded from `equals`/`hashCode`) marking that counted Edge events
+     * were promoted into the stateful sync outbox and are still awaiting reconciled server
+     * answers, so [NuxDevice] must not admit pre-reconciliation bootstrap answers.
      */
     internal var pendingReconciledSync: Boolean = false
 
     /**
-     * In-memory count (excluded from `equals`/`hashCode`/`toJsonObject`) of pending Edge
-     * events promoted into the stateful sync outbox inside the SQLite transaction that
-     * produced this snapshot.
+     * Persisted highest `outbox_log.seq` among promoted counted Edge events still awaiting
+     * acknowledgement + fresh server answers (`0` when no promoted reconciliation is pending).
      */
-    internal var promotedEdgeEvents: Int = 0
+    internal var promotedReconciliationMaxSeq: Long = 0L
 
     val isGone: Boolean
         get() = isTombstoned
@@ -1824,6 +1822,10 @@ internal data class SyncStateSnapshot(
             if (verifiedTrustRootFingerprint != null) {
                 put("verifiedTrustRootFingerprint", JsonPrimitive(verifiedTrustRootFingerprint))
             }
+            if (pendingReconciledSync) put("pendingReconciledSync", JsonPrimitive(true))
+            if (promotedReconciliationMaxSeq > 0L) {
+                put("promotedReconciliationMaxSeq", JsonPrimitive(promotedReconciliationMaxSeq))
+            }
         },
     )
 
@@ -1858,7 +1860,10 @@ internal data class SyncStateSnapshot(
                 publishedETag = SyncJsonCodec.optionalString(obj, "publishedETag"),
                 preserveCachedDisksUntilSync = SyncJsonCodec.optionalBoolean(obj, "preserveCachedDisksUntilSync") ?: false,
                 verifiedTrustRootFingerprint = SyncJsonCodec.optionalString(obj, "verifiedTrustRootFingerprint"),
-            )
+            ).apply {
+                pendingReconciledSync = SyncJsonCodec.optionalBoolean(obj, "pendingReconciledSync") ?: false
+                promotedReconciliationMaxSeq = SyncJsonCodec.optionalLong(obj, "promotedReconciliationMaxSeq") ?: 0L
+            }
         }
     }
 }
