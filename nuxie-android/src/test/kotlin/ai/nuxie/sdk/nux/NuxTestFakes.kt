@@ -445,6 +445,7 @@ internal class FakeNuxSyncChannel(
         isTombstoned: Boolean = _state.value.isTombstoned,
         home: URL? = _state.value.home,
         pendingRegionFactsReset: Boolean = _state.value.pendingRegionFactsReset,
+        pendingReconciledSync: Boolean = _state.value.pendingReconciledSync,
         installOverride: SyncInstallState = install,
         stateSequenceOverride: ULong? = null,
     ): SyncStateSnapshot {
@@ -478,6 +479,7 @@ internal class FakeNuxSyncChannel(
             pendingRegionFactsReset = pendingRegionFactsReset,
         ).apply {
             answersResetEpoch = resetEpochCounter
+            this.pendingReconciledSync = pendingReconciledSync
         }
         _state.value = snap
         updates.tryEmit(snap)
@@ -485,6 +487,8 @@ internal class FakeNuxSyncChannel(
     }
 
     override suspend fun currentState(): SyncStateSnapshot = _state.value
+
+    override fun hasPendingReconciledSync(): Boolean = _state.value.pendingReconciledSync
 
     override suspend fun installState(): SyncInstallState = install
 
