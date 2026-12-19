@@ -974,8 +974,8 @@ internal class NuxDevice(
                     try {
                         created.restore(persisted)
                         resolvedSessionId = about?.sessionId
-                        hasPersistedHeldCopy = runCatching { created.heldCopy() != null }.getOrDefault(false)
-                        hasUnacknowledgedPriorStart = runCatching { created.askIfCurrent() == null }.getOrDefault(false)
+                        hasPersistedHeldCopy = runCatching { created.heldCopy() != null }.getOrDefault(true)
+                        hasUnacknowledgedPriorStart = runCatching { created.askIfCurrent() == null }.getOrDefault(true)
                         tracks?.let { activeTracks ->
                             runCatching { created.tracks() }.getOrNull()?.let { keptTracks ->
                                 if (keptTracks.isNotEmpty()) {

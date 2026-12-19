@@ -902,7 +902,8 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativePlanOpen(
     jlongArray plan_name_out, jobjectArray refusals_out, jintArray status_out) {
   (void)self;
   const MachineApi *api = ensure_machine_api();
-  if (api == NULL || api->plan_open == NULL || api->plan_free == NULL) {
+  if (api == NULL || api->plan_open == NULL || api->plan_free == NULL ||
+      api->session_open_plan == NULL) {
     set_status_out(env, status_out, NUX_MACHINE_JNI_UNAVAILABLE);
     return 0;
   }
@@ -914,6 +915,7 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativePlanOpen(
   jsize plan_len = (*env)->GetArrayLength(env, plan_bytes);
   jbyte *plan_ptr = plan_len > 0 ? (*env)->GetByteArrayElements(env, plan_bytes, NULL) : NULL;
   if (plan_len > 0 && plan_ptr == NULL) {
+    clear_jni_exception(env);
     set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
     return 0;
   }
@@ -1161,6 +1163,7 @@ static jlong session_open_common(
   jsize plan_len = (*env)->GetArrayLength(env, plan_bytes);
   jbyte *plan_ptr = plan_len > 0 ? (*env)->GetByteArrayElements(env, plan_bytes, NULL) : NULL;
   if (plan_len > 0 && plan_ptr == NULL) {
+    clear_jni_exception(env);
     set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
     return 0;
   }
@@ -3122,6 +3125,7 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSceneScreenAssets(
   jsize route_len = (*env)->GetArrayLength(env, route_utf8);
   jbyte *route_ptr = route_len > 0 ? (*env)->GetByteArrayElements(env, route_utf8, NULL) : NULL;
   if (route_len > 0 && route_ptr == NULL) {
+    clear_jni_exception(env);
     set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
     return NULL;
   }

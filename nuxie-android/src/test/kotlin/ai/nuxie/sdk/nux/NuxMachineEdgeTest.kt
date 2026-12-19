@@ -3424,8 +3424,10 @@ class NuxMachineEdgeTest {
         val syncLookups = mutableListOf<String>()
         val criticalFetches = mutableListOf<String>()
         val model3dFetches = mutableListOf<String>()
-        val prefetchModel3dGate = CompletableDeferred<ByteArray>()
-        val prefetchFontGate = CompletableDeferred<ByteArray>()
+        val prefetchGates = mapOf(
+            "assets/screen2_globe.glb" to CompletableDeferred<Unit>(),
+            "assets/screen2_body.ttf" to CompletableDeferred<Unit>(),
+        )
         val p0Model3dGate = CompletableDeferred<ByteArray>()
         val p0FontGate = CompletableDeferred<ByteArray>()
         val prefetchedPaths = mutableListOf<String>()
@@ -3462,13 +3464,9 @@ class NuxMachineEdgeTest {
                     model3dFetches.add(path)
                     return p0Model3dGate.await()
                 }
-                override suspend fun prefetchBytes(path: String): ByteArray {
+                override suspend fun prefetchToDisk(path: String) {
                     prefetchedPaths.add(path)
-                    return prefetchFontGate.await()
-                }
-                override suspend fun prefetchModel3dBytes(path: String): ByteArray {
-                    prefetchedPaths.add(path)
-                    return prefetchModel3dGate.await()
+                    prefetchGates.getValue(path).await()
                 }
             },
             keepDisk = { true },
@@ -3509,9 +3507,9 @@ class NuxMachineEdgeTest {
         // 4. Off-screen Screen-2 assets scheduled in background P2 prefetch!
         assertEquals(listOf("assets/screen2_globe.glb", "assets/screen2_body.ttf"), prefetchedPaths)
 
-        // 5. P2 prefetch failure MUST NOT fail Screen 1 or poison failedAssets!
-        prefetchModel3dGate.completeExceptionally(java.io.IOException("transient p2 timeout"))
-        prefetchFontGate.completeExceptionally(java.io.IOException("transient p2 timeout"))
+        // 5. P2 disk-only prefetch failure MUST NOT fail Screen 1 or poison failedAssets!
+        prefetchGates.getValue("assets/screen2_globe.glb").completeExceptionally(java.io.IOException("transient p2 timeout"))
+        prefetchGates.getValue("assets/screen2_body.ttf").completeExceptionally(java.io.IOException("transient p2 timeout"))
         runCurrent()
         assertEquals(listOf<NuxMachineAssets>(NuxMachineAssets.Ready), assetStates)
         assertEquals(1, edge.openPageCount)
@@ -3594,6 +3592,89 @@ class NuxMachineEdgeTest {
             fakeRuntime.emptySurfaceOps,
         )
 
+        edge.close()
+    }
+
+    @Test
+    fun dismissingWaitingScreen2RestoresReadyAssetsStateAndDefersP2PrefetchBehindScreen1P1() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val machineApi = RecordingMachineNativeApi().apply {
+            sceneRecordsResult = ByteArray(0)
+            presentedResult = arrayOf(presented(1L, 80L, "screen1"))
+            sceneAssetsResult = arrayOf(
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_PICTURE, "assets/screen1_hero.png", width = 300, height = 200),
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_MODEL3D, "assets/screen2.glb"),
+            )
+            sceneScreenAssetsStatus = NUX_MACHINE_OK
+            sceneScreenAssetsByRoute["screen1"] = intArrayOf(0)
+            sceneScreenAssetsByRoute["screen2"] = intArrayOf(1)
+        }
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), machineApi)
+        val p1HeroGate = CompletableDeferred<ByteArray>()
+        val p0ModelGate = CompletableDeferred<ByteArray>()
+        val prefetchedPaths = mutableListOf<String>()
+        val assetStates = mutableListOf<NuxMachineAssets>()
+
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override fun cachedBytesSync(path: String): ByteArray? = null
+                override suspend fun bytes(path: String): ByteArray = p1HeroGate.await()
+                override suspend fun model3dBytes(path: String): ByteArray = p0ModelGate.await()
+                override suspend fun prefetchToDisk(path: String) {
+                    prefetchedPaths.add(path)
+                }
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = {},
+            onReport = { report ->
+                if (report is NuxMachineEdgeReport.Delivered) {
+                    report.rows.filterIsInstance<NuxMachineHostRow.Assets>().forEach { assetStates.add(it.assets) }
+                }
+            },
+            runtime = NuxieRuntime(FakeTypedRuntimeNative()),
+            dispatcher = dispatcher,
+        )
+
+        // Screen 1 opens immediately with sized placeholder while P1 hero downloads;
+        // off-screen P2 prefetch MUST wait until Screen 1's P1 download finishes!
+        edge.start("open", emptyMap(), nowMillis = 1_000L)
+        runCurrent()
+        assertEquals(1, edge.openPageCount)
+        assertEquals(listOf<NuxMachineAssets>(NuxMachineAssets.Ready), assetStates)
+        assertEquals("P2 prefetch must not race ahead of Screen-1 P1 picture download", emptyList<String>(), prefetchedPaths)
+
+        // Once P1 hero completes, P2 disk prefetch starts for Screen 2's .glb.
+        p1HeroGate.complete(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47))
+        runCurrent()
+        assertEquals(listOf("assets/screen2.glb"), prefetchedPaths)
+
+        // Open Screen 2 (enters Waiting on screen2.glb), then dismiss Screen 2 BEFORE it arrives!
+        machineApi.presentedResult = arrayOf(
+            presented(1L, 80L, "screen1"),
+            presented(1L, 81L, "screen2"),
+        )
+        edge.wake(nowMillis = 2_000L)
+        runCurrent()
+        assertTrue("Screen 2 must emit Waiting while .glb downloads", assetStates.last() is NuxMachineAssets.Waiting)
+
+        // Dismiss Screen 2 back to [screen1]: assets state MUST clear back to Ready!
+        machineApi.presentedResult = arrayOf(presented(1L, 80L, "screen1"))
+        edge.wake(nowMillis = 2_100L)
+        runCurrent()
+        assertEquals(
+            "Dismissing a waiting screen back to an already-open page must restore Ready",
+            NuxMachineAssets.Ready,
+            assetStates.last(),
+        )
+
+        p0ModelGate.complete(byteArrayOf(0x67, 0x6C, 0x54, 0x46))
+        advanceUntilIdle()
         edge.close()
     }
 }
