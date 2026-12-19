@@ -2232,14 +2232,16 @@ class NuxFastLaunchBootstrapTest {
             plan = pubB.plan.sha256,
             answer = SyncHex.encode(byteArrayOf(0x22)),
         )
+        val published = syncPublishedOf(listOf(pubA, pubB))
         val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_queue")
         syncChannel.syncHandler = { _, _, _ ->
             SyncStateSnapshot(
                 installId = syncChannel.state.value.installId,
                 distinctId = "user_queue",
-                published = syncPublishedOf(listOf(pubA, pubB)),
+                published = published,
                 answers = mapOf("exp_second" to liveAnswerB),
                 answersSyncSequence = 1uL,
+                answersPublishedTag = published.tag,
                 answersWereOpen = true,
             )
         }

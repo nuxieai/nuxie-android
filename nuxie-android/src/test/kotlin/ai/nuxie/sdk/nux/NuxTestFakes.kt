@@ -431,6 +431,11 @@ internal class FakeNuxSyncChannel(
         answersSyncSequence: ULong = _state.value.answersSyncSequence,
         answersHave: Map<String, HeldCopy> = _state.value.answersHave,
         answersOmittedHave: Boolean = _state.value.answersOmittedHave,
+        answersPublishedTag: String? = if (answers.isNotEmpty() && !answersOmittedHave) {
+            published?.tag
+        } else {
+            _state.value.answersPublishedTag
+        },
         isTombstoned: Boolean = _state.value.isTombstoned,
         installOverride: SyncInstallState = install,
         stateSequenceOverride: ULong? = null,
@@ -449,6 +454,7 @@ internal class FakeNuxSyncChannel(
             answersSyncSequence = answersSyncSequence,
             answersHave = answersHave,
             answersOmittedHave = answersOmittedHave,
+            answersPublishedTag = answersPublishedTag,
             isTombstoned = isTombstoned,
         )
         _state.value = snap

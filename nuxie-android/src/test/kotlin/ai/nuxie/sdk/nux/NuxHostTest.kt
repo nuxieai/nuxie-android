@@ -507,6 +507,7 @@ class NuxHostTest {
                 state.value.copy(
                     stateSequence = (n + 10L).toULong(),
                     answersSyncSequence = (n + 10L).toULong(),
+                    answersPublishedTag = state.value.published?.tag,
                     answers = mapOf(
                         pub.experienceId to SyncPlanAnswer(
                             plan = pub.plan.sha256,

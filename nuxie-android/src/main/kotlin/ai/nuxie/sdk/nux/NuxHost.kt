@@ -769,7 +769,11 @@ internal class NuxHost(
             return device.asked
         }
         if (opened.requiresServerGate && device.hasDeviceSync) {
-            return device.liveAnswerAdmitted
+            if (!device.liveAnswerAdmitted) {
+                device.refreshCurrencyForGatedStart()
+                return false
+            }
+            return true
         }
         if (device.asked) return true
         // Warm-cached client-triggered experiences without an unresolved server gate or
