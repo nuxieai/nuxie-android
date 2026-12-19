@@ -62,8 +62,9 @@ def _aar_impl(ctx):
     args.add("--base", base)
     args.add("--lint", jars[0])
     args.add("--consumer-rules", ctx.file.consumer_rules)
+    args.add("--notices", ctx.file.notices)
     args.add("--output", output)
-    inputs = [base, jars[0], ctx.file.consumer_rules]
+    inputs = [base, jars[0], ctx.file.consumer_rules, ctx.file.notices]
     for abi, targets in ctx.split_attr.shim.items():
         files = targets[DefaultInfo].files.to_list()
         libraries = [file for file in files if file.basename == "libnuxie_runtime_android.so"]
@@ -90,6 +91,7 @@ sdk_aar = rule(
         "lint": attr.label(mandatory = True, providers = [JavaInfo]),
         "shim": attr.label(mandatory = True, cfg = _abis),
         "runtime": attr.label(mandatory = True, allow_files = True),
+        "notices": attr.label(mandatory = True, allow_single_file = True),
         "consumer_rules": attr.label(mandatory = True, allow_single_file = True),
         "arm64_platform": attr.label(default = Label("//:android_arm64")),
         "x86_64_platform": attr.label(default = Label("//:android_x86_64")),

@@ -31,7 +31,7 @@ class PipelineTests(unittest.TestCase):
         graph = renderer.pipeline({})
         self.assertEqual(graph, json.loads((ROOT / '.buildkite/lanes.json').read_text()))
         self.assertEqual(graph['env']['NUX_RUNTIME_USE_LOCAL'], '0')
-        self.assertEqual(graph['env']['NUX_MACHINE_USE_LOCAL'], '0')
+        self.assertNotIn('NUX_MACHINE_USE_LOCAL', graph['env'])
 
     def test_split_fails_closed_on_legacy_invalid_and_fallback(self):
         for environment in [{'NUXIE_SDK_SPLIT_LANES': '1'}, {'NUXIE_CI_RUNNER_POLICY_VERSION': '3'},
@@ -48,7 +48,7 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual(lane['agents']['nuxie-resources'], 'mac-64g-v2' if apple else 'linux-14g-v2')
                 self.assertEqual(lane['env']['NUXIE_CI_RUNNER_POLICY_VERSION'], '2')
                 self.assertEqual(lane['env']['NUX_RUNTIME_USE_LOCAL'], '0')
-                self.assertEqual(lane['env']['NUX_MACHINE_USE_LOCAL'], '0')
+                self.assertNotIn('NUX_MACHINE_USE_LOCAL', lane['env'])
                 self.assertEqual(lane['env']['NUXIE_BAZEL_REMOTE_CACHE_MODE'], 'off')
                 self.assertEqual(lane['env']['NUXIE_BAZEL_REMOTE_CACHE_CREDENTIAL_FILE'], '')
                 self.assertNotIn('secrets', lane)

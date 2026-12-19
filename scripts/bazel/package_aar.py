@@ -20,7 +20,7 @@ def write_zip(output, entries):
             archive.writestr(info, data)
 
 
-def aar(base, lint, consumer_rules, shims, runtime, output):
+def aar(base, lint, consumer_rules, shims, runtime, notices, output):
     with zipfile.ZipFile(base) as archive:
         entries = {name: archive.read(name) for name in archive.namelist() if not name.endswith("/")}
     for name in ("AndroidManifest.xml", "classes.jar", "R.txt"):
@@ -28,6 +28,21 @@ def aar(base, lint, consumer_rules, shims, runtime, output):
             raise ValueError(f"Compiled resource AAR is missing {name}")
     if not any(name.startswith("res/values-fr/") for name in entries):
         raise ValueError("Compiled resource AAR lost the French accessibility resources")
+    notices_bytes = Path(notices).read_bytes()
+    if not notices_bytes.strip():
+        raise ValueError("Runtime THIRD_PARTY_NOTICES.md must be non-empty")
+    entries["THIRD_PARTY_NOTICES.md"] = notices_bytes
+    with zipfile.ZipFile(io.BytesIO(entries["classes.jar"])) as classes_in:
+        class_entries = {name: classes_in.read(name) for name in classes_in.namelist() if not name.endswith("/")}
+    class_entries["META-INF/NUX_THIRD_PARTY_NOTICES.md"] = notices_bytes
+    classes_out = io.BytesIO()
+    with zipfile.ZipFile(classes_out, "w", zipfile.ZIP_DEFLATED) as classes_zip:
+        for name, data in sorted(class_entries.items()):
+            info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o100644 << 16
+            classes_zip.writestr(info, data)
+    entries["classes.jar"] = classes_out.getvalue()
     entries["lint.jar"] = Path(lint).read_bytes()
     entries["proguard.txt"] = Path(consumer_rules).read_bytes()
     entries["META-INF/com/android/build/gradle/aar-metadata.properties"] = (
@@ -75,7 +90,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     archive = commands.add_parser("aar")
-    for name in ("base", "lint", "consumer-rules", "output"):
+    for name in ("base", "lint", "consumer-rules", "notices", "output"):
         archive.add_argument("--" + name, type=Path, required=True)
     archive.add_argument("--runtime", action="append", default=[])
     archive.add_argument("--shim", action="append", default=[])
@@ -98,7 +113,7 @@ def main():
     directory.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "aar":
-        aar(args.base, args.lint, args.consumer_rules, args.shim, args.runtime, args.output)
+        aar(args.base, args.lint, args.consumer_rules, args.shim, args.runtime, args.notices, args.output)
     elif args.command == "sources":
         sources(args.sources, args.output)
     elif args.command == "directory":

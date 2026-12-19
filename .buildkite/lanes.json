@@ -2,8 +2,7 @@
   "env": {
     "CI": "1",
     "NUXIE_BAZEL_BATCH": "1",
-    "NUX_RUNTIME_USE_LOCAL": "0",
-    "NUX_MACHINE_USE_LOCAL": "0"
+    "NUX_RUNTIME_USE_LOCAL": "0"
   },
   "steps": [
     {

@@ -80,6 +80,7 @@ android {
   }
   sourceSets.getByName("main") {
     jniLibs.srcDir(runtimePrebuilt.resolve("jniLibs"))
+    resources.srcDir(layout.buildDirectory.dir("generated/runtime-notices"))
   }
   sourceSets.getByName("test") {
     // Give the dedicated host-only source tree friend access to SDK internals
@@ -94,6 +95,16 @@ android {
       abiFilters += listOf("arm64-v8a", "x86_64")
     }
   }
+}
+
+val stageRuntimeThirdPartyNotices by tasks.registering(Copy::class) {
+  dependsOn(rootProject.project(":runtime").tasks.named("fetch"))
+  from(rootProject.file("runtime/prebuilt/THIRD_PARTY_NOTICES.md"))
+  into(layout.buildDirectory.dir("generated/runtime-notices/META-INF"))
+  rename { "NUX_THIRD_PARTY_NOTICES.md" }
+}
+tasks.matching { it.name.startsWith("process") && it.name.endsWith("JavaRes") }.configureEach {
+  dependsOn(stageRuntimeThirdPartyNotices)
 }
 
 publishing {
