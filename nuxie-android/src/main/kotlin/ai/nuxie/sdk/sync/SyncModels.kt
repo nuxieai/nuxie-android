@@ -1756,6 +1756,21 @@ internal data class SyncStateSnapshot(
     internal var answersResetEpoch: ULong = 0uL
 
     /**
+     * In-memory highest wire `taken` sequence acknowledged by the server for this snapshot
+     * (`0L` before any outbox acknowledgement). Excluded from `equals`/`hashCode`/`toJsonObject`.
+     */
+    internal var lastTaken: Long = 0L
+
+    /**
+     * In-memory wire `taken` sequence at which `answers` was last updated by a live
+     * non-omitted-have sync response (`0L` after a reset or before answers are updated).
+     * When `answersUpdatedAtTaken < lastTaken`, cached answers predate the most recently
+     * acknowledged outbox batch (e.g. a later batch in a multi-batch `sync()` retired a START
+     * report without returning fresh answers). Excluded from `equals`/`hashCode`/`toJsonObject`.
+     */
+    internal var answersUpdatedAtTaken: Long = 0L
+
+    /**
      * Persisted flag (excluded from `equals`/`hashCode`) marking that counted Edge events
      * were promoted into the stateful sync outbox and are still awaiting reconciled server
      * answers, so [NuxDevice] must not admit pre-reconciliation bootstrap answers.

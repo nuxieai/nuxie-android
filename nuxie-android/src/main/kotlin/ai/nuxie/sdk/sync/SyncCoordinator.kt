@@ -236,6 +236,8 @@ internal class SyncCoordinator(
                         storeCommitVersion = snap.storeCommitVersion
                         recordsFromDiskHydration = snap.recordsFromDiskHydration
                         answersResetEpoch = snap.answersResetEpoch
+                        lastTaken = snap.lastTaken
+                        answersUpdatedAtTaken = snap.answersUpdatedAtTaken
                         pendingReconciledSync = snap.pendingReconciledSync
                         promotedReconciliationMaxSeq = snap.promotedReconciliationMaxSeq
                     }
@@ -384,6 +386,8 @@ internal class SyncCoordinator(
                                 storeCommitVersion = source.storeCommitVersion
                                 recordsFromDiskHydration = source.recordsFromDiskHydration
                                 answersResetEpoch = source.answersResetEpoch
+                                lastTaken = source.lastTaken
+                                answersUpdatedAtTaken = source.answersUpdatedAtTaken
                                 pendingReconciledSync = source.pendingReconciledSync
                                 promotedReconciliationMaxSeq = source.promotedReconciliationMaxSeq
                             }
@@ -429,6 +433,8 @@ internal class SyncCoordinator(
                 storeCommitVersion = storeVersion
                 recordsFromDiskHydration = snapshot.recordsFromDiskHydration
                 answersResetEpoch = snapshot.answersResetEpoch
+                lastTaken = snapshot.lastTaken
+                answersUpdatedAtTaken = snapshot.answersUpdatedAtTaken
                 pendingReconciledSync = snapshot.pendingReconciledSync
                 promotedReconciliationMaxSeq = snapshot.promotedReconciliationMaxSeq
             }
@@ -1129,10 +1135,14 @@ internal class SyncCoordinator(
                     }
                 }
                 is NuxieSyncApiError.Moved -> {
-                    val result = store.setHome(error.home, installId = batch.install.installId)
-                    if (result.didChange) {
-                        publish(result.snapshot)
+                    withContext(NonCancellable) {
+                        checkGeneration(generation)
+                        val result = store.setHome(error.home, installId = batch.install.installId)
+                        if (result.didChange) {
+                            publish(result.snapshot)
+                        }
                     }
+                    currentCoroutineContext().ensureActive()
                     if (loop.redirectRetries < config.maxRedirectRetries) {
                         loop.redirectRetries += 1
                         WireRoundOutcome.ContinueLoop
@@ -1840,13 +1850,17 @@ internal class SyncCoordinator(
             is NuxieSyncApiError.Moved -> {
                 runCatching {
                     runSerialized(entryGeneration = generation) {
-                        val currentState = store.snapshot()
-                        if (currentState.distinctId == pollDistinctId &&
-                            currentState.home?.toExternalForm() == pollHome?.toExternalForm()
-                        ) {
-                            val result = store.setHome(error.home, installId = installId)
-                            if (result.didChange) publish(result.snapshot)
+                        withContext(NonCancellable) {
+                            checkGeneration(generation)
+                            val currentState = store.snapshot()
+                            if (currentState.distinctId == pollDistinctId &&
+                                currentState.home?.toExternalForm() == pollHome?.toExternalForm()
+                            ) {
+                                val result = store.setHome(error.home, installId = installId)
+                                if (result.didChange) publish(result.snapshot)
+                            }
                         }
+                        currentCoroutineContext().ensureActive()
                     }
                 }
                 true to null

@@ -187,6 +187,7 @@ internal class SyncStore(
     private var catalogCommitVersion: ULong = 0uL
     private var nextAnswersSyncSequence: ULong = 0uL
     private var answersResetEpoch: ULong = 0uL
+    private var answersUpdatedAtTaken: Long = 0L
 
     /**
      * Session-scoped sticky fallback flag switched atomically inside [promoteAllEdgeEventsToSync]
@@ -1295,6 +1296,11 @@ internal class SyncStore(
                 currentDistinctId = updatedCurrentDistinctId,
                 isTombstoned = false,
             )
+            val committedAnswersUpdatedAtTaken: Long? = when {
+                response.answers != null && !omittedHave -> updatedLastTaken
+                identityChanged || (response.answers != null && omittedHave) -> 0L
+                else -> null
+            }
             CommittedSyncResponse(
                 install = installAfter,
                 state = nextState,
@@ -1304,6 +1310,7 @@ internal class SyncStore(
                 recordsConfirmed = response.records != null || identityChanged,
                 catalogReplaced = verifiedPublished != null,
                 identityChanged = identityChanged,
+                answersUpdatedAtTaken = committedAnswersUpdatedAtTaken,
             )
         }
         cachedInstall = committed.install
@@ -1313,6 +1320,7 @@ internal class SyncStore(
             catalogReplaced = committed.catalogReplaced,
             preserveReconciliation = false,
             bumpAnswersResetEpoch = committed.identityChanged,
+            answersUpdatedAtTakenOverride = committed.answersUpdatedAtTaken,
         )
         nextAnswersSyncSequence = committed.answersSeq
         SyncApplyResult(
@@ -1859,6 +1867,8 @@ internal class SyncStore(
                     storeCommitVersion = cachedState.storeCommitVersion
                     recordsFromDiskHydration = cachedState.recordsFromDiskHydration
                     answersResetEpoch = cachedState.answersResetEpoch
+                    lastTaken = cachedState.lastTaken
+                    answersUpdatedAtTaken = cachedState.answersUpdatedAtTaken
                 }.withReconciliationFrom(cachedState)
             }
             HomeUpdateResult(snapshot = next, didChange = changed)
@@ -1989,6 +1999,7 @@ internal class SyncStore(
         val recordsConfirmed: Boolean,
         val catalogReplaced: Boolean,
         val identityChanged: Boolean = false,
+        val answersUpdatedAtTaken: Long? = null,
     )
 
     private data class CommittedGap(
@@ -2291,6 +2302,7 @@ internal class SyncStore(
         catalogReplaced: Boolean = false,
         preserveReconciliation: Boolean = true,
         bumpAnswersResetEpoch: Boolean = false,
+        answersUpdatedAtTakenOverride: Long? = null,
     ): SyncStateSnapshot {
         storeCommitVersion += 1uL
         if (catalogReplaced) {
@@ -2298,9 +2310,14 @@ internal class SyncStore(
         }
         if (bumpAnswersResetEpoch || state.isTombstoned) {
             answersResetEpoch += 1uL
+            answersUpdatedAtTaken = answersUpdatedAtTakenOverride ?: 0L
+        } else if (answersUpdatedAtTakenOverride != null) {
+            answersUpdatedAtTaken = answersUpdatedAtTakenOverride
         }
         state.storeCommitVersion = storeCommitVersion
         state.answersResetEpoch = answersResetEpoch
+        state.lastTaken = cachedInstall.lastTaken
+        state.answersUpdatedAtTaken = answersUpdatedAtTaken
         state.recordsFromDiskHydration = if (recordsConfirmedByLiveSync || state.isTombstoned) {
             false
         } else {

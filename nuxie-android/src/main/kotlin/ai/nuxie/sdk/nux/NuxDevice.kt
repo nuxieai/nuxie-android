@@ -599,6 +599,7 @@ internal class NuxDevice(
         val syncSequence: ULong,
         val stateSequence: ULong,
         val resetEpoch: ULong,
+        val answersCurrentWithLastTaken: Boolean,
         val generation: Long,
         val distinctId: String,
         val installId: UUID?,
@@ -787,6 +788,31 @@ internal class NuxDevice(
                 copyBytes = it.copyBytes?.copyOf(),
             )
         }
+    }
+
+    private fun revokeAdmissionForUnsentStart(sync: NuxSyncChannel) {
+        if (admittedAnswerSequence > 0uL || lastAppliedAnswer != null || deferredExternalAnswer != null) {
+            liveAnswerGeneration.incrementAndGet()
+            val priorSeq = maxOf(
+                maxOf(admittedAnswerSequence, lastAppliedAnswer?.first ?: 0uL),
+                deferredExternalAnswer?.syncSequence ?: 0uL,
+            )
+            if (priorSeq > minimumFreshAnswerSyncSequence) {
+                minimumFreshAnswerSyncSequence = priorSeq
+            }
+            if (priorSeq > latestReceivedAnswerSequence) {
+                latestReceivedAnswerSequence = priorSeq
+            }
+            admittedAnswerSequence = 0uL
+            admittedStateSequence = 0uL
+            admittedResetEpoch = 0uL
+            admittedCatalogTag = null
+            admittedDistinctId = null
+            deferredExternalAnswer = null
+            lastAppliedAnswer = null
+        }
+        owesAsk = true
+        recordPreRetirementAnswerFloor(sync)
     }
 
     private fun recordPreRetirementAnswerFloor(sync: NuxSyncChannel) {
@@ -1380,6 +1406,7 @@ internal class NuxDevice(
                         syncSequence = snapshot.answersSyncSequence,
                         stateSequence = snapshot.stateSequence,
                         resetEpoch = snapshot.answersResetEpoch,
+                        answersCurrentWithLastTaken = snapshot.answersUpdatedAtTaken >= snapshot.lastTaken,
                         generation = answerGeneration,
                         distinctId = snapDistinctId,
                         installId = snapshot.installId,
@@ -1400,6 +1427,7 @@ internal class NuxDevice(
                     syncSequence = snapshot.answersSyncSequence,
                     stateSequence = snapshot.stateSequence,
                     resetEpoch = snapshot.answersResetEpoch,
+                    answersCurrentWithLastTaken = snapshot.answersUpdatedAtTaken >= snapshot.lastTaken,
                     generation = answerGeneration,
                     distinctId = snapDistinctId,
                     installId = snapshot.installId,
@@ -1424,7 +1452,12 @@ internal class NuxDevice(
             val next = spawnAsync {
                 before?.join()
                 val retiredUnblockedAsk = reconcilePendingAcknowledgedReports(sync)
-                if (pendingAnswer != null) {
+                if (retiredUnblockedAsk &&
+                    pendingAnswer != null &&
+                    !pendingAnswer.answersCurrentWithLastTaken
+                ) {
+                    revokeAdmissionForUnsentStart(sync)
+                } else if (pendingAnswer != null) {
                     applyExternalDeviceAnswer(
                         planAnswer = pendingAnswer.planAnswer,
                         data = pendingAnswer.bytes,
@@ -1574,11 +1607,11 @@ internal class NuxDevice(
             val askBytes = askSnapshot.first
             val heldBeforeAsk = askSnapshot.second
             if (askBytes == null) {
-                // `askIfCurrent() == null` means a prior start is still unsaid; capture the
-                // current pre-START answer watermark so cached pre-retirement answers cannot
-                // satisfy the follow-up ask after the START is retired, then settle cleanly.
+                // `askIfCurrent() == null` means a prior start is still unsaid; revoke any
+                // pre-START admission and capture the current answer watermark so cached
+                // pre-retirement answers cannot satisfy gated starts before or after retirement.
                 if (askTicket != ticket) return AskOutcome.SUPERSEDED
-                recordPreRetirementAnswerFloor(sync)
+                revokeAdmissionForUnsentStart(sync)
                 finishAskSettled(ticket)
                 return AskOutcome.SETTLED_NO_ASK
             }
@@ -1586,17 +1619,14 @@ internal class NuxDevice(
             val open = appHere()
             // Reuse an already-fresh live `/v1/sync` snapshot (e.g. Frame-0 single bootstrap sync
             // or a newer unapplied catalog/answer snapshot) when it strictly clears all freshness
-            // fences and carries a matching in-scope answer for this plan and held copy.
+            // fences, matches the current catalog tag explicitly (never reusing untagged answers
+            // across mixed catalogs), and carries a matching in-scope answer for this plan/copy.
             val reusableLiveSnapshot: SyncStateSnapshot? = if (reuseBootstrapAnswer) {
                 val liveSnapshot = sync.currentState()
                 if (askTicket != ticket) return AskOutcome.SUPERSEDED
                 val liveAnswer = liveSnapshot.answers[kept.experience]
-                val liveCatalogCurrent = isCatalogAnswerProvenanceCurrent(
-                    publishedTag = liveSnapshot.published?.tag,
-                    hasDroppedEntries = liveSnapshot.published?.hasDroppedEntries == true,
-                    isProvisional = liveSnapshot.published?.isProvisional == true,
-                    answersPublishedTag = liveSnapshot.answersPublishedTag,
-                )
+                val liveCatalogTagMatches = liveSnapshot.published?.tag == null ||
+                    liveSnapshot.answersPublishedTag == liveSnapshot.published.tag
                 val canReuseLiveSnapshot = !liveSnapshot.isTombstoned &&
                     !liveSnapshot.pendingReconciledSync &&
                     !sync.hasPendingReconciledSync() &&
@@ -1611,7 +1641,7 @@ internal class NuxDevice(
                     acceptsDeviceIdentity(liveSnapshot.distinctId) &&
                     (boundDeviceInstallId == null || liveSnapshot.installId == null || liveSnapshot.installId == boundDeviceInstallId) &&
                     (!open || liveSnapshot.answersWereOpen) &&
-                    liveCatalogCurrent &&
+                    liveCatalogTagMatches &&
                     liveAnswer != null &&
                     liveAnswer.plan == kept.plan &&
                     liveAnswer.answerBytes != null &&
@@ -1892,22 +1922,26 @@ internal class NuxDevice(
             val next = spawnAsync {
                 before?.join()
                 val retiredUnblockedAsk = reconcilePendingAcknowledgedReports(sync)
-                applyExternalDeviceAnswer(
-                    planAnswer = deferred.planAnswer,
-                    data = deferred.bytes,
-                    sentHeld = deferred.sentHeld,
-                    syncSequence = deferred.syncSequence,
-                    stateSequence = deferred.stateSequence,
-                    resetEpoch = deferred.resetEpoch,
-                    generation = deferred.generation,
-                    distinctId = deferred.distinctId,
-                    installId = deferred.installId,
-                    publishedTag = deferred.publishedTag,
-                    publishedHasDroppedEntries = deferred.publishedHasDroppedEntries,
-                    publishedIsProvisional = deferred.publishedIsProvisional,
-                    answersPublishedTag = deferred.answersPublishedTag,
-                    wasPendingReconciled = deferred.wasPendingReconciled,
-                )
+                if (retiredUnblockedAsk && !deferred.answersCurrentWithLastTaken) {
+                    revokeAdmissionForUnsentStart(sync)
+                } else {
+                    applyExternalDeviceAnswer(
+                        planAnswer = deferred.planAnswer,
+                        data = deferred.bytes,
+                        sentHeld = deferred.sentHeld,
+                        syncSequence = deferred.syncSequence,
+                        stateSequence = deferred.stateSequence,
+                        resetEpoch = deferred.resetEpoch,
+                        generation = deferred.generation,
+                        distinctId = deferred.distinctId,
+                        installId = deferred.installId,
+                        publishedTag = deferred.publishedTag,
+                        publishedHasDroppedEntries = deferred.publishedHasDroppedEntries,
+                        publishedIsProvisional = deferred.publishedIsProvisional,
+                        answersPublishedTag = deferred.answersPublishedTag,
+                        wasPendingReconciled = deferred.wasPendingReconciled,
+                    )
+                }
                 if (retiredUnblockedAsk && owesAsk && !liveAnswerAdmitted && !ended && !refused) {
                     schedulePostRetirementCurrencyAsk()
                 }
@@ -2097,6 +2131,7 @@ internal class NuxDevice(
                     resetEpoch == lastObservedResetEpoch &&
                     !hasUnprocessedPublishedResetAfter(stateSequence, resetEpoch)
                 ) {
+                    deviceSync?.let(::revokeAdmissionForUnsentStart)
                     if (syncSequence > minimumFreshAnswerSyncSequence) {
                         minimumFreshAnswerSyncSequence = syncSequence
                     }
@@ -2518,7 +2553,7 @@ internal class NuxDevice(
             }
 
             if (!couldAskBeforePost) {
-                recordPreRetirementAnswerFloor(sync)
+                revokeAdmissionForUnsentStart(sync)
             }
             sync.sync(open = appHere())
             if (ended) return PostOutcome.FAILED
@@ -2597,6 +2632,15 @@ internal class NuxDevice(
             }
             letGoIfDone()
             val latestSnapshot = sync.currentState()
+            if (unblockedAsk &&
+                !latestSnapshot.isTombstoned &&
+                latestSnapshot.answersUpdatedAtTaken < latestSnapshot.lastTaken
+            ) {
+                // Multi-batch sync acknowledged START in a batch that omitted `answers`,
+                // retaining answers from an earlier pre-START batch; fence those answers so
+                // the post-retirement currency ask fetches a fresh evaluation.
+                revokeAdmissionForUnsentStart(sync)
+            }
             if (!latestSnapshot.isTombstoned) {
                 receiveSyncSnapshot(latestSnapshot)
             }
