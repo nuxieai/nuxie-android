@@ -591,7 +591,9 @@ internal class NuxDevice(
         val syncSequence: ULong,
         val distinctId: String,
         val installId: UUID?,
-        val allowFreshStartAdmission: Boolean = true,
+        val publishedTag: String?,
+        val answersPublishedTag: String?,
+        val wasPendingReconciled: Boolean,
     )
 
     private class OfferedCopy(
@@ -680,11 +682,32 @@ internal class NuxDevice(
      * channel / no currency ask applies). Unlike [asked], this stays `false` when launch
      * waiting settles due to timeout or sync failure so server-gated starts fail closed.
      */
-    var liveAnswerAdmitted: Boolean = false
-        private set
+    private var admittedWithoutServerAsk: Boolean = false
+    private var admittedAnswerSequence: ULong = 0uL
+    private var admittedCatalogTag: String? = null
+    private var reconciliationBarrierSequence: ULong = 0uL
+    private var latestObservedCatalogTag: String? = null
 
-    val hasPendingReconciledSync: Boolean
-        get() = deviceSync?.hasPendingReconciledSync() == true
+    /**
+     * Whether a live, catalog-current, post-reconciliation server answer has been admitted for
+     * the current machine session (or no sync channel / no server currency ask applies).
+     * Unlike [asked], this stays `false` after timeout, sync failure, session renewal, catalog
+     * tag advancement, or while promoted counted events await reconciliation.
+     */
+    val liveAnswerAdmitted: Boolean
+        get() {
+            if (admittedWithoutServerAsk) return true
+            if (admittedAnswerSequence == 0uL) return false
+            if (admittedAnswerSequence <= reconciliationBarrierSequence) return false
+            val sync = deviceSync ?: return true
+            val current = sync.state.value
+            if (current.pendingReconciledSync || sync.hasPendingReconciledSync()) return false
+            val currentTag = current.published?.tag ?: latestObservedCatalogTag
+            if (currentTag != null && admittedCatalogTag != null && admittedCatalogTag != currentTag) {
+                return false
+            }
+            return true
+        }
 
     val hasDeviceSync: Boolean
         get() = deviceSync != null
@@ -1123,15 +1146,22 @@ internal class NuxDevice(
         val needsReportRetirement = pendingUnretiredReports != null
         val planAnswer = snapshot.answers[kept.experience]
         val answerBytes = planAnswer?.answerBytes
-        val reconciliationPending = snapshot.pendingReconciledSync || sync.hasPendingReconciledSync()
-        if (reconciliationPending) {
-            liveAnswerAdmitted = false
+        snapshot.published?.tag?.let { latestObservedCatalogTag = it }
+        if (snapshot.pendingReconciledSync) {
+            if (snapshot.answersSyncSequence > reconciliationBarrierSequence) {
+                reconciliationBarrierSequence = snapshot.answersSyncSequence
+            }
+            val existing = deferredExternalAnswer
+            if (existing != null && existing.syncSequence <= reconciliationBarrierSequence) {
+                deferredExternalAnswer = null
+            }
         }
+        val reconciliationPending = snapshot.pendingReconciledSync ||
+            sync.hasPendingReconciledSync() ||
+            snapshot.answersSyncSequence <= reconciliationBarrierSequence
         val catalogStale = snapshot.published?.tag != null &&
-            (
-                (snapshot.answersPublishedTag != null && snapshot.answersPublishedTag != snapshot.published.tag) ||
-                    (snapshot.published.hasDroppedEntries && snapshot.answersPublishedTag == null)
-                )
+            snapshot.answersPublishedTag != null &&
+            snapshot.answersPublishedTag != snapshot.published.tag
         val allowFreshStartAdmission = !reconciliationPending && !catalogStale
         val mayCarryActiveCopyInvalidation =
             edge != null || snapshot.answersHave[kept.experience] != null || hasPersistedHeldCopyOnLaunch
@@ -1154,7 +1184,9 @@ internal class NuxDevice(
                         syncSequence = snapshot.answersSyncSequence,
                         distinctId = snapDistinctId,
                         installId = snapshot.installId,
-                        allowFreshStartAdmission = allowFreshStartAdmission,
+                        publishedTag = snapshot.published?.tag,
+                        answersPublishedTag = snapshot.answersPublishedTag,
+                        wasPendingReconciled = snapshot.pendingReconciledSync,
                     )
                 }
                 null
@@ -1167,7 +1199,9 @@ internal class NuxDevice(
                     syncSequence = snapshot.answersSyncSequence,
                     distinctId = snapDistinctId,
                     installId = snapshot.installId,
-                    allowFreshStartAdmission = allowFreshStartAdmission,
+                    publishedTag = snapshot.published?.tag,
+                    answersPublishedTag = snapshot.answersPublishedTag,
+                    wasPendingReconciled = snapshot.pendingReconciledSync,
                 )
             } else {
                 null
@@ -1192,7 +1226,9 @@ internal class NuxDevice(
                         syncSequence = pendingAnswer.syncSequence,
                         distinctId = pendingAnswer.distinctId,
                         installId = pendingAnswer.installId,
-                        allowFreshStartAdmission = pendingAnswer.allowFreshStartAdmission,
+                        publishedTag = pendingAnswer.publishedTag,
+                        answersPublishedTag = pendingAnswer.answersPublishedTag,
+                        wasPendingReconciled = pendingAnswer.wasPendingReconciled,
                     )
                 }
                 PostOutcome.ACKNOWLEDGED
@@ -1207,7 +1243,9 @@ internal class NuxDevice(
                     syncSequence = pendingAnswer.syncSequence,
                     distinctId = pendingAnswer.distinctId,
                     installId = pendingAnswer.installId,
-                    allowFreshStartAdmission = pendingAnswer.allowFreshStartAdmission,
+                    publishedTag = pendingAnswer.publishedTag,
+                    answersPublishedTag = pendingAnswer.answersPublishedTag,
+                    wasPendingReconciled = pendingAnswer.wasPendingReconciled,
                 )
             }
         }
@@ -1411,16 +1449,17 @@ internal class NuxDevice(
 
             val planAnswer = snapshot.answers[kept.experience]
             val answerBytes = planAnswer?.answerBytes
-            val fetchedReconciliationPending = snapshot.pendingReconciledSync || sync.hasPendingReconciledSync()
-            val fetchedCatalogStale = snapshot.published?.tag != null &&
-                (
-                    (snapshot.answersPublishedTag != null && snapshot.answersPublishedTag != snapshot.published.tag) ||
-                        (snapshot.published.hasDroppedEntries && snapshot.answersPublishedTag == null)
-                    )
-            val fetchedAllowsFreshStart = !fetchedReconciliationPending && !fetchedCatalogStale
-            if (fetchedReconciliationPending) {
-                liveAnswerAdmitted = false
+            snapshot.published?.tag?.let { latestObservedCatalogTag = it }
+            if (snapshot.pendingReconciledSync && snapshot.answersSyncSequence > reconciliationBarrierSequence) {
+                reconciliationBarrierSequence = snapshot.answersSyncSequence
             }
+            val fetchedReconciliationPending = snapshot.pendingReconciledSync ||
+                sync.hasPendingReconciledSync() ||
+                snapshot.answersSyncSequence <= reconciliationBarrierSequence
+            val fetchedCatalogStale = snapshot.published?.tag != null &&
+                snapshot.answersPublishedTag != null &&
+                snapshot.answersPublishedTag != snapshot.published.tag
+            val fetchedAllowsFreshStart = !fetchedReconciliationPending && !fetchedCatalogStale
             if (!snapshot.isTombstoned &&
                 !(!fetchedAllowsFreshStart && heldBeforeAsk == null) &&
                 snapshot.distinctId != null &&
@@ -1479,7 +1518,10 @@ internal class NuxDevice(
                 }
                 owesAsk = false
                 if (fetchedAllowsFreshStart) {
-                    markLiveAnswerAdmitted()
+                    markLiveAnswerAdmitted(
+                        syncSequence = snapshot.answersSyncSequence,
+                        catalogTag = snapshot.published?.tag,
+                    )
                 }
                 letGoIfDone()
             } else if (planAnswer != null && planAnswer.plan != kept.plan) {
@@ -1529,7 +1571,9 @@ internal class NuxDevice(
                     syncSequence = deferred.syncSequence,
                     distinctId = deferred.distinctId,
                     installId = deferred.installId,
-                    allowFreshStartAdmission = deferred.allowFreshStartAdmission,
+                    publishedTag = deferred.publishedTag,
+                    answersPublishedTag = deferred.answersPublishedTag,
+                    wasPendingReconciled = deferred.wasPendingReconciled,
                 )
                 PostOutcome.ACKNOWLEDGED
             }
@@ -1543,7 +1587,9 @@ internal class NuxDevice(
                     syncSequence = deferred.syncSequence,
                     distinctId = deferred.distinctId,
                     installId = deferred.installId,
-                    allowFreshStartAdmission = deferred.allowFreshStartAdmission,
+                    publishedTag = deferred.publishedTag,
+                    answersPublishedTag = deferred.answersPublishedTag,
+                    wasPendingReconciled = deferred.wasPendingReconciled,
                 )
             }
         }
@@ -1607,8 +1653,26 @@ internal class NuxDevice(
         syncSequence: ULong,
         distinctId: String,
         installId: UUID?,
-        allowFreshStartAdmission: Boolean = true,
+        publishedTag: String?,
+        answersPublishedTag: String?,
+        wasPendingReconciled: Boolean,
     ) {
+        fun canAdmitFreshStartNow(): Boolean {
+            if (wasPendingReconciled) return false
+            if (syncSequence <= reconciliationBarrierSequence) return false
+            val sync = deviceSync
+            if (sync != null) {
+                val current = sync.state.value
+                if (current.pendingReconciledSync || sync.hasPendingReconciledSync()) return false
+                val currentTag = current.published?.tag ?: latestObservedCatalogTag
+                if (currentTag != null && publishedTag != null && publishedTag != currentTag) return false
+                if (currentTag != null && answersPublishedTag != null && answersPublishedTag != currentTag) return false
+            }
+            if (publishedTag != null && answersPublishedTag != null && answersPublishedTag != publishedTag) {
+                return false
+            }
+            return true
+        }
         fun scopeStillValid(): Boolean {
             if (ended || refused || askUnderWay || standing != NuxCallDeliveryGate.Standing.SETTLED) {
                 return false
@@ -1636,7 +1700,7 @@ internal class NuxDevice(
                         false
                     } else {
                         val currentHeld = s.heldCopy()
-                        if (!allowFreshStartAdmission && currentHeld == null) {
+                        if (!canAdmitFreshStartNow() && currentHeld == null) {
                             false
                         } else if (!heldCopyMatches(currentHeld, sentHeld)) {
                             false
@@ -1653,8 +1717,11 @@ internal class NuxDevice(
                         latestReceivedAnswerSequence = syncSequence
                     }
                     owesAsk = false
-                    if (allowFreshStartAdmission) {
-                        markLiveAnswerAdmitted()
+                    if (canAdmitFreshStartNow()) {
+                        markLiveAnswerAdmitted(
+                            syncSequence = syncSequence,
+                            catalogTag = publishedTag,
+                        )
                     }
                 }
                 applied
@@ -1686,12 +1753,29 @@ internal class NuxDevice(
         }
     }
 
-    private fun markLiveAnswerAdmitted() {
-        if (!liveAnswerAdmitted) {
-            liveAnswerAdmitted = true
-            if (asked) {
-                onAsked?.invoke()
-            }
+    private fun markLiveAnswerAdmitted(syncSequence: ULong? = null, catalogTag: String? = null) {
+        val wasAdmitted = liveAnswerAdmitted
+        if (syncSequence == null) {
+            admittedWithoutServerAsk = true
+        } else if (syncSequence >= admittedAnswerSequence) {
+            admittedAnswerSequence = syncSequence
+            admittedCatalogTag = catalogTag
+        }
+        if (!wasAdmitted && liveAnswerAdmitted && asked) {
+            onAsked?.invoke()
+        }
+    }
+
+    /**
+     * Triggers a fresh currency ask if admission was revoked (e.g. after session renewal
+     * during presenter handoff) and no ask is currently in flight.
+     */
+    fun refreshCurrencyForGatedStart() {
+        actorScope.launch {
+            if (ended || refused || askUnderWay || liveAnswerAdmitted) return@launch
+            if (deviceSync == null) return@launch
+            val claimed = claimAsk()
+            spawn { ask(claimed) }
         }
     }
 
@@ -3052,9 +3136,12 @@ internal class NuxDevice(
             session = reopened.session
             sessionId = reopened.sessionId
             fence.updateSessionId(reopened.sessionId)
-            liveAnswerAdmitted = false
+            admittedWithoutServerAsk = false
+            admittedAnswerSequence = 0uL
+            admittedCatalogTag = null
             lastAppliedAnswer = null
             latestReceivedAnswerSequence = 0uL
+            deferredExternalAnswer = null
             owesAsk = true
             resetCallAttempts()
             val now = clockMillis()

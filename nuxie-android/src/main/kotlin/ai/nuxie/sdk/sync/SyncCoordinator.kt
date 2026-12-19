@@ -153,42 +153,10 @@ internal class SyncCoordinator(
     private var lastPublishedStoreVersion: ULong = 0uL
     private var lastPublishedSnapshot: SyncStateSnapshot? = null
     private var pendingBlobIngestion: CompletableDeferred<Unit>? = null
-    private var activeIngestionFenceCount: Int = 0
-    private var pendingReconciledSync: Boolean = false
-    private var promotedReconciliationBarrierAnswersSeq: ULong = 0uL
     private val _state = MutableStateFlow(store.snapshotSync())
 
-    private fun acquireIngestionFence() {
-        synchronized(stateLock) {
-            if (activeIngestionFenceCount == 0) {
-                pendingBlobIngestion = CompletableDeferred()
-            }
-            activeIngestionFenceCount += 1
-        }
-    }
-
-    private fun releaseIngestionFence() {
-        val completed = synchronized(stateLock) {
-            activeIngestionFenceCount = maxOf(0, activeIngestionFenceCount - 1)
-            if (activeIngestionFenceCount == 0) {
-                val fence = pendingBlobIngestion
-                pendingBlobIngestion = null
-                fence
-            } else {
-                null
-            }
-        }
-        completed?.complete(Unit)
-    }
-
-    fun hasPendingReconciledSync(): Boolean = synchronized(stateLock) { pendingReconciledSync }
-
-    private fun markPromotedReconciliationLocked(barrierAnswersSeq: ULong) {
-        pendingReconciledSync = true
-        if (barrierAnswersSeq > promotedReconciliationBarrierAnswersSeq) {
-            promotedReconciliationBarrierAnswersSeq = barrierAnswersSeq
-        }
-    }
+    fun hasPendingReconciledSync(): Boolean =
+        !isLocallyTombstoned() && store.snapshotSync().pendingReconciledSync
 
     /** Reactive state snapshot stream with synchronous `.value` access. */
     val state: StateFlow<SyncStateSnapshot> = _state.asStateFlow()
@@ -267,7 +235,8 @@ internal class SyncCoordinator(
                     return snap.copy(stateSequence = seqBefore).apply {
                         storeCommitVersion = snap.storeCommitVersion
                         recordsFromDiskHydration = snap.recordsFromDiskHydration
-                        pendingReconciledSync = this@SyncCoordinator.pendingReconciledSync
+                        pendingReconciledSync = snap.pendingReconciledSync
+                        promotedReconciliationMaxSeq = snap.promotedReconciliationMaxSeq
                     }
                 } else {
                     val published = lastPublishedSnapshot
@@ -413,7 +382,8 @@ internal class SyncCoordinator(
                             source.copy(stateSequence = lastPublishedStateSequence).apply {
                                 storeCommitVersion = source.storeCommitVersion
                                 recordsFromDiskHydration = source.recordsFromDiskHydration
-                                pendingReconciledSync = this@SyncCoordinator.pendingReconciledSync
+                                pendingReconciledSync = source.pendingReconciledSync
+                                promotedReconciliationMaxSeq = source.promotedReconciliationMaxSeq
                             }
                         }
                         channel.trySend(initial)
@@ -456,7 +426,8 @@ internal class SyncCoordinator(
             val stamped = snapshot.copy(stateSequence = lastPublishedStateSequence).apply {
                 storeCommitVersion = storeVersion
                 recordsFromDiskHydration = snapshot.recordsFromDiskHydration
-                pendingReconciledSync = this@SyncCoordinator.pendingReconciledSync
+                pendingReconciledSync = snapshot.pendingReconciledSync
+                promotedReconciliationMaxSeq = snapshot.promotedReconciliationMaxSeq
             }
             lastPublishedSnapshot = stamped
             _state.value = stamped
@@ -1055,10 +1026,15 @@ internal class SyncCoordinator(
                 checkGeneration(generation)
                 val inlineBlobs = response.blobs
                 val blobHandler = if (!inlineBlobs.isNullOrEmpty()) currentInlineBlobHandler() else null
-                // Always fence snapshot reads across SQLite commit, optional inline blob ingestion,
-                // counted-event reconciliation, and state publication so readers never observe an
-                // uncommitted reconciliation flag even when no inline blobs were present.
-                acquireIngestionFence()
+                val ingestionFence = if (blobHandler != null && !inlineBlobs.isNullOrEmpty()) {
+                    CompletableDeferred<Unit>().also { fence ->
+                        synchronized(stateLock) {
+                            pendingBlobIngestion = fence
+                        }
+                    }
+                } else {
+                    null
+                }
                 try {
                     val committed = store.applySyncResponseAndAcknowledge(
                         response = response,
@@ -1067,41 +1043,23 @@ internal class SyncCoordinator(
                         omittedHave = wireOmittedHave,
                         sentPublishedTag = request.published,
                         wasOpen = effectiveOpen,
+                        isEmptyBootstrapOnly = isEmptyBootstrapOnly,
                     )
                     if (blobHandler != null && !inlineBlobs.isNullOrEmpty()) {
                         runCatching { blobHandler(inlineBlobs, committed.snapshot) }
                     }
-                    val promoted = committed.snapshot.promotedEdgeEvents +
-                        runCatching { store.reconcileEdgeEventsWithPublished() }.getOrDefault(0)
-                    val remainingAfterReconcile = store.pendingSyncItemCount()
-                    val currentPending = synchronized(stateLock) {
-                        if (promoted > 0) {
-                            markPromotedReconciliationLocked(committed.snapshot.answersSyncSequence)
-                        } else if (pendingReconciledSync) {
-                            if (remainingAfterReconcile > 0) {
-                                // Multi-batch promoted reconciliation still has unacknowledged items:
-                                // advance the barrier so clearing requires a fresh answer from the
-                                // round that completes reconciliation (or a subsequent round).
-                                if (committed.snapshot.answersSyncSequence > promotedReconciliationBarrierAnswersSeq) {
-                                    promotedReconciliationBarrierAnswersSeq = committed.snapshot.answersSyncSequence
-                                }
-                            } else if (!isEmptyBootstrapOnly &&
-                                response.answers != null &&
-                                !committed.snapshot.answersOmittedHave &&
-                                committed.snapshot.answersSyncSequence > promotedReconciliationBarrierAnswersSeq
-                            ) {
-                                pendingReconciledSync = false
-                                promotedReconciliationBarrierAnswersSeq = 0uL
-                            }
-                        }
-                        pendingReconciledSync
-                    }
-                    committed.snapshot.pendingReconciledSync = currentPending
                     publish(committed.snapshot)
                     startupMetrics?.markSyncFinished()
-                    committed to promoted
+                    committed to committed.promotedEventCount
                 } finally {
-                    releaseIngestionFence()
+                    if (ingestionFence != null) {
+                        synchronized(stateLock) {
+                            if (pendingBlobIngestion === ingestionFence) {
+                                pendingBlobIngestion = null
+                            }
+                        }
+                        ingestionFence.complete(Unit)
+                    }
                 }
             }
             loop.totalAcknowledgedEvents += applied.acknowledgedEventCount
@@ -1269,12 +1227,6 @@ internal class SyncCoordinator(
                         installId = install.installId,
                     )
                     if (updated.published != null) {
-                        val promoted = updated.promotedEdgeEvents + store.reconcileEdgeEventsWithPublished()
-                        if (promoted > 0) {
-                            synchronized(stateLock) {
-                                markPromotedReconciliationLocked(updated.answersSyncSequence)
-                            }
-                        }
                         classifiedViaEdge = true
                     }
                     if (didApply) {
@@ -1299,10 +1251,7 @@ internal class SyncCoordinator(
                 )
                 val promoted = store.reconcileEdgeEventsWithPublished()
                 if (promoted > 0) {
-                    val currentAnswersSeq = store.snapshot().answersSyncSequence
-                    synchronized(stateLock) {
-                        markPromotedReconciliationLocked(currentAnswersSeq)
-                    }
+                    publish(store.snapshot())
                 }
             }
         }
@@ -1719,13 +1668,6 @@ internal class SyncCoordinator(
                             etag = result.etag,
                             installId = install.installId,
                         )
-                        val promoted = updated.promotedEdgeEvents +
-                            runCatching { store.reconcileEdgeEventsWithPublished() }.getOrDefault(0)
-                        if (promoted > 0) {
-                            synchronized(stateLock) {
-                                markPromotedReconciliationLocked(updated.answersSyncSequence)
-                            }
-                        }
                         publish(updated)
                         updated.published
                     }
@@ -1759,27 +1701,11 @@ internal class SyncCoordinator(
                 val (snapshot, didApply) = try {
                     withContext(NonCancellable) {
                         checkGeneration(generation)
-                        acquireIngestionFence()
-                        try {
-                            val (appliedSnap, applied) = store.applyPublishedIfEmpty(
-                                published = result.published,
-                                etag = result.etag,
-                                installId = install.installId,
-                            )
-                            if (applied) {
-                                val promoted = appliedSnap.promotedEdgeEvents +
-                                    runCatching { store.reconcileEdgeEventsWithPublished() }.getOrDefault(0)
-                                if (promoted > 0) {
-                                    synchronized(stateLock) {
-                                        markPromotedReconciliationLocked(appliedSnap.answersSyncSequence)
-                                    }
-                                }
-                                publish(appliedSnap)
-                            }
-                            appliedSnap to applied
-                        } finally {
-                            releaseIngestionFence()
-                        }
+                        store.applyPublishedIfEmpty(
+                            published = result.published,
+                            etag = result.etag,
+                            installId = install.installId,
+                        )
                     }
                 } catch (_: SyncStoreError.InstallMismatch) {
                     checkGeneration(generation)
@@ -1788,6 +1714,9 @@ internal class SyncCoordinator(
                     throw SyncCoordinatorError.Tombstoned
                 }
                 checkGeneration(generation)
+                if (didApply) {
+                    publish(snapshot)
+                }
                 currentCoroutineContext().ensureActive()
                 snapshot.published
             }
@@ -2087,8 +2016,6 @@ internal class SyncCoordinator(
             pendingTombstoneInstallId = installId
             installGeneration += 1uL
             syncRetryNotBeforeMillis = null
-            pendingReconciledSync = false
-            promotedReconciliationBarrierAnswersSeq = 0uL
             // Stop foreground state immediately so no new iterations start, while deferring
             // cancellation of waitJob/heartbeatJob until after the durable SQLite tombstone
             // commits so a foreground 410 does not cancel itself before persisting the wipe.
@@ -2155,8 +2082,6 @@ internal class SyncCoordinator(
                     )
                     synchronized(stateLock) {
                         locallyTombstoned = false
-                        pendingReconciledSync = false
-                        promotedReconciliationBarrierAnswersSeq = 0uL
                         pendingTombstoneInstallId = null
                         outboxVersion += 1uL
                     }
