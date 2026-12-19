@@ -1601,7 +1601,7 @@ internal class SyncStore(
             assertActiveLocked(expectedInstallId = installId, expectedDistinctIds = null)
             val updated = cachedState.copy(published = updatedPublished, publishedETag = null)
             persistStateLocked(db, updated)
-            reconcileEdgeEventsLocked(db, mergedCounted)
+            updated.promotedEdgeEvents = reconcileEdgeEventsLocked(db, mergedCounted)
             updated
         }
         return commitCachedStateLocked(next, catalogReplaced = true) to true
@@ -1695,7 +1695,7 @@ internal class SyncStore(
                 verifiedTrustRootFingerprint = trustRootFingerprint,
             )
             persistStateLocked(db, updated)
-            reconcileEdgeEventsLocked(db, finalPublished.countedEvents.toSet())
+            updated.promotedEdgeEvents = reconcileEdgeEventsLocked(db, finalPublished.countedEvents.toSet())
             updated
         }
         commitCachedStateLocked(next, catalogReplaced = true) to true
@@ -1752,7 +1752,7 @@ internal class SyncStore(
                 verifiedTrustRootFingerprint = trustRootFingerprint,
             )
             persistStateLocked(db, updated)
-            reconcileEdgeEventsLocked(db, finalPublished.countedEvents.toSet())
+            updated.promotedEdgeEvents = reconcileEdgeEventsLocked(db, finalPublished.countedEvents.toSet())
             updated
         }
         commitCachedStateLocked(next, catalogReplaced = true)
