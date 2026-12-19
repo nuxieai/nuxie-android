@@ -1097,6 +1097,7 @@ internal class NuxHost(
                     presenter.onStatusChanged = null
                     presenter.onScreenClaimChanged = null
                     presenter.end()
+                    device.recordOver(presenter)
                     record.presenter = null
                     record.device = null
                     record.phase = queued
