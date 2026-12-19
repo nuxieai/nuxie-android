@@ -410,6 +410,7 @@ internal class NuxMachineEdge(
     private val fetchingShaderAssets = LinkedHashSet<String>()
     private val prefetchingAssets = LinkedHashSet<String>()
     private val prefetchedDiskAssets = LinkedHashSet<String>()
+    private val failedPrefetchAssets = LinkedHashSet<String>()
 
     private var ownedRenderer: NuxieAndroidVulkanRenderer? = null
     private var boundRenderer: NuxieAndroidVulkanRenderer? = null
@@ -662,6 +663,7 @@ internal class NuxMachineEdge(
             }
             if (word is NuxMachineWorldWord.Online && word.online) {
                 onlineEpoch += 1L
+                failedPrefetchAssets.clear()
                 if (failedPlaceholderPictures.isNotEmpty()) {
                     failedPlaceholderPictures.clear()
                     retryMissingPlaceholderPictures()
@@ -776,6 +778,7 @@ internal class NuxMachineEdge(
             failedAssets.clear()
             failedShaderAssets.clear()
             failedPlaceholderPictures.clear()
+            failedPrefetchAssets.clear()
             val shown = runCatching { session.readPresented() }.getOrElse { emptyList() }
             val hostRows = mutableListOf<NuxMachineHostRow>()
             reconcilePagesAndAssets(shown, hostRows)
@@ -2057,6 +2060,7 @@ internal class NuxMachineEdge(
                             fetchingShaderAssets.clear()
                             prefetchingAssets.clear()
                             prefetchedDiskAssets.clear()
+                            failedPrefetchAssets.clear()
                             detachedSurfaces.clear()
                             scene3dAudio.release()
                             val failedDetachRenderer = closeAllPagesAndSurfaces()
@@ -2092,6 +2096,7 @@ internal class NuxMachineEdge(
                     fetchingShaderAssets.clear()
                     prefetchingAssets.clear()
                     prefetchedDiskAssets.clear()
+                    failedPrefetchAssets.clear()
                     detachedSurfaces.clear()
                     reportedNaturalSizes.clear()
                     val snapshot = pages.values.toList()
@@ -2238,6 +2243,7 @@ internal class NuxMachineEdge(
                 fetchingShaderAssets.clear()
                 prefetchingAssets.clear()
                 prefetchedDiskAssets.clear()
+                failedPrefetchAssets.clear()
                 detachedSurfaces.clear()
                 reportedNaturalSizes.clear()
                 // Never touch thread-affine native handles off-lane after the runtime worker stops,
@@ -3493,7 +3499,11 @@ internal class NuxMachineEdge(
                 path in suppliedShaderBytes ||
                 path in suppliedFiles ||
                 path in prefetchedDiskAssets
-            if (alreadyWarm || path in fetchingAssets || path in fetchingShaderAssets) continue
+            if (alreadyWarm ||
+                path in failedPrefetchAssets ||
+                path in fetchingAssets ||
+                path in fetchingShaderAssets
+            ) continue
             if (prefetchingAssets.add(path)) {
                 pendingAssetDispatches.add { launchAssetFetch(path, AssetFetchKind.PREFETCH_DISK) }
             }
@@ -3812,6 +3822,14 @@ internal class NuxMachineEdge(
             prefetchingAssets.remove(path)
             if (failureReason == null) {
                 prefetchedDiskAssets.add(path)
+                failedPrefetchAssets.remove(path)
+            } else if (onlineEpoch > startedOnlineEpoch) {
+                if (pages.isNotEmpty() && fetchingAssets.isEmpty() && fetchingShaderAssets.isEmpty()) {
+                    cachedSceneAssetCatalog?.let(::scheduleOffScreenAssetPrefetch)
+                    flushPendingAssetDispatches()
+                }
+            } else {
+                failedPrefetchAssets.add(path)
             }
             return@inTurn
         }
@@ -4950,6 +4968,7 @@ internal class NuxMachineEdge(
         fetchingShaderAssets.clear()
         prefetchingAssets.clear()
         prefetchedDiskAssets.clear()
+        failedPrefetchAssets.clear()
         detachedSurfaces.clear()
         val droppedDrawn = synchronized(pointerLock) {
             pendingVideoWakePages.clear()
