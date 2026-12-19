@@ -130,8 +130,11 @@ python3 "${SCRIPT_DIR}/verify-android-release.py" elf \
   "${STAGED}/jniLibs/arm64-v8a/libnux_capi.so" \
   "${STAGED}/jniLibs/x86_64/libnux_capi.so"
 RUNTIME_MANIFEST="${RUNTIME_BUILD}/NuxAndroid.json"
-if [[ -f "${RUNTIME_MANIFEST}" ]]; then
-  python3 - "${RUNTIME_MANIFEST}" "${STAGED}" "${SOURCE_REVISION}" "${RUNTIME_BUILD_INPUTS}" <<'PY'
+if [[ ! -f "${RUNTIME_MANIFEST}" ]]; then
+  echo "Producer runtime manifest is missing: ${RUNTIME_MANIFEST}" >&2
+  exit 66
+fi
+python3 - "${RUNTIME_MANIFEST}" "${STAGED}" "${SOURCE_REVISION}" "${RUNTIME_BUILD_INPUTS}" <<'PY'
 import hashlib, json, pathlib, sys
 manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 staged = pathlib.Path(sys.argv[2])
@@ -171,7 +174,6 @@ for rel, want in expected.items():
     if actual != want:
         raise SystemExit(f"Producer digest mismatch for {rel}: expected {want}, got {actual}")
 PY
-fi
 
 # Keep the local source identity outside the five-file prebuilt tree, so the
 # existing Gradle integrity boundary and Bazel import consume the same files.

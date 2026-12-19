@@ -32,6 +32,7 @@ def aar(base, lint, consumer_rules, shims, runtime, notices, output):
     if not notices_bytes.strip():
         raise ValueError("Runtime THIRD_PARTY_NOTICES.md must be non-empty")
     entries["THIRD_PARTY_NOTICES.md"] = notices_bytes
+    entries["assets/nux/THIRD_PARTY_NOTICES.md"] = notices_bytes
     with zipfile.ZipFile(io.BytesIO(entries["classes.jar"])) as classes_in:
         class_entries = {name: classes_in.read(name) for name in classes_in.namelist() if not name.endswith("/")}
     class_entries["META-INF/NUX_THIRD_PARTY_NOTICES.md"] = notices_bytes
@@ -123,7 +124,11 @@ def main():
         write_zip(args.output, entries)
     elif args.command == "native-aar":
         with zipfile.ZipFile(args.input) as archive:
-            entries = {name: archive.read(name) for name in archive.namelist() if name.startswith("jni/") or name == "THIRD_PARTY_NOTICES.md"}
+            entries = {
+                name: archive.read(name)
+                for name in archive.namelist()
+                if name.startswith("jni/") or name in ("THIRD_PARTY_NOTICES.md", "assets/nux/THIRD_PARTY_NOTICES.md")
+            }
         empty = io.BytesIO()
         with zipfile.ZipFile(empty, "w", zipfile.ZIP_DEFLATED) as jar:
             if "THIRD_PARTY_NOTICES.md" in entries:
