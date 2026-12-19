@@ -259,13 +259,18 @@ class BazelSdkPackagingTests(unittest.TestCase):
 
     def fixture(self):
         base = self.directory / "base.aar"
+        classes_jar = io.BytesIO()
+        with zipfile.ZipFile(classes_jar, "w") as jar:
+            jar.writestr("ai/nuxie/sdk/Nuxie.class", b"compiled SDK class")
         with zipfile.ZipFile(base, "w") as archive:
             archive.writestr("AndroidManifest.xml", b"<manifest package='ai.nuxie.sdk'/>")
-            archive.writestr("classes.jar", b"compiled SDK jar")
+            archive.writestr("classes.jar", classes_jar.getvalue())
             archive.writestr("R.txt", b"int string nuxie_accessibility_on 0x1234")
             archive.writestr("res/values-fr/nuxie_accessibility.xml", b"<resources><string name='nuxie_accessibility_on'>Activ\xc3\xa9</string></resources>")
         lint = self.directory / "lint.jar"
         lint.write_bytes(b"compiled lint jar")
+        notices = self.directory / "THIRD_PARTY_NOTICES.md"
+        notices.write_bytes(b"Third-party notices\n")
         consumer = ROOT / "nuxie-android/consumer-rules.pro"
         libraries = []
         shims = []
@@ -279,7 +284,7 @@ class BazelSdkPackagingTests(unittest.TestCase):
             path = directory / "libnuxie_runtime_android.so"
             path.write_bytes((abi + ":direct JNI adapter").encode())
             shims.append(abi + "=" + str(path))
-        return base, lint, consumer, shims, libraries
+        return base, lint, consumer, shims, libraries, notices
 
     def test_aar_preserves_owned_outputs_and_exact_two_abi_inventory(self):
         inputs = self.fixture()
@@ -289,7 +294,10 @@ class BazelSdkPackagingTests(unittest.TestCase):
             names = {name for name in archive.namelist() if name.endswith(".so")}
             self.assertEqual(names, {f"jni/{abi}/{name}" for abi in ("arm64-v8a", "x86_64")
                                      for name in ("libnux_capi.so", "libnuxie_runtime_android.so")})
-            self.assertEqual(archive.read("classes.jar"), b"compiled SDK jar")
+            self.assertEqual(archive.read("THIRD_PARTY_NOTICES.md"), b"Third-party notices\n")
+            with zipfile.ZipFile(io.BytesIO(archive.read("classes.jar"))) as classes_jar:
+                self.assertEqual(classes_jar.read("ai/nuxie/sdk/Nuxie.class"), b"compiled SDK class")
+                self.assertEqual(classes_jar.read("META-INF/NUX_THIRD_PARTY_NOTICES.md"), b"Third-party notices\n")
             self.assertEqual(archive.read("proguard.txt"), (ROOT / "nuxie-android/consumer-rules.pro").read_bytes())
             self.assertEqual(archive.read("lint.jar"), b"compiled lint jar")
             self.assertIn(b"minCompileSdk=1\n", archive.read("META-INF/com/android/build/gradle/aar-metadata.properties"))
@@ -298,11 +306,11 @@ class BazelSdkPackagingTests(unittest.TestCase):
         self.assertEqual(output.read_bytes(), repeated.read_bytes())
 
     def test_packaging_rejects_missing_runtime_or_adapter(self):
-        base, lint, consumer, shims, libraries = self.fixture()
+        base, lint, consumer, shims, libraries, notices = self.fixture()
         with self.assertRaisesRegex(ValueError, "Incomplete pinned"):
-            packager.aar(base, lint, consumer, shims, libraries[:-1], self.directory / "bad.aar")
+            packager.aar(base, lint, consumer, shims, libraries[:-1], notices, self.directory / "bad.aar")
         with self.assertRaisesRegex(ValueError, "Both directly"):
-            packager.aar(base, lint, consumer, shims[:-1], libraries, self.directory / "bad.aar")
+            packager.aar(base, lint, consumer, shims[:-1], libraries, notices, self.directory / "bad.aar")
 
     def test_source_jar_uses_the_existing_consumer_package_paths(self):
         paths = sorted((ROOT / "nuxie-android/src/main").rglob("*.kt")) + sorted((ROOT / "nuxie-android/src/main").rglob("*.java"))

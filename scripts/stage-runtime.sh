@@ -124,6 +124,28 @@ if [[ "${ACTUAL_FILE_COUNT}" != "${#REQUIRED_ARTIFACTS[@]}" ]]; then
   exit 67
 fi
 
+# Validate staged binaries against the 16 KiB ELF + ABI contract and, when
+# present, producer NuxAndroid.json digests before replacing the live tree.
+python3 "${SCRIPT_DIR}/verify-android-release.py" elf \
+  "${STAGED}/jniLibs/arm64-v8a/libnux_capi.so" \
+  "${STAGED}/jniLibs/x86_64/libnux_capi.so"
+RUNTIME_MANIFEST="${RUNTIME_BUILD}/NuxAndroid.json"
+if [[ -f "${RUNTIME_MANIFEST}" ]]; then
+  python3 - "${RUNTIME_MANIFEST}" "${STAGED}" <<'PY'
+import hashlib, json, pathlib, sys
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+staged = pathlib.Path(sys.argv[2])
+entries = manifest.get("artifact", {}).get("files", [])
+if not isinstance(entries, list) or not entries:
+    raise SystemExit("Producer NuxAndroid.json is missing artifact.files inventory.")
+expected = {entry["path"]: entry["sha256"] for entry in entries}
+for rel, want in expected.items():
+    actual = hashlib.sha256((staged / rel).read_bytes()).hexdigest()
+    if actual != want:
+        raise SystemExit(f"Producer digest mismatch for {rel}: expected {want}, got {actual}")
+PY
+fi
+
 # Keep the local source identity outside the five-file prebuilt tree, so the
 # existing Gradle integrity boundary and Bazel import consume the same files.
 python3 "${SCRIPT_DIR}/bazel/runtime_artifacts.py" stamp \

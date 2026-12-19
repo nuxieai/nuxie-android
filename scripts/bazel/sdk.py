@@ -224,32 +224,72 @@ def module_metadata(version, directory):
                                                    "attributes": {"org.gradle.status": "release"}}, "variants": variants}
 
 
+def required_machine_symbols():
+    source = (ROOT / "nuxie-android/src/main/cpp/nux_machine_jni.c").read_text(encoding="utf-8")
+    symbols = set(re.findall(r'RESOLVE_REQ\([^,]+,[^,]+,\s*"(nux_machine_[A-Za-z0-9_]+)"\)', source))
+    if not symbols:
+        raise ValueError("Failed to parse required nux_machine_* symbols from nux_machine_jni.c")
+    return symbols
+
+
 def verify_native(aar_path, ndk):
     expected_libraries = ["libnux_capi.so", "libnuxie_runtime_android.so"]
+    forbidden_libraries = ("libc++_shared.so", "libnux_machine_capi.so")
     command = [sys.executable, str(ROOT / "scripts/verify-android-release.py"), "elf-archive", str(aar_path)]
     for abi in ("arm64-v8a", "x86_64"):
         command += ["--expected-abi", abi]
     for name in expected_libraries:
         command += ["--expected-library", name]
-    for forbidden in ("libc++_shared.so", "libnux_machine_capi.so"):
+    for forbidden in forbidden_libraries:
         command += ["--forbidden-library", forbidden]
     subprocess.run(command, check=True)
     readers = list((ndk / "toolchains/llvm/prebuilt").glob("*/bin/llvm-readelf"))
     if len(readers) != 1:
         raise ValueError("Expected one readelf in the pinned NDK")
+    required_machine = required_machine_symbols()
     with tempfile.TemporaryDirectory(prefix="nuxie-sdk-elf-") as temporary:
         with zipfile.ZipFile(aar_path) as archive:
             expected = {f"jni/{abi}/{name}" for abi in ("arm64-v8a", "x86_64")
                         for name in expected_libraries}
             if {name for name in archive.namelist() if name.endswith(".so")} != expected:
                 raise ValueError("SDK AAR contains unexpected native libraries")
+            with zipfile.ZipFile(io.BytesIO(archive.read("classes.jar"))) as classes_jar:
+                try:
+                    notices = classes_jar.read("META-INF/NUX_THIRD_PARTY_NOTICES.md")
+                except KeyError as error:
+                    raise ValueError("SDK AAR classes.jar is missing META-INF/NUX_THIRD_PARTY_NOTICES.md") from error
+                if not notices.strip():
+                    raise ValueError("SDK AAR META-INF/NUX_THIRD_PARTY_NOTICES.md must be non-empty")
             for abi in ("arm64-v8a", "x86_64"):
-                path = Path(temporary) / (abi + ".so")
-                path.write_bytes(archive.read(f"jni/{abi}/libnuxie_runtime_android.so"))
-                dynamic = subprocess.check_output([str(readers[0]), "--dynamic", str(path)], text=True)
+                adapter_path = Path(temporary) / (abi + "-adapter.so")
+                adapter_path.write_bytes(archive.read(f"jni/{abi}/libnuxie_runtime_android.so"))
+                dynamic = subprocess.check_output([str(readers[0]), "--dynamic", str(adapter_path)], text=True)
                 needed = re.findall(r"\(NEEDED\).*?\[(.*?)\]", dynamic)
                 if "libnux_capi.so" not in needed or any("/" in value for value in needed):
                     raise ValueError("JNI adapter must link the runtime by its portable library name")
+                if any(value in forbidden_libraries for value in needed):
+                    raise ValueError(f"JNI adapter for {abi} depends on removed shared library: {needed}")
+
+                runtime_path = Path(temporary) / (abi + "-runtime.so")
+                runtime_path.write_bytes(archive.read(f"jni/{abi}/libnux_capi.so"))
+                runtime_dynamic = subprocess.check_output([str(readers[0]), "--dynamic", str(runtime_path)], text=True)
+                runtime_needed = re.findall(r"\(NEEDED\).*?\[(.*?)\]", runtime_dynamic)
+                if any("/" in value for value in runtime_needed):
+                    raise ValueError(f"Unified runtime for {abi} must link dependencies by portable library name")
+                if any(value in forbidden_libraries for value in runtime_needed):
+                    raise ValueError(f"Unified runtime for {abi} depends on removed shared library: {runtime_needed}")
+
+                dynsyms = subprocess.check_output([str(readers[0]), "--dyn-syms", "--wide", str(runtime_path)], text=True)
+                exported = set()
+                for line in dynsyms.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 8 and parts[6] != "UND":
+                        exported.add(parts[7].split("@", 1)[0])
+                missing_machine = sorted(required_machine - exported)
+                if missing_machine:
+                    raise ValueError(
+                        f"Unified runtime for {abi} is missing required NuxMachine exports: {missing_machine[:5]}"
+                    )
 
 
 def verify_manifest(aar_path):
