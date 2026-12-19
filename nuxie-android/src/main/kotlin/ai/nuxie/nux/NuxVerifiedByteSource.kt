@@ -329,7 +329,7 @@ class NuxVerifiedByteSource internal constructor(
 /**
  * Verified, ready-to-run standalone Nux bundle produced by [NuxLoader].
  *
- * Holds the parsed [manifest], verified format-30 `plan.bin` bytes, optional
+ * Holds the parsed [manifest], verified format-33 `plan.bin` bytes, optional
  * [verifiedSignature] metadata (present for [NuxTrustPolicy.Signed]), and a
  * TOCTOU-immune [byteSource] for on-demand asset verification.
  */
@@ -340,7 +340,7 @@ class NuxLoadedBundle internal constructor(
     val trust: NuxTrustPolicy,
     val byteSource: NuxVerifiedByteSource,
 ) {
-    /** Returns a defensive copy of the verified format-30 `plan.bin` bytes. */
+    /** Returns a defensive copy of the verified format-33 `plan.bin` bytes. */
     fun planBytes(): ByteArray = verifiedPlanBytes.copyOf()
 
     /** Whether native Vulkan shaders are permitted for this bundle under [trust]. */
