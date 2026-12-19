@@ -591,6 +591,7 @@ internal class NuxDevice(
         val syncSequence: ULong,
         val distinctId: String,
         val installId: UUID?,
+        val allowFreshStartAdmission: Boolean = true,
     )
 
     private class OfferedCopy(
@@ -1119,7 +1120,11 @@ internal class NuxDevice(
         val needsReportRetirement = pendingUnretiredReports != null
         val planAnswer = snapshot.answers[kept.experience]
         val answerBytes = planAnswer?.answerBytes
-        val hasUsableAnswer = !snapshot.pendingReconciledSync &&
+        val reconciliationPending = snapshot.pendingReconciledSync || sync.hasPendingReconciledSync()
+        val allowFreshStartAdmission = !reconciliationPending
+        val mayCarryActiveCopyInvalidation =
+            edge != null || snapshot.answersHave[kept.experience] != null || hasPersistedHeldCopyOnLaunch
+        val hasUsableAnswer = (allowFreshStartAdmission || mayCarryActiveCopyInvalidation) &&
             snapshot.answersSyncSequence > 0uL &&
             !snapshot.answersOmittedHave &&
             planAnswer != null &&
@@ -1138,6 +1143,7 @@ internal class NuxDevice(
                         syncSequence = snapshot.answersSyncSequence,
                         distinctId = snapDistinctId,
                         installId = snapshot.installId,
+                        allowFreshStartAdmission = allowFreshStartAdmission,
                     )
                 }
                 null
@@ -1150,6 +1156,7 @@ internal class NuxDevice(
                     syncSequence = snapshot.answersSyncSequence,
                     distinctId = snapDistinctId,
                     installId = snapshot.installId,
+                    allowFreshStartAdmission = allowFreshStartAdmission,
                 )
             } else {
                 null
@@ -1174,6 +1181,7 @@ internal class NuxDevice(
                         syncSequence = pendingAnswer.syncSequence,
                         distinctId = pendingAnswer.distinctId,
                         installId = pendingAnswer.installId,
+                        allowFreshStartAdmission = pendingAnswer.allowFreshStartAdmission,
                     )
                 }
                 PostOutcome.ACKNOWLEDGED
@@ -1188,6 +1196,7 @@ internal class NuxDevice(
                     syncSequence = pendingAnswer.syncSequence,
                     distinctId = pendingAnswer.distinctId,
                     installId = pendingAnswer.installId,
+                    allowFreshStartAdmission = pendingAnswer.allowFreshStartAdmission,
                 )
             }
         }
@@ -1391,7 +1400,9 @@ internal class NuxDevice(
 
             val planAnswer = snapshot.answers[kept.experience]
             val answerBytes = planAnswer?.answerBytes
+            val fetchedReconciliationPending = snapshot.pendingReconciledSync || sync.hasPendingReconciledSync()
             if (!snapshot.isTombstoned &&
+                !(fetchedReconciliationPending && heldBeforeAsk == null) &&
                 snapshot.distinctId != null &&
                 acceptsDeviceIdentity(snapshot.distinctId) &&
                 snapshot.answersSyncSequence > 0uL &&
@@ -1447,7 +1458,9 @@ internal class NuxDevice(
                     latestReceivedAnswerSequence = snapshot.answersSyncSequence
                 }
                 owesAsk = false
-                markLiveAnswerAdmitted()
+                if (!fetchedReconciliationPending) {
+                    markLiveAnswerAdmitted()
+                }
                 letGoIfDone()
             } else if (planAnswer != null && planAnswer.plan != kept.plan) {
                 NuxieLog.i(
@@ -1496,6 +1509,7 @@ internal class NuxDevice(
                     syncSequence = deferred.syncSequence,
                     distinctId = deferred.distinctId,
                     installId = deferred.installId,
+                    allowFreshStartAdmission = deferred.allowFreshStartAdmission,
                 )
                 PostOutcome.ACKNOWLEDGED
             }
@@ -1509,6 +1523,7 @@ internal class NuxDevice(
                     syncSequence = deferred.syncSequence,
                     distinctId = deferred.distinctId,
                     installId = deferred.installId,
+                    allowFreshStartAdmission = deferred.allowFreshStartAdmission,
                 )
             }
         }
@@ -1572,6 +1587,7 @@ internal class NuxDevice(
         syncSequence: ULong,
         distinctId: String,
         installId: UUID?,
+        allowFreshStartAdmission: Boolean = true,
     ) {
         fun scopeStillValid(): Boolean {
             if (ended || refused || askUnderWay || standing != NuxCallDeliveryGate.Standing.SETTLED) {
@@ -1600,7 +1616,9 @@ internal class NuxDevice(
                         false
                     } else {
                         val currentHeld = s.heldCopy()
-                        if (!heldCopyMatches(currentHeld, sentHeld)) {
+                        if (!allowFreshStartAdmission && currentHeld == null) {
+                            false
+                        } else if (!heldCopyMatches(currentHeld, sentHeld)) {
                             false
                         } else {
                             s.answer(data)
@@ -1615,7 +1633,9 @@ internal class NuxDevice(
                         latestReceivedAnswerSequence = syncSequence
                     }
                     owesAsk = false
-                    markLiveAnswerAdmitted()
+                    if (allowFreshStartAdmission) {
+                        markLiveAnswerAdmitted()
+                    }
                 }
                 applied
             }
