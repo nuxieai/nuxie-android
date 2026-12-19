@@ -409,7 +409,7 @@ internal class NuxMachineEdge(
     private val fetchingAssets = LinkedHashSet<String>()
     private val fetchingShaderAssets = LinkedHashSet<String>()
     private val prefetchingAssets = LinkedHashSet<String>()
-    private val prefetchingShaderAssets = LinkedHashSet<String>()
+    private val prefetchedDiskAssets = LinkedHashSet<String>()
 
     private var ownedRenderer: NuxieAndroidVulkanRenderer? = null
     private var boundRenderer: NuxieAndroidVulkanRenderer? = null
@@ -2056,7 +2056,7 @@ internal class NuxMachineEdge(
                             fetchingAssets.clear()
                             fetchingShaderAssets.clear()
                             prefetchingAssets.clear()
-                            prefetchingShaderAssets.clear()
+                            prefetchedDiskAssets.clear()
                             detachedSurfaces.clear()
                             scene3dAudio.release()
                             val failedDetachRenderer = closeAllPagesAndSurfaces()
@@ -2091,7 +2091,7 @@ internal class NuxMachineEdge(
                     fetchingAssets.clear()
                     fetchingShaderAssets.clear()
                     prefetchingAssets.clear()
-                    prefetchingShaderAssets.clear()
+                    prefetchedDiskAssets.clear()
                     detachedSurfaces.clear()
                     reportedNaturalSizes.clear()
                     val snapshot = pages.values.toList()
@@ -2237,7 +2237,7 @@ internal class NuxMachineEdge(
                 fetchingAssets.clear()
                 fetchingShaderAssets.clear()
                 prefetchingAssets.clear()
-                prefetchingShaderAssets.clear()
+                prefetchedDiskAssets.clear()
                 detachedSurfaces.clear()
                 reportedNaturalSizes.clear()
                 // Never touch thread-affine native handles off-lane after the runtime worker stops,
@@ -3385,9 +3385,23 @@ internal class NuxMachineEdge(
                     emitAssetsState(NuxMachineAssets.Ready, hostRows)
                 }
             }
-            if (aggregatedFailures.isEmpty() && aggregatedPending.isEmpty() && pages.isNotEmpty()) {
+            if (aggregatedFailures.isEmpty() &&
+                aggregatedPending.isEmpty() &&
+                pages.isNotEmpty() &&
+                fetchingAssets.isEmpty() &&
+                fetchingShaderAssets.isEmpty()
+            ) {
                 scheduleOffScreenAssetPrefetch(catalog)
             }
+        } else if (pages.isNotEmpty() &&
+            (lastAssetsState is NuxMachineAssets.Waiting || lastAssetsState is NuxMachineAssets.Failed)
+        ) {
+            emitAssetsState(NuxMachineAssets.Ready, hostRows)
+            if (fetchingAssets.isEmpty() && fetchingShaderAssets.isEmpty()) {
+                cachedSceneAssetCatalog?.let(::scheduleOffScreenAssetPrefetch)
+            }
+        } else if (pages.isNotEmpty() && fetchingAssets.isEmpty() && fetchingShaderAssets.isEmpty()) {
+            cachedSceneAssetCatalog?.let(::scheduleOffScreenAssetPrefetch)
         }
         releaseSharedRendererBindingIfIdleLocked()
         syncVideoSuspension(shown)
@@ -3466,58 +3480,22 @@ internal class NuxMachineEdge(
 
     private fun scheduleOffScreenAssetPrefetch(catalog: SceneAssetCatalog) {
         if (!catalog.recordsEmpty || catalog.assets.isEmpty()) return
+        if (fetchingAssets.isNotEmpty() || fetchingShaderAssets.isNotEmpty()) return
         val activeOrdinals = HashSet<Int>()
         for (page in pages.values) {
             activeOrdinals.addAll(page.assetsByOrdinal.keys)
         }
         for (asset in catalog.assets) {
             if (asset.ordinal in activeOrdinals) continue
-            when (asset) {
-                is NuxieMachineSceneAsset.PlatformFont -> Unit
-                is NuxieMachineSceneAsset.Shader -> {
-                    val path = asset.path
-                    if (path.isNotEmpty() &&
-                        path !in suppliedShaderBytes &&
-                        path !in fetchingShaderAssets &&
-                        prefetchingShaderAssets.add(path)
-                    ) {
-                        pendingAssetDispatches.add { launchAssetFetch(path, AssetFetchKind.PREFETCH_SHADER) }
-                    }
-                }
-                is NuxieMachineSceneAsset.Model3d -> {
-                    val path = asset.path
-                    if (path.isNotEmpty() &&
-                        path !in suppliedBytes &&
-                        path !in fetchingAssets &&
-                        prefetchingAssets.add(path)
-                    ) {
-                        pendingAssetDispatches.add { launchAssetFetch(path, AssetFetchKind.PREFETCH_MODEL3D) }
-                    }
-                }
-                is NuxieMachineSceneAsset.Video -> {
-                    val path = asset.path
-                    if (path.isNotEmpty() &&
-                        path !in suppliedFiles &&
-                        path !in suppliedBytes &&
-                        path !in fetchingAssets &&
-                        prefetchingAssets.add(path)
-                    ) {
-                        pendingAssetDispatches.add { launchAssetFetch(path, AssetFetchKind.PREFETCH_VIDEO) }
-                    }
-                }
-                is NuxieMachineSceneAsset.Picture,
-                is NuxieMachineSceneAsset.Font,
-                is NuxieMachineSceneAsset.Script,
-                is NuxieMachineSceneAsset.Audio -> {
-                    val path = assetPath(asset)
-                    if (!path.isNullOrEmpty() &&
-                        path !in suppliedBytes &&
-                        path !in fetchingAssets &&
-                        prefetchingAssets.add(path)
-                    ) {
-                        pendingAssetDispatches.add { launchAssetFetch(path, AssetFetchKind.PREFETCH_BYTES) }
-                    }
-                }
+            val path = assetPath(asset)
+            if (path.isNullOrEmpty()) continue
+            val alreadyWarm = path in suppliedBytes ||
+                path in suppliedShaderBytes ||
+                path in suppliedFiles ||
+                path in prefetchedDiskAssets
+            if (alreadyWarm || path in fetchingAssets || path in fetchingShaderAssets) continue
+            if (prefetchingAssets.add(path)) {
+                pendingAssetDispatches.add { launchAssetFetch(path, AssetFetchKind.PREFETCH_DISK) }
             }
         }
     }
@@ -3706,10 +3684,7 @@ internal class NuxMachineEdge(
         MODEL3D,
         SHADER,
         VIDEO,
-        PREFETCH_BYTES,
-        PREFETCH_MODEL3D,
-        PREFETCH_SHADER,
-        PREFETCH_VIDEO,
+        PREFETCH_DISK,
     }
 
     private fun launchAssetFetch(path: String, kind: AssetFetchKind) {
@@ -3740,22 +3715,8 @@ internal class NuxMachineEdge(
                     AssetFetchKind.PLACEHOLDER_PICTURE -> {
                         fetchedBytes = byteSource.bytes(path)
                     }
-                    AssetFetchKind.PREFETCH_VIDEO -> {
-                        val diskFile = byteSource.prefetchFile(path)
-                        if (diskFile != null) {
-                            fetchedFile = diskFile
-                        } else {
-                            fetchedBytes = byteSource.prefetchBytes(path)
-                        }
-                    }
-                    AssetFetchKind.PREFETCH_MODEL3D -> {
-                        fetchedBytes = byteSource.prefetchModel3dBytes(path)
-                    }
-                    AssetFetchKind.PREFETCH_SHADER -> {
-                        fetchedBytes = byteSource.prefetchShaderBytes(path)
-                    }
-                    AssetFetchKind.PREFETCH_BYTES -> {
-                        fetchedBytes = byteSource.prefetchBytes(path)
+                    AssetFetchKind.PREFETCH_DISK -> {
+                        byteSource.prefetchToDisk(path)
                     }
                 }
             } catch (cancelled: CancellationException) {
@@ -3847,36 +3808,15 @@ internal class NuxMachineEdge(
         startedOnlineEpoch: Long,
         nowMillis: Long,
     ) = inTurn {
-        val isPrefetch = kind == AssetFetchKind.PREFETCH_BYTES ||
-            kind == AssetFetchKind.PREFETCH_MODEL3D ||
-            kind == AssetFetchKind.PREFETCH_SHADER ||
-            kind == AssetFetchKind.PREFETCH_VIDEO
+        if (kind == AssetFetchKind.PREFETCH_DISK) {
+            prefetchingAssets.remove(path)
+            if (failureReason == null) {
+                prefetchedDiskAssets.add(path)
+            }
+            return@inTurn
+        }
         when (kind) {
-            AssetFetchKind.PREFETCH_SHADER -> {
-                prefetchingShaderAssets.remove(path)
-                if (failureReason != null) {
-                    return@inTurn
-                }
-                if (bytes != null) {
-                    suppliedShaderBytes[path] = bytes
-                }
-            }
-            AssetFetchKind.PREFETCH_BYTES,
-            AssetFetchKind.PREFETCH_MODEL3D,
-            AssetFetchKind.PREFETCH_VIDEO -> {
-                prefetchingAssets.remove(path)
-                if (failureReason != null) {
-                    return@inTurn
-                }
-                if (file != null) suppliedFiles[path] = file
-                if (bytes != null) {
-                    suppliedBytes[path] = bytes
-                    hotSwapOpenPlaceholderPictures(path, bytes)
-                }
-                if (file != null || bytes != null) {
-                    updateOpenVideoPlayback(path, file = file, bytes = bytes, fetchFailed = false)
-                }
-            }
+            AssetFetchKind.PREFETCH_DISK -> return@inTurn
             AssetFetchKind.SHADER -> {
                 fetchingShaderAssets.remove(path)
                 if (failureReason != null) {
@@ -3890,20 +3830,22 @@ internal class NuxMachineEdge(
             AssetFetchKind.PLACEHOLDER_PICTURE -> {
                 fetchingAssets.remove(path)
                 if (failureReason != null) {
-                    if (onlineEpoch > startedOnlineEpoch) {
-                        val stillReferenced = pages.values.any { page ->
-                            page.openedFromEmptySurface &&
-                                page.assetsByOrdinal.values.any {
-                                    it is NuxieMachineSceneAsset.Picture && it.path == path
-                                }
-                        }
-                        if (stillReferenced && fetchingAssets.add(path)) {
-                            pendingAssetDispatches.add {
-                                launchAssetFetch(path, AssetFetchKind.PLACEHOLDER_PICTURE)
+                    if (path !in suppliedBytes) {
+                        if (onlineEpoch > startedOnlineEpoch) {
+                            val stillReferenced = pages.values.any { page ->
+                                page.openedFromEmptySurface &&
+                                    page.assetsByOrdinal.values.any {
+                                        it is NuxieMachineSceneAsset.Picture && it.path == path
+                                    }
                             }
+                            if (stillReferenced && fetchingAssets.add(path)) {
+                                pendingAssetDispatches.add {
+                                    launchAssetFetch(path, AssetFetchKind.PLACEHOLDER_PICTURE)
+                                }
+                            }
+                        } else {
+                            failedPlaceholderPictures[path] = failureReason
                         }
-                    } else {
-                        failedPlaceholderPictures[path] = failureReason
                     }
                 } else if (bytes != null && bytes.isNotEmpty()) {
                     suppliedBytes[path] = bytes
@@ -3934,12 +3876,6 @@ internal class NuxMachineEdge(
         try {
             val previousOpenCount = pages.size
             val shown = session.readPresented()
-            if (isPrefetch && shown.none { it.isPage && it.shown !in pages }) {
-                if (pages.values.any { it.needsRender }) {
-                    emitUiCallback { onNeedsFrame() }
-                }
-                return@inTurn
-            }
             val hostRows = mutableListOf<NuxMachineHostRow>()
             reconcilePagesAndAssets(shown, hostRows)
             if (faulted == null) {
@@ -4295,17 +4231,21 @@ internal class NuxMachineEdge(
         external: Map<Int, ByteArray>,
     ) {
         val maxIncludedOrdinal = scope.ordinals.maxOrNull() ?: return
+        val assetsByOrdinal = HashMap<Int, NuxieMachineSceneAsset>(allAssets.size)
+        for (asset in allAssets) {
+            assetsByOrdinal[asset.ordinal] = asset
+        }
         var reservedPrefix = "__nux_reserved_slot_"
         while (allAssets.any { assetPath(it)?.startsWith(reservedPrefix) == true }) {
             reservedPrefix += "_"
         }
-        for (asset in allAssets.sortedBy { it.ordinal }) {
-            if (asset.ordinal > maxIncludedOrdinal) break
-            if (asset.ordinal !in scope.ordinalSet) {
+        for (ordinal in 0..maxIncludedOrdinal) {
+            val asset = assetsByOrdinal[ordinal]
+            if (asset == null || ordinal !in scope.ordinalSet) {
                 // Reserve the exact original global ordinal slot with a zero-decode 1x1
                 // empty placeholder so subsequent in-scope fonts/images/videos/models keep
                 // their original machine ordinals without fetching or decoding off-screen media.
-                file.registerImage("$reservedPrefix${asset.ordinal}", ByteArray(0), 1f, 1f)
+                file.registerImage("$reservedPrefix$ordinal", ByteArray(0), 1f, 1f)
                 continue
             }
             when (asset) {
@@ -5009,7 +4949,7 @@ internal class NuxMachineEdge(
         fetchingAssets.clear()
         fetchingShaderAssets.clear()
         prefetchingAssets.clear()
-        prefetchingShaderAssets.clear()
+        prefetchedDiskAssets.clear()
         detachedSurfaces.clear()
         val droppedDrawn = synchronized(pointerLock) {
             pendingVideoWakePages.clear()

@@ -28,6 +28,19 @@ internal interface NuxMachineSession : AutoCloseable {
      */
     fun requiresServerGateOnStart(event: String): Boolean = requiresServerGateOnStart()
 
+    /**
+     * Single-pass map from each client-surface start event name to whether starting
+     * on that event requires live server answers.
+     */
+    fun startEventServerGates(): Map<String, Boolean> {
+        val events = startEvents()
+        val result = LinkedHashMap<String, Boolean>(events.size)
+        for (event in events) {
+            result[event] = requiresServerGateOnStart(event)
+        }
+        return result
+    }
+
     /** Client ReadIds that start entry [startIndex] waits on (`nux_machine_start_entry_client_reads`). */
     fun startEntryClientReads(startIndex: Int): IntArray = IntArray(0)
 

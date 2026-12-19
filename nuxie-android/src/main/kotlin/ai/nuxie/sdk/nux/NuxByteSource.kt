@@ -45,17 +45,13 @@ internal interface NuxMachineByteSource {
      */
     suspend fun file(path: String): File? = null
 
-    /** Background `P2` prefetch for off-screen assets (fonts, scripts, pictures, audio). */
-    suspend fun prefetchBytes(path: String): ByteArray = bytes(path)
-
-    /** Background `P2` prefetch for off-screen `model3d` (`.glb`) assets. */
-    suspend fun prefetchModel3dBytes(path: String): ByteArray = model3dBytes(path)
-
-    /** Background `P2` prefetch for off-screen `shader` assets. */
-    suspend fun prefetchShaderBytes(path: String): ByteArray = shaderBytes(path)
-
-    /** Background `P2` prefetch for off-screen streaming `video` files. */
-    suspend fun prefetchFile(path: String): File? = file(path)
+    /**
+     * Background `P2` disk-only warm prefetch for an off-screen asset. Downloads and
+     * SHA-256-verifies into the disk cache at [NuxMediaPriority.PREFETCH] without
+     * buffering multi-MiB payloads into Java heap or holding active presentation
+     * download counts. Default is a no-op for pure-JVM test fakes.
+     */
+    suspend fun prefetchToDisk(path: String) = Unit
 
     /**
      * Optional synchronous disk-cache lookup for an already-cached asset so warm launches
@@ -140,8 +136,24 @@ internal class NuxByteSource(
     override suspend fun file(path: String): File =
         readFile(path = path, priorityOverride = null)
 
-    override suspend fun prefetchFile(path: String): File =
-        readFile(path = path, priorityOverride = NuxMediaPriority.PREFETCH)
+    override suspend fun prefetchToDisk(path: String) {
+        if (!isSafeRelativePath(path)) return
+        val asset = publication.assets.firstOrNull { it.path == path } ?: return
+        if (asset.kind == "video") {
+            val normalizedType = asset.contentType.lowercase(Locale.ROOT)
+            if (normalizedType !in SUPPORTED_VIDEO_CONTENT_TYPES) return
+        }
+        // Already verified on disk: zero heap read, zero scheduler churn.
+        if (files.cachedFileSync(
+                sha256 = asset.sha256,
+                expectedSize = asset.sizeBytes,
+                verifyIfUnverified = false,
+            ) != null
+        ) {
+            return
+        }
+        ensureAsset(asset, priority = NuxMediaPriority.PREFETCH)
+    }
 
     private suspend fun readFile(
         path: String,
@@ -345,17 +357,8 @@ internal class NuxByteSource(
     override suspend fun model3dBytes(path: String): ByteArray =
         readBytes(path = path, maxAllowedBytes = maxModel3dBytes, priorityOverride = NuxMediaPriority.CRITICAL)
 
-    override suspend fun prefetchBytes(path: String): ByteArray =
-        readBytes(path = path, maxAllowedBytes = maxBytes, priorityOverride = NuxMediaPriority.PREFETCH)
-
-    override suspend fun prefetchModel3dBytes(path: String): ByteArray =
-        readBytes(path = path, maxAllowedBytes = maxModel3dBytes, priorityOverride = NuxMediaPriority.PREFETCH)
-
     override suspend fun shaderBytes(path: String): ByteArray =
         readShaderBytes(path = path, priority = NuxMediaPriority.CRITICAL)
-
-    override suspend fun prefetchShaderBytes(path: String): ByteArray =
-        readShaderBytes(path = path, priority = NuxMediaPriority.PREFETCH)
 
     private suspend fun readShaderBytes(
         path: String,

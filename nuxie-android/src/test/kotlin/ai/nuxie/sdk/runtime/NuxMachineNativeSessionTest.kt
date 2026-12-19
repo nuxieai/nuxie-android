@@ -951,12 +951,10 @@ class NuxMachineNativeSessionTest {
             startEventsResult = arrayOf(
                 NativeMachineStartEvent("quick_open", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
                 NativeMachineStartEvent("promo_open", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
-                NativeMachineStartEvent("server_push", NUX_MACHINE_PLACE_SERVER, NUX_MACHINE_ENTRY_SURFACE_SERVER),
             )
             startEntryRequiresServerStatus = NUX_MACHINE_OK
             startEntryRequiresServerByIndex[0] = false
             startEntryRequiresServerByIndex[1] = true
-            startEntryRequiresServerByIndex[2] = true
         }
 
         val factory = NuxMachineNativeSessionFactory(api)
@@ -990,6 +988,15 @@ class NuxMachineNativeSessionTest {
         assertTrue(session1.requiresServerGateOnStart("promo_open"))
         assertTrue("Unknown event must fail closed", session1.requiresServerGateOnStart("missing_event"))
         assertTrue("Plan-wide requiresServerGateOnStart must return true if any client entry needs server", session1.requiresServerGateOnStart())
+
+        // Adding any server-placed start entry forces ALL client events on the plan to fail closed
+        // so a local launch cannot race a live server-started copy.
+        api.startEventsResult = arrayOf(
+            NativeMachineStartEvent("quick_open", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            NativeMachineStartEvent("server_push", NUX_MACHINE_PLACE_SERVER, NUX_MACHINE_ENTRY_SURFACE_SERVER),
+        )
+        assertTrue(session1.requiresServerGateOnStart("quick_open"))
+        assertTrue(session1.requiresServerGateOnStart())
 
         // Busy free keeps handle alive until retry succeeds; double close is idempotent.
         api.nextPlanFreeStatus = NUX_MACHINE_BUSY

@@ -9,6 +9,7 @@ import ai.nuxie.sdk.sync.SyncStateSnapshot
 import java.io.File
 import java.net.URI
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -78,10 +79,25 @@ internal class NuxHost(
         private var refCount: Int = 1
         private var closed: Boolean = false
 
-        fun retain(): Boolean = synchronized(lock) {
-            if (closed || refCount <= 0) return false
+        inner class Token {
+            private val released = AtomicBoolean(false)
+
+            fun openSessionOrNull(): NuxMachineSession? {
+                if (released.get()) return null
+                return this@SharedPlanLease.openSessionOrNull()
+            }
+
+            fun release() {
+                if (released.compareAndSet(false, true)) {
+                    this@SharedPlanLease.release()
+                }
+            }
+        }
+
+        fun retain(): Token? = synchronized(lock) {
+            if (closed || refCount <= 0) return null
             refCount += 1
-            true
+            Token()
         }
 
         fun openSessionOrNull(): NuxMachineSession? = synchronized(lock) {
@@ -122,10 +138,7 @@ internal class NuxHost(
         fun requiresServerGateFor(event: String): Boolean =
             eventRequiresServerGate[event] ?: requiresServerGate
 
-        fun retainPlanLease(): SharedPlanLease? {
-            val lease = planLease ?: return null
-            return if (lease.retain()) lease else null
-        }
+        fun retainPlanLease(): SharedPlanLease.Token? = planLease?.retain()
 
         fun takeReusableSession(): NuxMachineSession? {
             val existing = reusableSession
@@ -802,7 +815,7 @@ internal class NuxHost(
             val queuedRecords = openRecords.filter { it.phase is RecordPhase.Queued }
             val next = queuedRecords.firstOrNull { canStartQueuedRecord(it) }
             val head = queuedRecords.firstOrNull()
-            if (head != null && next !== head && !head.recordedBlockingSyncWait) {
+            if (next == null && head != null && head.experience.opened != null && !head.recordedBlockingSyncWait) {
                 head.recordedBlockingSyncWait = true
                 activeServices.startupMetrics?.recordBlockingSyncWait()
             }
@@ -878,6 +891,7 @@ internal class NuxHost(
             }
             val refusal = refusals.getOrPut(person) { NuxRefusal() }
             val devicePlanLease = opened.retainPlanLease()
+            var createdDevice: NuxDevice? = null
             try {
                 val device = NuxDevice(
                     kept = kept,
@@ -905,6 +919,7 @@ internal class NuxHost(
                     wallClock = wallClock,
                     onEnded = { devicePlanLease?.release() },
                 )
+                createdDevice = device
                 device.onAsked = { settle() }
                 device.onCopy = { copy, identity -> copyArrived(copy, identity, device) }
                 device.onLetGo = { letGo(device) }
@@ -918,6 +933,12 @@ internal class NuxHost(
                 )
             } catch (error: Throwable) {
                 opened.closeReusableSession()
+                if (createdDevice != null) {
+                    if (devices[kept] === createdDevice) {
+                        devices.remove(kept)
+                    }
+                    runCatching { createdDevice.end() }
+                }
                 devicePlanLease?.release()
                 if (error is CancellationException) throw error
                 NuxieLog.e(
@@ -1816,12 +1837,16 @@ internal class NuxHost(
             } else {
                 session = sessionFactory.open(plan)
             }
-            val starts = session.startEvents()
-            val eventRequiresServerGate = LinkedHashMap<String, Boolean>(starts.size)
-            for (event in starts) {
-                eventRequiresServerGate[event] = runCatching {
-                    session.requiresServerGateOnStart(event)
-                }.getOrDefault(true)
+            val eventRequiresServerGate = runCatching {
+                session.startEventServerGates()
+            }.getOrElse {
+                // Fail closed when entry-dependency inspection fails.
+                emptyMap()
+            }
+            val starts = if (eventRequiresServerGate.isNotEmpty()) {
+                eventRequiresServerGate.keys
+            } else {
+                session.startEvents()
             }
             val requiresServerGate = if (eventRequiresServerGate.isEmpty()) {
                 runCatching { session.requiresServerGateOnStart() }.getOrDefault(true)

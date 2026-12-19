@@ -1166,45 +1166,41 @@ internal class NuxMachineNativeSession internal constructor(
             .mapTo(LinkedHashSet()) { it.event }
     }
 
-    override fun requiresServerGateOnStart(): Boolean {
+    override fun startEventServerGates(): Map<String, Boolean> {
         val status = intArrayOf(NUX_MACHINE_OK)
         val entries = api.startEvents(requireHandle(), status)
         checkStatus(status[0], "startEvents")
-        var sawClientEntry = false
-        for (index in entries.orEmpty().indices) {
-            val entry = entries!![index]
+        val list = entries.orEmpty()
+        // Any plan declaring a server-placed start entry must wait for live server currency
+        // before launching locally so a client-triggered start never races an active server copy.
+        val hasServerPlacedStart = list.any { it.place == NUX_MACHINE_PLACE_SERVER }
+        val result = LinkedHashMap<String, Boolean>()
+        for (index in list.indices) {
+            val entry = list[index]
             if (entry.place == NUX_MACHINE_PLACE_CLIENT &&
                 entry.entrySurface == NUX_MACHINE_ENTRY_SURFACE_CLIENT
             ) {
-                sawClientEntry = true
-                if (startEntryRequiresServerAnswers(index)) {
-                    return true
+                val requires = if (hasServerPlacedStart || result[entry.event] == true) {
+                    true
+                } else {
+                    startEntryRequiresServerAnswers(index)
                 }
+                result[entry.event] = requires
             }
         }
+        return result
+    }
+
+    override fun requiresServerGateOnStart(): Boolean {
+        val gates = startEventServerGates()
         // Fail closed when a plan declares no client-surface event start entries.
-        return !sawClientEntry
+        return gates.isEmpty() || gates.values.any { it }
     }
 
     override fun requiresServerGateOnStart(event: String): Boolean {
-        val status = intArrayOf(NUX_MACHINE_OK)
-        val entries = api.startEvents(requireHandle(), status)
-        checkStatus(status[0], "startEvents")
-        var sawMatchingClientEntry = false
-        for (index in entries.orEmpty().indices) {
-            val entry = entries!![index]
-            if (entry.place == NUX_MACHINE_PLACE_CLIENT &&
-                entry.entrySurface == NUX_MACHINE_ENTRY_SURFACE_CLIENT &&
-                entry.event == event
-            ) {
-                sawMatchingClientEntry = true
-                if (startEntryRequiresServerAnswers(index)) {
-                    return true
-                }
-            }
-        }
+        val gates = startEventServerGates()
         // Fail closed when no client-surface start entry matches [event].
-        return !sawMatchingClientEntry
+        return gates[event] ?: true
     }
 
     /**
