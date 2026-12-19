@@ -3876,6 +3876,17 @@ class NuxFastLaunchBootstrapTest {
         val preStartBytes = byteArrayOf(0x19)
         val postStartFreshBytes = byteArrayOf(0x29)
 
+        val validStartSaidBytes = byteArrayOf(
+            ai.nuxie.sdk.sync.SyncNuxSaidKind.CONVERSATION_MAGIC[0],
+            ai.nuxie.sdk.sync.SyncNuxSaidKind.CONVERSATION_MAGIC[1],
+            ai.nuxie.sdk.sync.SyncNuxSaidKind.CONVERSATION_MAGIC[2],
+            ai.nuxie.sdk.sync.SyncNuxSaidKind.CONVERSATION_MAGIC[3],
+            ai.nuxie.sdk.sync.SyncNuxSaidKind.CONVERSATION_SAID_KIND_BYTE,
+            (ai.nuxie.sdk.sync.SyncNuxSaidKind.CONVERSATION_VERSION and 0xFF).toByte(),
+            ((ai.nuxie.sdk.sync.SyncNuxSaidKind.CONVERSATION_VERSION ushr 8) and 0xFF).toByte(),
+            ai.nuxie.sdk.sync.SyncNuxSaidKind.START.wireTag,
+            0x00,
+        )
         val session = FakeNuxMachineSession(starts = setOf("go")).apply {
             requiresServerGate = true
             askPayload = null
@@ -3883,7 +3894,7 @@ class NuxFastLaunchBootstrapTest {
                 NuxMachineReportSaid(
                     number = 1uL,
                     kind = NuxMachineSaidKind.START,
-                    bytes = byteArrayOf(0x50, 0x52, 0x4D, 0x43, 0x01, 0x05, 0x03),
+                    bytes = validStartSaidBytes,
                 ),
             )
             onTaken = { s, through ->
@@ -4416,6 +4427,593 @@ class NuxFastLaunchBootstrapTest {
         assertEquals(2, session.answersReceived.size)
         assertArrayEquals(v2Bytes, session.answersReceived.last())
         assertEquals("Reusing published seq=2 should not require a failing network sync", 0, syncCalls.get())
+        device.end()
+    }
+
+    @Test
+    fun multiBatchSyncFencesPreStartBatchAnswerWhenStartBatchOmitsAnswers() = runBlocking {
+        val devRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true)
+        val planBytes = "multi-batch-start-plan".encodeToByteArray()
+        val planSha = sha256Hex(planBytes)
+        val (signedEntry, pub) = signDevEntry("exp_multibatch", "ver_1", planBytes)
+        val preStartBatch1Answer = byteArrayOf(0x3A)
+        val postStartFreshAnswer = byteArrayOf(0x4B)
+
+        val store = SyncStore(
+            databaseFile = File(tempDir, "multibatch-start.db"),
+            initialDistinctId = "user_multibatch",
+            publicationTrustRoots = devRoots,
+            defaultPublicationEnvironment = "test",
+        )
+        val installId = store.installState().installId
+        val requestCount = AtomicInteger(0)
+        val allowFreshPostStartAsk = AtomicInteger(0)
+        val transport = FakeTransport().apply {
+            respond = { req ->
+                val bodyJson = Json.parseToJsonElement(req.body.decodeToString()).jsonObject
+                val items = bodyJson["items"]?.jsonArray.orEmpty()
+                val maxN = items.maxOfOrNull { it.jsonObject["n"]!!.jsonPrimitive.content.toLong() } ?: 0L
+                val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+                when (requestCount.incrementAndGet()) {
+                    1 -> {
+                        // Initial catalog sync (no answers yet).
+                        val body = buildJsonObject {
+                            put("taken", maxN)
+                            put("now", nowIso)
+                            put("id", "user_multibatch")
+                            put("revision", 1)
+                            put("asset_base_url", "https://cdn.nuxie.test")
+                            put(
+                                "published",
+                                SyncPublished(tag = "tag-multi", experiences = listOf(signedEntry)).toJsonObject(),
+                            )
+                        }.toString().encodeToByteArray()
+                        HttpTransport.Response(200, body)
+                    }
+                    2 -> {
+                        // Batch 1 of multi-batch sync (`maxSyncBatchSize=1`): acknowledges property
+                        // update (`taken=1`) AND returns an answer BEFORE the START batch!
+                        val body = buildJsonObject {
+                            put("taken", maxN)
+                            put("now", nowIso)
+                            put("id", "user_multibatch")
+                            put("revision", 2)
+                            put(
+                                "answers",
+                                buildJsonObject {
+                                    put(
+                                        "exp_multibatch",
+                                        buildJsonObject {
+                                            put("plan", planSha)
+                                            put("answer", SyncHex.encode(preStartBatch1Answer))
+                                        },
+                                    )
+                                },
+                            )
+                        }.toString().encodeToByteArray()
+                        HttpTransport.Response(200, body)
+                    }
+                    3 -> {
+                        // Batch 2 of multi-batch sync: acknowledges START (`taken=2`) WITHOUT returning
+                        // `answers`; SyncStore retains Batch 1's pre-START answer with answersUpdatedAtTaken=1 < lastTaken=2!
+                        val body = buildJsonObject {
+                            put("taken", maxN)
+                            put("now", nowIso)
+                            put("id", "user_multibatch")
+                            put("revision", 3)
+                        }.toString().encodeToByteArray()
+                        HttpTransport.Response(200, body)
+                    }
+                    else -> {
+                        if (allowFreshPostStartAsk.get() == 0) {
+                            // Fail follow-up currency ask initially so we prove Batch 1's answer was NOT admitted.
+                            HttpTransport.Response(503, """{"error":"offline"}""".encodeToByteArray())
+                        } else {
+                            val body = buildJsonObject {
+                                put("taken", 2L)
+                                put("now", nowIso)
+                                put("id", "user_multibatch")
+                                put("revision", 4)
+                                put(
+                                    "answers",
+                                    buildJsonObject {
+                                        put(
+                                            "exp_multibatch",
+                                            buildJsonObject {
+                                                put("plan", planSha)
+                                                put("answer", SyncHex.encode(postStartFreshAnswer))
+                                            },
+                                        )
+                                    },
+                                )
+                            }.toString().encodeToByteArray()
+                            HttpTransport.Response(200, body)
+                        }
+                    }
+                }
+            }
+        }
+        val coordinator = SyncCoordinator(
+            api = NuxieSyncApi(apiKey = "pk_test_multi", baseUrl = URL("https://us.nuxie.test"), transport = transport),
+            store = store,
+            config = SyncCoordinatorConfiguration(maxSyncBatchSize = 1),
+        )
+        val channel = DefaultNuxSyncChannel(coordinator = coordinator, publicationTrustRoots = devRoots)
+        val actorExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val actorDispatcher = actorExecutor.asCoroutineDispatcher()
+        val services = testServices(
+            directory = tempDir,
+            httpTransport = FakeHttpAssetTransport().apply { failAll = true },
+            syncChannel = channel,
+            install = installId,
+            ioDispatcher = actorDispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val validStartSaidBytes = byteArrayOf(
+            ai.nuxie.sdk.sync.SyncNuxSaidKind.CONVERSATION_MAGIC[0],
+            ai.nuxie.sdk.sync.SyncNuxSaidKind.CONVERSATION_MAGIC[1],
+            ai.nuxie.sdk.sync.SyncNuxSaidKind.CONVERSATION_MAGIC[2],
+            ai.nuxie.sdk.sync.SyncNuxSaidKind.CONVERSATION_MAGIC[3],
+            ai.nuxie.sdk.sync.SyncNuxSaidKind.CONVERSATION_SAID_KIND_BYTE,
+            (ai.nuxie.sdk.sync.SyncNuxSaidKind.CONVERSATION_VERSION and 0xFF).toByte(),
+            ((ai.nuxie.sdk.sync.SyncNuxSaidKind.CONVERSATION_VERSION ushr 8) and 0xFF).toByte(),
+            ai.nuxie.sdk.sync.SyncNuxSaidKind.START.wireTag,
+            0x00,
+        )
+        val session = FakeNuxMachineSession(starts = setOf("go")).apply {
+            requiresServerGate = true
+            askPayload = null
+            queuedReports.add(
+                NuxMachineReportSaid(
+                    number = 1uL,
+                    kind = NuxMachineSaidKind.START,
+                    bytes = validStartSaidBytes,
+                ),
+            )
+            onTaken = { s, through ->
+                if (through >= 1uL) {
+                    s.askPayload = nuxAskBytes(hasCopy = false)
+                }
+            }
+        }
+        val startedIds = CopyOnWriteArrayList<String>()
+        val host = NuxHost(
+            sessionFactory = { session },
+            presenterFactory = { req ->
+                startedIds.add(req.publication.experienceId)
+                FakeNuxRecordPresenter(req)
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = actorDispatcher,
+            ioDispatcher = actorDispatcher,
+            clockMillis = { 140_000L },
+        )
+
+        try {
+            coordinator.sync(open = true)
+            // Enqueue a property update BEFORE the START report so maxSyncBatchSize=1 sends them
+            // in 2 separate wire batches inside one `sync.sync()` call!
+            coordinator.setProperties(
+                set = buildJsonObject { put("tier", "gold") },
+                expectedDistinctId = "user_multibatch",
+            )
+            host.begin(services)
+            host.personIs(person = 1L, distinctId = "user_multibatch")
+
+            withTimeout(5_000L) {
+                while (session.takenThroughLog.isEmpty() || requestCount.get() < 4) {
+                    delay(10L)
+                }
+            }
+            // Allow actor queue to settle after failed follow-up ask.
+            delay(100L)
+
+            val device = requireNotNull(host.device("exp_multibatch"))
+            assertEquals(listOf(1uL), session.takenThroughLog)
+            assertTrue(
+                "Batch 1's pre-START answer must NEVER be delivered when Batch 2 retired START without answers",
+                session.answersReceived.isEmpty(),
+            )
+            assertFalse(withContext(actorDispatcher) { device.liveAnswerAdmitted })
+
+            // Offering a gated trigger must stay blocked until a fresh post-START evaluation lands.
+            host.offer(NuxEvent("go", atMillis = 140_100L, values = emptyMap(), person = 1L))
+            delay(100L)
+            assertEquals(emptyList<String>(), startedIds.toList())
+
+            // Now allow the post-START fresh ask to succeed.
+            allowFreshPostStartAsk.set(1)
+            withContext(actorDispatcher) { device.reconnected() }
+            withTimeout(5_000L) {
+                while (startedIds.isEmpty()) {
+                    delay(10L)
+                }
+            }
+            assertTrue(withContext(actorDispatcher) { device.liveAnswerAdmitted })
+            assertEquals(1, session.answersReceived.size)
+            assertArrayEquals(postStartFreshAnswer, session.answersReceived.single())
+            assertEquals(listOf("exp_multibatch"), startedIds.toList())
+        } finally {
+            host.end()
+            actorExecutor.shutdownNow()
+            coordinator.close()
+            store.close()
+        }
+    }
+
+    @Test
+    fun unsentStartNullAskRevokesPriorLiveAdmissionAndReAsksAfterRetirement() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(150_000L)
+        val planBytes = "revoke-on-unsent-start-plan".encodeToByteArray()
+        val pub = samplePublication("exp_revoke_start", planBytes)
+        val published = syncPublishedOf(listOf(pub), tag = "tag-revoke-start")
+        val initialAnswerBytes = byteArrayOf(0x15)
+        val postStartAnswerBytes = byteArrayOf(0x25)
+
+        val session = FakeNuxMachineSession(starts = setOf("go")).apply {
+            requiresServerGate = true
+            askPayload = nuxAskBytes(hasCopy = false)
+            onTaken = { s, through ->
+                if (through >= 1uL) {
+                    s.askPayload = nuxAskBytes(hasCopy = false)
+                }
+            }
+        }
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_revoke_start")
+        val initialSnap = syncChannel.emitSnapshot(
+            published = published,
+            answers = mapOf(
+                "exp_revoke_start" to SyncPlanAnswer(
+                    plan = pub.plan.sha256,
+                    answer = SyncHex.encode(initialAnswerBytes),
+                ),
+            ),
+            answersSyncSequence = 1uL,
+            answersWereOpen = true,
+            answersPublishedTag = published.tag,
+            stateSequenceOverride = 1uL,
+        )
+
+        var phase = 0
+        syncChannel.syncHandler = { _, forceFull, _ ->
+            when (phase) {
+                0 -> initialSnap
+                1 -> throw RuntimeException("offline while unsent START is pending")
+                2 -> {
+                    // Posting sync retires START without returning fresh answers (retains seq=1).
+                    for (enqueued in syncChannel.enqueuedReports) {
+                        syncChannel.takenReports.add(
+                            "${enqueued.sessionId}|${enqueued.experience}|${enqueued.plan}|${enqueued.reportNumber}",
+                        )
+                    }
+                    if (!forceFull) {
+                        syncChannel.emitSnapshot(
+                            published = published,
+                            answers = initialSnap.answers,
+                            answersSyncSequence = 1uL,
+                            answersWereOpen = true,
+                            answersPublishedTag = published.tag,
+                            stateSequenceOverride = 2uL,
+                        )
+                    } else {
+                        syncChannel.emitSnapshot(
+                            published = published,
+                            answers = mapOf(
+                                "exp_revoke_start" to SyncPlanAnswer(
+                                    plan = pub.plan.sha256,
+                                    answer = SyncHex.encode(postStartAnswerBytes),
+                                ),
+                            ),
+                            answersSyncSequence = 2uL,
+                            answersWereOpen = true,
+                            answersPublishedTag = published.tag,
+                            stateSequenceOverride = 3uL,
+                        )
+                    }
+                }
+                else -> syncChannel.state.value
+            }
+        }
+
+        val services = testServices(
+            directory = tempDir,
+            httpTransport = FakeHttpAssetTransport().apply { failAll = true },
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val startedIds = mutableListOf<String>()
+        val host = NuxHost(
+            sessionFactory = { session },
+            presenterFactory = { req ->
+                startedIds.add(req.publication.experienceId)
+                FakeNuxRecordPresenter(req)
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(person = 1L, distinctId = "user_revoke_start")
+        advanceUntilIdle()
+
+        val device = requireNotNull(host.device("exp_revoke_start"))
+        assertTrue("Initial live answer must be admitted", device.liveAnswerAdmitted)
+        assertEquals(1, session.answersReceived.size)
+
+        // Session now has an unsent START report queued (so `askIfCurrent()` returns null), and
+        // network is offline when the app foregrounds.
+        phase = 1
+        session.askPayload = null
+        session.queuedReports.add(
+            NuxMachineReportSaid(
+                number = 1uL,
+                kind = NuxMachineSaidKind.START,
+                bytes = byteArrayOf(0x50, 0x52, 0x4D, 0x43, 0x01, 0x05, 0x03),
+            ),
+        )
+        device.presence(here = true)
+        advanceUntilIdle()
+
+        assertFalse(
+            "Observing null askIfCurrent() with an unsent START MUST revoke prior liveAnswerAdmitted",
+            device.liveAnswerAdmitted,
+        )
+
+        // Offering a gated event must stay blocked while offline with the unsent START!
+        clock.set(150_100L)
+        host.offer(NuxEvent("go", atMillis = 150_100L, values = emptyMap(), person = 1L))
+        advanceUntilIdle()
+        assertEquals(
+            "Gated start must NOT admit using pre-START admission while unsent START is unretired",
+            emptyList<String>(),
+            startedIds,
+        )
+
+        // When connectivity returns, posting retires START (without answers in the posting sync),
+        // and because `liveAnswerAdmitted` was revoked, the post-retirement re-ask fires and admits seq=2!
+        phase = 2
+        device.reconnected()
+        advanceUntilIdle()
+
+        assertEquals(listOf(1uL), session.takenThroughLog)
+        assertTrue(device.liveAnswerAdmitted)
+        assertEquals(2, session.answersReceived.size)
+        assertArrayEquals(postStartAnswerBytes, session.answersReceived.last())
+        assertEquals(listOf("exp_revoke_start"), startedIds)
+        host.end()
+    }
+
+    @Test
+    fun cancelled421SyncStillPublishesCommittedRegionResetAndRevokesAdmission() = runBlocking {
+        val devRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true)
+        val planBytes = "cancel-421-plan".encodeToByteArray()
+        val planSha = sha256Hex(planBytes)
+        val (signedEntry, _) = signDevEntry("exp_cancel_421", "ver_1", planBytes)
+        val regionAAnswer = byteArrayOf(0x5A)
+        val euOrigin = URL("https://eu.nuxie.test")
+
+        val store = SyncStore(
+            databaseFile = File(tempDir, "cancel-421.db"),
+            initialDistinctId = "user_cancel_421",
+            publicationTrustRoots = devRoots,
+            defaultPublicationEnvironment = "test",
+        )
+        val syncAttempt = AtomicInteger(0)
+        val cancelOnNextResume = java.util.concurrent.atomic.AtomicBoolean(false)
+        val cancelTarget = java.util.concurrent.atomic.AtomicReference<kotlinx.coroutines.Job?>(null)
+        val transport = FakeTransport().apply {
+            respond = { _ ->
+                val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+                when (syncAttempt.incrementAndGet()) {
+                    1 -> {
+                        val body = buildJsonObject {
+                            put("taken", 0)
+                            put("now", nowIso)
+                            put("id", "user_cancel_421")
+                            put("revision", 1)
+                            put("asset_base_url", "https://cdn.nuxie.test")
+                            put(
+                                "published",
+                                SyncPublished(tag = "tag-cancel-421", experiences = listOf(signedEntry)).toJsonObject(),
+                            )
+                            put(
+                                "answers",
+                                buildJsonObject {
+                                    put(
+                                        "exp_cancel_421",
+                                        buildJsonObject {
+                                            put("plan", planSha)
+                                            put("answer", SyncHex.encode(regionAAnswer))
+                                        },
+                                    )
+                                },
+                            )
+                        }.toString().encodeToByteArray()
+                        HttpTransport.Response(200, body)
+                    }
+                    else -> {
+                        // Arm cancellation right as HTTP 421 returns so the coroutine is cancelled
+                        // at the resumption boundary from `store.setHome(...)`!
+                        cancelOnNextResume.set(true)
+                        HttpTransport.Response(
+                            421,
+                            """{"region":2,"home":"https://eu.nuxie.test","error":"moved"}""".encodeToByteArray(),
+                        )
+                    }
+                }
+            }
+        }
+        val coordinator = SyncCoordinator(
+            api = NuxieSyncApi(apiKey = "pk_test_cancel421", baseUrl = URL("https://us.nuxie.test"), transport = transport),
+            store = store,
+        )
+        val channel = DefaultNuxSyncChannel(coordinator = coordinator, publicationTrustRoots = devRoots)
+        val actorExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val actorDispatcher = actorExecutor.asCoroutineDispatcher()
+        val session = FakeNuxMachineSession(starts = setOf("go")).apply {
+            requiresServerGate = true
+            askPayload = nuxAskBytes(hasCopy = false)
+        }
+        val device = NuxDevice(
+            kept = NuxDisk.Kept(person = 1L, experience = "exp_cancel_421", plan = planSha),
+            openSession = { session },
+            deviceSync = channel,
+            disk = NuxDisk(File(tempDir, "nux-disk-cancel-421")),
+            tracks = null,
+            refusal = NuxRefusal(),
+            askWaitMillis = 1_000L,
+            appHere = { true },
+            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+            allowedDeviceDistinctIds = { setOf("user_cancel_421") },
+            actorDispatcher = actorDispatcher,
+        )
+
+        val backingExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val cancelOnResumeDispatcher = object : kotlinx.coroutines.CoroutineDispatcher() {
+            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                backingExecutor.execute {
+                    if (cancelOnNextResume.get() &&
+                        store.snapshotSync().home?.toExternalForm() == euOrigin.toExternalForm() &&
+                        cancelOnNextResume.compareAndSet(true, false)
+                    ) {
+                        cancelTarget.get()?.cancel()
+                    }
+                    block.run()
+                }
+            }
+        }
+
+        try {
+            coordinator.sync(open = true)
+            withContext(actorDispatcher) { device.launch() }
+            withTimeout(5_000L) {
+                while (!withContext(actorDispatcher) { device.liveAnswerAdmitted }) {
+                    delay(10L)
+                }
+            }
+            assertEquals(0uL, coordinator.state.value.answersResetEpoch)
+
+            val cancelledSyncJob = launch(cancelOnResumeDispatcher) {
+                runCatching { coordinator.sync(open = true) }
+            }
+            cancelTarget.set(cancelledSyncJob)
+            cancelledSyncJob.join()
+
+            // Even though the sync coroutine was cancelled while committing the 421 redirect,
+            // NonCancellable MUST have published the committed reset snapshot so store, state,
+            // currentState(), and NuxDevice all observe epoch 1 and revoke liveAnswerAdmitted!
+            val publishedState = coordinator.state.value
+            val currentState = coordinator.currentState()
+            assertEquals(euOrigin.toExternalForm(), publishedState.home?.toExternalForm())
+            assertEquals(1uL, publishedState.answersResetEpoch)
+            assertEquals(0uL, publishedState.answersSyncSequence)
+            assertTrue(publishedState.answers.isEmpty())
+            assertEquals(1uL, currentState.answersResetEpoch)
+            assertEquals(0uL, currentState.answersSyncSequence)
+            assertFalse(
+                "Committed 421 reset must immediately revoke liveAnswerAdmitted even if sync was cancelled",
+                withContext(actorDispatcher) { device.liveAnswerAdmitted },
+            )
+        } finally {
+            withContext(actorDispatcher) { device.end() }
+            backingExecutor.shutdownNow()
+            actorExecutor.shutdownNow()
+            coordinator.close()
+            store.close()
+        }
+    }
+
+    @Test
+    fun untaggedMixedCatalogAnswerIsNotReusedAcrossDifferentMixedCatalogTags() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val planSha = sha256Hex("mixed-catalog-reuse-plan".encodeToByteArray())
+        val mixedCat1AnswerBytes = byteArrayOf(0xA1.toByte())
+        val mixedCat2AnswerBytes = byteArrayOf(0xA2.toByte())
+        val mixedCat2 = SyncPublished(
+            tag = "tag-mixed-2",
+            experiences = emptyList(),
+            hasDroppedEntries = true,
+            isProvisional = false,
+        )
+
+        val session = FakeNuxMachineSession(starts = setOf("go")).apply {
+            requiresServerGate = true
+            askPayload = nuxAskBytes(hasCopy = false)
+        }
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_mixed_reuse")
+        // Simulate SyncStore state after mixed catalog #1 supplied an answer (stored with
+        // answersPublishedTag = null because hasDroppedEntries = true) and mixed catalog #2
+        // arrived later without answers, retaining the untagged answer from catalog #1.
+        syncChannel.emitSnapshot(
+            published = mixedCat2,
+            answers = mapOf(
+                "exp_mixed_reuse" to SyncPlanAnswer(
+                    plan = planSha,
+                    answer = SyncHex.encode(mixedCat1AnswerBytes),
+                ),
+            ),
+            answersSyncSequence = 1uL,
+            answersWereOpen = true,
+            answersPublishedTag = null,
+            stateSequenceOverride = 2uL,
+        )
+
+        val syncCalls = AtomicInteger(0)
+        var failFreshSync = true
+        syncChannel.syncHandler = { _, _, _ ->
+            syncCalls.incrementAndGet()
+            if (failFreshSync) {
+                throw RuntimeException("simulated offline on launch under mixed catalog #2")
+            }
+            syncChannel.emitSnapshot(
+                published = mixedCat2,
+                answers = mapOf(
+                    "exp_mixed_reuse" to SyncPlanAnswer(
+                        plan = planSha,
+                        answer = SyncHex.encode(mixedCat2AnswerBytes),
+                    ),
+                ),
+                answersSyncSequence = 2uL,
+                answersWereOpen = true,
+                answersPublishedTag = null,
+                stateSequenceOverride = 3uL,
+            )
+        }
+
+        val device = NuxDevice(
+            kept = NuxDisk.Kept(person = 1L, experience = "exp_mixed_reuse", plan = planSha),
+            openSession = { session },
+            deviceSync = syncChannel,
+            disk = NuxDisk(File(tempDir, "nux-disk-mixed-reuse")),
+            tracks = null,
+            refusal = NuxRefusal(),
+            askWaitMillis = 1_000L,
+            appHere = { true },
+            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+            allowedDeviceDistinctIds = { setOf("user_mixed_reuse") },
+            actorDispatcher = dispatcher,
+        )
+
+        // Newly launched device MUST NOT reuse the untagged answer from mixed catalog #1 without syncing!
+        device.launch()
+        advanceUntilIdle()
+        assertTrue("Device must attempt a live sync instead of reusing an untagged answer", syncCalls.get() >= 1)
+        assertTrue("Untagged mixed catalog #1 answer must NOT be delivered", session.answersReceived.isEmpty())
+        assertFalse(device.liveAnswerAdmitted)
+
+        // Once live sync succeeds under mixed catalog #2, the fresh answer IS delivered and admitted.
+        failFreshSync = false
+        device.reconnected()
+        advanceUntilIdle()
+        assertTrue(device.liveAnswerAdmitted)
+        assertEquals(1, session.answersReceived.size)
+        assertArrayEquals(mixedCat2AnswerBytes, session.answersReceived.single())
         device.end()
     }
 }
