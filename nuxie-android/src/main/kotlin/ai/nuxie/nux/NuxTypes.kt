@@ -167,10 +167,30 @@ data class NuxConfiguration @JvmOverloads constructor(
     val app: NuxAppAdapter? = NuxDefaultAppAdapter(),
     /**
      * Delegate answering `nux/store` client externs (`product`, `has`, `purchase`,
-     * `restore`). Defaults to a lazy [NuxPlayBillingAdapter]; pass `null` to
-     * disable built-in `nux/store` handling.
+     * `restore`, `requestReview`, `manageSubscriptions`, `redeemOfferCode`).
+     * Defaults to a lazy [NuxPlayBillingAdapter]; pass `null` to disable built-in
+     * `nux/store` handling.
      */
     val store: NuxStoreDelegate? = NuxPlayBillingAdapter(),
+    /**
+     * Adapter answering `nux/health` client externs (`healthAvailability`,
+     * `requestHealthAccess`). Defaults to [NuxUnavailableHealthAdapter] so core
+     * `nuxie-android` carries no Health Connect dependency. Pass `null` to
+     * disable built-in `nux/health` handling.
+     */
+    val health: NuxHealthAdapter? = NuxUnavailableHealthAdapter(),
+    /**
+     * Adapter answering `nux/auth` client externs (`biometricCapability`,
+     * `signInWithApple`, `signInWithGoogle`, `authenticatePasskey`,
+     * `authenticateWeb`, `authenticateBiometric`). Pass `null` to disable
+     * built-in `nux/auth` handling.
+     */
+    val auth: NuxAuthAdapter? = NuxDefaultAuthAdapter(),
+    /**
+     * Adapter answering `nux/system` client externs (`share`, `pickMedia`,
+     * `pickContact`). Pass `null` to disable built-in `nux/system` handling.
+     */
+    val system: NuxSystemAdapter? = NuxDefaultSystemAdapter(),
     /** Custom handlers for client `send` externs keyed by `(library, name)`. */
     val sendHandlers: Map<NuxExternKey, NuxExternHandler> = emptyMap(),
     /** Custom handlers for client `source` externs keyed by `(library, name)`. */

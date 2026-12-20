@@ -208,6 +208,37 @@ class NuxFragment : Fragment() {
         )
     }
 
+    /** Replaces custom extern handlers and all standalone adapters (including health/auth/system) in place without restarting. */
+    fun updateAdapters(
+        sendHandlers: Map<NuxExternKey, NuxExternHandler>,
+        sourceHandlers: Map<NuxExternKey, NuxExternHandler>,
+        app: NuxAppAdapter?,
+        store: NuxStoreDelegate?,
+        health: NuxHealthAdapter?,
+        auth: NuxAuthAdapter?,
+        system: NuxSystemAdapter?,
+    ) {
+        explicitlyBoundAdapters = true
+        pendingConfiguration = pendingConfiguration.copy(
+            sendHandlers = sendHandlers,
+            sourceHandlers = sourceHandlers,
+            app = app,
+            store = store,
+            health = health,
+            auth = auth,
+            system = system,
+        )
+        surfaceView?.updateAdapters(
+            sendHandlers = sendHandlers,
+            sourceHandlers = sourceHandlers,
+            app = app,
+            store = store,
+            health = health,
+            auth = auth,
+            system = system,
+        )
+    }
+
     /** Updates the color scheme override on the active surface. */
     fun setColorScheme(mode: NuxColorSchemeMode) {
         pendingConfiguration = pendingConfiguration.copy(colorScheme = mode)
@@ -269,6 +300,9 @@ class NuxFragment : Fragment() {
         val persistenceFile: File?,
         val appDisabled: Boolean,
         val storeDisabled: Boolean,
+        val healthDisabled: Boolean,
+        val authDisabled: Boolean,
+        val systemDisabled: Boolean,
         val hapticsEnabled: Boolean,
     )
 
@@ -291,6 +325,9 @@ class NuxFragment : Fragment() {
         persistenceFile = current.persistenceFile ?: restored.persistenceFile,
         app = if (!explicitlyBoundAdapters && restored.appDisabled) null else current.app,
         store = if (!explicitlyBoundAdapters && restored.storeDisabled) null else current.store,
+        health = if (!explicitlyBoundAdapters && restored.healthDisabled) null else current.health,
+        auth = if (!explicitlyBoundAdapters && restored.authDisabled) null else current.auth,
+        system = if (!explicitlyBoundAdapters && restored.systemDisabled) null else current.system,
         hapticsEnabled = if (!current.hapticsEnabled) false else restored.hapticsEnabled,
     )
 
@@ -319,6 +356,9 @@ class NuxFragment : Fragment() {
         private const val ARG_CONFIG_PERSISTENCE_PATH = "nux.config.persistence_path"
         private const val ARG_CONFIG_APP_DISABLED = "nux.config.app_disabled"
         private const val ARG_CONFIG_STORE_DISABLED = "nux.config.store_disabled"
+        private const val ARG_CONFIG_HEALTH_DISABLED = "nux.config.health_disabled"
+        private const val ARG_CONFIG_AUTH_DISABLED = "nux.config.auth_disabled"
+        private const val ARG_CONFIG_SYSTEM_DISABLED = "nux.config.system_disabled"
         private const val ARG_SCALAR_KEYS = "keys"
         private const val ARG_SCALAR_TYPES = "types"
         private const val SCALAR_NULL = "null"
@@ -419,6 +459,9 @@ class NuxFragment : Fragment() {
             bundle.putString(ARG_CONFIG_PERSISTENCE_PATH, configuration.persistenceFile?.path)
             bundle.putBoolean(ARG_CONFIG_APP_DISABLED, configuration.app == null)
             bundle.putBoolean(ARG_CONFIG_STORE_DISABLED, configuration.store == null)
+            bundle.putBoolean(ARG_CONFIG_HEALTH_DISABLED, configuration.health == null)
+            bundle.putBoolean(ARG_CONFIG_AUTH_DISABLED, configuration.auth == null)
+            bundle.putBoolean(ARG_CONFIG_SYSTEM_DISABLED, configuration.system == null)
             bundle.putBoolean(ARG_CONFIG_HAPTICS_ENABLED, configuration.hapticsEnabled)
         }
 
@@ -511,6 +554,9 @@ class NuxFragment : Fragment() {
             val persistenceFile = bundle.getString(ARG_CONFIG_PERSISTENCE_PATH)?.let(::File)
             val appDisabled = bundle.getBoolean(ARG_CONFIG_APP_DISABLED, false)
             val storeDisabled = bundle.getBoolean(ARG_CONFIG_STORE_DISABLED, false)
+            val healthDisabled = bundle.getBoolean(ARG_CONFIG_HEALTH_DISABLED, false)
+            val authDisabled = bundle.getBoolean(ARG_CONFIG_AUTH_DISABLED, false)
+            val systemDisabled = bundle.getBoolean(ARG_CONFIG_SYSTEM_DISABLED, false)
             val hapticsEnabled = bundle.getBoolean(ARG_CONFIG_HAPTICS_ENABLED, true)
             return source to RestoredConfigFields(
                 startEvent = startEvent,
@@ -520,6 +566,9 @@ class NuxFragment : Fragment() {
                 persistenceFile = persistenceFile,
                 appDisabled = appDisabled,
                 storeDisabled = storeDisabled,
+                healthDisabled = healthDisabled,
+                authDisabled = authDisabled,
+                systemDisabled = systemDisabled,
                 hapticsEnabled = hapticsEnabled,
             )
         }

@@ -18,7 +18,8 @@ import kotlinx.coroutines.isActive
  * Thread-safe `(library, name)` extern call router enforcing strict dispatch priority:
  * 0. Trust policy gate ([allowsHostExterns]) — refuses all client externs when `false`.
  * 1. Developer-registered custom handlers strictly scoped to `(library, name)`.
- * 2. Built-in standalone adapters (`nux/app` via [NuxAppAdapter], `nux/store` via [NuxStoreDelegate]).
+ * 2. Built-in standalone adapters (`nux/app` via [NuxAppAdapter], `nux/store` via [NuxStoreDelegate],
+ *    `nux/health` via [NuxHealthAdapter], `nux/auth` via [NuxAuthAdapter], `nux/system` via [NuxSystemAdapter]).
  * 3. Structured `refused` / `unhandled_extern` failure (never faults the session).
  */
 internal class NuxExternRouter(
@@ -26,6 +27,9 @@ internal class NuxExternRouter(
     sourceHandlers: Map<NuxExternKey, NuxExternHandler> = emptyMap(),
     app: NuxAppAdapter? = null,
     store: NuxStoreDelegate? = null,
+    health: NuxHealthAdapter? = null,
+    auth: NuxAuthAdapter? = null,
+    system: NuxSystemAdapter? = null,
     permissionIncludesCanPrompt: Boolean = true,
 ) {
     private data class Snapshot(
@@ -33,6 +37,9 @@ internal class NuxExternRouter(
         val source: Map<NuxExternKey, NuxExternHandler>,
         val app: NuxAppAdapter?,
         val store: NuxStoreDelegate?,
+        val health: NuxHealthAdapter?,
+        val auth: NuxAuthAdapter?,
+        val system: NuxSystemAdapter?,
         val permissionIncludesCanPrompt: Boolean,
     )
 
@@ -41,6 +48,9 @@ internal class NuxExternRouter(
     private var sourceHandlers: Map<NuxExternKey, NuxExternHandler> = sourceHandlers.toMap()
     private var appAdapter: NuxAppAdapter? = app
     private var storeDelegate: NuxStoreDelegate? = store
+    private var healthAdapter: NuxHealthAdapter? = health
+    private var authAdapter: NuxAuthAdapter? = auth
+    private var systemAdapter: NuxSystemAdapter? = system
     private var permissionIncludesCanPrompt: Boolean = permissionIncludesCanPrompt
 
     fun setPermissionIncludesCanPrompt(value: Boolean) {
@@ -63,6 +73,26 @@ internal class NuxExternRouter(
         }
     }
 
+    fun update(
+        sendHandlers: Map<NuxExternKey, NuxExternHandler>,
+        sourceHandlers: Map<NuxExternKey, NuxExternHandler>,
+        app: NuxAppAdapter?,
+        store: NuxStoreDelegate?,
+        health: NuxHealthAdapter?,
+        auth: NuxAuthAdapter?,
+        system: NuxSystemAdapter?,
+    ) {
+        synchronized(lock) {
+            this.sendHandlers = sendHandlers.toMap()
+            this.sourceHandlers = sourceHandlers.toMap()
+            this.appAdapter = app
+            this.storeDelegate = store
+            this.healthAdapter = health
+            this.authAdapter = auth
+            this.systemAdapter = system
+        }
+    }
+
     fun updateHandlers(
         sendHandlers: Map<NuxExternKey, NuxExternHandler>,
         sourceHandlers: Map<NuxExternKey, NuxExternHandler>,
@@ -79,6 +109,9 @@ internal class NuxExternRouter(
             source = sourceHandlers,
             app = appAdapter,
             store = storeDelegate,
+            health = healthAdapter,
+            auth = authAdapter,
+            system = systemAdapter,
             permissionIncludesCanPrompt = permissionIncludesCanPrompt,
         )
     }
@@ -125,12 +158,21 @@ internal class NuxExternRouter(
             }
         }
 
-        // 2. Built-in standalone adapters: `nux/app` and `nux/store`.
+        // 2. Built-in standalone adapters: `nux/app`, `nux/store`, `nux/health`, `nux/auth`, `nux/system`.
         if (call.library == "nux/app" && current.app != null) {
             routeAppCall(call, current.app, current.permissionIncludesCanPrompt)?.let { return it }
         }
         if (call.library == "nux/store" && current.store != null) {
             routeStoreCall(call, current.store)?.let { return it }
+        }
+        if (call.library == "nux/health" && current.health != null) {
+            routeHealthCall(call, current.health)?.let { return it }
+        }
+        if (call.library == "nux/auth" && current.auth != null) {
+            routeAuthCall(call, current.auth)?.let { return it }
+        }
+        if (call.library == "nux/system" && current.system != null) {
+            routeSystemCall(call, current.system)?.let { return it }
         }
 
         // 3. Unhandled extern: structured refusal rather than runtime fault.
@@ -405,6 +447,171 @@ internal class NuxExternRouter(
                     } catch (error: Throwable) {
                         mapStoreErrorToFailure(error)
                     }
+                }
+                else -> null
+            }
+        }
+
+        private suspend fun routeHealthCall(
+            call: NuxExternCall,
+            health: NuxHealthAdapter,
+        ): NuxExternResult? {
+            return when (call.name) {
+                "healthAvailability" -> try {
+                    NuxExternResult.Fields(health.healthAvailability().orderedPrimerFields())
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    mapErrorToFailure(error)
+                }
+                "requestHealthAccess" -> {
+                    val read = extractHealthTypes(call.arguments["read"])
+                    val write = extractHealthTypes(call.arguments["write"])
+                    try {
+                        NuxExternResult.Fields(health.requestHealthAccess(read, write).orderedPrimerFields())
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        mapErrorToFailure(error)
+                    }
+                }
+                else -> null
+            }
+        }
+
+        private fun extractHealthTypes(value: NuxValue?): List<NuxHealthDataType> {
+            val list = (value as? NuxValue.ListValue)?.items ?: return emptyList()
+            return list.mapNotNull { item ->
+                val raw = (item as? NuxValue.StringValue)?.value ?: return@mapNotNull null
+                NuxHealthDataType.fromWire(raw)
+            }
+        }
+
+        private suspend fun routeAuthCall(
+            call: NuxExternCall,
+            auth: NuxAuthAdapter,
+        ): NuxExternResult? {
+            return when (call.name) {
+                "biometricCapability" -> try {
+                    NuxExternResult.Fields(auth.biometricCapability().orderedPrimerFields())
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    mapErrorToFailure(error)
+                }
+                "signInWithApple" -> {
+                    val scopes = ((call.arguments["scopes"] as? NuxValue.ListValue)?.items ?: emptyList())
+                        .mapNotNull { item ->
+                            val raw = (item as? NuxValue.StringValue)?.value ?: return@mapNotNull null
+                            NuxAuthScope.fromWire(raw)
+                        }
+                    try {
+                        NuxExternResult.Fields(auth.signInWithApple(scopes).orderedPrimerFields())
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        mapErrorToFailure(error)
+                    }
+                }
+                "signInWithGoogle" -> {
+                    val autoSelect = (call.arguments["auto_select"] as? NuxValue.Bool)?.value ?: false
+                    try {
+                        NuxExternResult.Fields(auth.signInWithGoogle(autoSelect).orderedPrimerFields())
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        mapErrorToFailure(error)
+                    }
+                }
+                "authenticatePasskey" -> {
+                    val challenge = (call.arguments["challenge"] as? NuxValue.StringValue)?.value
+                        ?.takeIf { it.isNotEmpty() }
+                    try {
+                        NuxExternResult.Fields(auth.authenticatePasskey(challenge).orderedPrimerFields())
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        mapErrorToFailure(error)
+                    }
+                }
+                "authenticateWeb" -> {
+                    val rawUrl = (call.arguments["url"] as? NuxValue.StringValue)?.value
+                    val validUrl = NuxDefaultAuthAdapter.validatedAuthUrl(rawUrl)
+                    val scheme = (call.arguments["callback_scheme"] as? NuxValue.StringValue)?.value?.trim()
+                    if (validUrl == null || scheme.isNullOrEmpty()) {
+                        return NuxExternResult.Fields(
+                            NuxWebAuthResult(NuxWebAuthStatus.FAILED, null).orderedPrimerFields(),
+                        )
+                    }
+                    val ephemeral = (call.arguments["ephemeral"] as? NuxValue.Bool)?.value ?: false
+                    try {
+                        NuxExternResult.Fields(
+                            auth.authenticateWeb(validUrl, scheme, ephemeral).orderedPrimerFields(),
+                        )
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        mapErrorToFailure(error)
+                    }
+                }
+                "authenticateBiometric" -> {
+                    val reason = (call.arguments["reason"] as? NuxValue.StringValue)?.value.orEmpty()
+                    val allowPasscode = (call.arguments["allow_passcode"] as? NuxValue.Bool)?.value ?: true
+                    try {
+                        val status = auth.authenticateBiometric(reason, allowPasscode)
+                        NuxExternResult.Fields(listOf(NuxValue.StringValue(status.wireValue)))
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        mapErrorToFailure(error)
+                    }
+                }
+                else -> null
+            }
+        }
+
+        private suspend fun routeSystemCall(
+            call: NuxExternCall,
+            system: NuxSystemAdapter,
+        ): NuxExternResult? {
+            return when (call.name) {
+                "share" -> {
+                    val text = (call.arguments["text"] as? NuxValue.StringValue)?.value
+                    val url = (call.arguments["url"] as? NuxValue.StringValue)?.value
+                        ?.let(NuxDefaultAppAdapter::validatedLinkUrl)
+                    val title = (call.arguments["title"] as? NuxValue.StringValue)?.value
+                    try {
+                        NuxExternResult.Fields(system.share(text, url, title).orderedPrimerFields())
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        mapErrorToFailure(error)
+                    }
+                }
+                "pickMedia" -> {
+                    val kind = NuxMediaPickKind.fromWire(
+                        (call.arguments["kind"] as? NuxValue.StringValue)?.value,
+                    ) ?: NuxMediaPickKind.IMAGES
+                    val rawLimit = (call.arguments["limit"] as? NuxValue.Number)?.value
+                    val limit = if (rawLimit != null && rawLimit.isFinite()) {
+                        kotlin.math.round(rawLimit).toInt().coerceAtLeast(1)
+                    } else {
+                        1
+                    }
+                    try {
+                        NuxExternResult.Fields(system.pickMedia(kind, limit).orderedPrimerFields())
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        mapErrorToFailure(error)
+                    }
+                }
+                "pickContact" -> try {
+                    NuxExternResult.Fields(system.pickContact().orderedPrimerFields())
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    mapErrorToFailure(error)
                 }
                 else -> null
             }

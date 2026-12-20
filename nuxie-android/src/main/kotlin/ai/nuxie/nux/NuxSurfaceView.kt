@@ -170,6 +170,8 @@ internal class NuxStandalonePresentationController(
             app = configuration.app,
             store = configuration.store,
         )
+        val effectiveAuth = bindAuthAdapter(configuration.auth)
+        val effectiveSystem = bindSystemAdapter(configuration.system)
         activeBoundStore = effectiveStore
         ownedStoreAdapter = ownedStore
         router = NuxExternRouter(
@@ -177,6 +179,9 @@ internal class NuxStandalonePresentationController(
             sourceHandlers = configuration.sourceHandlers,
             app = effectiveApp,
             store = effectiveStore,
+            health = configuration.health,
+            auth = effectiveAuth,
+            system = effectiveSystem,
         )
     }
 
@@ -278,6 +283,43 @@ internal class NuxStandalonePresentationController(
             sourceHandlers = sourceHandlers,
             app = effectiveApp,
             store = effectiveStore,
+        )
+        runCatching { previousOwned?.close() }
+    }
+
+    fun updateAdapters(
+        sendHandlers: Map<NuxExternKey, NuxExternHandler>,
+        sourceHandlers: Map<NuxExternKey, NuxExternHandler>,
+        app: NuxAppAdapter?,
+        store: NuxStoreDelegate?,
+        health: NuxHealthAdapter?,
+        auth: NuxAuthAdapter?,
+        system: NuxSystemAdapter?,
+    ) {
+        val (effectiveApp, effectiveStore, previousOwned) = synchronized(stateLock) {
+            val boundApp = when (app) {
+                is NuxDefaultAppAdapter -> app.withContextProvider { currentActivity() ?: appContext }
+                else -> app
+            }
+            if (store === configuredStoreRef) {
+                Triple(boundApp, activeBoundStore, null)
+            } else {
+                val (_, boundStore, newOwned) = bindAdapters(app = null, store = store)
+                val prev = ownedStoreAdapter
+                configuredStoreRef = store
+                activeBoundStore = boundStore
+                ownedStoreAdapter = newOwned
+                Triple(boundApp, boundStore, if (prev !== newOwned) prev else null)
+            }
+        }
+        router.update(
+            sendHandlers = sendHandlers,
+            sourceHandlers = sourceHandlers,
+            app = effectiveApp,
+            store = effectiveStore,
+            health = health,
+            auth = bindAuthAdapter(auth),
+            system = bindSystemAdapter(system),
         )
         runCatching { previousOwned?.close() }
     }
@@ -1109,6 +1151,16 @@ internal class NuxStandalonePresentationController(
         return Triple(effectiveApp, effectiveStore, ownedStore)
     }
 
+    private fun bindAuthAdapter(auth: NuxAuthAdapter?): NuxAuthAdapter? = when (auth) {
+        is NuxDefaultAuthAdapter -> auth.withContextProvider { currentActivity() ?: appContext }
+        else -> auth
+    }
+
+    private fun bindSystemAdapter(system: NuxSystemAdapter?): NuxSystemAdapter? = when (system) {
+        is NuxDefaultSystemAdapter -> system.withContextProvider { currentActivity() ?: appContext }
+        else -> system
+    }
+
     private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     companion object {
@@ -1279,6 +1331,36 @@ class NuxSurfaceView @JvmOverloads constructor(
             sourceHandlers = sourceHandlers,
             app = app,
             store = store,
+        )
+    }
+
+    /** Replaces custom extern handlers and all standalone adapters (including health/auth/system) in place without restarting. */
+    fun updateAdapters(
+        sendHandlers: Map<NuxExternKey, NuxExternHandler>,
+        sourceHandlers: Map<NuxExternKey, NuxExternHandler>,
+        app: NuxAppAdapter?,
+        store: NuxStoreDelegate?,
+        health: NuxHealthAdapter?,
+        auth: NuxAuthAdapter?,
+        system: NuxSystemAdapter?,
+    ) {
+        pendingConfiguration = pendingConfiguration.copy(
+            sendHandlers = sendHandlers,
+            sourceHandlers = sourceHandlers,
+            app = app,
+            store = store,
+            health = health,
+            auth = auth,
+            system = system,
+        )
+        controller?.updateAdapters(
+            sendHandlers = sendHandlers,
+            sourceHandlers = sourceHandlers,
+            app = app,
+            store = store,
+            health = health,
+            auth = auth,
+            system = system,
         )
     }
 

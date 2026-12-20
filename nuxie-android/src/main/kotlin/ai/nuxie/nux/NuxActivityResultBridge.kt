@@ -5,9 +5,11 @@ import android.app.Application
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -205,6 +207,106 @@ internal object NuxActivityResultBridge {
         } finally {
             withContext(NonCancellable + Dispatchers.Main.immediate) {
                 runCatching { application.unregisterActivityLifecycleCallbacks(callbacks) }
+            }
+        }
+    }
+
+    suspend fun pickVisualMedia(
+        activity: ComponentActivity,
+        request: PickVisualMediaRequest,
+        limit: Int,
+    ): List<Uri> {
+        if (activity.isFinishing || activity.isDestroyed) {
+            return emptyList()
+        }
+        val key = "nux_media_${keySequence.getAndIncrement()}"
+        val deferred = CompletableDeferred<List<Uri>>()
+        var singleLauncher: ActivityResultLauncher<PickVisualMediaRequest>? = null
+        var multiLauncher: ActivityResultLauncher<PickVisualMediaRequest>? = null
+        val destroyObserver = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_DESTROY) {
+                deferred.complete(emptyList())
+            }
+        }
+        return try {
+            withContext(Dispatchers.Main.immediate) {
+                if (activity.isFinishing || activity.isDestroyed ||
+                    activity.lifecycle.currentState == Lifecycle.State.DESTROYED
+                ) {
+                    deferred.complete(emptyList())
+                    return@withContext
+                }
+                activity.lifecycle.addObserver(destroyObserver)
+                if (limit <= 1) {
+                    singleLauncher = activity.activityResultRegistry.register(
+                        key,
+                        ActivityResultContracts.PickVisualMedia(),
+                    ) { uri ->
+                        deferred.complete(if (uri != null) listOf(uri) else emptyList())
+                    }
+                    singleLauncher?.launch(request)
+                } else {
+                    multiLauncher = activity.activityResultRegistry.register(
+                        key,
+                        ActivityResultContracts.PickMultipleVisualMedia(limit),
+                    ) { uris ->
+                        deferred.complete(uris.take(limit))
+                    }
+                    multiLauncher?.launch(request)
+                }
+            }
+            deferred.await()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            emptyList()
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                runCatching { activity.lifecycle.removeObserver(destroyObserver) }
+                runCatching { singleLauncher?.unregister() }
+                runCatching { multiLauncher?.unregister() }
+            }
+        }
+    }
+
+    suspend fun pickContact(activity: ComponentActivity): Uri? {
+        if (activity.isFinishing || activity.isDestroyed) {
+            return null
+        }
+        val key = "nux_contact_${keySequence.getAndIncrement()}"
+        val deferred = CompletableDeferred<Uri?>()
+        var launcher: ActivityResultLauncher<Void?>? = null
+        val destroyObserver = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_DESTROY) {
+                deferred.complete(null)
+            }
+        }
+        return try {
+            withContext(Dispatchers.Main.immediate) {
+                if (activity.isFinishing || activity.isDestroyed ||
+                    activity.lifecycle.currentState == Lifecycle.State.DESTROYED
+                ) {
+                    deferred.complete(null)
+                    return@withContext
+                }
+                activity.lifecycle.addObserver(destroyObserver)
+                launcher = activity.activityResultRegistry.register(
+                    key,
+                    ActivityResultContracts.PickContact(),
+                ) { uri ->
+                    deferred.complete(uri)
+                }
+                launcher?.launch(null)
+            }
+            deferred.await()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            null
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                runCatching { activity.lifecycle.removeObserver(destroyObserver) }
+                runCatching { launcher?.unregister() }
             }
         }
     }
