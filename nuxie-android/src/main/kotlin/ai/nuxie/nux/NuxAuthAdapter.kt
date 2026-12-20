@@ -7,10 +7,12 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
+import android.hardware.fingerprint.FingerprintManager
 import android.net.Uri
 import android.os.Build
 import android.os.CancellationSignal
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.lifecycle.Lifecycle
 import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -202,8 +204,14 @@ class NuxDefaultAuthAdapter internal constructor(
             }
             status == BiometricManager.BIOMETRIC_SUCCESS
         } else {
-            // Android 9 (API 28) has BiometricPrompt without BiometricManager; check hardware feature.
-            hasFingerprint
+            // Android 9 (API 28) has BiometricPrompt without BiometricManager; verify both
+            // hardware and enrollment via FingerprintManager so we never advertise an unusable sensor.
+            @Suppress("DEPRECATION")
+            val fm = ctx.getSystemService(FingerprintManager::class.java)
+            @Suppress("DEPRECATION")
+            hasFingerprint && fm != null && runCatching {
+                fm.isHardwareDetected && fm.hasEnrolledFingerprints()
+            }.getOrDefault(false)
         }
         if (!available) {
             return NuxBiometricCapability.UNAVAILABLE
@@ -235,8 +243,15 @@ class NuxDefaultAuthAdapter internal constructor(
         if (scheme.isEmpty()) {
             return NuxWebAuthResult(NuxWebAuthStatus.FAILED)
         }
-        val activity = NuxActivityResultBridge.findActivity(contextProvider())
+        val ctx = contextProvider()
+        val componentActivity = NuxActivityResultBridge.findComponentActivity(ctx)
+        val activity = componentActivity ?: NuxActivityResultBridge.findActivity(ctx)
             ?: return NuxWebAuthResult(NuxWebAuthStatus.FAILED)
+        if (componentActivity != null &&
+            !componentActivity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        ) {
+            return NuxWebAuthResult(NuxWebAuthStatus.FAILED)
+        }
         val pending = CompletableDeferred<String?>()
         if (pendingWebCallbacks.putIfAbsent(scheme, pending) != null) {
             return NuxWebAuthResult(NuxWebAuthStatus.FAILED, null)
@@ -250,7 +265,11 @@ class NuxDefaultAuthAdapter internal constructor(
             }
             coroutineScope {
                 val resumeJob = async {
-                    NuxActivityResultBridge.launchActivityAndAwaitResume(activity, customTabsIntent)
+                    if (componentActivity != null) {
+                        NuxActivityResultBridge.launchForReturn(componentActivity, customTabsIntent)
+                    } else {
+                        NuxActivityResultBridge.launchActivityAndAwaitResume(activity, customTabsIntent)
+                    }
                 }
                 val callbackJob = async {
                     pending.await()

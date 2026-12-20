@@ -15,6 +15,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
@@ -221,7 +222,7 @@ internal object NuxActivityResultBridge {
         if (activity.isFinishing || activity.isDestroyed) {
             throw IllegalStateException("Host activity is not active")
         }
-        val key = "nux_media_${keySequence.getAndIncrement()}"
+        val key = "nux_media_${UUID.randomUUID()}"
         val deferred = CompletableDeferred<List<Uri>>()
         var singleLauncher: ActivityResultLauncher<PickVisualMediaRequest>? = null
         var multiLauncher: ActivityResultLauncher<PickVisualMediaRequest>? = null
@@ -277,7 +278,7 @@ internal object NuxActivityResultBridge {
         if (activity.isFinishing || activity.isDestroyed) {
             throw IllegalStateException("Host activity is not active")
         }
-        val key = "nux_contact_${keySequence.getAndIncrement()}"
+        val key = "nux_contact_${UUID.randomUUID()}"
         val deferred = CompletableDeferred<Uri?>()
         var launcher: ActivityResultLauncher<Void?>? = null
         val destroyObserver = LifecycleEventObserver { _, event ->

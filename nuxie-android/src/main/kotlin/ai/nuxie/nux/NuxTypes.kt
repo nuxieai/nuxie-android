@@ -180,8 +180,6 @@ data class NuxConfiguration @JvmOverloads constructor(
     val hapticsEnabled: Boolean = true,
     /** Optional custom haptic adapter overriding the default Android vibration engine. */
     val hapticAdapter: NuxHapticAdapter? = null,
-    /** Optional terminal outcome callback invoked once when the experience finishes. */
-    val onOutcome: ((NuxOutcome) -> Unit)? = null,
     /**
      * Adapter answering `nux/health` client externs (`healthAvailability`,
      * `requestHealthAccess`). Defaults to [NuxUnavailableHealthAdapter] so core
@@ -201,4 +199,6 @@ data class NuxConfiguration @JvmOverloads constructor(
      * `pickContact`). Pass `null` to disable built-in `nux/system` handling.
      */
     val system: NuxSystemAdapter? = NuxDefaultSystemAdapter(),
+    /** Optional terminal outcome callback invoked once when the experience finishes. */
+    val onOutcome: ((NuxOutcome) -> Unit)? = null,
 )
