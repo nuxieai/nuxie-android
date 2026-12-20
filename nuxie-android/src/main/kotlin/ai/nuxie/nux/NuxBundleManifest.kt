@@ -170,6 +170,17 @@ data class NuxBundleManifest(
         internal val PLAN_MAGIC = byteArrayOf(0x50, 0x52, 0x4D, 0x50) // "PRMP"
         internal const val PLAN_PREFIX_LENGTH = 6
 
+        /**
+         * Returns `true` when [planBytes] was compiled with a PRMP format version
+         * (`>= 35`) whose `PermissionStatus` shape includes `can_prompt: boolean`.
+         * Older pinned bundles (`PRMP 33`) declare 1-field `PermissionStatus(state)`.
+         */
+        internal fun planIncludesPermissionCanPrompt(planBytes: ByteArray): Boolean {
+            if (planBytes.size < PLAN_PREFIX_LENGTH) return true
+            val formatVersion = (planBytes[4].toInt() and 0xFF) or ((planBytes[5].toInt() and 0xFF) shl 8)
+            return formatVersion >= 35
+        }
+
         private val TOP_LEVEL_KEYS = setOf(
             "schema", "bundleId", "version", "mode", "createdAt", "expiresAt",
             "minRuntime", "compiler", "program", "assets", "webDom", "capabilities",

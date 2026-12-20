@@ -26,12 +26,14 @@ internal class NuxExternRouter(
     sourceHandlers: Map<NuxExternKey, NuxExternHandler> = emptyMap(),
     app: NuxAppAdapter? = null,
     store: NuxStoreDelegate? = null,
+    permissionIncludesCanPrompt: Boolean = true,
 ) {
     private data class Snapshot(
         val send: Map<NuxExternKey, NuxExternHandler>,
         val source: Map<NuxExternKey, NuxExternHandler>,
         val app: NuxAppAdapter?,
         val store: NuxStoreDelegate?,
+        val permissionIncludesCanPrompt: Boolean,
     )
 
     private val lock = Any()
@@ -39,6 +41,13 @@ internal class NuxExternRouter(
     private var sourceHandlers: Map<NuxExternKey, NuxExternHandler> = sourceHandlers.toMap()
     private var appAdapter: NuxAppAdapter? = app
     private var storeDelegate: NuxStoreDelegate? = store
+    private var permissionIncludesCanPrompt: Boolean = permissionIncludesCanPrompt
+
+    fun setPermissionIncludesCanPrompt(value: Boolean) {
+        synchronized(lock) {
+            this.permissionIncludesCanPrompt = value
+        }
+    }
 
     fun update(
         sendHandlers: Map<NuxExternKey, NuxExternHandler>,
@@ -70,6 +79,7 @@ internal class NuxExternRouter(
             source = sourceHandlers,
             app = appAdapter,
             store = storeDelegate,
+            permissionIncludesCanPrompt = permissionIncludesCanPrompt,
         )
     }
 
@@ -117,7 +127,7 @@ internal class NuxExternRouter(
 
         // 2. Built-in standalone adapters: `nux/app` and `nux/store`.
         if (call.library == "nux/app" && current.app != null) {
-            routeAppCall(call, current.app)?.let { return it }
+            routeAppCall(call, current.app, current.permissionIncludesCanPrompt)?.let { return it }
         }
         if (call.library == "nux/store" && current.store != null) {
             routeStoreCall(call, current.store)?.let { return it }
@@ -153,7 +163,11 @@ internal class NuxExternRouter(
     }
 
     companion object {
-        private suspend fun routeAppCall(call: NuxExternCall, app: NuxAppAdapter): NuxExternResult? {
+        private suspend fun routeAppCall(
+            call: NuxExternCall,
+            app: NuxAppAdapter,
+            permissionIncludesCanPrompt: Boolean,
+        ): NuxExternResult? {
             return when (call.name) {
                 "open_link" -> {
                     val rawUrl = (call.arguments["url"] as? NuxValue.StringValue)?.value
@@ -198,13 +212,13 @@ internal class NuxExternRouter(
                         mapErrorToFailure(error)
                     }
                 }
-                "notificationStatus" -> runPermissionCall { app.notificationStatus() }
+                "notificationStatus" -> runPermissionCall(permissionIncludesCanPrompt) { app.notificationStatus() }
                 "requestNotificationPermission" -> {
                     val provisional = (call.arguments["provisional"] as? NuxValue.Bool)?.value ?: false
-                    runPermissionCall { app.requestNotificationPermission(provisional) }
+                    runPermissionCall(permissionIncludesCanPrompt) { app.requestNotificationPermission(provisional) }
                 }
-                "trackingStatus" -> runPermissionCall { app.trackingStatus() }
-                "requestTrackingPermission" -> runPermissionCall { app.requestTrackingPermission() }
+                "trackingStatus" -> runPermissionCall(permissionIncludesCanPrompt) { app.trackingStatus() }
+                "requestTrackingPermission" -> runPermissionCall(permissionIncludesCanPrompt) { app.requestTrackingPermission() }
                 "cameraStatus" -> runPermissionCall { app.cameraStatus() }
                 "requestCameraPermission" -> runPermissionCall { app.requestCameraPermission() }
                 "microphoneStatus" -> runPermissionCall { app.microphoneStatus() }
@@ -260,8 +274,16 @@ internal class NuxExternRouter(
             }
         }
 
-        private suspend fun runPermissionCall(block: suspend () -> NuxPermissionStatus): NuxExternResult = try {
-            NuxExternResult.Fields(block().orderedPrimerFields())
+        private suspend fun runPermissionCall(
+            includeCanPrompt: Boolean = true,
+            block: suspend () -> NuxPermissionStatus,
+        ): NuxExternResult = try {
+            val status = block()
+            if (includeCanPrompt) {
+                NuxExternResult.Fields(status.orderedPrimerFields())
+            } else {
+                NuxExternResult.Fields(listOf(NuxValue.StringValue(status.state.wireValue)))
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {

@@ -746,9 +746,14 @@ internal class NuxStandalonePresentationController(
                         workDispatcher = workDispatcher,
                         scheduleOnPresenter = { work -> createdPresenter.scheduleEdgeTurn(work) },
                         trustsNativeShaders = loadedBundle.trustsNativeShaders,
-                        callHandler = router.makeMachineCallHandler(
-                            allowsHostExterns = loadedBundle.allowsHostExterns,
-                        ),
+                        callHandler = router.run {
+                            setPermissionIncludesCanPrompt(
+                                NuxBundleManifest.planIncludesPermissionCanPrompt(loadedBundle.planBytes()),
+                            )
+                            makeMachineCallHandler(
+                                allowsHostExterns = loadedBundle.allowsHostExterns,
+                            )
+                        },
                         renderPages = true,
                         onDiskSnapshotCaptured = writer?.let { w ->
                             { bytes: ByteArray -> w.recordPendingSnapshotIfActive(bytes) }

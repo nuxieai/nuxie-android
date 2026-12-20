@@ -171,6 +171,7 @@ class NuxSession internal constructor(
             sourceHandlers = configuration.sourceHandlers,
             app = effectiveApp,
             store = effectiveStore,
+            permissionIncludesCanPrompt = NuxBundleManifest.planIncludesPermissionCanPrompt(bundle.planBytes()),
         )
     }
 

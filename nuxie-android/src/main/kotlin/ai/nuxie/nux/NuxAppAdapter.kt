@@ -360,18 +360,16 @@ class NuxDefaultAppAdapter internal constructor(
             return override(section)
         }
         val context = contextProvider() ?: return false
-        val intent = buildSettingsIntent(context, section)
-        val activity = NuxActivityResultBridge.findComponentActivity(context)
-        if (activity != null && hasMainLooper()) {
-            return NuxActivityResultBridge.launchForReturn(activity, intent)
+        val intent = buildSettingsIntent(context, section, directExemptionRequest = false)
+        val componentActivity = NuxActivityResultBridge.findComponentActivity(context)
+        if (componentActivity != null && hasMainLooper()) {
+            return NuxActivityResultBridge.launchForReturn(componentActivity, intent)
         }
-        if (context !is Activity) {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val plainActivity = NuxActivityResultBridge.findActivity(context)
+        if (plainActivity != null && hasMainLooper()) {
+            return NuxActivityResultBridge.launchActivityAndAwaitResume(plainActivity, intent)
         }
-        return runCatching {
-            viewIntentLauncher(context, intent)
-            true
-        }.getOrDefault(false)
+        return false
     }
 
     override suspend fun notificationStatus(): NuxPermissionStatus {
@@ -450,7 +448,10 @@ class NuxDefaultAppAdapter internal constructor(
                 permissionGrantedProvider(context, READ_MEDIA_VIDEO)
             if (full) return NuxLimitedPermissionStatus.GRANTED
             if (permissionGrantedProvider(context, READ_MEDIA_VISUAL_USER_SELECTED)) {
-                return NuxLimitedPermissionStatus.LIMITED
+                return NuxLimitedPermissionStatus(
+                    state = NuxLimitedPermissionState.LIMITED,
+                    canPrompt = NuxActivityResultBridge.findComponentActivity(context) != null,
+                )
             }
             val perms = listOf(READ_MEDIA_IMAGES, READ_MEDIA_VIDEO, READ_MEDIA_VISUAL_USER_SELECTED)
             val base = runtimePermissionStatus(context, perms, requireAllManifest = false)
@@ -510,7 +511,11 @@ class NuxDefaultAppAdapter internal constructor(
             requireAllManifest = false,
         )
         return when (base.state) {
-            NuxPermissionState.PROMPT -> NuxLocationPermissionStatus.PROMPT
+            NuxPermissionState.PROMPT -> NuxLocationPermissionStatus(
+                state = NuxLocationPermissionState.PROMPT,
+                accuracy = NuxLocationAccuracy.UNKNOWN,
+                canPrompt = base.canPrompt,
+            )
             NuxPermissionState.DENIED -> NuxLocationPermissionStatus.denied(base.canPrompt)
             else -> NuxLocationPermissionStatus.UNKNOWN
         }
@@ -657,7 +662,10 @@ class NuxDefaultAppAdapter internal constructor(
         if (current.state == NuxPermissionState.GRANTED) return current
         val activity = NuxActivityResultBridge.findComponentActivity(context) ?: return NuxPermissionStatus.UNKNOWN
         if (!hasMainLooper()) return NuxPermissionStatus.UNKNOWN
-        NuxActivityResultBridge.launchForReturn(activity, buildSettingsIntent(context, NuxAppSettingsSection.BATTERY))
+        NuxActivityResultBridge.launchForReturn(
+            activity,
+            buildSettingsIntent(context, NuxAppSettingsSection.BATTERY, directExemptionRequest = true),
+        )
         return batteryOptimizationStatus()
     }
 
@@ -764,8 +772,8 @@ class NuxDefaultAppAdapter internal constructor(
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val activity = NuxActivityResultBridge.findActivity(context)
         val canLaunchPrompt = NuxActivityResultBridge.findComponentActivity(context) != null
-        val anyRequestedBefore = effective.any { prefs.getBoolean("asked_$it", false) }
-        if (!anyRequestedBefore) {
+        val anyDeniedBefore = effective.any { prefs.getBoolean("denied_$it", false) }
+        if (!anyDeniedBefore) {
             return NuxPermissionStatus(NuxPermissionState.PROMPT, canPrompt = canLaunchPrompt)
         }
         val canPrompt = canLaunchPrompt && activity != null && effective.any {
@@ -802,8 +810,12 @@ class NuxDefaultAppAdapter internal constructor(
         }
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().apply {
-            for (perm in grants.keys) {
-                putBoolean("asked_$perm", true)
+            for ((perm, granted) in grants) {
+                if (granted) {
+                    remove("denied_$perm")
+                } else {
+                    putBoolean("denied_$perm", true)
+                }
             }
         }.apply()
         return true
@@ -811,12 +823,16 @@ class NuxDefaultAppAdapter internal constructor(
 
     private fun mapLimited(status: NuxPermissionStatus): NuxLimitedPermissionStatus = when (status.state) {
         NuxPermissionState.UNKNOWN -> NuxLimitedPermissionStatus.UNKNOWN
-        NuxPermissionState.PROMPT -> NuxLimitedPermissionStatus.PROMPT
+        NuxPermissionState.PROMPT -> NuxLimitedPermissionStatus(NuxLimitedPermissionState.PROMPT, canPrompt = status.canPrompt)
         NuxPermissionState.GRANTED -> NuxLimitedPermissionStatus.GRANTED
         NuxPermissionState.DENIED -> NuxLimitedPermissionStatus.denied(status.canPrompt)
     }
 
-    private fun buildSettingsIntent(context: Context, section: NuxAppSettingsSection?): Intent {
+    private fun buildSettingsIntent(
+        context: Context,
+        section: NuxAppSettingsSection?,
+        directExemptionRequest: Boolean = false,
+    ): Intent {
         val pkgUri = uriParser("package:${context.packageName}")
         return when (section) {
             NuxAppSettingsSection.NOTIFICATIONS -> {
@@ -837,7 +853,13 @@ class NuxDefaultAppAdapter internal constructor(
                     Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri)
                 }
             }
-            NuxAppSettingsSection.BATTERY -> Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkgUri)
+            NuxAppSettingsSection.BATTERY -> {
+                if (directExemptionRequest) {
+                    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkgUri)
+                } else {
+                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                }
+            }
             NuxAppSettingsSection.USAGE -> Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
             NuxAppSettingsSection.OVERLAY -> Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, pkgUri)
             NuxAppSettingsSection.APP, null -> Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri)
