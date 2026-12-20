@@ -175,7 +175,7 @@ class NuxDefaultSystemAdapter internal constructor(
         val receiverContext = plainActivity.applicationContext ?: plainActivity
         val requestId = shareSequence.getAndIncrement()
         val action = "ai.nuxie.nux.SHARE_TARGET_CHOSEN_$requestId"
-        val chosenDeferred = CompletableDeferred<String?>()
+        val chosenDeferred = CompletableDeferred<Pair<Boolean, String?>>()
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 val component: ComponentName? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -184,7 +184,7 @@ class NuxDefaultSystemAdapter internal constructor(
                     @Suppress("DEPRECATION")
                     intent?.getParcelableExtra(Intent.EXTRA_CHOSEN_COMPONENT)
                 }
-                chosenDeferred.complete(component?.flattenToShortString())
+                chosenDeferred.complete(true to component?.flattenToShortString())
             }
         }
         ContextCompat.registerReceiver(
@@ -211,10 +211,10 @@ class NuxDefaultSystemAdapter internal constructor(
             } else {
                 null
             }
-            if (chosen != null) {
-                NuxShareResult(NuxShareStatus.SHARED, chosen)
-            } else {
-                NuxShareResult(NuxShareStatus.CANCELED, null)
+            when {
+                chosen?.first == true -> NuxShareResult(NuxShareStatus.SHARED, chosen.second)
+                returned -> NuxShareResult(NuxShareStatus.CANCELED, null)
+                else -> NuxShareResult(NuxShareStatus.UNAVAILABLE, null)
             }
         } finally {
             runCatching { receiverContext.unregisterReceiver(receiver) }
@@ -316,35 +316,9 @@ class NuxDefaultSystemAdapter internal constructor(
         }
         var email: String? = null
         var phone: String? = null
-        // Query the contact's Entity sub-URI first because PickContact grants temporary
-        // URI permission on `contactUri` (and its subpaths) without requiring READ_CONTACTS.
-        runCatching {
-            val entityUri = Uri.withAppendedPath(contactUri, ContactsContract.Contacts.Entity.CONTENT_DIRECTORY)
-            context.contentResolver.query(
-                entityUri,
-                arrayOf(
-                    ContactsContract.Contacts.Entity.MIMETYPE,
-                    ContactsContract.Contacts.Entity.DATA1,
-                ),
-                null,
-                null,
-                null,
-            )?.use { cursor ->
-                val mimeIdx = cursor.getColumnIndex(ContactsContract.Contacts.Entity.MIMETYPE)
-                val dataIdx = cursor.getColumnIndex(ContactsContract.Contacts.Entity.DATA1)
-                while (cursor.moveToNext()) {
-                    if (mimeIdx < 0 || dataIdx < 0) break
-                    val mime = cursor.getString(mimeIdx)
-                    val value = cursor.getString(dataIdx)
-                    if (email == null && mime == ContactsContract.CommonDataKinds.Email.CONTENT_ITEM_TYPE) {
-                        email = value
-                    } else if (phone == null && mime == ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE) {
-                        phone = value
-                    }
-                    if (email != null && phone != null) break
-                }
-            }
-        }
+        // `ActivityResultContracts.PickContact` grants temporary read access to the
+        // selected contact URI only (giving `DISPLAY_NAME`). Email and phone live in
+        // separate collections and are populated when the host holds `READ_CONTACTS`.
         val id = contactId
         val hasReadContacts = ContextCompat.checkSelfPermission(
             context,
