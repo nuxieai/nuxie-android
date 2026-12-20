@@ -153,12 +153,21 @@ class NuxSession internal constructor(
             .filter { it.hostSettable }
             .map { it.name }
 
+        val dynamicContextProvider: () -> Context? = {
+            synchronized(stateLock) { worldMonitor?.currentActivity() }
+                ?: liveInitialActivity()
+                ?: appContext
+        }
         val effectiveApp = when (val configured = configuration.app) {
-            is NuxDefaultAppAdapter -> configured.withContextProvider {
-                synchronized(stateLock) { worldMonitor?.currentActivity() }
-                    ?: liveInitialActivity()
-                    ?: appContext
-            }
+            is NuxDefaultAppAdapter -> configured.withContextProvider(dynamicContextProvider)
+            else -> configured
+        }
+        val effectiveAuth = when (val configured = configuration.auth) {
+            is NuxDefaultAuthAdapter -> configured.withContextProvider(dynamicContextProvider)
+            else -> configured
+        }
+        val effectiveSystem = when (val configured = configuration.system) {
+            is NuxDefaultSystemAdapter -> configured.withContextProvider(dynamicContextProvider)
             else -> configured
         }
         val (effectiveStore, ownsStore) = when (val configured = configuration.store) {
@@ -177,6 +186,9 @@ class NuxSession internal constructor(
             sourceHandlers = configuration.sourceHandlers,
             app = effectiveApp,
             store = effectiveStore,
+            health = configuration.health,
+            auth = effectiveAuth,
+            system = effectiveSystem,
             permissionIncludesCanPrompt = NuxBundleManifest.planIncludesPermissionCanPrompt(bundle.planBytes()),
         )
     }
