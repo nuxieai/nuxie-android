@@ -337,6 +337,9 @@ uint32_t nux_machine_start_entry_surface(const NuxMachineSession *session, size_
 uint32_t nux_machine_start_entry_requires_server_answers(const NuxMachineSession *session,
                                                          size_t start_index,
                                                          bool *out_requires);
+uint32_t nux_machine_start_entry_server_reads_ready(const NuxMachineSession *session,
+                                                    size_t start_index,
+                                                    bool *out_ready);
 uint32_t nux_machine_start(NuxMachineSession *session, NuxMachineStr event, int64_t now,
                            NuxMachineStr *out_declined);
 uint32_t nux_machine_resume(NuxMachineSession *session, int64_t now, bool *out_resumed);

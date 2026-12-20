@@ -175,6 +175,9 @@ internal class NuxMachineEdge(
     private val preStartReadTimeoutMillis: Long = DEFAULT_PRE_START_READ_TIMEOUT_MILLIS,
     private val revalidateStartAdmission: (suspend () -> Boolean)? = null,
     private val isStartAdmittedAtDelivery: (() -> Boolean)? = null,
+    private val checkServerReadsReadyAtDelivery: Boolean = false,
+    private val onServerReadsNotReadyAtDelivery: (() -> Unit)? = null,
+    private val onPromotePresentingAssets: ((Set<String>?) -> Unit)? = null,
     private val trustsNativeShaders: Boolean = false,
     private val scene3dAudio: Scene3dAudioPlayer = Scene3dAudioPlayer(cacheDirectory = videoCacheDirectory),
     private val callHandler: (suspend (NuxMachineCall) -> NuxMachineReply?)? = null,
@@ -333,10 +336,16 @@ internal class NuxMachineEdge(
         val assets: List<NuxieMachineSceneAsset>,
     )
 
+    private data class CachedRouteOrdinals(
+        val ordinals: IntArray,
+        val fellBackToAllAssets: Boolean,
+    )
+
     private data class ScreenAssetScope(
         val ordinals: IntArray,
         val ordinalSet: Set<Int>,
         val assets: List<NuxieMachineSceneAsset>,
+        val fellBackToAllAssets: Boolean = false,
     )
 
     private data class AssetReadinessCheck(
@@ -407,7 +416,9 @@ internal class NuxMachineEdge(
     private var onlineEpoch: Long = 0L
     private var cachedSceneRecords: ByteArray? = null
     private var cachedSceneAssetCatalog: SceneAssetCatalog? = null
-    private val routeAssetOrdinalsCache = HashMap<String, IntArray>()
+    private val routeAssetOrdinalsCache = HashMap<String, CachedRouteOrdinals>()
+    private val promotedScopeRoutes = HashSet<String>()
+    private var promotedScopeFallback: Boolean = false
     private val fetchingAssets = LinkedHashSet<String>()
     private val fetchingShaderAssets = LinkedHashSet<String>()
     private val prefetchingAssets = LinkedHashSet<String>()
@@ -498,6 +509,31 @@ internal class NuxMachineEdge(
                     onReport(NuxMachineEdgeReport.NotStarted(START_ADMISSION_REVOKED_REASON))
                 }
                 return@inTurn
+            }
+            if (checkServerReadsReadyAtDelivery) {
+                val readsReady = try {
+                    session.startEventServerReadsReady(event)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (ended: NuxMachineError.Ended) {
+                    handleDeliveryError(ended, "start($event)", effectiveNow)
+                    return@inTurn
+                } catch (_: Throwable) {
+                    false
+                }
+                if (deliveryGate != null && !deliveryGate()) {
+                    emitUiCallback {
+                        onReport(NuxMachineEdgeReport.NotStarted(START_ADMISSION_REVOKED_REASON))
+                    }
+                    return@inTurn
+                }
+                if (readsReady == false) {
+                    onServerReadsNotReadyAtDelivery?.invoke()
+                    emitUiCallback {
+                        onReport(NuxMachineEdgeReport.NotStarted(START_ADMISSION_REVOKED_REASON))
+                    }
+                    return@inTurn
+                }
             }
             if (launchBackgroundWarm) {
                 // Warm product/ownership cache already holds values for pre-start reads:
@@ -809,6 +845,8 @@ internal class NuxMachineEdge(
             failedShaderAssets.clear()
             failedPlaceholderPictures.clear()
             failedPrefetchAssets.clear()
+            promotedScopeRoutes.clear()
+            promotedScopeFallback = false
             val shown = runCatching { session.readPresented() }.getOrElse { emptyList() }
             val hostRows = mutableListOf<NuxMachineHostRow>()
             reconcilePagesAndAssets(shown, hostRows)
@@ -3370,13 +3408,18 @@ internal class NuxMachineEdge(
         val missingPages = shown.filter { it.isPage && it.shown !in pages }
         if (missingPages.isNotEmpty()) {
             val catalog = sceneAssetCatalogCached()
+            val resolvedPages = ArrayList<Pair<NuxMachinePresented, ScreenAssetScope>>(missingPages.size)
+            for (presented in missingPages) {
+                if (faulted != null) return
+                resolvedPages.add(presented to resolveScreenAssetScope(presented.route, catalog))
+            }
+            promoteResolvedScreenAssets(resolvedPages)
             var remainingSyncBudgetBytes = MAX_SYNC_TURN_BYTES
             val aggregatedFailures = LinkedHashMap<String, NuxMachineAssetFailureReason>()
             val aggregatedPending = LinkedHashSet<String>()
             var sawAnyScopedAsset = false
-            for (presented in missingPages) {
+            for ((presented, scope) in resolvedPages) {
                 if (faulted != null) return
-                val scope = resolveScreenAssetScope(presented.route, catalog)
                 val check = checkAssetsAndStartDownloads(
                     assets = scope.assets,
                     isEmptySurface = catalog.recordsEmpty,
@@ -3452,22 +3495,50 @@ internal class NuxMachineEdge(
         }
     }
 
+    private fun promoteResolvedScreenAssets(
+        resolvedPages: List<Pair<NuxMachinePresented, ScreenAssetScope>>,
+    ) {
+        val promoter = onPromotePresentingAssets ?: return
+        if (promotedScopeFallback) return
+        if (resolvedPages.any { it.second.fellBackToAllAssets }) {
+            promotedScopeFallback = true
+            promoter(null)
+            return
+        }
+        val pathsToPromote = LinkedHashSet<String>()
+        var addedAnyRoute = false
+        for ((presented, scope) in resolvedPages) {
+            if (promotedScopeRoutes.add(presented.route)) {
+                addedAnyRoute = true
+                for (asset in scope.assets) {
+                    val path = assetPath(asset)
+                    if (!path.isNullOrEmpty()) {
+                        pathsToPromote.add(path)
+                    }
+                }
+            }
+        }
+        if (addedAnyRoute) {
+            promoter(pathsToPromote)
+        }
+    }
+
     private fun resolveScreenAssetScope(
         route: String,
         catalog: SceneAssetCatalog,
     ): ScreenAssetScope {
         val allAssets = catalog.assets
         if (allAssets.isEmpty()) {
-            return ScreenAssetScope(IntArray(0), emptySet(), emptyList())
+            return ScreenAssetScope(IntArray(0), emptySet(), emptyList(), fellBackToAllAssets = false)
         }
         val assetsByOrdinal = HashMap<Int, NuxieMachineSceneAsset>(allAssets.size)
         for (asset in allAssets) {
             assetsByOrdinal[asset.ordinal] = asset
         }
         val allOrdinals by lazy { allAssets.map { it.ordinal }.sorted().toIntArray() }
-        val ordinals = routeAssetOrdinalsCache[route] ?: run {
+        val cached = routeAssetOrdinalsCache[route] ?: run {
             val resolved = if (!catalog.recordsEmpty) {
-                allOrdinals
+                CachedRouteOrdinals(allOrdinals, fellBackToAllAssets = true)
             } else {
                 try {
                     val raw = session.sceneScreenAssets(route)
@@ -3481,9 +3552,12 @@ internal class NuxMachineEdge(
                         validated.add(ordinal)
                     }
                     if (valid) {
-                        validated.toIntArray().also { it.sort() }
+                        CachedRouteOrdinals(
+                            ordinals = validated.toIntArray().also { it.sort() },
+                            fellBackToAllAssets = false,
+                        )
                     } else {
-                        allOrdinals
+                        CachedRouteOrdinals(allOrdinals, fellBackToAllAssets = true)
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -3492,12 +3566,13 @@ internal class NuxMachineEdge(
                 } catch (_: Throwable) {
                     // Fail closed on unknown route (OUT_OF_RANGE), legacy ABI (JNI_UNAVAILABLE),
                     // or dynamic fallback error: require all declared scene assets.
-                    allOrdinals
+                    CachedRouteOrdinals(allOrdinals, fellBackToAllAssets = true)
                 }
             }
             routeAssetOrdinalsCache[route] = resolved
             resolved
         }
+        val ordinals = cached.ordinals
         val scopedAssets = ArrayList<NuxieMachineSceneAsset>(ordinals.size)
         val ordinalSet = HashSet<Int>(ordinals.size)
         for (ordinal in ordinals) {
@@ -3511,6 +3586,7 @@ internal class NuxMachineEdge(
             ordinals = ordinals,
             ordinalSet = ordinalSet,
             assets = scopedAssets,
+            fellBackToAllAssets = cached.fellBackToAllAssets,
         )
     }
 
@@ -5475,6 +5551,9 @@ internal object NuxDefaultRunnerFactory {
                         trustsNativeShaders = request.publication.hasVerifiedEd25519Signature,
                         revalidateStartAdmission = request.revalidateStartAdmission,
                         isStartAdmittedAtDelivery = request.isStartAdmittedAtDelivery,
+                        checkServerReadsReadyAtDelivery = request.checkServerReadsReadyAtDelivery,
+                        onServerReadsNotReadyAtDelivery = request.onServerReadsNotReadyAtDelivery,
+                        onPromotePresentingAssets = request.onPromotePresentingAssets,
                         onOpenWebSurface = request.onOpenWebSurface,
                         diskPersistLane = request.diskPersistLane,
                         startupMetrics = startupMetrics,

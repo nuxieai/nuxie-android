@@ -44,6 +44,46 @@ internal interface NuxMachineSession : AutoCloseable {
     /** Client ReadIds that start entry [startIndex] waits on (`nux_machine_start_entry_client_reads`). */
     fun startEntryClientReads(startIndex: Int): IntArray = IntArray(0)
 
+    /**
+     * Whether this session supports per-screen asset scoping via `nux_machine_scene_screen_assets`
+     * (true for PRMP empty-surface plans when the runtime exports `scene_screen_assets`, false
+     * for legacy `.riv` plans or runtimes lacking the symbol).
+     */
+    fun supportsScreenAssetScoping(): Boolean = false
+
+    /**
+     * Whether every server answer / server read required to start the [startIndex]-th event
+     * start entry is currently satisfied by this session's loaded server answer and `Held`
+     * read answers (`nux_machine_start_entry_server_reads_ready`).
+     *
+     * Returns `null` when the loaded runtime does not export the symbol (for example,
+     * `nux-android-v0.14.0` or default pure-JVM test fakes).
+     */
+    fun startEntryServerReadsReady(startIndex: Int): Boolean? = null
+
+    /**
+     * Whether every server answer / server read required to start [event] is currently
+     * satisfied by this session's loaded server answer and `Held` read answers, or `null`
+     * when dynamic held-read readiness probing is unavailable.
+     */
+    fun startEventServerReadsReady(event: String): Boolean? = null
+
+    /**
+     * Single-pass map from each client-surface start event name to whether its required
+     * server answers / reads are currently satisfied, or `null` when dynamic held-read
+     * readiness probing is unavailable on the loaded runtime.
+     */
+    fun startEventServerReadsReadyMap(): Map<String, Boolean>? {
+        val events = startEvents()
+        if (events.isEmpty()) return null
+        val result = LinkedHashMap<String, Boolean>(events.size)
+        for (event in events) {
+            val ready = startEventServerReadsReady(event) ?: return null
+            result[event] = ready
+        }
+        return result
+    }
+
     /** Whether a record is currently open on this session (`nux_machine_record_open`). */
     fun recordOpen(): Boolean
 
@@ -233,6 +273,15 @@ internal fun interface NuxMachineSessionFactory {
      * factory does not expose a separate plan handle.
      */
     fun openPlan(plan: ByteArray): NuxMachinePlan? = null
+
+    /**
+     * Whether the backing runtime exports `nux_machine_scene_screen_assets`. Defaults to `true`
+     * so pure-JVM lambda factories defer scoping detection until the plan opens; native factories
+     * override this from the live ABI capability so cold-start legacy runtimes immediately warm
+     * structural assets at `CRITICAL` priority concurrently with `plan.bin`.
+     */
+    val supportsScreenAssetScopingRuntime: Boolean
+        get() = true
 }
 
 /** Identifier of one outgoing mutation call on a Nux machine session (`NuxMachineCallId`). */

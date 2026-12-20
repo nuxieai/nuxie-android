@@ -1082,12 +1082,208 @@ class NuxMachineNativeSessionTest {
             )
         }
     }
+
+    @Test
+    fun nativeStartEntryServerReadsReadyContractsAndScreenAssetScopingCapability() {
+        val api = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("quick_open", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+                NativeMachineStartEvent("promo_open", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+                NativeMachineStartEvent("promo_open", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+                NativeMachineStartEvent("web_only", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_WEB),
+                NativeMachineStartEvent("server_only", NUX_MACHINE_PLACE_SERVER, NUX_MACHINE_ENTRY_SURFACE_SERVER),
+            )
+            startEntryServerReadsReadyStatus = NUX_MACHINE_JNI_UNAVAILABLE
+            sceneScreenAssetsStatus = NUX_MACHINE_JNI_UNAVAILABLE
+            sceneRecordsResult = ByteArray(0)
+        }
+
+        NuxMachineNativeSession.open(byteArrayOf(1), api).use { session ->
+            // 1. Pinned nux-android-v0.14.0 (symbol absent -> NUX_MACHINE_JNI_UNAVAILABLE) degrades to null
+            //    without enumerating startEvents over JNI.
+            assertNull(session.startEntryServerReadsReady(0))
+            assertNull(session.startEventServerReadsReady("quick_open"))
+            assertNull(session.startEventServerReadsReady("promo_open"))
+            assertNull(session.startEventServerReadsReadyMap())
+            assertEquals(
+                "Unavailable start_entry_server_reads_ready must skip JNI startEvents enumeration",
+                0,
+                api.startEventsCalls,
+            )
+            assertFalse(
+                "supportsScreenAssetScoping must be false when scene_screen_assets symbol is unavailable",
+                session.supportsScreenAssetScoping(),
+            )
+
+            // 2. When scene_screen_assets is available: true for empty-surface CSS plans, false for legacy .riv plans.
+            api.sceneScreenAssetsStatus = NUX_MACHINE_OK
+            assertTrue(session.supportsScreenAssetScoping())
+            api.sceneRecordsResult = byteArrayOf(0x52, 0x49, 0x56, 0x45)
+            assertFalse(
+                "Legacy .riv plans with non-empty sceneRecords must fall back to unscoped promotion",
+                session.supportsScreenAssetScoping(),
+            )
+            api.sceneRecordsResult = ByteArray(0)
+
+            // 3. When nux_machine_start_entry_server_reads_ready is exported:
+            //    - Single entry ready -> true
+            //    - Duplicate event entries combine conservatively with AND (true && false -> false)
+            //    - Web/server-surface entries are ignored by client event map
+            api.startEntryServerReadsReadyStatus = NUX_MACHINE_OK
+            api.startEntryServerReadsReadyByIndex[0] = true
+            api.startEntryServerReadsReadyByIndex[1] = true
+            api.startEntryServerReadsReadyByIndex[2] = false
+            api.startEntryServerReadsReadyByIndex[3] = false
+            api.startEntryServerReadsReadyByIndex[4] = false
+
+            assertEquals(true, session.startEntryServerReadsReady(0))
+            assertEquals(true, session.startEntryServerReadsReady(1))
+            assertEquals(false, session.startEntryServerReadsReady(2))
+            assertEquals(true, session.startEventServerReadsReady("quick_open"))
+            assertEquals(false, session.startEventServerReadsReady("promo_open"))
+            assertNull(session.startEventServerReadsReady("web_only"))
+            assertNull(session.startEventServerReadsReady("unknown_event"))
+            assertEquals(
+                mapOf("quick_open" to true, "promo_open" to false),
+                session.startEventServerReadsReadyMap(),
+            )
+
+            // Flipping second duplicate entry to true makes promo_open ready.
+            api.startEntryServerReadsReadyByIndex[2] = true
+            assertEquals(true, session.startEventServerReadsReady("promo_open"))
+            assertEquals(
+                mapOf("quick_open" to true, "promo_open" to true),
+                session.startEventServerReadsReadyMap(),
+            )
+
+            // 4. Error handling matches sibling startEntryRequiresServerAnswers.
+            assertTrue(
+                "Negative startIndex must throw Fault",
+                runCatching { session.startEntryServerReadsReady(-1) }.exceptionOrNull() is NuxMachineError.Fault,
+            )
+            api.startEntryServerReadsReadyStatus = NUX_MACHINE_OUT_OF_RANGE
+            assertTrue(
+                "OUT_OF_RANGE must throw Fault",
+                runCatching { session.startEntryServerReadsReady(99) }.exceptionOrNull() is NuxMachineError.Fault,
+            )
+        }
+    }
+
+    @Test
+    fun supportsScreenAssetScopingUsesZeroCopySceneRecordsEmptyQuery() {
+        val api = RecordingMachineNativeApi().apply {
+            supportsSceneScreenAssetsOverride = true
+            sceneRecordsResult = ByteArray(0)
+        }
+        NuxMachineNativeSession.open(byteArrayOf(1), api).use { session ->
+            assertTrue(session.supportsScreenAssetScoping())
+            assertEquals(0, api.sceneRecordsCalls)
+            assertEquals(1, api.sceneRecordsEmptyCalls)
+
+            api.sceneRecordsResult = byteArrayOf(0x52, 0x49, 0x56, 0x45)
+            assertFalse(session.supportsScreenAssetScoping())
+            assertEquals(0, api.sceneRecordsCalls)
+            assertEquals(2, api.sceneRecordsEmptyCalls)
+
+            api.supportsSceneScreenAssetsOverride = false
+            api.sceneRecordsResult = ByteArray(0)
+            assertFalse(session.supportsScreenAssetScoping())
+            assertEquals(0, api.sceneRecordsCalls)
+            assertEquals(2, api.sceneRecordsEmptyCalls)
+        }
+    }
+
+    @Test
+    fun jniStartEntryServerReadsReadyAbiAlignmentAndResolveOptContract() {
+        val abiHeader = locateCppSource("nux_machine_abi.h").readText()
+        val jniSource = locateCppSource("nux_machine_jni.c").readText()
+
+        // Exact 1-to-1 C ABI signature matching nuxieai/nux#1831 (5a586f2547) nux_machine.h:
+        // uint32_t nux_machine_start_entry_server_reads_ready(const NuxMachineSession *session,
+        //                                                     size_t start_index,
+        //                                                     bool *out_ready);
+        val normalizedAbi = abiHeader.replace(Regex("\\s+"), " ")
+        assertTrue(
+            "nux_machine_abi.h must declare exact nux_machine_start_entry_server_reads_ready signature",
+            normalizedAbi.contains(
+                "uint32_t nux_machine_start_entry_server_reads_ready(const NuxMachineSession *session, size_t start_index, bool *out_ready);",
+            ),
+        )
+
+        // Must be resolved via RESOLVE_OPT (never RESOLVE_REQ) so pinned nux-android-v0.14.0 degrades cleanly.
+        val normalizedJni = jniSource.replace(Regex("\\s+"), " ")
+        assertTrue(
+            "nux_machine_jni.c must declare start_entry_server_reads_ready function pointer matching ABI",
+            normalizedJni.contains(
+                "uint32_t (*start_entry_server_reads_ready)(const NuxMachineSession *session, size_t start_index, bool *out_ready);",
+            ),
+        )
+        assertTrue(
+            "nux_machine_jni.c must resolve nux_machine_start_entry_server_reads_ready via RESOLVE_OPT",
+            normalizedJni.contains(
+                "RESOLVE_OPT(handle, api.start_entry_server_reads_ready, \"nux_machine_start_entry_server_reads_ready\");",
+            ),
+        )
+        assertFalse(
+            "nux_machine_jni.c must NOT require nux_machine_start_entry_server_reads_ready via RESOLVE_REQ",
+            normalizedJni.contains(
+                "RESOLVE_REQ(handle, api.start_entry_server_reads_ready, \"nux_machine_start_entry_server_reads_ready\");",
+            ),
+        )
+        assertTrue(
+            "JNI bridge must return NUX_MACHINE_JNI_UNAVAILABLE when optional symbol is absent",
+            normalizedJni.contains(
+                "Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeStartEntryServerReadsReady",
+            ) && normalizedJni.contains(
+                "if (api == NULL || api->start_entry_server_reads_ready == NULL) { set_status_out(env, status_out, NUX_MACHINE_JNI_UNAVAILABLE); return JNI_FALSE; }",
+            ),
+        )
+        assertTrue(
+            "JNI bridge must expose capability check nativeSupportsStartEntryServerReadsReady",
+            normalizedJni.contains(
+                "Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSupportsStartEntryServerReadsReady",
+            ),
+        )
+        val sceneRecordsEmptyIdx = normalizedJni.indexOf(
+            "Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSceneRecordsEmpty",
+        )
+        assertTrue("JNI bridge must expose zero-copy nativeSceneRecordsEmpty", sceneRecordsEmptyIdx >= 0)
+        val nextExportIdx = normalizedJni.indexOf("JNIEXPORT ", startIndex = sceneRecordsEmptyIdx)
+        val sceneRecordsEmptySnippet = normalizedJni.substring(
+            sceneRecordsEmptyIdx,
+            if (nextExportIdx > sceneRecordsEmptyIdx) nextExportIdx else normalizedJni.length,
+        )
+        assertTrue(
+            "nativeSceneRecordsEmpty must check len == 0 without copying bytes",
+            sceneRecordsEmptySnippet.contains("return (len == 0) ? JNI_TRUE : JNI_FALSE;") &&
+                !sceneRecordsEmptySnippet.contains("copy_bytes("),
+        )
+    }
+
+    private fun locateCppSource(fileName: String): java.io.File {
+        var directory: java.nio.file.Path? = java.nio.file.Path.of("").toAbsolutePath()
+        while (directory != null) {
+            val direct = directory.resolve("nuxie-android/src/main/cpp/$fileName")
+            if (java.nio.file.Files.isRegularFile(direct)) return direct.toFile()
+            val moduleRelative = directory.resolve("src/main/cpp/$fileName")
+            if (java.nio.file.Files.isRegularFile(moduleRelative)) return moduleRelative.toFile()
+            directory = directory.parent
+        }
+        error("Could not locate $fileName from ${java.nio.file.Path.of("").toAbsolutePath()}")
+    }
 }
 
 internal class RecordingMachineNativeApi : NuxMachineNativeApi {
     override var isAvailable: Boolean = true
     override var isSceneWriterTableComplete: Boolean = true
     override var supportsScenePress: Boolean = true
+    var supportsSceneScreenAssetsOverride: Boolean? = null
+    override val supportsSceneScreenAssets: Boolean
+        get() = supportsSceneScreenAssetsOverride ?: (sceneScreenAssetsStatus != NUX_MACHINE_JNI_UNAVAILABLE)
+    var supportsStartEntryServerReadsReadyOverride: Boolean? = null
+    override val supportsStartEntryServerReadsReady: Boolean
+        get() = supportsStartEntryServerReadsReadyOverride
+            ?: (startEntryServerReadsReadyStatus != NUX_MACHINE_JNI_UNAVAILABLE)
 
     var nextOpenStatus: Int = NUX_MACHINE_OK
     var nextOpenRefusal: String? = null
@@ -1115,6 +1311,10 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
     var startEntrySurfaceStatus: Int = NUX_MACHINE_OK
     var startEntryRequiresServerByIndex: MutableMap<Int, Boolean> = LinkedHashMap()
     var startEntryRequiresServerStatus: Int = NUX_MACHINE_JNI_UNAVAILABLE
+    var startEntryServerReadsReadyByIndex: MutableMap<Int, Boolean> = LinkedHashMap()
+    var startEntryServerReadsReadyStatus: Int = NUX_MACHINE_JNI_UNAVAILABLE
+    var onStartEntryServerReadsReady: ((Int) -> Pair<Boolean, Int>)? = null
+    var onAnswer: ((ByteArray) -> Int)? = null
     var sceneScreenAssetsByRoute: MutableMap<String, IntArray> = LinkedHashMap()
     var sceneScreenAssetsStatus: Int = NUX_MACHINE_JNI_UNAVAILABLE
     val sceneScreenAssetsRequestedRoutes = mutableListOf<String>()
@@ -1288,7 +1488,10 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
         return NUX_MACHINE_OK
     }
 
+    var startEventsCalls: Int = 0
+
     override fun startEvents(handle: Long, statusOut: IntArray): Array<NativeMachineStartEvent> {
+        startEventsCalls += 1
         statusOut[0] = NUX_MACHINE_OK
         return startEventsResult
     }
@@ -1311,6 +1514,21 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
         statusOut[0] = startEntryRequiresServerStatus
         if (startEntryRequiresServerStatus != NUX_MACHINE_OK) return true
         return startEntryRequiresServerByIndex[startIndex] ?: true
+    }
+
+    override fun startEntryServerReadsReady(
+        handle: Long,
+        startIndex: Int,
+        statusOut: IntArray,
+    ): Boolean {
+        onStartEntryServerReadsReady?.let { handler ->
+            val (ready, status) = handler(startIndex)
+            statusOut[0] = status
+            return if (status == NUX_MACHINE_OK) ready else false
+        }
+        statusOut[0] = startEntryServerReadsReadyStatus
+        if (startEntryServerReadsReadyStatus != NUX_MACHINE_OK) return false
+        return startEntryServerReadsReadyByIndex[startIndex] ?: false
     }
 
     override fun isWaitingWebSurface(handle: Long, statusOut: IntArray): Boolean {
@@ -1581,7 +1799,8 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
         return payload?.copyOf()
     }
 
-    override fun answer(handle: Long, bytes: ByteArray): Int = NUX_MACHINE_OK
+    override fun answer(handle: Long, bytes: ByteArray): Int =
+        onAnswer?.invoke(bytes) ?: NUX_MACHINE_OK
     override fun callAskCount(handle: Long, statusOut: IntArray): Int {
         statusOut[0] = NUX_MACHINE_OK
         return 0
@@ -1636,9 +1855,19 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
         return presentedResult
     }
 
+    var sceneRecordsCalls: Int = 0
+    var sceneRecordsEmptyCalls: Int = 0
+
     override fun sceneRecords(handle: Long, statusOut: IntArray): ByteArray {
+        sceneRecordsCalls += 1
         statusOut[0] = NUX_MACHINE_OK
         return sceneRecordsResult
+    }
+
+    override fun sceneRecordsEmpty(handle: Long, statusOut: IntArray): Boolean {
+        sceneRecordsEmptyCalls += 1
+        statusOut[0] = NUX_MACHINE_OK
+        return sceneRecordsResult.isEmpty()
     }
 
     override fun sceneArtboard(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Int {

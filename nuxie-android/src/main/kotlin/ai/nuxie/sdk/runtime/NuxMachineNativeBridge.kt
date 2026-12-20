@@ -35,6 +35,12 @@ internal object NuxMachineNativeBridge {
     val supportsScenePress: Boolean
         get() = isAvailable && runCatching { nativeSupportsScenePress() }.getOrDefault(false)
 
+    val supportsSceneScreenAssets: Boolean
+        get() = isAvailable && runCatching { nativeSupportsSceneScreenAssets() }.getOrDefault(false)
+
+    val supportsStartEntryServerReadsReady: Boolean
+        get() = isAvailable && runCatching { nativeSupportsStartEntryServerReadsReady() }.getOrDefault(false)
+
     private fun isAndroidRuntime(): Boolean =
         System.getProperty("java.runtime.name") == "Android Runtime" ||
             System.getProperty("java.vm.name") == "Dalvik"
@@ -89,6 +95,8 @@ internal object NuxMachineNativeBridge {
     external fun nativeIsAvailable(): Boolean
     external fun nativeSceneWriterTableComplete(): Boolean
     external fun nativeSupportsScenePress(): Boolean
+    external fun nativeSupportsSceneScreenAssets(): Boolean
+    external fun nativeSupportsStartEntryServerReadsReady(): Boolean
 
     external fun nativePlanOpen(
         plan: ByteArray,
@@ -147,6 +155,11 @@ internal object NuxMachineNativeBridge {
     external fun nativeStartEntryClientReads(handle: Long, startIndex: Int, statusOut: IntArray): IntArray?
     external fun nativeStartEntrySurface(handle: Long, startIndex: Int, statusOut: IntArray): Int
     external fun nativeStartEntryRequiresServerAnswers(
+        handle: Long,
+        startIndex: Int,
+        statusOut: IntArray,
+    ): Boolean
+    external fun nativeStartEntryServerReadsReady(
         handle: Long,
         startIndex: Int,
         statusOut: IntArray,
@@ -289,6 +302,7 @@ internal object NuxMachineNativeBridge {
     external fun nativeReadPresented(handle: Long, statusOut: IntArray): Array<NativeMachinePresented>?
 
     external fun nativeSceneRecords(handle: Long, statusOut: IntArray): ByteArray?
+    external fun nativeSceneRecordsEmpty(handle: Long, statusOut: IntArray): Boolean
     external fun nativeSceneArtboard(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Int
     external fun nativeSceneCanvas(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Int
     external fun nativeSceneAssets(handle: Long, statusOut: IntArray): Array<NativeMachineSceneAsset>?
