@@ -48,6 +48,8 @@ typedef struct {
                                   uint32_t *out_surface);
   uint32_t (*start_entry_requires_server_answers)(const NuxMachineSession *session,
                                                   size_t start_index, bool *out_requires);
+  uint32_t (*start_entry_server_reads_ready)(const NuxMachineSession *session,
+                                             size_t start_index, bool *out_ready);
   uint32_t (*resume)(NuxMachineSession *session, int64_t now, bool *out_resumed);
   uint32_t (*start_with)(NuxMachineSession *session, NuxMachineStr event,
                          const NuxMachineNamedValue *values, size_t value_count, int64_t now,
@@ -298,6 +300,8 @@ static bool populate_machine_api_locked(void *handle) {
   RESOLVE_REQ(handle, api.start_entry_surface, "nux_machine_start_entry_surface");
   RESOLVE_OPT(handle, api.start_entry_requires_server_answers,
               "nux_machine_start_entry_requires_server_answers");
+  RESOLVE_OPT(handle, api.start_entry_server_reads_ready,
+              "nux_machine_start_entry_server_reads_ready");
   RESOLVE_OPT(handle, api.resume, "nux_machine_resume");
   RESOLVE_REQ(handle, api.start_with, "nux_machine_start_with");
   RESOLVE_REQ(handle, api.declined_reason, "nux_machine_declined_reason");
@@ -892,6 +896,24 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSupportsScenePress(
   return (api != NULL && api->scene_press != NULL) ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSupportsSceneScreenAssets(
+    JNIEnv *env, jobject self) {
+  (void)env;
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  return (api != NULL && api->scene_screen_assets != NULL) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSupportsStartEntryServerReadsReady(
+    JNIEnv *env, jobject self) {
+  (void)env;
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  return (api != NULL && api->start_entry_server_reads_ready != NULL) ? JNI_TRUE : JNI_FALSE;
+}
+
 // ============================================================================
 // Shared plan & session lifecycle
 // ============================================================================
@@ -1461,6 +1483,31 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeStartEntryRequiresServerA
   set_status_out(env, status_out, status);
   if (status != NUX_MACHINE_OK) return JNI_TRUE;
   return requires ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeStartEntryServerReadsReady(
+    JNIEnv *env, jobject self, jlong handle, jint start_index, jintArray status_out) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->start_entry_server_reads_ready == NULL) {
+    set_status_out(env, status_out, NUX_MACHINE_JNI_UNAVAILABLE);
+    return JNI_FALSE;
+  }
+  if (handle == 0) {
+    set_status_out(env, status_out, NUX_MACHINE_NOT_A_SESSION);
+    return JNI_FALSE;
+  }
+  if (start_index < 0) {
+    set_status_out(env, status_out, NUX_MACHINE_OUT_OF_RANGE);
+    return JNI_FALSE;
+  }
+  bool ready = false;
+  uint32_t status = api->start_entry_server_reads_ready(
+      from_box_handle(handle)->session, (size_t)start_index, &ready);
+  set_status_out(env, status_out, status);
+  if (status != NUX_MACHINE_OK) return JNI_FALSE;
+  return ready ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -2984,6 +3031,27 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSceneRecords(
   set_status_out(env, status_out, status);
   if (status != NUX_MACHINE_OK) return NULL;
   return copy_bytes(env, bytes, len);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSceneRecordsEmpty(
+    JNIEnv *env, jobject self, jlong handle, jintArray status_out) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL) {
+    set_status_out(env, status_out, NUX_MACHINE_JNI_UNAVAILABLE);
+    return JNI_FALSE;
+  }
+  if (handle == 0) {
+    set_status_out(env, status_out, NUX_MACHINE_NOT_A_SESSION);
+    return JNI_FALSE;
+  }
+  const uint8_t *bytes = NULL;
+  size_t len = 0;
+  uint32_t status = api->scene_records(from_box_handle(handle)->session, &bytes, &len);
+  set_status_out(env, status_out, status);
+  if (status != NUX_MACHINE_OK) return JNI_FALSE;
+  return (len == 0) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jint JNICALL

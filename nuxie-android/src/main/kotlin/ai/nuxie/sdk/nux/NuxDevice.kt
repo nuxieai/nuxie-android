@@ -568,6 +568,7 @@ internal class NuxDevice(
         val admittedDistinctId: String? = null,
         val reconciliationBarrierSequence: ULong = 0uL,
         val latestObservedCatalogTag: String? = null,
+        val serverReadsReadyByEvent: Map<String, Boolean>? = null,
     )
 
     private enum class AskOutcome {
@@ -835,6 +836,7 @@ internal class NuxDevice(
                 admittedResetEpoch = 0uL,
                 admittedCatalogTag = null,
                 admittedDistinctId = null,
+                serverReadsReadyByEvent = null,
             )
             deferredExternalAnswer = null
             lastAppliedAnswer = null
@@ -945,6 +947,62 @@ internal class NuxDevice(
      */
     val liveAnswerAdmitted: Boolean
         get() = isLiveAnswerAdmittedNow()
+
+    /**
+     * Whether dynamic held-read readiness (`nux_machine_start_entry_server_reads_ready`)
+     * currently allows starting [event] given the last admitted server answer.
+     *
+     * Returns `true` when the loaded runtime does not export the dynamic query (`null`,
+     * preserving `nux-android-v0.14.0` behavior), or when [event] is ready (`true`).
+     * Returns `false` when the runtime reported `false` (for example, an HTTP 200
+     * `emptyHeld` response where an `assigned()` experiment read remains unassigned).
+     */
+    internal fun isStartEventServerReadsReady(event: String): Boolean {
+        val readyMap = admissionSnapshot.serverReadsReadyByEvent ?: return true
+        return readyMap[event] ?: false
+    }
+
+    internal fun currentLiveAnswerGeneration(): Long = liveAnswerGeneration.get()
+
+    internal fun currentAdmittedAnswerSequence(): ULong = admissionSnapshot.admittedAnswerSequence
+
+    /**
+     * Records on the actor lane that [event]'s server reads were observed not-ready at
+     * delivery time for `(expectedGeneration, expectedAdmittedSequence)`, preventing
+     * immediate retry loops until a newer server answer arrives.
+     */
+    internal fun markEventServerReadsNotReady(
+        event: String,
+        expectedGeneration: Long,
+        expectedAdmittedSequence: ULong,
+    ) {
+        if (ended) return
+        if (liveAnswerGeneration.get() != expectedGeneration) return
+        val snap = admissionSnapshot
+        if (expectedAdmittedSequence == 0uL || snap.admittedAnswerSequence != expectedAdmittedSequence) {
+            return
+        }
+        val updated = LinkedHashMap<String, Boolean>(snap.serverReadsReadyByEvent.orEmpty())
+        updated[event] = false
+        admissionSnapshot = snap.copy(serverReadsReadyByEvent = updated)
+    }
+
+    private fun probeServerReadsReady(s: NuxMachineSession): Map<String, Boolean>? =
+        try {
+            s.startEventServerReadsReadyMap()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (ended: NuxMachineError.Ended) {
+            throw ended
+        } catch (error: Throwable) {
+            NuxieLog.w(
+                LOG_TAG,
+                "Failed to probe server read readiness after answer; failing closed until next answer",
+                error,
+                NuxieLog.sensitive("experienceId", kept.experience),
+            )
+            emptyMap()
+        }
 
     /**
      * Revalidates live-answer admission on the actor lane (e.g. immediately before
@@ -2052,25 +2110,26 @@ internal class NuxDevice(
                                 resetEpoch = answerResetEpoch,
                             )
                         ) {
-                            false
+                            false to null
                         } else {
                             val currentAsk = s.askIfCurrent()
                             if (currentAsk == null || !currentAsk.contentEquals(askBytes)) {
-                                false
+                                false to null
                             } else {
                                 val currentHeld = s.heldCopy()
                                 if (!heldCopyMatches(currentHeld, sentHeld)) {
-                                    false
+                                    false to null
                                 } else {
                                     s.answer(answerBytes)
-                                    true
+                                    true to probeServerReadsReady(s)
                                 }
                             }
                         }
                     }
                 }
                 if (askTicket != ticket) return AskOutcome.SUPERSEDED
-                val handedIn = delivery is NuxEdgeDelivery.Delivered && delivery.value
+                val handedIn = delivery is NuxEdgeDelivery.Delivered && delivery.value.first
+                val probedReadsReady = (delivery as? NuxEdgeDelivery.Delivered)?.value?.second
                 if (!handedIn || liveAnswerGeneration.get() != answerGeneration) {
                     NuxieLog.i(
                         LOG_TAG,
@@ -2105,6 +2164,7 @@ internal class NuxDevice(
                         catalogTag = snapshot.published?.tag,
                         distinctId = snapshot.distinctId,
                         expectedGeneration = answerGeneration,
+                        serverReadsReadyByEvent = probedReadsReady,
                     )
                 }
                 letGoIfDone()
@@ -2338,25 +2398,26 @@ internal class NuxDevice(
                     admitted = { scopeStillValid() },
                 ) { s, _ ->
                     if (!scopeStillValid()) {
-                        false
+                        false to null
                     } else if (s.askIfCurrent() == null) {
                         blockedByNullAsk = true
-                        false
+                        false to null
                     } else {
                         val currentHeld = s.heldCopy()
                         if (!canAdmitFreshStartNow() && currentHeld == null) {
-                            false
+                            false to null
                         } else if (!heldCopyMatches(currentHeld, sentHeld)) {
-                            false
+                            false to null
                         } else {
                             s.answer(data)
-                            true
+                            true to probeServerReadsReady(s)
                         }
                     }
                 }
                 val applied = delivery is NuxEdgeDelivery.Delivered &&
-                    delivery.value &&
+                    delivery.value.first &&
                     liveAnswerGeneration.get() == generation
+                val probedReadsReady = (delivery as? NuxEdgeDelivery.Delivered)?.value?.second
                 if (!applied && blockedByNullAsk &&
                     liveAnswerGeneration.get() == generation &&
                     resetEpoch == lastObservedResetEpoch &&
@@ -2396,6 +2457,7 @@ internal class NuxDevice(
                             catalogTag = publishedTag,
                             distinctId = distinctId,
                             expectedGeneration = generation,
+                            serverReadsReadyByEvent = probedReadsReady,
                         )
                     }
                 }
@@ -2444,6 +2506,7 @@ internal class NuxDevice(
             } else {
                 0uL
             },
+            serverReadsReadyByEvent = null,
         )
         deferredExternalAnswer = null
         if (requireNewerAnswerSequence) {
@@ -2510,6 +2573,7 @@ internal class NuxDevice(
         catalogTag: String? = null,
         distinctId: String? = null,
         expectedGeneration: Long? = null,
+        serverReadsReadyByEvent: Map<String, Boolean>? = null,
     ) {
         if (ended) return
         if (expectedGeneration != null && liveAnswerGeneration.get() != expectedGeneration) {
@@ -2517,9 +2581,10 @@ internal class NuxDevice(
         }
         val wasAdmitted = liveAnswerAdmitted
         val snap = admissionSnapshot
-        if (resetEpoch > snap.admittedResetEpoch ||
+        val previousReadsReady = snap.serverReadsReadyByEvent
+        val updated = resetEpoch > snap.admittedResetEpoch ||
             (resetEpoch == snap.admittedResetEpoch && syncSequence >= snap.admittedAnswerSequence)
-        ) {
+        if (updated) {
             awaitingPriorStartReconciliation = false
             admissionSnapshot = snap.copy(
                 admittedAnswerSequence = syncSequence,
@@ -2531,9 +2596,16 @@ internal class NuxDevice(
                 admittedResetEpoch = resetEpoch,
                 admittedCatalogTag = catalogTag,
                 admittedDistinctId = distinctId,
+                serverReadsReadyByEvent = serverReadsReadyByEvent,
             )
         }
-        if (!wasAdmitted && liveAnswerAdmitted && asked) {
+        val anyEventBecameReady = updated && previousReadsReady != null && (
+            serverReadsReadyByEvent == null ||
+                serverReadsReadyByEvent.any { (event, ready) ->
+                    ready && previousReadsReady[event] != true
+                }
+            )
+        if ((!wasAdmitted || anyEventBecameReady) && liveAnswerAdmitted && asked) {
             onAsked?.invoke()
         }
     }

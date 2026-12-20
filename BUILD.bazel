@@ -221,6 +221,8 @@ kt_android_local_test(
     data = [
         ":fixtures",
         "nuxie-android/src/main/cpp/nuxie_runtime_android.c",
+        "nuxie-android/src/main/cpp/nux_machine_abi.h",
+        "nuxie-android/src/main/cpp/nux_machine_jni.c",
     ],
     deps = SDK_DEPS + [":sdk_test_resources",
         "@test_maven//:junit_junit",

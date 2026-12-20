@@ -199,6 +199,9 @@ internal data class NuxRecordPresenterRequest(
     val mediaScheduler: NuxMediaScheduler? = null,
     val revalidateStartAdmission: (suspend () -> Boolean)? = null,
     val isStartAdmittedAtDelivery: (() -> Boolean)? = null,
+    val checkServerReadsReadyAtDelivery: Boolean = false,
+    val onServerReadsNotReadyAtDelivery: (() -> Unit)? = null,
+    val onPromotePresentingAssets: ((Set<String>?) -> Unit)? = null,
 )
 
 /** Creates a [NuxRecordPresenter] for a record, or returns `null` if no host UI is available. */

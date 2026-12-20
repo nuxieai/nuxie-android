@@ -131,6 +131,7 @@ internal class NuxHost(
         val starts: Set<String>,
         val fromWarmCache: Boolean = false,
         val requiresServerGate: Boolean = false,
+        val supportsScreenAssetScoping: Boolean = false,
         private val eventRequiresServerGate: Map<String, Boolean> = emptyMap(),
         private var reusableSession: NuxMachineSession? = null,
         private var planLease: SharedPlanLease? = null,
@@ -208,10 +209,36 @@ internal class NuxHost(
         @Volatile
         var closing: Boolean = false
         var recordedBlockingSyncWait: Boolean = false
+        @Volatile
+        var promotedAllAssets: Boolean = false
+        private val promotedAssetsLock = Any()
+        private var promotedAssetPaths: Set<String> = emptySet()
         var waitingForWebSurface: Boolean = false
         var pendingWebSessionId: String? = null
         var activeWebOpenJob: Job? = null
         val ending: CompletableDeferred<Unit> = CompletableDeferred()
+
+        fun addPromotedAssetPaths(paths: Set<String>) {
+            if (paths.isEmpty()) return
+            synchronized(promotedAssetsLock) {
+                promotedAssetPaths = if (promotedAssetPaths.isEmpty()) {
+                    paths.toSet()
+                } else {
+                    promotedAssetPaths + paths
+                }
+            }
+        }
+
+        fun isAssetPromoted(path: String): Boolean = synchronized(promotedAssetsLock) {
+            path in promotedAssetPaths
+        }
+
+        fun clearPromotedAssets() {
+            promotedAllAssets = false
+            synchronized(promotedAssetsLock) {
+                promotedAssetPaths = emptySet()
+            }
+        }
 
         val id: String
             get() = experience.id
@@ -240,6 +267,15 @@ internal class NuxHost(
         val values: Map<String, NuxEventValue>,
         val person: Long,
         val experience: String? = null,
+    )
+
+    private data class DeferredOffer(
+        val experienceId: String,
+        val planSha256: String,
+        val person: Long,
+        val event: NuxRecordStart.Event,
+        val requeuedAfterRevocation: Boolean = false,
+        val recordedBlockingSyncWait: Boolean = false,
     )
 
     private sealed class Wanted {
@@ -303,6 +339,7 @@ internal class NuxHost(
     private val devices = LinkedHashMap<NuxDisk.Kept, NuxDevice>()
     private val refusals = HashMap<Long, NuxRefusal>()
     private val offers = mutableListOf<Offer>()
+    private val readinessDeferredOffers = mutableListOf<DeferredOffer>()
     private var appHere: Boolean = true
     private var endingAll: Boolean = false
     private var onScreen: NuxRecord? = null
@@ -517,7 +554,7 @@ internal class NuxHost(
                     resumedAny = true
                 }
             }
-            if (resumedAny) {
+            if (resumedAny || readinessDeferredOffers.isNotEmpty()) {
                 settle()
             }
         }
@@ -638,6 +675,7 @@ internal class NuxHost(
         wipeDisksWithoutPreservingTracks = false
         admission = 0L
         offers.clear()
+        readinessDeferredOffers.clear()
         refusals.clear()
         connectionHandle?.stop()
         connectionHandle = null
@@ -796,6 +834,7 @@ internal class NuxHost(
 
         if (endingAll) {
             endingAll = false
+            readinessDeferredOffers.clear()
             for (record in records) {
                 if (!record.closing) close(record)
             }
@@ -806,6 +845,7 @@ internal class NuxHost(
 
         val activePerson = here
         if (activePerson != null) {
+            readinessDeferredOffers.removeAll { it.person != activePerson }
             val departing = records.filter { !it.closing && it.person != activePerson }
             if (departing.isNotEmpty() || devices.keys.any { it.person != activePerson }) {
                 for (record in departing) close(record)
@@ -814,6 +854,8 @@ internal class NuxHost(
                 settleAgain = true
             }
         }
+
+        parkReadinessDeferredRecords(activeServices)
 
         val waiting = mutableListOf<Offer>()
         val currentWanted = wanted
@@ -826,19 +868,70 @@ internal class NuxHost(
                     if (offer.experience != null && offer.experience != experience.id) continue
                     val opened = experience.opened ?: continue
                     if (offer.atMillis < opened.atMillis || offer.name !in opened.starts) continue
+                    val eventStart = NuxRecordStart.Event(offer.name, offer.values)
+                    val existingDeferredIndex = readinessDeferredOffers.indexOfFirst {
+                        it.person == listedPerson &&
+                            it.experienceId == experience.id &&
+                            it.event.name == offer.name
+                    }
                     val running = records.firstOrNull { !it.closing && it.id == experience.id }
                     if (running != null) {
-                        if (running.copyNotOpen) {
+                        if (existingDeferredIndex >= 0) {
+                            val existing = readinessDeferredOffers[existingDeferredIndex]
+                            readinessDeferredOffers[existingDeferredIndex] = existing.copy(
+                                planSha256 = experience.publication.plan.sha256,
+                                event = eventStart,
+                            )
+                        } else if (running.copyNotOpen) {
                             waiting.add(offer.copy(experience = experience.id))
                         }
                         continue
+                    }
+                    if (isReadinessDeferredEvent(experience, listedPerson, offer.name)) {
+                        parkReadinessDeferredOffer(
+                            DeferredOffer(
+                                experienceId = experience.id,
+                                planSha256 = experience.publication.plan.sha256,
+                                person = listedPerson,
+                                event = eventStart,
+                            ),
+                            activeServices = activeServices,
+                        )
+                        continue
+                    }
+                    var removedDeferred: DeferredOffer? = null
+                    if (existingDeferredIndex >= 0) {
+                        val kept = NuxDisk.Kept(
+                            person = listedPerson,
+                            experience = experience.id,
+                            plan = experience.publication.plan.sha256,
+                        )
+                        val device = devices[kept]
+                        val awaitingReconciledAdmission = opened.requiresServerGateFor(offer.name) &&
+                            device != null &&
+                            device.hasDeviceSync &&
+                            !device.revalidateLiveAnswerAdmission()
+                        if (awaitingReconciledAdmission || !appHere) {
+                            val existing = readinessDeferredOffers[existingDeferredIndex]
+                            readinessDeferredOffers[existingDeferredIndex] = existing.copy(
+                                planSha256 = experience.publication.plan.sha256,
+                                event = eventStart,
+                            )
+                            continue
+                        }
+                        removedDeferred = readinessDeferredOffers.removeAt(existingDeferredIndex)
                     }
                     records.add(
                         NuxRecord(
                             experience = experience,
                             person = listedPerson,
-                            phase = RecordPhase.Queued(NuxRecordStart.Event(offer.name, offer.values)),
-                        ),
+                            phase = RecordPhase.Queued(eventStart),
+                        ).also { queued ->
+                            if (removedDeferred != null) {
+                                queued.requeuedAfterRevocation = true
+                                queued.recordedBlockingSyncWait = removedDeferred.recordedBlockingSyncWait
+                            }
+                        },
                     )
                 }
             }
@@ -847,6 +940,7 @@ internal class NuxHost(
         offers.addAll(waiting)
 
         openDevices(activeServices)
+        reconcileReadinessDeferredOffers(activeServices)
 
         for (record in records) {
             if (record.closing) continue
@@ -886,6 +980,143 @@ internal class NuxHost(
         watchConnection()
     }
 
+    private fun isReadinessDeferredEvent(
+        experience: Listed,
+        person: Long,
+        eventName: String,
+    ): Boolean {
+        val opened = experience.opened ?: return false
+        if (!opened.requiresServerGateFor(eventName)) return false
+        val kept = NuxDisk.Kept(
+            person = person,
+            experience = experience.id,
+            plan = experience.publication.plan.sha256,
+        )
+        val device = devices[kept] ?: return false
+        if (!device.hasDeviceSync || device.awaitingPriorStartReconciliation) return false
+        if (!device.revalidateLiveAnswerAdmission()) return false
+        return !device.isStartEventServerReadsReady(eventName)
+    }
+
+    private fun parkReadinessDeferredOffer(
+        deferred: DeferredOffer,
+        activeServices: NuxExperienceServices,
+    ) {
+        val existingIndex = readinessDeferredOffers.indexOfFirst {
+            it.person == deferred.person &&
+                it.experienceId == deferred.experienceId &&
+                it.event.name == deferred.event.name
+        }
+        if (existingIndex >= 0) {
+            val existing = readinessDeferredOffers[existingIndex]
+            val alreadyRecorded = existing.recordedBlockingSyncWait || deferred.recordedBlockingSyncWait
+            if (!alreadyRecorded) {
+                activeServices.startupMetrics?.recordBlockingSyncWait()
+            }
+            readinessDeferredOffers[existingIndex] = deferred.copy(
+                requeuedAfterRevocation = existing.requeuedAfterRevocation || deferred.requeuedAfterRevocation,
+                recordedBlockingSyncWait = true,
+            )
+        } else {
+            if (!deferred.recordedBlockingSyncWait) {
+                activeServices.startupMetrics?.recordBlockingSyncWait()
+            }
+            readinessDeferredOffers.add(deferred.copy(recordedBlockingSyncWait = true))
+        }
+    }
+
+    private fun parkReadinessDeferredRecords(activeServices: NuxExperienceServices) {
+        val toPark = records.filter { record ->
+            if (record.closing) return@filter false
+            val event = (record.phase as? RecordPhase.Queued)?.beginning as? NuxRecordStart.Event
+                ?: return@filter false
+            isReadinessDeferredEvent(record.experience, record.person, event.name)
+        }
+        if (toPark.isEmpty()) return
+        records.removeAll { candidate -> toPark.any { it === candidate } }
+        for (record in toPark) {
+            val event = (record.phase as RecordPhase.Queued).beginning as NuxRecordStart.Event
+            parkReadinessDeferredOffer(
+                DeferredOffer(
+                    experienceId = record.id,
+                    planSha256 = record.experience.publication.plan.sha256,
+                    person = record.person,
+                    event = event,
+                    requeuedAfterRevocation = record.requeuedAfterRevocation,
+                    recordedBlockingSyncWait = record.recordedBlockingSyncWait,
+                ),
+                activeServices = activeServices,
+            )
+            record.ending.complete(Unit)
+        }
+    }
+
+    private fun reconcileReadinessDeferredOffers(activeServices: NuxExperienceServices) {
+        parkReadinessDeferredRecords(activeServices)
+
+        if (readinessDeferredOffers.isEmpty()) return
+        val currentWanted = wanted
+        if (currentWanted !is Wanted.ListedPublications || currentWanted.person != here) {
+            readinessDeferredOffers.clear()
+            return
+        }
+        val open = openListings()
+        val iterator = readinessDeferredOffers.iterator()
+        while (iterator.hasNext()) {
+            val deferred = iterator.next()
+            if (deferred.person != currentWanted.person) {
+                iterator.remove()
+                continue
+            }
+            val listing = open.firstOrNull {
+                it.id == deferred.experienceId &&
+                    it.publication.plan.sha256 == deferred.planSha256
+            }
+            if (listing == null) {
+                iterator.remove()
+                continue
+            }
+            val opened = listing.opened ?: continue
+            if (deferred.event.name !in opened.starts) {
+                iterator.remove()
+                continue
+            }
+            if (!appHere) {
+                continue
+            }
+            if (records.any { !it.closing && it.id == listing.id }) {
+                continue
+            }
+            val kept = NuxDisk.Kept(
+                person = deferred.person,
+                experience = listing.id,
+                plan = listing.publication.plan.sha256,
+            )
+            val device = devices[kept]
+            val requiresServerGate = opened.requiresServerGateFor(deferred.event.name)
+            if (device != null && device.hasDeviceSync) {
+                if (!device.revalidateLiveAnswerAdmission()) {
+                    device.refreshCurrencyForGatedStart()
+                    continue
+                }
+                if (requiresServerGate && !device.isStartEventServerReadsReady(deferred.event.name)) {
+                    continue
+                }
+            }
+            iterator.remove()
+            records.add(
+                NuxRecord(
+                    experience = listing,
+                    person = deferred.person,
+                    phase = RecordPhase.Queued(deferred.event),
+                ).also { promoted ->
+                    promoted.requeuedAfterRevocation = true
+                    promoted.recordedBlockingSyncWait = deferred.recordedBlockingSyncWait
+                },
+            )
+        }
+    }
+
     private fun canStartQueuedRecord(record: NuxRecord): Boolean {
         if (record.waitingForForegroundPresenter) return false
         val device = devices[record.kept] ?: return true
@@ -901,6 +1132,9 @@ internal class NuxHost(
         if (needsServerReconciliation) {
             if (!device.revalidateLiveAnswerAdmission()) {
                 device.refreshCurrencyForGatedStart()
+                return false
+            }
+            if (requiresServerGate && eventName != null && !device.isStartEventServerReadsReady(eventName)) {
                 return false
             }
             return true
@@ -1105,15 +1339,19 @@ internal class NuxHost(
             device.hasDeviceSync &&
             (requiresServerGate || device.awaitingPriorStartReconciliation)
         val admissionRevokedDuringStart = AtomicBoolean(false)
+        val notReadySnapshotAtDelivery = AtomicReference<Pair<Long, ULong>?>(null)
+        val checkServerReadsReady = needsServerRevalidation && requiresServerGate
         val revalidateStartAdmission: (suspend () -> Boolean)? =
             if (needsServerRevalidation) {
+                val eventName = eventStart.name
                 {
                     withContext(actorDispatcher) {
                         val stillAdmitted = !record.closing &&
                             !startingListing.closing &&
                             !device.ended &&
                             devices[record.kept] === device &&
-                            device.revalidateLiveAnswerAdmission()
+                            device.revalidateLiveAnswerAdmission() &&
+                            (!requiresServerGate || device.isStartEventServerReadsReady(eventName))
                         if (!stillAdmitted) {
                             admissionRevokedDuringStart.set(true)
                         }
@@ -1125,15 +1363,28 @@ internal class NuxHost(
             }
         val isStartAdmittedAtDelivery: (() -> Boolean)? =
             if (needsServerRevalidation) {
+                val eventName = eventStart.name
                 {
                     val stillAdmitted = !record.closing &&
                         !startingListing.closing &&
                         !device.ended &&
-                        device.isLiveAnswerAdmittedNow()
+                        device.isLiveAnswerAdmittedNow() &&
+                        (!requiresServerGate || device.isStartEventServerReadsReady(eventName))
                     if (!stillAdmitted) {
                         admissionRevokedDuringStart.set(true)
                     }
                     stillAdmitted
+                }
+            } else {
+                null
+            }
+        val onServerReadsNotReadyAtDelivery: (() -> Unit)? =
+            if (checkServerReadsReady) {
+                {
+                    notReadySnapshotAtDelivery.set(
+                        device.currentLiveAnswerGeneration() to device.currentAdmittedAnswerSequence(),
+                    )
+                    admissionRevokedDuringStart.set(true)
                 }
             } else {
                 null
@@ -1143,7 +1394,31 @@ internal class NuxHost(
             person = record.person,
             publication = record.experience.publication,
         )
-        promotePresentingAssets(record.experience.publication)
+        val activeScheduler = mediaScheduler
+        val onPromotePresentingAssets: ((Set<String>?) -> Unit)? =
+            if (opened.supportsScreenAssetScoping) {
+                { scopedPaths ->
+                    if (!record.closing && !record.promotedAllAssets) {
+                        if (scopedPaths == null) {
+                            record.promotedAllAssets = true
+                            promotePresentingAssets(
+                                publication = record.experience.publication,
+                                scopedAssetPaths = null,
+                                scheduler = activeScheduler,
+                            )
+                        } else {
+                            record.addPromotedAssetPaths(scopedPaths)
+                            promotePresentingAssets(
+                                publication = record.experience.publication,
+                                scopedAssetPaths = scopedPaths,
+                                scheduler = activeScheduler,
+                            )
+                        }
+                    }
+                }
+            } else {
+                null
+            }
         val boundServerCall = AtomicReference<(suspend (NuxMachineCallID) -> Unit)?>(null)
         val presenter = presenterFactory.create(
             NuxRecordPresenterRequest(
@@ -1237,6 +1512,9 @@ internal class NuxHost(
                 mediaScheduler = mediaScheduler,
                 revalidateStartAdmission = revalidateStartAdmission,
                 isStartAdmittedAtDelivery = isStartAdmittedAtDelivery,
+                checkServerReadsReadyAtDelivery = checkServerReadsReady,
+                onServerReadsNotReadyAtDelivery = onServerReadsNotReadyAtDelivery,
+                onPromotePresentingAssets = onPromotePresentingAssets,
             ),
         )
         if (presenter == null) {
@@ -1257,6 +1535,14 @@ internal class NuxHost(
                 NuxieLog.sensitive("experienceId", record.id),
             )
             return StartAttemptResult.DROP
+        }
+        if (!opened.supportsScreenAssetScoping) {
+            record.promotedAllAssets = true
+            promotePresentingAssets(
+                publication = record.experience.publication,
+                scopedAssetPaths = null,
+                scheduler = activeScheduler,
+            )
         }
         record.requeuedAfterRevocation = false
         record.waitingForForegroundPresenter = false
@@ -1290,11 +1576,12 @@ internal class NuxHost(
                 if (eventStart != null &&
                     (requiresServerGate || device.awaitingPriorStartReconciliation) &&
                     device.hasDeviceSync &&
-                    !device.revalidateLiveAnswerAdmission()
+                    (!device.revalidateLiveAnswerAdmission() ||
+                        (requiresServerGate && !device.isStartEventServerReadsReady(eventStart.name)))
                 ) {
                     NuxieLog.i(
                         LOG_TAG,
-                        "Re-queuing server-gated record because live answer admission was revoked during device handoff",
+                        "Re-queuing server-gated record because live answer admission or server read readiness changed during device handoff",
                         null,
                         NuxieLog.sensitive("experienceId", record.id),
                     )
@@ -1312,6 +1599,14 @@ internal class NuxHost(
                     device.lend(presenter, makeEdge)
                 }
                 if (admissionRevokedDuringStart.get()) {
+                    val notReadyAtDelivery = notReadySnapshotAtDelivery.get()
+                    if (notReadyAtDelivery != null && eventStart != null) {
+                        device.markEventServerReadsNotReady(
+                            event = eventStart.name,
+                            expectedGeneration = notReadyAtDelivery.first,
+                            expectedAdmittedSequence = notReadyAtDelivery.second,
+                        )
+                    }
                     val activeListing = if (!startingListing.closing) {
                         startingListing
                     } else {
@@ -1383,8 +1678,10 @@ internal class NuxHost(
         record.startReturned = false
         record.requeuedAfterRevocation = true
         record.waitingForForegroundPresenter = false
-        device.revalidateLiveAnswerAdmission()
-        device.refreshCurrencyForGatedStart()
+        record.clearPromotedAssets()
+        if (!device.revalidateLiveAnswerAdmission()) {
+            device.refreshCurrencyForGatedStart()
+        }
         settle()
     }
 
@@ -1858,15 +2155,40 @@ internal class NuxHost(
         }
     }
 
-    private fun isExperiencePresenting(experienceId: String): Boolean =
-        records.any { !it.closing && it.id == experienceId }
-
-    private fun promotePresentingAssets(publication: NuxPublication) {
-        val scheduler = mediaScheduler ?: return
+    private fun promotePresentingAssets(
+        publication: NuxPublication,
+        scopedAssetPaths: Set<String>? = null,
+        scheduler: NuxMediaScheduler? = mediaScheduler,
+    ) {
+        val activeScheduler = scheduler ?: return
+        val prioritiesByKey = HashMap<String, NuxMediaPriority>()
         for (asset in publication.assets) {
+            if (scopedAssetPaths != null && asset.path !in scopedAssetPaths) continue
             val priority = NuxMediaScheduler.priorityForAsset(asset, isPresenting = true)
-            scheduler.promote(asset.sha256, priority)
+            val existing = prioritiesByKey[asset.sha256]
+            if (existing == null || priority.ordinal < existing.ordinal) {
+                prioritiesByKey[asset.sha256] = priority
+            }
         }
+        activeScheduler.promoteAll(prioritiesByKey)
+    }
+
+    private fun promoteUnscopedStructuralAssets(
+        publication: NuxPublication,
+        scheduler: NuxMediaScheduler? = mediaScheduler,
+    ) {
+        val activeScheduler = scheduler ?: return
+        val prioritiesByKey = HashMap<String, NuxMediaPriority>()
+        for (asset in publication.assets) {
+            val priority = NuxMediaScheduler.priorityForAsset(asset, isPresenting = false)
+            if (priority != NuxMediaPriority.PREFETCH) {
+                val existing = prioritiesByKey[asset.sha256]
+                if (existing == null || priority.ordinal < existing.ordinal) {
+                    prioritiesByKey[asset.sha256] = priority
+                }
+            }
+        }
+        activeScheduler.promoteAll(prioritiesByKey)
     }
 
     private fun fetch(
@@ -1942,9 +2264,21 @@ internal class NuxHost(
             experience.fetching.add(planJob)
         }
 
-        val presenting = isExperiencePresenting(publication.experienceId)
+        val activeRecord = records.firstOrNull {
+            !it.closing &&
+                it.id == publication.experienceId &&
+                it.experience.publication.plan.sha256 == publication.plan.sha256
+        }
+        val knownUnscoped = experience.opened?.supportsScreenAssetScoping == false ||
+            !sessionFactory.supportsScreenAssetScopingRuntime
         for (asset in publication.assets) {
-            val priority = NuxMediaScheduler.priorityForAsset(asset, isPresenting = presenting)
+            val priority = when {
+                activeRecord != null && (activeRecord.promotedAllAssets || activeRecord.isAssetPromoted(asset.path)) ->
+                    NuxMediaScheduler.priorityForAsset(asset, isPresenting = true)
+                knownUnscoped ->
+                    NuxMediaScheduler.priorityForAsset(asset, isPresenting = false)
+                else -> NuxMediaPriority.PREFETCH
+            }
             experience.running += 1
             val assetJob = actorScope.launch {
                 try {
@@ -2018,6 +2352,9 @@ internal class NuxHost(
             } else {
                 eventRequiresServerGate.values.any { it }
             }
+            val supportsScreenAssetScoping = runCatching {
+                session.supportsScreenAssetScoping()
+            }.getOrDefault(false)
             experience.opened?.closeResources()
             experience.opened = Opened(
                 plan = plan,
@@ -2025,12 +2362,16 @@ internal class NuxHost(
                 starts = starts,
                 fromWarmCache = fromWarmCache,
                 requiresServerGate = requiresServerGate,
+                supportsScreenAssetScoping = supportsScreenAssetScoping,
                 eventRequiresServerGate = eventRequiresServerGate,
                 reusableSession = session,
                 planLease = lease,
             )
             session = null
             lease = null
+            if (!supportsScreenAssetScoping && !fromWarmCache) {
+                promoteUnscopedStructuralAssets(experience.publication)
+            }
             NuxieLog.i(
                 LOG_TAG,
                 "Opened Nux publication plan",

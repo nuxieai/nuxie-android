@@ -246,6 +246,39 @@ internal class NuxMediaScheduler(
         }
     }
 
+    /**
+     * Batch-promotes all still-queued tasks whose `key` appears in [prioritiesByKey] in a
+     * single pass over lower-priority queues, avoiding quadratic scans when promoting many
+     * presenting assets at once.
+     */
+    fun promoteAll(prioritiesByKey: Map<String, NuxMediaPriority>) {
+        if (prioritiesByKey.isEmpty()) return
+        synchronized(lock) {
+            if (closed) return
+            var promotedAny = false
+            for (sourcePriority in NuxMediaPriority.entries) {
+                if (sourcePriority == NuxMediaPriority.CRITICAL) continue
+                val sourceQueue = queueFor(sourcePriority)
+                if (sourceQueue.isEmpty()) continue
+                val iter = sourceQueue.iterator()
+                while (iter.hasNext()) {
+                    val task = iter.next()
+                    val taskKey = task.key ?: continue
+                    val targetPriority = prioritiesByKey[taskKey] ?: continue
+                    if (sourcePriority.ordinal > targetPriority.ordinal) {
+                        iter.remove()
+                        task.priority = targetPriority
+                        queueFor(targetPriority).addLast(task)
+                        promotedAny = true
+                    }
+                }
+            }
+            if (promotedAny) {
+                pumpLocked()
+            }
+        }
+    }
+
     /** Cancels all queued and running tasks and shuts down this scheduler. */
     fun close() {
         val toCancelQueued: List<PendingTask>

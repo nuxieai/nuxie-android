@@ -13,7 +13,12 @@ import ai.nuxie.sdk.runtime.NuxieFocusState
 import ai.nuxie.sdk.runtime.NuxiePlayerPointerKind
 import ai.nuxie.sdk.runtime.NuxieRuntime
 import ai.nuxie.sdk.runtime.NuxieTypedRuntimeNative
+import ai.nuxie.sdk.runtime.NUX_MACHINE_ASSET_PICTURE
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ASSET_SHADER
+import ai.nuxie.sdk.runtime.NUX_MACHINE_ENTRY_SURFACE_CLIENT
+import ai.nuxie.sdk.runtime.NUX_MACHINE_OK
+import ai.nuxie.sdk.runtime.NUX_MACHINE_PLACE_CLIENT
+import ai.nuxie.sdk.runtime.NativeMachineStartEvent
 import ai.nuxie.sdk.runtime.RecordingMachineNativeApi
 import android.app.Activity
 import android.graphics.SurfaceTexture
@@ -560,6 +565,128 @@ class NuxDefaultRunnerFactoryTest {
             presenter.end()
             advanceUntilIdle()
             session.close()
+        } finally {
+            tempDir.deleteRecursively()
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun createPresenterFactoryThreadsServerReadsReadyAndScreenAssetPromotionCallbacks() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val tempDir = Files.createTempDirectory("nux-runner-factory-univ8813-").toFile()
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        try {
+            val activity = controller.get()
+            var startWithCalls = 0
+            val machineApi = RecordingMachineNativeApi().apply {
+                startEventsResult = arrayOf(
+                    NativeMachineStartEvent("opened", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+                )
+                startEntryServerReadsReadyStatus = NUX_MACHINE_OK
+                startEntryServerReadsReadyByIndex[0] = false
+                sceneRecordsResult = ByteArray(0)
+                sceneAssetsResult = arrayOf(
+                    NativeMachineSceneAsset(NUX_MACHINE_ASSET_PICTURE, "assets/screen1.png"),
+                    NativeMachineSceneAsset(NUX_MACHINE_ASSET_PICTURE, "assets/screen2.png"),
+                )
+                sceneScreenAssetsStatus = NUX_MACHINE_OK
+                sceneScreenAssetsByRoute["first"] = intArrayOf(0)
+                onStartWith = {
+                    startWithCalls++
+                    presentedResult = arrayOf(
+                        NativeMachinePresented(
+                            journey = 1L,
+                            instance = 10L,
+                            route = "first",
+                            presentation = 2,
+                            detents = emptyArray(),
+                            swipePolicyKind = 0,
+                            swipeControl = null,
+                            swipeDownWould = 0,
+                            swipeBackWould = 0,
+                            pageJourney = 1L,
+                            pageInstance = 10L,
+                        ),
+                    )
+                    NUX_MACHINE_OK
+                }
+            }
+            val presenterFactory = NuxDefaultRunnerFactory.createPresenterFactory(
+                appContext = activity.applicationContext,
+                currentActivity = { activity },
+                runtime = NuxieRuntime(NuxMachineEdgeTest.FakeTypedRuntimeNative()),
+                platformFontBytes = { byteArrayOf(0, 1, 0, 0) },
+                frameScheduler = {},
+                mainDispatcher = dispatcher,
+                workDispatcher = dispatcher,
+                ioDispatcher = dispatcher,
+            )
+            val planBytes = byteArrayOf(1)
+            val publication = samplePublication(
+                "exp-univ8813-wiring",
+                planBytes,
+                assets = listOf(
+                    "assets/screen1.png" to "s1".encodeToByteArray(),
+                    "assets/screen2.png" to "s2".encodeToByteArray(),
+                ),
+            )
+            val inertStoreService = object : NuxStoreService {
+                override suspend fun product(id: String): NuxStoreProduct? = null
+                override suspend fun purchase(id: String, person: Long, publication: NuxPublication): NuxPurchaseStatus =
+                    NuxPurchaseStatus.CANCELLED
+                override suspend fun restore(person: Long): NuxPurchaseStatus = NuxPurchaseStatus.CANCELLED
+            }
+
+            // 1. Delivery-time server-reads-ready check aborts before startWith and invokes callback.
+            var notReadyCalls = 0
+            val promotedScopes = mutableListOf<Set<String>?>()
+            val files = NuxFiles(File(tempDir, "files"), FakeHttpAssetTransport(), dispatcher)
+            val requestBlocked = NuxRecordPresenterRequest(
+                publication = publication,
+                assetBase = TEST_ASSET_BASE,
+                person = 1L,
+                plan = planBytes,
+                store = NuxStore(inertStoreService, person = 1L, publication = publication),
+                files = files,
+                keepDisk = { true },
+                tracked = {},
+                serverCall = { _ -> },
+                onDownloadChanged = {},
+                checkServerReadsReadyAtDelivery = true,
+                onServerReadsNotReadyAtDelivery = { notReadyCalls++ },
+                onPromotePresentingAssets = { promotedScopes.add(it) },
+            )
+            val presenter1 = presenterFactory.create(requestBlocked) as NuxMachineSheetPresenter
+            val session1 = NuxMachineNativeSession.open(planBytes, machineApi)
+            presenter1.start(
+                beginning = NuxRecordStart.Event("opened", emptyMap()),
+                lend = { build -> build(session1) },
+            )
+            advanceUntilIdle()
+            assertEquals(1, notReadyCalls)
+            assertEquals(0, startWithCalls)
+            assertTrue(promotedScopes.isEmpty())
+            assertEquals(NuxRecordStatus.DID_NOT_START, presenter1.status)
+            presenter1.end()
+            advanceUntilIdle()
+            session1.close()
+
+            // 2. Once server reads are ready, startWith executes and Screen-1 scoped paths are promoted.
+            machineApi.startEntryServerReadsReadyByIndex[0] = true
+            val presenter2 = presenterFactory.create(requestBlocked) as NuxMachineSheetPresenter
+            val session2 = NuxMachineNativeSession.open(planBytes, machineApi)
+            presenter2.start(
+                beginning = NuxRecordStart.Event("opened", emptyMap()),
+                lend = { build -> build(session2) },
+            )
+            advanceUntilIdle()
+            assertEquals(1, notReadyCalls)
+            assertEquals(1, startWithCalls)
+            assertEquals(listOf<Set<String>?>(setOf("assets/screen1.png")), promotedScopes)
+            presenter2.end()
+            advanceUntilIdle()
+            session2.close()
         } finally {
             tempDir.deleteRecursively()
             controller.destroy()

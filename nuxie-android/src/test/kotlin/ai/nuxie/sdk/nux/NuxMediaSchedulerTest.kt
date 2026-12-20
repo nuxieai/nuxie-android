@@ -267,4 +267,61 @@ class NuxMediaSchedulerTest {
             scheduler.close()
         }
     }
+
+    @Test
+    fun promoteAllBatchPromotesMultipleQueuedKeysInSinglePassWithoutDowngradingHigherTiers() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scheduler = NuxMediaScheduler(
+            dispatcher = dispatcher,
+            maxCritical = 2,
+            maxVisible = 2,
+            maxPrefetch = 2,
+        )
+        try {
+            val blockerGate = CompletableDeferred<Unit>()
+            val started = mutableListOf<String>()
+
+            // Hold 1 P0 slot so all P2 tasks remain queued, while 1 P0 slot and 2 P1 slots stay available.
+            val blocker = scheduler.submit(NuxMediaPriority.CRITICAL, key = "p0-blocker") {
+                blockerGate.await()
+            }
+            val fontTask = scheduler.submit(NuxMediaPriority.PREFETCH, key = "sha-font") {
+                started.add("font")
+            }
+            val heroTask = scheduler.submit(NuxMediaPriority.PREFETCH, key = "sha-hero") {
+                started.add("hero")
+            }
+            val screen2Task = scheduler.submit(NuxMediaPriority.PREFETCH, key = "sha-screen2") {
+                started.add("screen2")
+            }
+            runCurrent()
+            assertTrue("P2 tasks must remain queued while P0 is active", started.isEmpty())
+
+            // Batch promote font -> CRITICAL and hero -> VISIBLE; leave screen2 at PREFETCH.
+            scheduler.promoteAll(
+                mapOf(
+                    "sha-font" to NuxMediaPriority.CRITICAL,
+                    "sha-hero" to NuxMediaPriority.VISIBLE,
+                ),
+            )
+            runCurrent()
+
+            assertEquals(
+                "Only batch-promoted keys should dispatch while P0 blocker holds PREFETCH paused",
+                setOf("font", "hero"),
+                started.toSet(),
+            )
+
+            // Release blocker -> screen2 now drains at PREFETCH.
+            blockerGate.complete(Unit)
+            advanceUntilIdle()
+            fontTask.await()
+            heroTask.await()
+            screen2Task.await()
+            blocker.await()
+            assertEquals(setOf("font", "hero", "screen2"), started.toSet())
+        } finally {
+            scheduler.close()
+        }
+    }
 }

@@ -39,6 +39,8 @@ internal interface NuxMachineNativeApi {
     val isAvailable: Boolean
     val isSceneWriterTableComplete: Boolean
     val supportsScenePress: Boolean
+    val supportsSceneScreenAssets: Boolean get() = false
+    val supportsStartEntryServerReadsReady: Boolean get() = true
 
     fun planOpen(
         plan: ByteArray,
@@ -145,6 +147,14 @@ internal interface NuxMachineNativeApi {
     ): Boolean {
         statusOut[0] = NUX_MACHINE_JNI_UNAVAILABLE
         return true
+    }
+    fun startEntryServerReadsReady(
+        handle: Long,
+        startIndex: Int,
+        statusOut: IntArray,
+    ): Boolean {
+        statusOut[0] = NUX_MACHINE_JNI_UNAVAILABLE
+        return false
     }
     fun recordOpen(handle: Long, statusOut: IntArray): Boolean
     fun isWaitingWebSurface(handle: Long, statusOut: IntArray): Boolean =
@@ -272,6 +282,10 @@ internal interface NuxMachineNativeApi {
     fun readEffects(handle: Long, statusOut: IntArray): Array<NativeMachineEffect>?
     fun readPresented(handle: Long, statusOut: IntArray): Array<NativeMachinePresented>?
     fun sceneRecords(handle: Long, statusOut: IntArray): ByteArray?
+    fun sceneRecordsEmpty(handle: Long, statusOut: IntArray): Boolean {
+        val bytes = sceneRecords(handle, statusOut)
+        return statusOut[0] == NUX_MACHINE_OK && (bytes == null || bytes.isEmpty())
+    }
     fun sceneArtboard(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Int
     fun sceneCanvas(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Int
     fun sceneAssets(handle: Long, statusOut: IntArray): Array<NativeMachineSceneAsset>?
@@ -418,6 +432,9 @@ internal object JniNuxMachineNativeApi : NuxMachineNativeApi {
     override val isAvailable: Boolean get() = NuxMachineNativeBridge.isAvailable
     override val isSceneWriterTableComplete: Boolean get() = NuxMachineNativeBridge.isSceneWriterTableComplete
     override val supportsScenePress: Boolean get() = NuxMachineNativeBridge.supportsScenePress
+    override val supportsSceneScreenAssets: Boolean get() = NuxMachineNativeBridge.supportsSceneScreenAssets
+    override val supportsStartEntryServerReadsReady: Boolean
+        get() = NuxMachineNativeBridge.supportsStartEntryServerReadsReady
 
     override fun planOpen(
         plan: ByteArray,
@@ -515,6 +532,12 @@ internal object JniNuxMachineNativeApi : NuxMachineNativeApi {
         startIndex: Int,
         statusOut: IntArray,
     ): Boolean = NuxMachineNativeBridge.nativeStartEntryRequiresServerAnswers(handle, startIndex, statusOut)
+
+    override fun startEntryServerReadsReady(
+        handle: Long,
+        startIndex: Int,
+        statusOut: IntArray,
+    ): Boolean = NuxMachineNativeBridge.nativeStartEntryServerReadsReady(handle, startIndex, statusOut)
 
     override fun recordOpen(handle: Long, statusOut: IntArray): Boolean =
         NuxMachineNativeBridge.nativeRecordOpen(handle, statusOut)
@@ -730,6 +753,9 @@ internal object JniNuxMachineNativeApi : NuxMachineNativeApi {
     override fun sceneRecords(handle: Long, statusOut: IntArray): ByteArray? =
         NuxMachineNativeBridge.nativeSceneRecords(handle, statusOut)
 
+    override fun sceneRecordsEmpty(handle: Long, statusOut: IntArray): Boolean =
+        NuxMachineNativeBridge.nativeSceneRecordsEmpty(handle, statusOut)
+
     override fun sceneArtboard(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Int =
         NuxMachineNativeBridge.nativeSceneArtboard(handle, journey, instance, statusOut)
 
@@ -933,6 +959,7 @@ internal object NuxMachineNativeAvailability {
     val isAvailable: Boolean get() = NuxMachineNativeBridge.isAvailable
     val isSceneWriterTableComplete: Boolean get() = NuxMachineNativeBridge.isSceneWriterTableComplete
     val supportsScenePress: Boolean get() = NuxMachineNativeBridge.supportsScenePress
+    val supportsSceneScreenAssets: Boolean get() = NuxMachineNativeBridge.supportsSceneScreenAssets
     val isRuntimeReady: Boolean
         get() = isAvailable && isSceneWriterTableComplete && NuxieRuntime.shared.isAvailable
 }
@@ -1221,6 +1248,86 @@ internal class NuxMachineNativeSession internal constructor(
         }
         checkStatus(status[0], "startEntryRequiresServerAnswers")
         return requires
+    }
+
+    override fun supportsScreenAssetScoping(): Boolean {
+        if (!api.supportsSceneScreenAssets) return false
+        return runCatching { sceneRecordsEmpty() }.getOrDefault(false)
+    }
+
+    /**
+     * Returns whether every server answer / server read required to start the [startIndex]-th
+     * event start entry is currently satisfied (`nux_machine_start_entry_server_reads_ready`).
+     * Returns `null` when the loaded runtime does not export the symbol
+     * (`NUX_MACHINE_JNI_UNAVAILABLE`, e.g., `nux-android-v0.14.0`).
+     */
+    override fun startEntryServerReadsReady(startIndex: Int): Boolean? {
+        if (startIndex < 0) {
+            throw NuxMachineError.Fault(
+                "Nux machine startEntryServerReadsReady failed with status=$NUX_MACHINE_OUT_OF_RANGE",
+            )
+        }
+        val handle = requireHandle()
+        if (!api.supportsStartEntryServerReadsReady) {
+            return null
+        }
+        val status = intArrayOf(NUX_MACHINE_OK)
+        val ready = api.startEntryServerReadsReady(handle, startIndex, status)
+        if (status[0] == NUX_MACHINE_JNI_UNAVAILABLE) {
+            return null
+        }
+        checkStatus(status[0], "startEntryServerReadsReady")
+        return ready
+    }
+
+    override fun startEventServerReadsReady(event: String): Boolean? {
+        val handle = requireHandle()
+        if (!api.supportsStartEntryServerReadsReady) {
+            return null
+        }
+        val status = intArrayOf(NUX_MACHINE_OK)
+        val entries = api.startEvents(handle, status)
+        checkStatus(status[0], "startEvents")
+        val list = entries.orEmpty()
+        var matched = false
+        var allReady = true
+        for (index in list.indices) {
+            val entry = list[index]
+            if (entry.place == NUX_MACHINE_PLACE_CLIENT &&
+                entry.entrySurface == NUX_MACHINE_ENTRY_SURFACE_CLIENT &&
+                entry.event == event
+            ) {
+                matched = true
+                val ready = startEntryServerReadsReady(index) ?: return null
+                if (!ready) {
+                    allReady = false
+                }
+            }
+        }
+        return if (matched) allReady else null
+    }
+
+    override fun startEventServerReadsReadyMap(): Map<String, Boolean>? {
+        val handle = requireHandle()
+        if (!api.supportsStartEntryServerReadsReady) {
+            return null
+        }
+        val status = intArrayOf(NUX_MACHINE_OK)
+        val entries = api.startEvents(handle, status)
+        checkStatus(status[0], "startEvents")
+        val list = entries.orEmpty()
+        val result = LinkedHashMap<String, Boolean>()
+        for (index in list.indices) {
+            val entry = list[index]
+            if (entry.place == NUX_MACHINE_PLACE_CLIENT &&
+                entry.entrySurface == NUX_MACHINE_ENTRY_SURFACE_CLIENT
+            ) {
+                val ready = startEntryServerReadsReady(index) ?: return null
+                val previous = result[entry.event]
+                result[entry.event] = if (previous == null) ready else (previous && ready)
+            }
+        }
+        return if (result.isEmpty()) null else result
     }
 
     override fun startEntryClientReads(startIndex: Int): IntArray {
@@ -1826,6 +1933,13 @@ internal class NuxMachineNativeSession internal constructor(
         return bytes ?: ByteArray(0)
     }
 
+    fun sceneRecordsEmpty(): Boolean {
+        val status = intArrayOf(NUX_MACHINE_OK)
+        val empty = api.sceneRecordsEmpty(requireHandle(), status)
+        checkStatus(status[0], "sceneRecordsEmpty")
+        return empty
+    }
+
     fun sceneArtboard(shown: NuxMachineShown): Int {
         val status = intArrayOf(NUX_MACHINE_OK)
         val index = api.sceneArtboard(requireHandle(), shown.journey, shown.instance, status)
@@ -2399,6 +2513,9 @@ internal class NuxMachineNativePlan private constructor(
 internal class NuxMachineNativeSessionFactory(
     private val api: NuxMachineNativeApi = JniNuxMachineNativeApi,
 ) : NuxMachineSessionFactory {
+    override val supportsScreenAssetScopingRuntime: Boolean
+        get() = api.supportsSceneScreenAssets
+
     override fun open(plan: ByteArray): NuxMachineSession =
         NuxMachineNativeSession.open(plan, api)
 

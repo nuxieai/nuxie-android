@@ -142,6 +142,8 @@ internal class FakeNuxMachineSession(
 
     var requiresServerGate: Boolean = false
     val requiresServerGateByEvent = LinkedHashMap<String, Boolean>()
+    var supportsScreenAssetScopingValue: Boolean = false
+    var serverReadsReadyByEvent: MutableMap<String, Boolean>? = null
 
     override fun startEvents(): Set<String> = starts
 
@@ -149,6 +151,14 @@ internal class FakeNuxMachineSession(
 
     override fun requiresServerGateOnStart(event: String): Boolean =
         requiresServerGateByEvent[event] ?: requiresServerGate
+
+    override fun supportsScreenAssetScoping(): Boolean = supportsScreenAssetScopingValue
+
+    override fun startEventServerReadsReady(event: String): Boolean? =
+        serverReadsReadyByEvent?.get(event)
+
+    override fun startEventServerReadsReadyMap(): Map<String, Boolean>? =
+        serverReadsReadyByEvent?.let { LinkedHashMap(it) }
 
     override fun recordOpen(): Boolean {
         checkNotEnded()
@@ -766,7 +776,7 @@ internal class FakeNuxRecordPresenter(
 
 internal fun testServices(
     directory: java.io.File,
-    httpTransport: FakeHttpAssetTransport = FakeHttpAssetTransport(),
+    httpTransport: HttpTransport = FakeHttpAssetTransport(),
     syncChannel: NuxSyncChannel? = null,
     trackService: NuxTrackService? = null,
     storeService: NuxStoreService = NuxNoStore,
