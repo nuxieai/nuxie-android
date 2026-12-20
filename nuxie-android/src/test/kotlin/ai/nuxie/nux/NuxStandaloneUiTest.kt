@@ -1502,7 +1502,7 @@ class NuxStandaloneUiTest {
         val startCalls = mutableListOf<String>()
         val closedCalls = mutableListOf<NuxMachineShown>()
         val appliedResources = mutableListOf<Pair<String, String>>()
-        var isClosed = false
+        override var isClosed = false
 
         private val rootPage = NuxMachinePresented(
             shown = NuxMachineShown(1L, 1L),
