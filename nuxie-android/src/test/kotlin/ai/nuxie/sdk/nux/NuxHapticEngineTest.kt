@@ -822,28 +822,43 @@ class NuxHapticEngineTest {
         val v34Bytes = Base64.decode(IMMEDIATE_FINISH_V34_B64, Base64.DEFAULT)
         val v35Bytes = Base64.decode(IMMEDIATE_FINISH_V35_B64, Base64.DEFAULT)
 
-        // Real compiled manifest & v34 / v35 headers pass NuxBundleManifest admission, while 32 and 36 fail closed.
+        // Real compiled manifest & v35 header pass NuxBundleManifest admission, while v32/v33/v34/v36 fail closed.
         val compiledManifest = NuxBundleManifest.parse(COMPILED_MANIFEST_JSON.encodeToByteArray())
         assertEquals(true, compiledManifest.capabilities?.hasHaptics)
         assertEquals(35, compiledManifest.minRuntime?.planFormat)
         compiledManifest.validatePolicy(expectedBundleId = "com.acme.haptics.immediate_finish", minimumVersion = 1L)
-        NuxBundleManifest.validatePlanHeader(v34Bytes)
         NuxBundleManifest.validatePlanHeader(v35Bytes)
+        assertTrue(runCatching { NuxBundleManifest.validatePlanHeader(v34Bytes) }.exceptionOrNull() is NuxError.UnsupportedPlanFormat)
         assertTrue(runCatching { NuxBundleManifest.validatePlanHeader(byteArrayOf(0x50, 0x52, 0x4D, 0x50, 32, 0)) }.exceptionOrNull() is NuxError.UnsupportedPlanFormat)
+        assertTrue(runCatching { NuxBundleManifest.validatePlanHeader(byteArrayOf(0x50, 0x52, 0x4D, 0x50, 33, 0)) }.exceptionOrNull() is NuxError.UnsupportedPlanFormat)
+        assertTrue(runCatching { NuxBundleManifest.validatePlanHeader(byteArrayOf(0x50, 0x52, 0x4D, 0x50, 34, 0)) }.exceptionOrNull() is NuxError.UnsupportedPlanFormat)
         assertTrue(runCatching { NuxBundleManifest.validatePlanHeader(byteArrayOf(0x50, 0x52, 0x4D, 0x50, 36, 0)) }.exceptionOrNull() is NuxError.UnsupportedPlanFormat)
 
-        // Verify NuxLoader admits real signed v34 & v35 directory bundles with hasHaptics: true.
+        // Verify NuxLoader rejects v34 bundles with UnsupportedPlanFormat and admits real v35 bundles with hasHaptics: true.
         val tempDir = Files.createTempDirectory("nux-haptics-bundle").toFile()
         try {
-            for ((version, plan) in listOf(34 to v34Bytes, 35 to v35Bytes)) {
-                val bundleDir = File(tempDir, "bundle-v$version").apply { mkdirs() }
-                File(bundleDir, "plan.bin").writeBytes(plan)
-                val sha = sha256Hex(plan)
-                val manifestJson = """{"schema":"nux.bundle.v2","bundleId":"com.acme.haptics.v$version","version":1,"mode":"standalone","minRuntime":{"planFormat":$version,"engineApi":4},"program":{"key":"plan.bin","sha256":"$sha","sizeBytes":${plan.size},"contentType":"application/octet-stream"},"assets":[],"capabilities":{"hasHaptics":true}}"""
-                File(bundleDir, "manifest.json").writeText(manifestJson)
-                val app = RuntimeEnvironment.getApplication()
+            val app = RuntimeEnvironment.getApplication()
             app.applicationInfo.flags = app.applicationInfo.flags or android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE
-            val loaded = NuxLoader(app).load(NuxSource.Directory(bundleDir, NuxTrustPolicy.Development()))
+            val v34Dir = File(tempDir, "bundle-v34").apply { mkdirs() }
+            File(v34Dir, "plan.bin").writeBytes(v34Bytes)
+            val v34Sha = sha256Hex(v34Bytes)
+            File(v34Dir, "manifest.json").writeText(
+                """{"schema":"nux.bundle.v2","bundleId":"com.acme.haptics.v34","version":1,"mode":"standalone","minRuntime":{"planFormat":34,"engineApi":4},"program":{"key":"plan.bin","sha256":"$v34Sha","sizeBytes":${v34Bytes.size},"contentType":"application/octet-stream"},"assets":[],"capabilities":{"hasHaptics":true}}""",
+            )
+            assertTrue(
+                "Expected PRMP v34 directory bundle to be rejected with UnsupportedPlanFormat",
+                runCatching {
+                    NuxLoader(app).load(NuxSource.Directory(v34Dir, NuxTrustPolicy.Development()))
+                }.exceptionOrNull() is NuxError.UnsupportedPlanFormat,
+            )
+
+            run {
+                val bundleDir = File(tempDir, "bundle-v35").apply { mkdirs() }
+                File(bundleDir, "plan.bin").writeBytes(v35Bytes)
+                val sha = sha256Hex(v35Bytes)
+                val manifestJson = """{"schema":"nux.bundle.v2","bundleId":"com.acme.haptics.v35","version":1,"mode":"standalone","minRuntime":{"planFormat":35,"engineApi":4},"program":{"key":"plan.bin","sha256":"$sha","sizeBytes":${v35Bytes.size},"contentType":"application/octet-stream"},"assets":[],"capabilities":{"hasHaptics":true}}"""
+                File(bundleDir, "manifest.json").writeText(manifestJson)
+                val loaded = NuxLoader(app).load(NuxSource.Directory(bundleDir, NuxTrustPolicy.Development()))
                 assertEquals(true, loaded.manifest.capabilities?.hasHaptics)
 
                 // Verify standalone NuxSession delivers supportsHaptics before start and preserves SessionAction buzz on Exited.
