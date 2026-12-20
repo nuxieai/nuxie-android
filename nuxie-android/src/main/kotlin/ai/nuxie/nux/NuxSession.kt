@@ -1,10 +1,14 @@
 package ai.nuxie.nux
 
 import ai.nuxie.sdk.logging.NuxieLog
+import ai.nuxie.sdk.nux.NuxAndroidHaptics
 import ai.nuxie.sdk.nux.NuxClock
 import ai.nuxie.sdk.nux.NuxEventValue
+import ai.nuxie.sdk.nux.NuxHapticActuator
+import ai.nuxie.sdk.nux.NuxMachineCloseReason
 import ai.nuxie.sdk.nux.NuxMachineEdge
 import ai.nuxie.sdk.nux.NuxMachineEdgeReport
+import ai.nuxie.sdk.nux.NuxMachineEnding
 import ai.nuxie.sdk.nux.NuxMachineEnvironment
 import ai.nuxie.sdk.nux.NuxMachineError
 import ai.nuxie.sdk.nux.NuxMachineHostRow
@@ -108,6 +112,8 @@ class NuxSession internal constructor(
     private var edgeCloseCompletion: CompletableDeferred<Unit>? = null
     private var lastDeliveredNow: Long = 0L
     private var manualClockActive: Boolean = false
+    internal var supportsHapticsOverride: Boolean? = null
+    internal var hapticActuatorOverride: NuxHapticActuator? = null
 
     @JvmOverloads
     constructor(
@@ -288,8 +294,15 @@ class NuxSession internal constructor(
 
                 // 3. Supply required runtime world state & Android environment before start/resume.
                 val initialEnvironment = appContext?.let { ctx ->
-                    NuxMachineEnvironment.fromContext(ctx, configuration.colorScheme.toMachineMode())
-                } ?: NuxMachineEnvironment.default(dark = configuration.colorScheme == NuxColorSchemeMode.DARK)
+                    NuxMachineEnvironment.fromContext(
+                        context = ctx,
+                        colorSchemeMode = configuration.colorScheme.toMachineMode(),
+                        supportsHaptics = supportsHapticsOverride,
+                    )
+                } ?: NuxMachineEnvironment.default(
+                    dark = configuration.colorScheme == NuxColorSchemeMode.DARK,
+                    supportsHaptics = supportsHapticsOverride ?: false,
+                )
                 runCatching { machineSession.setEnvironment(initialEnvironment, nowMs) }
                 runCatching { machineSession.setClock(NuxClock(), nowMs) }
                 runCatching { machineSession.setOnline(initialOnline, nowMs) }
@@ -341,6 +354,15 @@ class NuxSession internal constructor(
                         }
                     },
                     trustsNativeShaders = bundle.trustsNativeShaders,
+                    haptics = hapticActuatorOverride ?: NuxAndroidHaptics.createActuator(
+                        context = appContext,
+                        hapticsEnabled = configuration.hapticsEnabled,
+                        adapter = configuration.hapticAdapter,
+                        viewProvider = {
+                            synchronized(stateLock) { worldMonitor?.currentActivity()?.window?.peekDecorView() }
+                                ?: liveInitialActivity()?.window?.peekDecorView()
+                        },
+                    ),
                     callHandler = router.makeMachineCallHandler(allowsHostExterns = bundle.allowsHostExterns),
                     renderPages = false,
                 )
@@ -541,7 +563,7 @@ class NuxSession internal constructor(
                         edge.closed(root, nowMs)
                     }
                 }
-                closeLocked()
+                closeLocked(NuxMachineCloseReason.DISMISSED)
                 emitOutcomeOnce(NuxOutcome.Dismissed(reason))
             }
         }
@@ -591,7 +613,9 @@ class NuxSession internal constructor(
         }
     }
 
-    private suspend fun closeLocked() {
+    private suspend fun closeLocked(
+        reason: NuxMachineCloseReason = NuxMachineCloseReason.CANCELLED,
+    ) {
         val edgeToClose: NuxMachineEdge?
         val completionToComplete: CompletableDeferred<Unit>?
         val existingCompletion: CompletableDeferred<Unit>?
@@ -638,7 +662,7 @@ class NuxSession internal constructor(
         if (edgeToClose != null) {
             withContext(NonCancellable) {
                 try {
-                    runCatching { edgeToClose.close() }
+                    runCatching { edgeToClose.close(reason) }
                     synchronized(stateLock) {
                         val current = lifecycle
                         if (current is LifecycleState.Closing && current.edge === edgeToClose) {
@@ -804,13 +828,20 @@ class NuxSession internal constructor(
                 var wakeToSchedule: Pair<Boolean, Long?>? = null
                 var terminal: NuxOutcome? = null
 
+                val deliveryEnding = report.rows.firstNotNullOfOrNull {
+                    (it as? NuxMachineHostRow.End)?.ending
+                }
                 synchronized(stateLock) {
                     for (row in report.rows) {
                         when (row) {
                             is NuxMachineHostRow.Dismiss -> {
-                                sawDismissInDelivery = true
-                                receivedDismissRow = true
-                                machineDismissReason = row.reason
+                                val isSynthesizedExitDismiss =
+                                    row.reason == null && deliveryEnding == NuxMachineEnding.EXITED
+                                if (!isSynthesizedExitDismiss) {
+                                    sawDismissInDelivery = true
+                                    receivedDismissRow = true
+                                    machineDismissReason = row.reason
+                                }
                             }
                             is NuxMachineHostRow.End -> {
                                 sawEndInDelivery = true
@@ -880,9 +911,14 @@ class NuxSession internal constructor(
         monitorToStop?.stop()
         sessionScope.cancel()
         if (edgeToClose != null) {
+            val closeReason = when (terminal) {
+                NuxOutcome.Exited -> NuxMachineCloseReason.FINISHED
+                is NuxOutcome.Dismissed -> NuxMachineCloseReason.DISMISSED
+                is NuxOutcome.Failed -> NuxMachineCloseReason.FAULT
+            }
             teardownScope.launch {
                 try {
-                    runCatching { edgeToClose.close() }
+                    runCatching { edgeToClose.close(closeReason) }
                     synchronized(stateLock) {
                         val current = lifecycle
                         if (current is LifecycleState.Closing && current.edge === edgeToClose) {

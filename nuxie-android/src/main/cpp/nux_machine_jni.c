@@ -144,6 +144,10 @@ typedef struct {
   uint32_t (*effect_end)(const NuxMachineSession *session, size_t index, uint32_t *out_reason,
                          bool *out_has_fault, NuxMachineStr *out_fault);
   uint32_t (*effect_note)(const NuxMachineSession *session, size_t index, uint32_t *out_kind);
+  uint32_t (*effect_haptic_preset)(const NuxMachineSession *session, size_t index,
+                                   NuxMachineStr *out_preset);
+  uint32_t (*effect_haptic_intensity)(const NuxMachineSession *session, size_t index,
+                                      float *out_intensity);
   uint32_t (*record_open)(const NuxMachineSession *session, bool *out_open);
   uint32_t (*is_waiting_web_surface)(const NuxMachineSession *session, bool *out_waiting);
   uint32_t (*presented_count)(const NuxMachineSession *session, size_t *out_count);
@@ -358,6 +362,8 @@ static bool populate_machine_api_locked(void *handle) {
   RESOLVE_REQ(handle, api.effect_wake_at, "nux_machine_effect_wake_at");
   RESOLVE_REQ(handle, api.effect_end, "nux_machine_effect_end");
   RESOLVE_REQ(handle, api.effect_note, "nux_machine_effect_note");
+  RESOLVE_OPT(handle, api.effect_haptic_preset, "nux_machine_effect_haptic_preset");
+  RESOLVE_OPT(handle, api.effect_haptic_intensity, "nux_machine_effect_haptic_intensity");
   RESOLVE_REQ(handle, api.record_open, "nux_machine_record_open");
   RESOLVE_REQ(handle, api.is_waiting_web_surface, "nux_machine_is_waiting_web_surface");
   RESOLVE_REQ(handle, api.presented_count, "nux_machine_presented_count");
@@ -1615,7 +1621,8 @@ JNIEXPORT jint JNICALL
 Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSetEnvironment(
     JNIEnv *env, jobject self, jlong handle, jboolean dark, jboolean platform_controls,
     jdouble text_size, jdoubleArray style_sizes, jdoubleArray style_weights,
-    jboolean reduce_motion, jbyteArray locale_utf8, jbyteArray platform_utf8, jlong now_millis) {
+    jboolean reduce_motion, jbyteArray locale_utf8, jbyteArray platform_utf8,
+    jboolean supports_haptics, jlong now_millis) {
   (void)self;
   const MachineApi *api = ensure_machine_api();
   if (api == NULL) return NUX_MACHINE_JNI_UNAVAILABLE;
@@ -1633,6 +1640,7 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSetEnvironment(
   env_val.platform_controls = (platform_controls == JNI_TRUE);
   env_val.text_size = (double)text_size;
   env_val.reduce_motion = (reduce_motion == JNI_TRUE);
+  env_val.supports_haptics = (supports_haptics == JNI_TRUE);
 
   jdouble sizes[NUX_MACHINE_TEXT_STYLE_COUNT];
   jdouble weights[NUX_MACHINE_TEXT_STYLE_COUNT];
@@ -2602,7 +2610,8 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReadEffects(
       env, effect_cls, "<init>",
       "(ILjava/lang/String;JIZLjava/lang/String;JIJLjava/lang/String;ZIZJI"
       "[Lai/nuxie/sdk/runtime/NativeMachineArgument;Ljava/lang/String;"
-      "Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)V");
+      "Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;"
+      "Ljava/lang/String;F)V");
   jobjectArray out = (arg_ctor != NULL && effect_ctor != NULL)
                          ? (*env)->NewObjectArray(env, (jsize)count, effect_cls, NULL)
                          : NULL;
@@ -2638,6 +2647,8 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReadEffects(
     jstring web_query = NULL;
     jobjectArray web_param_names = NULL;
     jobjectArray web_param_values = NULL;
+    jstring haptic_preset = NULL;
+    jfloat haptic_intensity = 0.0f;
 
     switch (kind) {
       case NUX_MACHINE_ROW_PRESENT: {
@@ -2822,6 +2833,28 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReadEffects(
         code = (jint)nk;
         break;
       }
+      case NUX_MACHINE_ROW_HAPTIC: {
+        if (api->effect_haptic_preset == NULL || api->effect_haptic_intensity == NULL) {
+          status = NUX_MACHINE_JNI_UNAVAILABLE;
+          goto fail_effects;
+        }
+        NuxMachineStr hp = {NULL, 0};
+        status = api->effect_haptic_preset(box->session, i, &hp);
+        if (status != NUX_MACHINE_OK) goto fail_effects;
+        haptic_preset = copy_utf8_string(env, hp);
+        if (haptic_preset == NULL) {
+          status = NUX_MACHINE_NULL_ARGUMENT;
+          goto fail_effects;
+        }
+        float hi = 0.0f;
+        status = api->effect_haptic_intensity(box->session, i, &hi);
+        if (status != NUX_MACHINE_OK) {
+          (*env)->DeleteLocalRef(env, haptic_preset);
+          goto fail_effects;
+        }
+        haptic_intensity = (jfloat)hi;
+        break;
+      }
       case NUX_MACHINE_ROW_HAND_OVER:
       default:
         break;
@@ -2842,8 +2875,9 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeReadEffects(
                                               call_record, call_gen, call_counter, extern_name,
                                               awaited, place, has_moment, moment_ms, code, args,
                                               call_library, web_query, web_param_names,
-                                              web_param_values)
+                                              web_param_values, haptic_preset, haptic_intensity)
                           : NULL;
+    if (haptic_preset != NULL) (*env)->DeleteLocalRef(env, haptic_preset);
     if (web_param_values != NULL) (*env)->DeleteLocalRef(env, web_param_values);
     if (web_param_names != NULL) (*env)->DeleteLocalRef(env, web_param_names);
     if (web_query != NULL) (*env)->DeleteLocalRef(env, web_query);

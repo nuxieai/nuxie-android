@@ -316,6 +316,11 @@ internal class NuxMachineSheetPresenter(
     private var laneStopped = false
     private var resourcesReleased = false
     private var edge: NuxMachinePresenterEdge? = null
+    @Volatile
+    private var recordedCloseReason: NuxMachineCloseReason? = null
+
+    override val closeReason: NuxMachineCloseReason?
+        get() = recordedCloseReason
 
     private var desiredBlocked = false
     private var claimed = NuxScreenClaim(wants = false, showing = false)
@@ -526,7 +531,7 @@ internal class NuxMachineSheetPresenter(
         }
         if (endedDuringOpen) {
             try {
-                runCatching { openedEdge.close() }
+                runCatching { openedEdge.close(NuxMachineCloseReason.CANCELLED) }
             } finally {
                 onEdgeClosed?.invoke()
             }
@@ -580,7 +585,11 @@ internal class NuxMachineSheetPresenter(
             if (isEnded() || activeEdge() == null || isLaneStopped()) {
                 null
             } else {
-                state.wanted.firstOrNull { it.isPage }?.shown ?: state.wanted.firstOrNull()?.shown
+                val target = state.wanted.firstOrNull { it.isPage }?.shown ?: state.wanted.firstOrNull()?.shown
+                if (target != null) {
+                    send(NuxMachineSheetState.Event.ExplicitDismissRequested)
+                }
+                target
             }
         } ?: return
         // Deliver the machine's close event directly (`nux_machine_closed`) rather than a
@@ -614,7 +623,7 @@ internal class NuxMachineSheetPresenter(
                     scope.launch { pageDown() }
                 }
             }
-            stopAndCloseEdge(fault = null)
+            stopAndCloseEdge(fault = null, reason = NuxMachineCloseReason.CANCELLED)
             releaseResources()
             clearAddressSlot()
             NuxieLog.i(LOG_TAG, "Ended Nux machine sheet presenter")
@@ -1224,7 +1233,7 @@ internal class NuxMachineSheetPresenter(
                         NuxieLog.sensitive("code", effect.fault.code),
                     )
                 }
-                stopAndCloseEdge(effect.fault)
+                stopAndCloseEdge(effect.fault, effect.reason)
             }
             is NuxMachineSheetState.Effect.Assets -> {
                 segmentHost.updateAssets(effect.assets)
@@ -1422,9 +1431,15 @@ internal class NuxMachineSheetPresenter(
         previous?.cancel()
     }
 
-    private fun stopAndCloseEdge(fault: NuxMachineEdgeFault?) {
+    private fun stopAndCloseEdge(
+        fault: NuxMachineEdgeFault?,
+        reason: NuxMachineCloseReason = if (fault != null) NuxMachineCloseReason.FAULT else NuxMachineCloseReason.CANCELLED,
+    ) {
         cancelWakeJob()
         val closingEdge = synchronized(lock) {
+            if (recordedCloseReason == null) {
+                recordedCloseReason = reason
+            }
             if (edgeClosePosted) return@synchronized null
             edgeClosePosted = true
             canTakeAddresses = false
@@ -1433,7 +1448,7 @@ internal class NuxMachineSheetPresenter(
         val posted = postToLane {
             synchronized(lock) { laneStopped = true }
             try {
-                runCatching { closingEdge.close() }
+                runCatching { closingEdge.close(reason) }
             } finally {
                 onEdgeClosed?.invoke()
             }
@@ -1442,7 +1457,7 @@ internal class NuxMachineSheetPresenter(
             synchronized(lock) { laneStopped = true }
             scope.launch {
                 try {
-                    runCatching { closingEdge.close() }
+                    runCatching { closingEdge.close(reason) }
                 } finally {
                     onEdgeClosed?.invoke()
                 }

@@ -1585,6 +1585,7 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
         reduceMotion: Boolean,
         localeUtf8: ByteArray,
         platformUtf8: ByteArray,
+        supportsHaptics: Boolean,
         nowMillis: Long,
     ): Int {
         setEnvironmentCount++

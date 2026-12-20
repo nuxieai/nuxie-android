@@ -1356,7 +1356,8 @@ internal class NuxDevice(
             null
         }
         try {
-            currentEdge.close()
+            val closeReason = handedPresenter?.closeReason ?: NuxMachineCloseReason.CANCELLED
+            currentEdge.close(closeReason)
         } catch (error: Throwable) {
             if (error is CancellationException) throw error
             fail(error, "closing record edge")
