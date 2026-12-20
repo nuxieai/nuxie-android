@@ -139,7 +139,12 @@ class NuxFastLaunchFixturesTest {
         val vectors = loadVectors()
         assertEquals("sdk/fast-launch", vectors["suite"]?.jsonPrimitive?.content)
         assertEquals("UNIV-8801", vectors["issue"]?.jsonPrimitive?.content)
-        assertEquals(NuxBundleManifest.SUPPORTED_PLAN_FORMAT, vectors["planFormatVersion"]?.jsonPrimitive?.int)
+        val fixturePlanVersion = vectors["planFormatVersion"]?.jsonPrimitive?.int
+        assertTrue(
+            "Expected fixture planFormatVersion ($fixturePlanVersion) in ${NuxBundleManifest.MIN_SUPPORTED_PLAN_FORMAT}..${NuxBundleManifest.SUPPORTED_PLAN_FORMAT}",
+            fixturePlanVersion != null &&
+                fixturePlanVersion in NuxBundleManifest.MIN_SUPPORTED_PLAN_FORMAT..NuxBundleManifest.SUPPORTED_PLAN_FORMAT,
+        )
 
         val wireAnswers = vectors["wireAnswers"]!!.jsonObject
         assertTrue(SyncHex.decode(wireAnswers["currentEmptyHeldHex"]!!.jsonPrimitive.content)!!.isNotEmpty())

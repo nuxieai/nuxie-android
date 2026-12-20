@@ -1,5 +1,6 @@
 package ai.nuxie.sdk
 
+import ai.nuxie.nux.NuxHapticAdapter
 import ai.nuxie.sdk.billing.NuxiePurchaseDelegate
 import ai.nuxie.sdk.billing.PurchaseHandlingMode
 import ai.nuxie.sdk.network.HttpTransport
@@ -34,6 +35,12 @@ class NuxieConfiguration(val apiKey: String) {
      * Feature gating, event tracking, identity, and Google Play billing.
      */
     var experiencesEnabled: Boolean = true
+
+    /** Enables runtime haptic feedback for Primer `haptic` actions and `keyframes` `haptic` tracks (default: `true`). */
+    var hapticsEnabled: Boolean = true
+
+    /** Optional custom haptic adapter overriding the default Android vibration engine. */
+    var hapticAdapter: NuxHapticAdapter? = null
 
     /** Explicit test-host overrides. Production integrations should leave these unset. */
     val testingOverrides: NuxieTestingOverrides = NuxieTestingOverrides()

@@ -220,6 +220,8 @@ internal class NuxMachineSheetState {
         data object ExitTapped : Event()
         data object EngineDeadlineExpired : Event()
         data class Blocked(val blocked: Boolean) : Event()
+        /** Explicit host dismissal via `dismissPresented()`, closing with [NuxMachineCloseReason.DISMISSED]. */
+        data object ExplicitDismissRequested : Event()
     }
 
     sealed class Effect {
@@ -241,7 +243,10 @@ internal class NuxMachineSheetState {
         ) : Effect()
 
         data class Schedule(val momentMillis: Long?) : Effect()
-        data class Stop(val fault: NuxMachineEdgeFault?) : Effect()
+        data class Stop(
+            val fault: NuxMachineEdgeFault?,
+            val reason: NuxMachineCloseReason = if (fault != null) NuxMachineCloseReason.FAULT else NuxMachineCloseReason.CANCELLED,
+        ) : Effect()
         data object Release : Effect()
         data class Assets(val assets: NuxMachineAssets) : Effect()
         data object Refresh : Effect()
@@ -271,6 +276,20 @@ internal class NuxMachineSheetState {
 
     var blocked: Boolean = false
         private set
+
+    /**
+     * Tracks whether an authored `Dismiss` row was received prior to terminal `End` so
+     * multi-delivery dismissal flows (e.g. `Dismiss` followed by wake-driven `End`)
+     * classify as [NuxMachineCloseReason.DISMISSED] instead of [NuxMachineCloseReason.FINISHED].
+     */
+    private var receivedDismiss: Boolean = false
+
+    /**
+     * Tracks whether the host called `dismissPresented()` or the user completed a root
+     * sheet swipe-down, so a resulting `End(FINISHED)` (emitted without a `Dismiss` row)
+     * closes with [NuxMachineCloseReason.DISMISSED] and cancels `SessionAction` haptics.
+     */
+    private var explicitDismiss: Boolean = false
 
     val wantsPage: Boolean
         get() = record is Record.Open && cut(_wanted).isNotEmpty()
@@ -308,11 +327,11 @@ internal class NuxMachineSheetState {
                 when (val current = record) {
                     Record.NotStarted -> {
                         record = Record.Declined
-                        listOf(Effect.Stop(null))
+                        listOf(Effect.Stop(null, NuxMachineCloseReason.CANCELLED))
                     }
                     is Record.Open -> if (current.wakeAtMillis == null && _wanted.isEmpty() && _segments.isEmpty()) {
                         record = Record.Declined
-                        listOf(Effect.Stop(null))
+                        listOf(Effect.Stop(null, NuxMachineCloseReason.CANCELLED))
                     } else {
                         emptyList()
                     }
@@ -323,12 +342,42 @@ internal class NuxMachineSheetState {
                 if (record !is Record.Open) {
                     emptyList()
                 } else {
+                    val wasWantedEmpty = _wanted.isEmpty()
                     _wanted = report.shown.toList()
                     _closing.removeAll { gone -> report.shown.none { it.shown == gone } }
+                    val deliveryEnding = report.rows.firstNotNullOfOrNull {
+                        (it as? NuxMachineHostRow.End)?.ending
+                    }
+                    var sawDismiss = false
+                    var sawEnd = false
                     val effects = mutableListOf<Effect>()
                     for (row in report.rows) {
                         if (record !is Record.Open) break
+                        when (row) {
+                            is NuxMachineHostRow.Dismiss -> {
+                                // `nux-machine` synthesizes `Effect::Dismiss { reason: None }`
+                                // immediately before `Effect::End { reason: Ending::Exited }`
+                                // when `exit` runs while a screen is still open. Distinguish
+                                // that cleanup from authored `dismiss` so normal `exit` closes
+                                // with `FINISHED` (preserving committed action haptics like `"buzz"`).
+                                val isSynthesizedExitDismiss =
+                                    row.reason == null && deliveryEnding == NuxMachineEnding.EXITED
+                                if (!isSynthesizedExitDismiss) {
+                                    sawDismiss = true
+                                    receivedDismiss = true
+                                }
+                            }
+                            is NuxMachineHostRow.End -> sawEnd = true
+                            else -> Unit
+                        }
                         effects += perform(row)
+                    }
+                    // Clear dismissal latches only when genuinely resurfacing a fresh screen
+                    // after an empty/wake state (never on intervening non-empty deliveries
+                    // like `WakeAt` / `Assets` while a dismissal/swipe is in flight).
+                    if (wasWantedEmpty && report.shown.isNotEmpty() && !sawDismiss && !sawEnd) {
+                        receivedDismiss = false
+                        explicitDismiss = false
                     }
                     effects
                 }
@@ -376,6 +425,9 @@ internal class NuxMachineSheetState {
                 emptyList()
             } else {
                 val sheet = _segments[idx].bottom.shown
+                if (idx == 0) {
+                    explicitDismiss = true
+                }
                 _segments.subList(idx, _segments.size).clear()
                 took(sheet, NuxMachineSwipeGesture.DOWN)
             }
@@ -418,6 +470,9 @@ internal class NuxMachineSheetState {
         }
         is Event.SwipeDelivered -> {
             _closing.removeAll { it == event.shown }
+            if (record is Record.Open && _wanted.any { it.shown == event.shown }) {
+                explicitDismiss = false
+            }
             emptyList()
         }
         is Event.WakeTaken -> {
@@ -452,6 +507,12 @@ internal class NuxMachineSheetState {
             } else {
                 emptyList()
             }
+        }
+        Event.ExplicitDismissRequested -> {
+            if (record is Record.Open) {
+                explicitDismiss = true
+            }
+            emptyList()
         }
     }
 
@@ -528,7 +589,12 @@ internal class NuxMachineSheetState {
         is NuxMachineHostRow.End -> {
             record = Record.Ended
             _wanted = emptyList()
-            listOf(Effect.Schedule(null), Effect.Stop(null))
+            val closeReason = if (explicitDismiss || receivedDismiss) {
+                NuxMachineCloseReason.DISMISSED
+            } else {
+                NuxMachineCloseReason.FINISHED
+            }
+            listOf(Effect.Schedule(null), Effect.Stop(null, closeReason))
         }
         is NuxMachineHostRow.Assets -> {
             assets = row.assets
@@ -541,7 +607,7 @@ internal class NuxMachineSheetState {
         Record.NotStarted, is Record.Open -> {
             record = Record.Faulted(fault)
             _wanted = emptyList()
-            listOf(Effect.Schedule(null), Effect.Stop(fault))
+            listOf(Effect.Schedule(null), Effect.Stop(fault, NuxMachineCloseReason.FAULT))
         }
     }
 

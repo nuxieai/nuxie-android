@@ -269,6 +269,7 @@ class NuxFragment : Fragment() {
         val persistenceFile: File?,
         val appDisabled: Boolean,
         val storeDisabled: Boolean,
+        val hapticsEnabled: Boolean,
     )
 
     private fun mergeRestoredConfiguration(
@@ -290,6 +291,7 @@ class NuxFragment : Fragment() {
         persistenceFile = current.persistenceFile ?: restored.persistenceFile,
         app = if (!explicitlyBoundAdapters && restored.appDisabled) null else current.app,
         store = if (!explicitlyBoundAdapters && restored.storeDisabled) null else current.store,
+        hapticsEnabled = if (!current.hapticsEnabled) false else restored.hapticsEnabled,
     )
 
     companion object {
@@ -313,6 +315,7 @@ class NuxFragment : Fragment() {
         private const val ARG_CONFIG_START_ARGS = "nux.config.start_args"
         private const val ARG_CONFIG_PRESENTATION_MODE = "nux.config.presentation_mode"
         private const val ARG_CONFIG_COLOR_SCHEME = "nux.config.color_scheme"
+        private const val ARG_CONFIG_HAPTICS_ENABLED = "nux.config.haptics_enabled"
         private const val ARG_CONFIG_PERSISTENCE_PATH = "nux.config.persistence_path"
         private const val ARG_CONFIG_APP_DISABLED = "nux.config.app_disabled"
         private const val ARG_CONFIG_STORE_DISABLED = "nux.config.store_disabled"
@@ -416,6 +419,7 @@ class NuxFragment : Fragment() {
             bundle.putString(ARG_CONFIG_PERSISTENCE_PATH, configuration.persistenceFile?.path)
             bundle.putBoolean(ARG_CONFIG_APP_DISABLED, configuration.app == null)
             bundle.putBoolean(ARG_CONFIG_STORE_DISABLED, configuration.store == null)
+            bundle.putBoolean(ARG_CONFIG_HAPTICS_ENABLED, configuration.hapticsEnabled)
         }
 
         private fun writeScalarMapToBundle(target: Bundle, bundleKey: String, values: Map<String, NuxValue>) {
@@ -507,6 +511,7 @@ class NuxFragment : Fragment() {
             val persistenceFile = bundle.getString(ARG_CONFIG_PERSISTENCE_PATH)?.let(::File)
             val appDisabled = bundle.getBoolean(ARG_CONFIG_APP_DISABLED, false)
             val storeDisabled = bundle.getBoolean(ARG_CONFIG_STORE_DISABLED, false)
+            val hapticsEnabled = bundle.getBoolean(ARG_CONFIG_HAPTICS_ENABLED, true)
             return source to RestoredConfigFields(
                 startEvent = startEvent,
                 startArguments = startArguments,
@@ -515,6 +520,7 @@ class NuxFragment : Fragment() {
                 persistenceFile = persistenceFile,
                 appDisabled = appDisabled,
                 storeDisabled = storeDisabled,
+                hapticsEnabled = hapticsEnabled,
             )
         }
 

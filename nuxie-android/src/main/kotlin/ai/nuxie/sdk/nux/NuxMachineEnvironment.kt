@@ -50,6 +50,7 @@ internal data class NuxMachineEnvironment(
     val reduceTransparency: Boolean = false,
     val locale: String = defaultLocaleTag(),
     val platform: String = PLATFORM_ANDROID,
+    val supportsHaptics: Boolean = false,
 ) {
     companion object {
         const val PLATFORM_ANDROID: String = "android"
@@ -65,6 +66,7 @@ internal data class NuxMachineEnvironment(
             platformControls: Boolean = true,
             locale: String = defaultLocaleTag(),
             platform: String = PLATFORM_ANDROID,
+            supportsHaptics: Boolean = false,
         ): NuxMachineEnvironment {
             val scale = if (fontScale.isFinite() && fontScale > 0.0) fontScale else 1.0
             val styles = NuxMachineTextStyle.entries
@@ -80,6 +82,7 @@ internal data class NuxMachineEnvironment(
                 reduceTransparency = reduceTransparency,
                 locale = locale,
                 platform = platform,
+                supportsHaptics = supportsHaptics,
             )
         }
 
@@ -90,6 +93,7 @@ internal data class NuxMachineEnvironment(
             reducesTransparency: Boolean? = null,
             platformControls: Boolean = true,
             locale: String? = null,
+            supportsHaptics: Boolean? = null,
         ): NuxMachineEnvironment {
             val config = context.resources.configuration
             val dark = when (colorSchemeMode) {
@@ -107,6 +111,7 @@ internal data class NuxMachineEnvironment(
             val reducedMotion = reducesMotion ?: readSystemReduceMotion(context)
             val reducedTransparency = reducesTransparency ?: readSystemReduceTransparency(context)
             val resolvedLocale = locale ?: readLocaleTag(config)
+            val resolvedHaptics = supportsHaptics ?: NuxAndroidHaptics.hasVibrator(context)
             return default(
                 dark = dark,
                 fontScale = fontScale,
@@ -116,6 +121,7 @@ internal data class NuxMachineEnvironment(
                 platformControls = platformControls,
                 locale = resolvedLocale,
                 platform = PLATFORM_ANDROID,
+                supportsHaptics = resolvedHaptics,
             )
         }
 

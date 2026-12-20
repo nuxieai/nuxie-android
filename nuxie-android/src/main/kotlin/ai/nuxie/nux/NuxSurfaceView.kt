@@ -5,10 +5,12 @@ import ai.nuxie.sdk.nux.AndroidNuxFrameLoop
 import ai.nuxie.sdk.nux.AndroidNuxPageSurfaceView
 import ai.nuxie.sdk.nux.AndroidNuxPlatformFonts
 import ai.nuxie.sdk.nux.AndroidNuxSegmentHost
+import ai.nuxie.sdk.nux.NuxAndroidHaptics
 import ai.nuxie.sdk.nux.NuxClock
 import ai.nuxie.sdk.nux.NuxMachineEdge
 import ai.nuxie.sdk.nux.NuxMachineEdgeFault
 import ai.nuxie.sdk.nux.NuxMachineEdgeReport
+import ai.nuxie.sdk.nux.NuxMachineEnding
 import ai.nuxie.sdk.nux.NuxMachineEnvironment
 import ai.nuxie.sdk.nux.NuxMachineError
 import ai.nuxie.sdk.nux.NuxMachineHostRow
@@ -746,6 +748,12 @@ internal class NuxStandalonePresentationController(
                         workDispatcher = workDispatcher,
                         scheduleOnPresenter = { work -> createdPresenter.scheduleEdgeTurn(work) },
                         trustsNativeShaders = loadedBundle.trustsNativeShaders,
+                        haptics = NuxAndroidHaptics.createActuator(
+                            context = appContext,
+                            hapticsEnabled = configuration.hapticsEnabled,
+                            adapter = configuration.hapticAdapter,
+                            viewProvider = { hostActivity?.window?.peekDecorView() },
+                        ),
                         callHandler = router.makeMachineCallHandler(
                             allowsHostExterns = loadedBundle.allowsHostExterns,
                         ),
@@ -956,14 +964,21 @@ internal class NuxStandalonePresentationController(
         synchronized(stateLock) {
             when (report) {
                 is NuxMachineEdgeReport.Delivered -> {
+                    val deliveryEnding = report.rows.firstNotNullOfOrNull {
+                        (it as? NuxMachineHostRow.End)?.ending
+                    }
                     var sawDismiss = false
                     var sawEnd = false
                     for (row in report.rows) {
                         when (row) {
                             is NuxMachineHostRow.Dismiss -> {
-                                sawDismiss = true
-                                receivedDismissRow = true
-                                machineDismissReason = row.reason
+                                val isSynthesizedExitDismiss =
+                                    row.reason == null && deliveryEnding == NuxMachineEnding.EXITED
+                                if (!isSynthesizedExitDismiss) {
+                                    sawDismiss = true
+                                    receivedDismissRow = true
+                                    machineDismissReason = row.reason
+                                }
                             }
                             is NuxMachineHostRow.End -> {
                                 sawEnd = true

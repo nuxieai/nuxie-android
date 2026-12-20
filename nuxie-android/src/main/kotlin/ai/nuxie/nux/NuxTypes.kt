@@ -175,6 +175,10 @@ data class NuxConfiguration @JvmOverloads constructor(
     val sendHandlers: Map<NuxExternKey, NuxExternHandler> = emptyMap(),
     /** Custom handlers for client `source` externs keyed by `(library, name)`. */
     val sourceHandlers: Map<NuxExternKey, NuxExternHandler> = emptyMap(),
+    /** Enables runtime haptic feedback for Primer `haptic` actions and `keyframes` `haptic` tracks (default: `true`). */
+    val hapticsEnabled: Boolean = true,
+    /** Optional custom haptic adapter overriding the default Android vibration engine. */
+    val hapticAdapter: NuxHapticAdapter? = null,
     /** Optional terminal outcome callback invoked once when the experience finishes. */
     val onOutcome: ((NuxOutcome) -> Unit)? = null,
 )

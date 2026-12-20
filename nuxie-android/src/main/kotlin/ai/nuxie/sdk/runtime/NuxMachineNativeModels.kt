@@ -63,6 +63,7 @@ internal const val NUX_MACHINE_ROW_NOTE = 8
 internal const val NUX_MACHINE_ROW_HAND_OVER = 9
 internal const val NUX_MACHINE_ROW_SAVE = 10
 internal const val NUX_MACHINE_ROW_OPEN_WEB_SURFACE = 11
+internal const val NUX_MACHINE_ROW_HAPTIC = 12
 
 // Entry surfaces matching NUX_MACHINE_ENTRY_SURFACE_*.
 internal const val NUX_MACHINE_ENTRY_SURFACE_CLIENT = 0
@@ -226,6 +227,8 @@ internal class NativeMachineEffect(
     val webQuery: String? = null,
     val webParamNames: Array<String> = emptyArray(),
     val webParamValues: Array<String> = emptyArray(),
+    val hapticPreset: String? = null,
+    val hapticIntensity: Float = 0f,
 )
 
 internal data class NativeMachineDetent(
@@ -754,6 +757,11 @@ internal sealed class NuxieMachineEffectRow {
         val params: Map<String, String>,
         val persistedState: List<NuxMachineValue.NamedField>,
     ) : NuxieMachineEffectRow()
+
+    data class Haptic(
+        val preset: String,
+        val intensity: Float,
+    ) : NuxieMachineEffectRow()
 }
 
 internal fun NativeMachineSceneObject.toSceneObject(): NuxieSceneObject = NuxieSceneObject(
@@ -914,5 +922,9 @@ internal fun NativeMachineEffect.toEffectRow(): NuxieMachineEffectRow? = when (k
             persistedState = decodeMachineArguments(arguments),
         )
     }
+    NUX_MACHINE_ROW_HAPTIC -> NuxieMachineEffectRow.Haptic(
+        preset = hapticPreset.orEmpty(),
+        intensity = hapticIntensity,
+    )
     else -> null
 }

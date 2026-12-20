@@ -182,6 +182,7 @@ internal interface NuxMachineNativeApi {
         reduceMotion: Boolean,
         localeUtf8: ByteArray,
         platformUtf8: ByteArray,
+        supportsHaptics: Boolean,
         nowMillis: Long,
     ): Int
 
@@ -586,6 +587,7 @@ internal object JniNuxMachineNativeApi : NuxMachineNativeApi {
         reduceMotion: Boolean,
         localeUtf8: ByteArray,
         platformUtf8: ByteArray,
+        supportsHaptics: Boolean,
         nowMillis: Long,
     ): Int = NuxMachineNativeBridge.nativeSetEnvironment(
         handle,
@@ -597,6 +599,7 @@ internal object JniNuxMachineNativeApi : NuxMachineNativeApi {
         reduceMotion,
         localeUtf8,
         platformUtf8,
+        supportsHaptics,
         nowMillis,
     )
 
@@ -1506,6 +1509,7 @@ internal class NuxMachineNativeSession internal constructor(
             reduceMotion = environment.reduceMotion,
             localeUtf8 = environment.locale.encodeToByteArray(),
             platformUtf8 = environment.platform.encodeToByteArray(),
+            supportsHaptics = environment.supportsHaptics,
             nowMillis = nowMillis,
         )
         val rows = finishDeliveryStatus(status, "setEnvironment")

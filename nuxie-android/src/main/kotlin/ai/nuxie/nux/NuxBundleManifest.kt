@@ -66,6 +66,7 @@ data class NuxManifestClientResource(
 data class NuxManifestCapabilities(
     val clientExterns: List<NuxManifestExtern> = emptyList(),
     val entryEvents: List<NuxManifestEntryEvent> = emptyList(),
+    val hasHaptics: Boolean = false,
     val hasModel3d: Boolean = false,
     val hasNativeShaders: Boolean = false,
     val hasScripts: Boolean = false,
@@ -106,7 +107,7 @@ data class NuxBundleManifest(
     fun asset(path: String): NuxManifestAsset? = assetsByPath[path]
 
     /**
-     * Enforces runtime compatibility (`planFormat == 33`, `engineApi <= 4`) and
+     * Enforces runtime compatibility (`planFormat in 33..35`, `engineApi <= 4`) and
      * signed trust policy constraints (`bundleId`, `minimumVersion`, `expiresAt`).
      */
     fun validatePolicy(
@@ -120,7 +121,7 @@ data class NuxBundleManifest(
             throw NuxError.InvalidTrustPolicy("clockSkewToleranceMillis must be non-negative")
         }
         val requiredPlanFormat = minRuntime?.planFormat
-        if (requiredPlanFormat != null && requiredPlanFormat != SUPPORTED_PLAN_FORMAT) {
+        if (requiredPlanFormat != null && requiredPlanFormat !in MIN_SUPPORTED_PLAN_FORMAT..SUPPORTED_PLAN_FORMAT) {
             throw NuxError.UnsupportedPlanFormat(
                 required = requiredPlanFormat,
                 supported = SUPPORTED_PLAN_FORMAT,
@@ -159,7 +160,8 @@ data class NuxBundleManifest(
 
     companion object {
         const val SUPPORTED_SCHEMA = "nux.bundle.v2"
-        const val SUPPORTED_PLAN_FORMAT = 33
+        const val MIN_SUPPORTED_PLAN_FORMAT = 33
+        const val SUPPORTED_PLAN_FORMAT = 35
         const val SUPPORTED_ENGINE_API = 4
         const val MAX_MANIFEST_BYTES = 1024 * 1024
         const val MAX_FILE_BYTES = 32L * 1024L * 1024L
@@ -307,7 +309,7 @@ data class NuxBundleManifest(
             )
         }
 
-        /** Validates that [planBytes] begins with the `"PRMP"` format-33 header. */
+        /** Validates that [planBytes] begins with the `"PRMP"` header in `33..35`. */
         internal fun validatePlanHeader(planBytes: ByteArray) {
             if (planBytes.size < PLAN_PREFIX_LENGTH) {
                 throw NuxError.InvalidManifest("plan.bin is shorter than 6-byte PRMP header")
@@ -318,7 +320,7 @@ data class NuxBundleManifest(
                 }
             }
             val formatVersion = (planBytes[4].toInt() and 0xFF) or ((planBytes[5].toInt() and 0xFF) shl 8)
-            if (formatVersion != SUPPORTED_PLAN_FORMAT) {
+            if (formatVersion !in MIN_SUPPORTED_PLAN_FORMAT..SUPPORTED_PLAN_FORMAT) {
                 throw NuxError.UnsupportedPlanFormat(
                     required = formatVersion,
                     supported = SUPPORTED_PLAN_FORMAT,
@@ -582,6 +584,7 @@ data class NuxBundleManifest(
             return NuxManifestCapabilities(
                 clientExterns = clientExterns,
                 entryEvents = entryEvents,
+                hasHaptics = optBool("hasHaptics"),
                 hasModel3d = optBool("hasModel3d"),
                 hasNativeShaders = optBool("hasNativeShaders"),
                 hasScripts = optBool("hasScripts"),
