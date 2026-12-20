@@ -189,7 +189,7 @@ class NuxAdaptersAndRouterTest {
         val postNotif = setOf("android.permission.POST_NOTIFICATIONS")
         assertEquals(NuxPermissionStatus.GRANTED, makeAdapter(34, grantedPermissions = postNotif, enabled = true).notificationStatus())
         assertEquals(NuxPermissionStatus.DENIED, makeAdapter(34, grantedPermissions = postNotif, enabled = false).notificationStatus())
-        assertEquals(NuxPermissionStatus.PROMPT, makeAdapter(34, enabled = false).notificationStatus())
+        assertEquals(NuxPermissionStatus(NuxPermissionState.PROMPT, canPrompt = false), makeAdapter(34, enabled = false).notificationStatus())
         assertEquals(NuxPermissionStatus.GRANTED, makeAdapter(32, enabled = true).notificationStatus())
         assertEquals(NuxPermissionStatus.DENIED, makeAdapter(32, enabled = false).notificationStatus())
         assertEquals(NuxPermissionStatus.UNKNOWN, makeAdapter(23, enabled = null).notificationStatus())
@@ -208,6 +208,11 @@ class NuxAdaptersAndRouterTest {
             NuxLocationPermissionStatus(NuxLocationPermissionState.WHEN_IN_USE, NuxLocationAccuracy.APPROXIMATE, false),
             makeAdapter(34, grantedPermissions = setOf("android.permission.ACCESS_COARSE_LOCATION"), enabled = true).locationStatus(),
         )
+        // API 28: foreground location grants background location implicitly -> ALWAYS
+        assertEquals(
+            NuxLocationPermissionStatus(NuxLocationPermissionState.ALWAYS, NuxLocationAccuracy.PRECISE, false),
+            makeAdapter(28, grantedPermissions = setOf("android.permission.ACCESS_FINE_LOCATION"), enabled = true).locationStatus(),
+        )
         assertEquals(
             NuxPermissionStatus.GRANTED,
             makeAdapter(34, enabled = true).photosAddOnlyStatus(),
@@ -215,6 +220,14 @@ class NuxAdaptersAndRouterTest {
         assertEquals(
             NuxPermissionStatus.UNKNOWN,
             makeAdapter(34, enabled = true, manifestPermissions = emptySet()).cameraStatus(),
+        )
+        assertEquals(
+            NuxPermissionStatus.UNKNOWN,
+            makeAdapter(34, enabled = true, manifestPermissions = emptySet()).exactAlarmStatus(),
+        )
+        assertEquals(
+            NuxPermissionStatus.UNKNOWN,
+            makeAdapter(34, enabled = true, manifestPermissions = emptySet()).batteryOptimizationStatus(),
         )
     }
 

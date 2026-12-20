@@ -497,7 +497,7 @@ class NuxDefaultAppAdapter internal constructor(
             permissionGrantedProvider(context, ACCESS_BACKGROUND_LOCATION)
         if (fine || coarse) {
             val accuracy = if (fine) NuxLocationAccuracy.PRECISE else NuxLocationAccuracy.APPROXIMATE
-            val state = if (background && sdkIntProvider() >= 29) {
+            val state = if (background) {
                 NuxLocationPermissionState.ALWAYS
             } else {
                 NuxLocationPermissionState.WHEN_IN_USE
@@ -610,6 +610,9 @@ class NuxDefaultAppAdapter internal constructor(
     override suspend fun exactAlarmStatus(): NuxPermissionStatus {
         val context = contextProvider() ?: return NuxPermissionStatus.UNKNOWN
         if (sdkIntProvider() < 31) return NuxPermissionStatus.GRANTED
+        if (!hasAnyManifestPermission(context, listOf(SCHEDULE_EXACT_ALARM, USE_EXACT_ALARM))) {
+            return NuxPermissionStatus.UNKNOWN
+        }
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
             ?: return NuxPermissionStatus.UNKNOWN
         val allowed = runCatching {
@@ -619,13 +622,24 @@ class NuxDefaultAppAdapter internal constructor(
     }
 
     override suspend fun requestExactAlarmPermission(): NuxPermissionStatus {
+        val context = contextProvider() ?: return NuxPermissionStatus.UNKNOWN
         if (sdkIntProvider() < 31) return NuxPermissionStatus.GRANTED
-        openAppSettings(NuxAppSettingsSection.ALARMS)
+        if (!hasAnyManifestPermission(context, listOf(SCHEDULE_EXACT_ALARM, USE_EXACT_ALARM))) {
+            return NuxPermissionStatus.UNKNOWN
+        }
+        val current = exactAlarmStatus()
+        if (current.state == NuxPermissionState.GRANTED) return current
+        val activity = NuxActivityResultBridge.findComponentActivity(context) ?: return NuxPermissionStatus.UNKNOWN
+        if (!hasMainLooper()) return NuxPermissionStatus.UNKNOWN
+        NuxActivityResultBridge.launchForReturn(activity, buildSettingsIntent(context, NuxAppSettingsSection.ALARMS))
         return exactAlarmStatus()
     }
 
     override suspend fun batteryOptimizationStatus(): NuxPermissionStatus {
         val context = contextProvider() ?: return NuxPermissionStatus.UNKNOWN
+        if (!hasAnyManifestPermission(context, listOf(REQUEST_IGNORE_BATTERY_OPTIMIZATIONS))) {
+            return NuxPermissionStatus.UNKNOWN
+        }
         val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
             ?: return NuxPermissionStatus.UNKNOWN
         val ignoring = runCatching {
@@ -635,12 +649,23 @@ class NuxDefaultAppAdapter internal constructor(
     }
 
     override suspend fun requestIgnoreBatteryOptimizations(): NuxPermissionStatus {
-        openAppSettings(NuxAppSettingsSection.BATTERY)
+        val context = contextProvider() ?: return NuxPermissionStatus.UNKNOWN
+        if (!hasAnyManifestPermission(context, listOf(REQUEST_IGNORE_BATTERY_OPTIMIZATIONS))) {
+            return NuxPermissionStatus.UNKNOWN
+        }
+        val current = batteryOptimizationStatus()
+        if (current.state == NuxPermissionState.GRANTED) return current
+        val activity = NuxActivityResultBridge.findComponentActivity(context) ?: return NuxPermissionStatus.UNKNOWN
+        if (!hasMainLooper()) return NuxPermissionStatus.UNKNOWN
+        NuxActivityResultBridge.launchForReturn(activity, buildSettingsIntent(context, NuxAppSettingsSection.BATTERY))
         return batteryOptimizationStatus()
     }
 
     override suspend fun usageAccessStatus(): NuxPermissionStatus {
         val context = contextProvider() ?: return NuxPermissionStatus.UNKNOWN
+        if (!hasAnyManifestPermission(context, listOf(PACKAGE_USAGE_STATS))) {
+            return NuxPermissionStatus.UNKNOWN
+        }
         val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager
             ?: return NuxPermissionStatus.UNKNOWN
         val mode = runCatching {
@@ -656,19 +681,47 @@ class NuxDefaultAppAdapter internal constructor(
     }
 
     override suspend fun requestUsageAccessPermission(): NuxPermissionStatus {
-        openAppSettings(NuxAppSettingsSection.USAGE)
+        val context = contextProvider() ?: return NuxPermissionStatus.UNKNOWN
+        if (!hasAnyManifestPermission(context, listOf(PACKAGE_USAGE_STATS))) {
+            return NuxPermissionStatus.UNKNOWN
+        }
+        val current = usageAccessStatus()
+        if (current.state == NuxPermissionState.GRANTED) return current
+        val activity = NuxActivityResultBridge.findComponentActivity(context) ?: return NuxPermissionStatus.UNKNOWN
+        if (!hasMainLooper()) return NuxPermissionStatus.UNKNOWN
+        NuxActivityResultBridge.launchForReturn(activity, buildSettingsIntent(context, NuxAppSettingsSection.USAGE))
         return usageAccessStatus()
     }
 
     override suspend fun overlayStatus(): NuxPermissionStatus {
         val context = contextProvider() ?: return NuxPermissionStatus.UNKNOWN
+        if (!hasAnyManifestPermission(context, listOf(SYSTEM_ALERT_WINDOW))) {
+            return NuxPermissionStatus.UNKNOWN
+        }
         val allowed = runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false)
         return if (allowed) NuxPermissionStatus.GRANTED else NuxPermissionStatus.DENIED
     }
 
     override suspend fun requestOverlayPermission(): NuxPermissionStatus {
-        openAppSettings(NuxAppSettingsSection.OVERLAY)
+        val context = contextProvider() ?: return NuxPermissionStatus.UNKNOWN
+        if (!hasAnyManifestPermission(context, listOf(SYSTEM_ALERT_WINDOW))) {
+            return NuxPermissionStatus.UNKNOWN
+        }
+        val current = overlayStatus()
+        if (current.state == NuxPermissionState.GRANTED) return current
+        val activity = NuxActivityResultBridge.findComponentActivity(context) ?: return NuxPermissionStatus.UNKNOWN
+        if (!hasMainLooper()) return NuxPermissionStatus.UNKNOWN
+        NuxActivityResultBridge.launchForReturn(activity, buildSettingsIntent(context, NuxAppSettingsSection.OVERLAY))
         return overlayStatus()
+    }
+
+    private fun hasAnyManifestPermission(context: Context, permissions: List<String>): Boolean {
+        val declared = manifestPermissionsProvider(context) ?: return true
+        val ok = permissions.any { it in declared }
+        if (!ok) {
+            NuxieLog.w(LOG_TAG, "Missing manifest <uses-permission> declaration for $permissions")
+        }
+        return ok
     }
 
     private fun checkSimpleRuntime(permissions: List<String>): NuxPermissionStatus {
@@ -678,7 +731,14 @@ class NuxDefaultAppAdapter internal constructor(
 
     private suspend fun requestSimpleRuntime(permissions: List<String>): NuxPermissionStatus {
         val context = contextProvider() ?: return NuxPermissionStatus.UNKNOWN
-        requestRuntimePermissions(context, permissions)
+        val current = runtimePermissionStatus(context, permissions)
+        if (current.state == NuxPermissionState.GRANTED || current.state == NuxPermissionState.UNKNOWN) {
+            return current
+        }
+        val launched = requestRuntimePermissions(context, permissions)
+        if (!launched) {
+            return NuxPermissionStatus.UNKNOWN
+        }
         return runtimePermissionStatus(context, permissions)
     }
 
@@ -703,11 +763,12 @@ class NuxDefaultAppAdapter internal constructor(
         }
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val activity = NuxActivityResultBridge.findActivity(context)
+        val canLaunchPrompt = NuxActivityResultBridge.findComponentActivity(context) != null
         val anyRequestedBefore = effective.any { prefs.getBoolean("asked_$it", false) }
         if (!anyRequestedBefore) {
-            return NuxPermissionStatus.PROMPT
+            return NuxPermissionStatus(NuxPermissionState.PROMPT, canPrompt = canLaunchPrompt)
         }
-        val canPrompt = activity != null && effective.any {
+        val canPrompt = canLaunchPrompt && activity != null && effective.any {
             !permissionGrantedProvider(context, it) &&
                 ActivityCompat.shouldShowRequestPermissionRationale(activity, it)
         }
@@ -718,27 +779,34 @@ class NuxDefaultAppAdapter internal constructor(
         context: Context,
         permissions: List<String>,
         requireAllManifest: Boolean = true,
-    ) {
+    ): Boolean {
         val declared = manifestPermissionsProvider(context)
         val effective = if (declared != null) {
             val present = permissions.filter { it in declared }
             if (present.isEmpty() || (requireAllManifest && present.size != permissions.size)) {
                 NuxieLog.w(LOG_TAG, "Skipping prompt: missing manifest <uses-permission> for $permissions")
-                return
+                return false
             }
             present
         } else {
             permissions
         }
-        val activity = NuxActivityResultBridge.findComponentActivity(context) ?: return
-        if (!hasMainLooper()) return
+        val activity = NuxActivityResultBridge.findComponentActivity(context)
+        if (activity == null || !hasMainLooper()) {
+            NuxieLog.w(LOG_TAG, "Cannot prompt for $effective without a ComponentActivity host")
+            return false
+        }
+        val grants = NuxActivityResultBridge.requestPermissions(activity, effective.toTypedArray())
+        if (grants.isEmpty()) {
+            return false
+        }
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().apply {
-            for (perm in effective) {
+            for (perm in grants.keys) {
                 putBoolean("asked_$perm", true)
             }
         }.apply()
-        NuxActivityResultBridge.requestPermissions(activity, effective.toTypedArray())
+        return true
     }
 
     private fun mapLimited(status: NuxPermissionStatus): NuxLimitedPermissionStatus = when (status.state) {
@@ -821,6 +889,12 @@ class NuxDefaultAppAdapter internal constructor(
         private const val BLUETOOTH_SCAN = "android.permission.BLUETOOTH_SCAN"
         private const val BLUETOOTH_CONNECT = "android.permission.BLUETOOTH_CONNECT"
         private const val ACTIVITY_RECOGNITION = "android.permission.ACTIVITY_RECOGNITION"
+        private const val SCHEDULE_EXACT_ALARM = "android.permission.SCHEDULE_EXACT_ALARM"
+        private const val USE_EXACT_ALARM = "android.permission.USE_EXACT_ALARM"
+        private const val REQUEST_IGNORE_BATTERY_OPTIMIZATIONS =
+            "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
+        private const val PACKAGE_USAGE_STATS = "android.permission.PACKAGE_USAGE_STATS"
+        private const val SYSTEM_ALERT_WINDOW = "android.permission.SYSTEM_ALERT_WINDOW"
 
         /**
          * Validates a link URL string for `nux/app`'s `open_link(url)` extern.
