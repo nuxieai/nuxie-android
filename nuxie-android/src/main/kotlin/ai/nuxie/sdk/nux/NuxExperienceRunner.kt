@@ -1,5 +1,6 @@
 package ai.nuxie.sdk.nux
 
+import ai.nuxie.nux.NuxHapticAdapter
 import ai.nuxie.sdk.events.JsonValueConverter
 import ai.nuxie.sdk.logging.NuxieLog
 import ai.nuxie.sdk.webfunnel.WebReturnMode

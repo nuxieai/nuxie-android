@@ -158,6 +158,7 @@ typedef struct NuxMachineEnvironment {
   bool reduce_motion;
   NuxMachineStr locale;
   NuxMachineStr platform;
+  bool supports_haptics;
 } NuxMachineEnvironment;
 typedef struct NuxMachinePlace {
   uint32_t struct_size;
@@ -167,6 +168,7 @@ typedef struct NuxMachinePlace {
   double inset_left;
   double width;
   double height;
+  double keyboard_inset_height;
 } NuxMachinePlace;
 enum {
   NUX_MACHINE_OK = 0,
@@ -219,6 +221,7 @@ enum {
   NUX_MACHINE_ROW_HAND_OVER = 9,
   NUX_MACHINE_ROW_SAVE = 10,
   NUX_MACHINE_ROW_OPEN_WEB_SURFACE = 11,
+  NUX_MACHINE_ROW_HAPTIC = 12,
 };
 enum {
   NUX_MACHINE_ENTRY_SURFACE_CLIENT = 0,
@@ -486,6 +489,10 @@ uint32_t nux_machine_effect_wake_at(const NuxMachineSession *session, size_t ind
 uint32_t nux_machine_effect_end(const NuxMachineSession *session, size_t index, uint32_t *out_reason,
                                 bool *out_has_fault, NuxMachineStr *out_fault);
 uint32_t nux_machine_effect_note(const NuxMachineSession *session, size_t index, uint32_t *out_kind);
+uint32_t nux_machine_effect_haptic_preset(const NuxMachineSession *session, size_t index,
+                                          NuxMachineStr *out_preset);
+uint32_t nux_machine_effect_haptic_intensity(const NuxMachineSession *session, size_t index,
+                                             float *out_intensity);
 uint32_t nux_machine_record_open(const NuxMachineSession *session, bool *out_open);
 uint32_t nux_machine_is_waiting_web_surface(const NuxMachineSession *session, bool *out_waiting);
 uint32_t nux_machine_top_route(const NuxMachineSession *session, bool *out_has_route,
@@ -602,6 +609,10 @@ typedef struct NuxMachineIsland {
   uint64_t field_created_id;
   uint64_t placeholder_created_id;
   uint8_t control_kind;
+  uint8_t _reserved_control_pad[7];
+  bool autofocus;
+  uint8_t autocomplete;
+  uint8_t return_key;
 } NuxMachineIsland;
 typedef struct NuxMachineDrawnField {
   uint32_t struct_size;
@@ -612,6 +623,9 @@ typedef struct NuxMachineDrawnField {
   uint32_t kind;
   uint64_t field_created_id;
   uint64_t placeholder_created_id;
+  bool autofocus;
+  uint8_t autocomplete;
+  uint8_t return_key;
 } NuxMachineDrawnField;
 typedef struct NuxMachineIslandState {
   uint32_t struct_size;

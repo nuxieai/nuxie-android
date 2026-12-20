@@ -1,5 +1,6 @@
 package ai.nuxie.sdk.core
 
+import ai.nuxie.nux.NuxHapticAdapter
 import ai.nuxie.sdk.LogLevel
 import ai.nuxie.sdk.NuxieEnvironment
 import ai.nuxie.sdk.billing.AndroidTestStoreChoices
@@ -100,6 +101,8 @@ internal class NuxieCore(
     purchaseHandlingMode: PurchaseHandlingMode = PurchaseHandlingMode.NUXIE_MANAGED,
     val testStoreEnabled: Boolean = false,
     val experiencesEnabled: Boolean = true,
+    val hapticsEnabled: Boolean = true,
+    val hapticAdapter: NuxHapticAdapter? = null,
     apiEndpointOverride: URL? = null,
     webApiEndpointOverride: URL? = null,
     customStoragePath: File? = null,
@@ -280,6 +283,8 @@ internal class NuxieCore(
                     addressRouter = addressRouter,
                     sharedRenderer = sharedVulkanRenderer,
                     startupMetrics = startupMetrics,
+                    hapticsEnabled = hapticsEnabled,
+                    hapticAdapter = hapticAdapter,
                 )
             }
     }

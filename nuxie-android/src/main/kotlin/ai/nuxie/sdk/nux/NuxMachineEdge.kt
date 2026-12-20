@@ -1,5 +1,6 @@
 package ai.nuxie.sdk.nux
 
+import ai.nuxie.nux.NuxHapticAdapter
 import ai.nuxie.sdk.logging.NuxieLog
 import ai.nuxie.sdk.runtime.NuxMachineNativeAvailability
 import ai.nuxie.sdk.runtime.NuxMachineNativeSession
@@ -180,6 +181,7 @@ internal class NuxMachineEdge(
     private val onPromotePresentingAssets: ((Set<String>?) -> Unit)? = null,
     private val trustsNativeShaders: Boolean = false,
     private val scene3dAudio: Scene3dAudioPlayer = Scene3dAudioPlayer(cacheDirectory = videoCacheDirectory),
+    private val haptics: NuxHapticActuator = NoOpNuxHapticActuator,
     private val callHandler: (suspend (NuxMachineCall) -> NuxMachineReply?)? = null,
     private val renderPages: Boolean = true,
     private val onOpenWebSurface: (suspend (NuxWebSurfaceOpenRequest) -> Boolean)? = null,
@@ -208,6 +210,7 @@ internal class NuxMachineEdge(
         var lastRenderedOrder: Long = 0L
         var hasSteppedOnce: Boolean = false
         val activeAudioKeys: MutableSet<Scene3dAudioVoiceKey> = LinkedHashSet()
+        val hapticPlayerId: Long = NEXT_HAPTIC_PLAYER_ID.incrementAndGet()
         private val resolvedTypefaces = HashMap<Int, Typeface?>()
 
         internal fun typefaceFor(
@@ -2129,7 +2132,9 @@ internal class NuxMachineEdge(
         flushDisk()
     }
 
-    override suspend fun close() {
+    override suspend fun close() = close(NuxMachineCloseReason.CANCELLED)
+
+    override suspend fun close(reason: NuxMachineCloseReason) {
         var uiCallbacks: List<DeferredUiCallback> = emptyList()
         val alreadyClosed = try {
             withContext(NonCancellable) {
@@ -2153,6 +2158,7 @@ internal class NuxMachineEdge(
                             detachedSurfaces.clear()
                             scene3dAudio.release()
                             val failedDetachRenderer = closeAllPagesAndSurfaces()
+                            runCatching { haptics.close(reason) }
                             val failedWasOwned = failedDetachRenderer != null && failedDetachRenderer === ownedRenderer
                             closeOwnedRenderer()
                             if (failedDetachRenderer != null && !failedWasOwned) {
@@ -2200,8 +2206,10 @@ internal class NuxMachineEdge(
             if (abandonedPages != null) {
                 runCatching { scene3dAudio.release() }
                 for (page in abandonedPages.asReversed()) {
+                    stopPageHaptics(page)
                     page.releaseNonNativeResources()
                 }
+                runCatching { haptics.close(reason) }
                 false
             } else {
                 true
@@ -2348,6 +2356,7 @@ internal class NuxMachineEdge(
         }
         if (shouldEmitFault) {
             runCatching { scene3dAudio.stopAll() }
+            runCatching { haptics.close(NuxMachineCloseReason.FAULT) }
             for (page in abandonedPages.asReversed()) {
                 page.releaseNonNativeResources()
             }
@@ -2855,6 +2864,7 @@ internal class NuxMachineEdge(
             )
             if (outcome.hostCommands.isNotEmpty()) {
                 handleScene3dAudioCommands(page, outcome.hostCommands)
+                handleHapticCommands(page, outcome.hostCommands)
             }
             outcome
         } catch (cancelled: CancellationException) {
@@ -2925,6 +2935,11 @@ internal class NuxMachineEdge(
                 }
                 is NuxieMachineEffectRow.Call -> dispatchExternCall(row, nowMillis)
                 is NuxieMachineEffectRow.OpenWebSurface -> dispatchOpenWebSurface(row, nowMillis)
+                is NuxieMachineEffectRow.Haptic -> {
+                    runCatching {
+                        haptics.playPreset(row.preset, row.intensity, NuxHapticOwnerKey.SessionAction)
+                    }
+                }
                 is NuxieMachineEffectRow.Present,
                 is NuxieMachineEffectRow.Pop,
                 is NuxieMachineEffectRow.Note,
@@ -3415,6 +3430,7 @@ internal class NuxMachineEdge(
             val removed = pages.remove(id)
             if (removed != null) {
                 stopPageAudio(removed)
+                stopPageHaptics(removed)
                 removed.close()
             }
             knownPlaces.remove(id)
@@ -5109,6 +5125,7 @@ internal class NuxMachineEdge(
         }
         reportedNaturalSizes.clear()
         scene3dAudio.stopAll()
+        runCatching { haptics.close(NuxMachineCloseReason.FAULT) }
         val failedDetachRenderer = closeAllPagesAndSurfaces()
         val toRetire = failedRenderer ?: if (retireOnDetachFailure) failedDetachRenderer else null
         val retireWasOwned = toRetire != null && toRetire === ownedRenderer
@@ -5140,6 +5157,44 @@ internal class NuxMachineEdge(
         }
     }
 
+    private fun handleHapticCommands(
+        page: PageRuntime,
+        commands: List<ai.nuxie.sdk.runtime.NuxieHostCommand>,
+    ) {
+        for (raw in commands) {
+            val command = NuxHapticCommand.parse(raw) ?: continue
+            when (command) {
+                NuxHapticCommand.Prepare -> runCatching { haptics.prepare() }
+                is NuxHapticCommand.Preset -> {
+                    runCatching {
+                        haptics.playPreset(
+                            preset = command.preset,
+                            intensity = command.intensity,
+                            ownerKey = NuxHapticOwnerKey.Engine(page.hapticPlayerId, command.ownerId),
+                        )
+                    }
+                }
+                is NuxHapticCommand.Pulses -> {
+                    runCatching {
+                        haptics.playPulses(
+                            pulses = command.pulses,
+                            ownerKey = NuxHapticOwnerKey.Engine(page.hapticPlayerId, command.ownerId),
+                        )
+                    }
+                }
+                is NuxHapticCommand.Stop -> {
+                    runCatching {
+                        haptics.stop(NuxHapticOwnerKey.Engine(page.hapticPlayerId, command.ownerId))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopPageHaptics(page: PageRuntime) {
+        runCatching { haptics.stopEngineOwner(page.hapticPlayerId) }
+    }
+
     private fun closeAllPagesAndSurfaces(): NuxieAndroidVulkanRenderer? {
         synchronized(pointerLock) {
             openPageIds.clear()
@@ -5150,6 +5205,7 @@ internal class NuxMachineEdge(
         pages.clear()
         for (page in openPages.asReversed()) {
             stopPageAudio(page)
+            stopPageHaptics(page)
             page.close()
         }
         val openSurfaces = surfaces.values.toList()
@@ -5251,6 +5307,7 @@ internal class NuxMachineEdge(
 
     companion object {
         private val NEXT_EDGE_ID = AtomicLong(0L)
+        private val NEXT_HAPTIC_PLAYER_ID = AtomicLong(0L)
         private const val NUX_STATUS_OK = 0
         private const val DEFAULT_SURFACE_WIDTH = 390f
         private const val DEFAULT_SURFACE_HEIGHT = 844f
@@ -5319,6 +5376,8 @@ internal object NuxDefaultRunnerFactory {
         workDispatcher: CoroutineDispatcher = Dispatchers.Default,
         onNeedsFrame: (() -> Unit)? = null,
         startupMetrics: NuxStartupMetrics? = null,
+        hapticsEnabled: Boolean = true,
+        hapticAdapter: NuxHapticAdapter? = null,
     ): NuxExperienceRunner? {
         if (!NuxMachineNativeAvailability.isRuntimeReady) return null
         return create(
@@ -5334,6 +5393,8 @@ internal object NuxDefaultRunnerFactory {
             workDispatcher = workDispatcher,
             onNeedsFrame = onNeedsFrame,
             startupMetrics = startupMetrics,
+            hapticsEnabled = hapticsEnabled,
+            hapticAdapter = hapticAdapter,
         )
     }
 
@@ -5360,6 +5421,8 @@ internal object NuxDefaultRunnerFactory {
         onSegmentHostCreated: ((AndroidNuxSegmentHost) -> Unit)? = null,
         onEdgeCreated: ((NuxMachineEdge) -> Unit)? = null,
         startupMetrics: NuxStartupMetrics? = null,
+        hapticsEnabled: Boolean = true,
+        hapticAdapter: NuxHapticAdapter? = null,
     ): NuxExperienceRunner {
         val presenterFactory = createPresenterFactory(
             appContext = appContext,
@@ -5377,6 +5440,8 @@ internal object NuxDefaultRunnerFactory {
             onSegmentHostCreated = onSegmentHostCreated,
             onEdgeCreated = onEdgeCreated,
             startupMetrics = startupMetrics,
+            hapticsEnabled = hapticsEnabled,
+            hapticAdapter = hapticAdapter,
         )
         return NuxHost(
             sessionFactory = sessionFactory,
@@ -5403,6 +5468,8 @@ internal object NuxDefaultRunnerFactory {
         onSegmentHostCreated: ((AndroidNuxSegmentHost) -> Unit)? = null,
         onEdgeCreated: ((NuxMachineEdge) -> Unit)? = null,
         startupMetrics: NuxStartupMetrics? = null,
+        hapticsEnabled: Boolean = true,
+        hapticAdapter: NuxHapticAdapter? = null,
     ): NuxRecordPresenterFactory {
         val effectiveSharedRenderer = sharedRenderer
             ?: if (rendererFactory == null && runtime === NuxieRuntime.shared && runtime.isAvailable) {
@@ -5571,6 +5638,12 @@ internal object NuxDefaultRunnerFactory {
                         // pinned trust roots before JSON parsing (`shaderBytes(path)`
                         // additionally enforces kind, media type, byte size, and SHA-256).
                         trustsNativeShaders = request.publication.hasVerifiedEd25519Signature,
+                        haptics = NuxAndroidHaptics.createActuator(
+                            context = appContext,
+                            hapticsEnabled = hapticsEnabled,
+                            adapter = hapticAdapter,
+                            viewProvider = { currentActivity()?.window?.peekDecorView() },
+                        ),
                         revalidateStartAdmission = request.revalidateStartAdmission,
                         isStartAdmittedAtDelivery = request.isStartAdmittedAtDelivery,
                         checkServerReadsReadyAtDelivery = request.checkServerReadsReadyAtDelivery,

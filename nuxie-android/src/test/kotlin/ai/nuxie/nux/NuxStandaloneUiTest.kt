@@ -1674,6 +1674,7 @@ class NuxStandaloneUiTest {
             reduceMotion: Boolean,
             localeUtf8: ByteArray,
             platformUtf8: ByteArray,
+            supportsHaptics: Boolean,
             nowMillis: Long,
         ): Int = NUX_MACHINE_OK
         override fun setPlace(

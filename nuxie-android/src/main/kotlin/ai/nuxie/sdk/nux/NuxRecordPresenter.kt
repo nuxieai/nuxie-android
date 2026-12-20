@@ -114,6 +114,11 @@ internal interface NuxRecordEdge {
 
     /** Closes the edge and returns ownership of the session back to [NuxDevice]. */
     suspend fun close()
+
+    /** Closes the edge with an explicit [reason] governing haptic teardown semantics. */
+    suspend fun close(reason: NuxMachineCloseReason) {
+        close()
+    }
 }
 
 /**
@@ -179,6 +184,10 @@ internal interface NuxRecordPresenter {
 
     /** Immediately ends the record and dismisses any showing page. */
     fun end()
+
+    /** Close reason recorded when this presenter stopped its edge, if any. */
+    val closeReason: NuxMachineCloseReason?
+        get() = null
 }
 
 /** Context passed to [NuxRecordPresenterFactory] when [NuxHost] starts a record. */

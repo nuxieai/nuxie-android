@@ -131,6 +131,8 @@ object Nuxie {
                     purchaseHandlingMode = configuration.purchaseHandlingMode,
                     testStoreEnabled = configuration.testStoreEnabled,
                     experiencesEnabled = configuration.experiencesEnabled,
+                    hapticsEnabled = configuration.hapticsEnabled,
+                    hapticAdapter = configuration.hapticAdapter,
                     apiEndpointOverride = configuration.testingOverrides.apiEndpoint,
                     webApiEndpointOverride = configuration.testingOverrides.webApiEndpoint,
                     customStoragePath = configuration.testingOverrides.customStoragePath,
