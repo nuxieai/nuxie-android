@@ -186,17 +186,98 @@ internal class NuxExternRouter(
                         )
                     }
                 }
+                "openAppSettings" -> {
+                    val section = NuxAppSettingsSection.fromWire(
+                        (call.arguments["section"] as? NuxValue.StringValue)?.value,
+                    )
+                    try {
+                        NuxExternResult.Fields(listOf(NuxValue.Bool(app.openAppSettings(section))))
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        mapErrorToFailure(error)
+                    }
+                }
                 "notificationStatus" -> runPermissionCall { app.notificationStatus() }
-                "requestNotificationPermission" -> runPermissionCall { app.requestNotificationPermission() }
+                "requestNotificationPermission" -> {
+                    val provisional = (call.arguments["provisional"] as? NuxValue.Bool)?.value ?: false
+                    runPermissionCall { app.requestNotificationPermission(provisional) }
+                }
                 "trackingStatus" -> runPermissionCall { app.trackingStatus() }
                 "requestTrackingPermission" -> runPermissionCall { app.requestTrackingPermission() }
+                "cameraStatus" -> runPermissionCall { app.cameraStatus() }
+                "requestCameraPermission" -> runPermissionCall { app.requestCameraPermission() }
+                "microphoneStatus" -> runPermissionCall { app.microphoneStatus() }
+                "requestMicrophonePermission" -> runPermissionCall { app.requestMicrophonePermission() }
+                "photosStatus" -> runLimitedPermissionCall { app.photosStatus() }
+                "requestPhotosPermission" -> runLimitedPermissionCall { app.requestPhotosPermission() }
+                "photosAddOnlyStatus" -> runPermissionCall { app.photosAddOnlyStatus() }
+                "requestPhotosAddOnlyPermission" -> runPermissionCall { app.requestPhotosAddOnlyPermission() }
+                "locationStatus" -> runLocationPermissionCall { app.locationStatus() }
+                "requestLocationPermission" -> {
+                    val rawAcc = (call.arguments["accuracy"] as? NuxValue.StringValue)?.value
+                    val accuracy = NuxLocationAccuracy.entries.firstOrNull { it.wireValue == rawAcc }
+                    runLocationPermissionCall { app.requestLocationPermission(accuracy) }
+                }
+                "requestBackgroundLocationPermission" -> runLocationPermissionCall {
+                    app.requestBackgroundLocationPermission()
+                }
+                "contactsStatus" -> runLimitedPermissionCall { app.contactsStatus() }
+                "requestContactsPermission" -> runLimitedPermissionCall { app.requestContactsPermission() }
+                "calendarStatus" -> {
+                    val access = NuxCalendarAccess.fromWire(
+                        (call.arguments["access"] as? NuxValue.StringValue)?.value,
+                    )
+                    runPermissionCall { app.calendarStatus(access) }
+                }
+                "requestCalendarPermission" -> {
+                    val access = NuxCalendarAccess.fromWire(
+                        (call.arguments["access"] as? NuxValue.StringValue)?.value,
+                    )
+                    runPermissionCall { app.requestCalendarPermission(access) }
+                }
+                "remindersStatus" -> runPermissionCall { app.remindersStatus() }
+                "requestRemindersPermission" -> runPermissionCall { app.requestRemindersPermission() }
+                "bluetoothStatus" -> runPermissionCall { app.bluetoothStatus() }
+                "requestBluetoothPermission" -> runPermissionCall { app.requestBluetoothPermission() }
+                "motionStatus" -> runPermissionCall { app.motionStatus() }
+                "requestMotionPermission" -> runPermissionCall { app.requestMotionPermission() }
+                "localNetworkStatus" -> runPermissionCall { app.localNetworkStatus() }
+                "requestLocalNetworkPermission" -> runPermissionCall { app.requestLocalNetworkPermission() }
+                "speechRecognitionStatus" -> runPermissionCall { app.speechRecognitionStatus() }
+                "requestSpeechRecognitionPermission" -> runPermissionCall { app.requestSpeechRecognitionPermission() }
+                "screenTimeStatus" -> runPermissionCall { app.screenTimeStatus() }
+                "requestScreenTimePermission" -> runPermissionCall { app.requestScreenTimePermission() }
+                "exactAlarmStatus" -> runPermissionCall { app.exactAlarmStatus() }
+                "requestExactAlarmPermission" -> runPermissionCall { app.requestExactAlarmPermission() }
+                "batteryOptimizationStatus" -> runPermissionCall { app.batteryOptimizationStatus() }
+                "requestIgnoreBatteryOptimizations" -> runPermissionCall { app.requestIgnoreBatteryOptimizations() }
+                "usageAccessStatus" -> runPermissionCall { app.usageAccessStatus() }
+                "requestUsageAccessPermission" -> runPermissionCall { app.requestUsageAccessPermission() }
+                "overlayStatus" -> runPermissionCall { app.overlayStatus() }
+                "requestOverlayPermission" -> runPermissionCall { app.requestOverlayPermission() }
                 else -> null
             }
         }
 
-        private suspend fun runPermissionCall(block: suspend () -> NuxPermissionState): NuxExternResult = try {
-            val state = block()
-            NuxExternResult.Fields(listOf(NuxValue.StringValue(state.wireValue)))
+        private suspend fun runPermissionCall(block: suspend () -> NuxPermissionStatus): NuxExternResult = try {
+            NuxExternResult.Fields(block().orderedPrimerFields())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            mapErrorToFailure(error)
+        }
+
+        private suspend fun runLimitedPermissionCall(block: suspend () -> NuxLimitedPermissionStatus): NuxExternResult = try {
+            NuxExternResult.Fields(block().orderedPrimerFields())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            mapErrorToFailure(error)
+        }
+
+        private suspend fun runLocationPermissionCall(block: suspend () -> NuxLocationPermissionStatus): NuxExternResult = try {
+            NuxExternResult.Fields(block().orderedPrimerFields())
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
@@ -266,6 +347,37 @@ internal class NuxExternRouter(
                     try {
                         val status = store.restore()
                         NuxExternResult.Fields(listOf(NuxValue.StringValue(status.wireValue)))
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        mapStoreErrorToFailure(error)
+                    }
+                }
+                "requestReview" -> {
+                    try {
+                        val outcome = store.requestReview()
+                        NuxExternResult.Fields(listOf(NuxValue.StringValue(outcome.wireValue)))
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        mapStoreErrorToFailure(error)
+                    }
+                }
+                "manageSubscriptions" -> {
+                    val productId = (call.arguments["product_id"] as? NuxValue.StringValue)?.value
+                    try {
+                        val outcome = store.manageSubscriptions(productId)
+                        NuxExternResult.Fields(listOf(NuxValue.StringValue(outcome.wireValue)))
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        mapStoreErrorToFailure(error)
+                    }
+                }
+                "redeemOfferCode" -> {
+                    try {
+                        val outcome = store.redeemOfferCode()
+                        NuxExternResult.Fields(listOf(NuxValue.StringValue(outcome.wireValue)))
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Throwable) {
