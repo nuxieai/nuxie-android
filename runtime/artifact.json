@@ -1,10 +1,10 @@
 {
-  "release": "nux-android-v0.15.0",
-  "url": "https://github.com/nuxieai/nux/releases/download/nux-android-v0.15.0/NuxAndroid.zip",
-  "checksum": "f6ffe004892c699d45c8e9d45c197bc6d7a0566fb9d8701a95c5c66d9177c10b",
+  "release": "nux-android-v0.16.0",
+  "url": "https://github.com/nuxieai/nux/releases/download/nux-android-v0.16.0/NuxAndroid.zip",
+  "checksum": "4bb13d16ce92bf7237ea8979f08699ab9924c7a374262ac8499bc26c4c6e9c50",
   "sourceRepo": "nuxieai/nux",
   "sourceBranch": "main",
-  "sourceCommit": "e429dcabf49aed6030e66ad6faac5d4b2cf6e6dc",
+  "sourceCommit": "3cbc514bf1d5955d051bb631bfe73e5c288f2b6b",
   "luauBytecodeVersionMin": 3,
   "luauBytecodeVersionMax": 11,
   "features": [

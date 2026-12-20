@@ -27,9 +27,9 @@ class NuxMachineWebSurfaceDeviceTest {
         val planBytes = InstrumentationRegistry.getInstrumentation()
             .context
             .assets
-            .open("nux/prmp-v33-plan.bin")
+            .open("nux/prmp-v35-plan.bin")
             .use { it.readBytes() }
-        assertTrue("Expected non-empty PRMP v33 compiled plan fixture", planBytes.isNotEmpty())
+        assertTrue("Expected non-empty PRMP v35 compiled plan fixture", planBytes.isNotEmpty())
 
         val session = NuxMachineNativeSession.open(planBytes)
         try {
