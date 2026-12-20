@@ -1,35 +1,37 @@
 package ai.nuxie.nux
 
 import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
- * Lightweight, lifecycle-safe `ActivityResultRegistry` bridge enabling
+ * Lightweight, lifecycle-safe Activity result bridge enabling
  * `NuxDefaultAppAdapter` and `NuxPlayBillingAdapter` to launch Android runtime
- * permission dialogs and system Settings/Store intents from any hosting
- * [ComponentActivity] with zero host boilerplate.
+ * permission dialogs and system Settings/Store intents with zero host boilerplate.
  *
  * - Serializes concurrent runtime permission requests via [permissionMutex]
- *   (Android permits only one active permission prompt at a time).
+ *   and retains ownership until the OS dialog actually finishes or the host
+ *   Activity is destroyed (even if the awaiting coroutine is cancelled).
  * - Observes `Lifecycle.Event.ON_DESTROY` so activity teardown/recreation
- *   settles any pending [CompletableDeferred] instead of suspending forever.
- * - Unregisters launchers and lifecycle observers inside [NonCancellable] so
- *   coroutine cancellation never leaks Activity callbacks.
+ *   settles pending requests instead of suspending indefinitely.
+ * - Provides an `ActivityLifecycleCallbacks` return-await fallback for plain
+ *   `android.app.Activity` hosts launching Settings intents.
  */
 internal object NuxActivityResultBridge {
     private val keySequence = AtomicLong(1L)
@@ -50,24 +52,45 @@ internal object NuxActivityResultBridge {
     suspend fun requestPermissions(
         activity: ComponentActivity,
         permissions: Array<String>,
-    ): Map<String, Boolean> = permissionMutex.withLock {
+    ): Map<String, Boolean> {
         if (permissions.isEmpty() || activity.isFinishing || activity.isDestroyed) {
-            return@withLock emptyMap()
+            return emptyMap()
         }
-        val key = "nux_perm_${keySequence.getAndIncrement()}"
-        val deferred = CompletableDeferred<Map<String, Boolean>>()
-        var launcher: ActivityResultLauncher<Array<String>>? = null
-        val destroyObserver = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_DESTROY) {
-                deferred.complete(emptyMap())
+        permissionMutex.lock()
+        val mutexReleased = AtomicBoolean(false)
+        fun releaseMutexOnce() {
+            if (mutexReleased.compareAndSet(false, true)) {
+                permissionMutex.unlock()
             }
         }
-        return@withLock try {
+
+        val key = "nux_perm_${keySequence.getAndIncrement()}"
+        val deferred = CompletableDeferred<Map<String, Boolean>>()
+        val cleaned = AtomicBoolean(false)
+        var launcher: ActivityResultLauncher<Array<String>>? = null
+        var destroyObserver: LifecycleEventObserver? = null
+
+        fun settleAndRelease(result: Map<String, Boolean>) {
+            if (cleaned.compareAndSet(false, true)) {
+                runCatching { destroyObserver?.let { activity.lifecycle.removeObserver(it) } }
+                runCatching { launcher?.unregister() }
+                deferred.complete(result)
+                releaseMutexOnce()
+            }
+        }
+
+        destroyObserver = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_DESTROY) {
+                settleAndRelease(emptyMap())
+            }
+        }
+
+        try {
             withContext(Dispatchers.Main.immediate) {
                 if (activity.isFinishing || activity.isDestroyed ||
                     activity.lifecycle.currentState == Lifecycle.State.DESTROYED
                 ) {
-                    deferred.complete(emptyMap())
+                    settleAndRelease(emptyMap())
                     return@withContext
                 }
                 activity.lifecycle.addObserver(destroyObserver)
@@ -75,20 +98,21 @@ internal object NuxActivityResultBridge {
                     key,
                     ActivityResultContracts.RequestMultiplePermissions(),
                 ) { grants ->
-                    deferred.complete(grants)
+                    settleAndRelease(grants)
                 }
                 launcher?.launch(permissions)
             }
-            deferred.await()
+            return deferred.await()
         } catch (cancelled: CancellationException) {
+            // Keep the launcher + mutex alive until the visible OS permission dialog
+            // completes or the Activity is destroyed so Android never rejects a
+            // subsequent prompt with an empty result.
             throw cancelled
         } catch (_: Throwable) {
-            emptyMap()
-        } finally {
             withContext(NonCancellable + Dispatchers.Main.immediate) {
-                runCatching { activity.lifecycle.removeObserver(destroyObserver) }
-                runCatching { launcher?.unregister() }
+                settleAndRelease(emptyMap())
             }
+            return emptyMap()
         }
     }
 
@@ -133,6 +157,54 @@ internal object NuxActivityResultBridge {
             withContext(NonCancellable + Dispatchers.Main.immediate) {
                 runCatching { activity.lifecycle.removeObserver(destroyObserver) }
                 runCatching { launcher?.unregister() }
+            }
+        }
+    }
+
+    suspend fun launchActivityAndAwaitResume(
+        activity: Activity,
+        intent: Intent,
+    ): Boolean {
+        if (activity.isFinishing || activity.isDestroyed) {
+            return false
+        }
+        val application = activity.application ?: return false
+        val deferred = CompletableDeferred<Boolean>()
+        val sawPause = AtomicBoolean(false)
+        val callbacks = object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityCreated(a: Activity, savedInstanceState: Bundle?) {}
+            override fun onActivityStarted(a: Activity) {}
+            override fun onActivityResumed(a: Activity) {
+                if (a === activity && sawPause.get()) {
+                    deferred.complete(true)
+                }
+            }
+            override fun onActivityPaused(a: Activity) {
+                if (a === activity) {
+                    sawPause.set(true)
+                }
+            }
+            override fun onActivityStopped(a: Activity) {}
+            override fun onActivitySaveInstanceState(a: Activity, outState: Bundle) {}
+            override fun onActivityDestroyed(a: Activity) {
+                if (a === activity) {
+                    deferred.complete(false)
+                }
+            }
+        }
+        return try {
+            withContext(Dispatchers.Main.immediate) {
+                application.registerActivityLifecycleCallbacks(callbacks)
+                activity.startActivity(intent)
+            }
+            deferred.await()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            false
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                runCatching { application.unregisterActivityLifecycleCallbacks(callbacks) }
             }
         }
     }

@@ -201,7 +201,7 @@ class NuxAdaptersAndRouterTest {
         )
         // Android 14+ Selected Photos ("limited") & Location precision ("precise" vs "approximate")
         assertEquals(
-            NuxLimitedPermissionStatus.LIMITED,
+            NuxLimitedPermissionStatus(NuxLimitedPermissionState.LIMITED, canPrompt = false),
             makeAdapter(34, grantedPermissions = setOf("android.permission.READ_MEDIA_VISUAL_USER_SELECTED"), enabled = true).photosStatus(),
         )
         assertEquals(
