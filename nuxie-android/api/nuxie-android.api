@@ -1,9 +1,70 @@
 public abstract interface class ai/nuxie/nux/NuxAppAdapter {
+	public fun batteryOptimizationStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun bluetoothStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun calendarStatus (Lai/nuxie/nux/NuxCalendarAccess;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun calendarStatus$default (Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxCalendarAccess;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public fun cameraStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun contactsStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun exactAlarmStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun localNetworkStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun locationStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun microphoneStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun motionStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun notificationStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun openAppSettings (Lai/nuxie/nux/NuxAppSettingsSection;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun openAppSettings$default (Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxAppSettingsSection;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 	public abstract fun openLink (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
-	public fun requestNotificationPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun overlayStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun photosAddOnlyStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun photosStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun remindersStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestBackgroundLocationPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestBluetoothPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestCalendarPermission (Lai/nuxie/nux/NuxCalendarAccess;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun requestCalendarPermission$default (Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxCalendarAccess;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public fun requestCameraPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestContactsPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestExactAlarmPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestIgnoreBatteryOptimizations (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestLocalNetworkPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestLocationPermission (Lai/nuxie/nux/NuxLocationAccuracy;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun requestLocationPermission$default (Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxLocationAccuracy;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public fun requestMicrophonePermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestMotionPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestNotificationPermission (ZLkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun requestNotificationPermission$default (Lai/nuxie/nux/NuxAppAdapter;ZLkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public fun requestOverlayPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestPhotosAddOnlyPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestPhotosPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestRemindersPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestScreenTimePermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestSpeechRecognitionPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun requestTrackingPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestUsageAccessPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun screenTimeStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun speechRecognitionStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun trackingStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun usageAccessStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class ai/nuxie/nux/NuxAppSettingsSection : java/lang/Enum {
+	public static final field ALARMS Lai/nuxie/nux/NuxAppSettingsSection;
+	public static final field APP Lai/nuxie/nux/NuxAppSettingsSection;
+	public static final field BATTERY Lai/nuxie/nux/NuxAppSettingsSection;
+	public static final field Companion Lai/nuxie/nux/NuxAppSettingsSection$Companion;
+	public static final field LOCATION Lai/nuxie/nux/NuxAppSettingsSection;
+	public static final field NOTIFICATIONS Lai/nuxie/nux/NuxAppSettingsSection;
+	public static final field OVERLAY Lai/nuxie/nux/NuxAppSettingsSection;
+	public static final field USAGE Lai/nuxie/nux/NuxAppSettingsSection;
+	public static final fun fromWire (Ljava/lang/String;)Lai/nuxie/nux/NuxAppSettingsSection;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getWireValue ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/nux/NuxAppSettingsSection;
+	public static fun values ()[Lai/nuxie/nux/NuxAppSettingsSection;
+}
+
+public final class ai/nuxie/nux/NuxAppSettingsSection$Companion {
+	public final fun fromWire (Ljava/lang/String;)Lai/nuxie/nux/NuxAppSettingsSection;
 }
 
 public final class ai/nuxie/nux/NuxBundleManifest {
@@ -61,6 +122,21 @@ public final class ai/nuxie/nux/NuxCachePolicy : java/lang/Enum {
 	public static fun getEntries ()Lkotlin/enums/EnumEntries;
 	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/nux/NuxCachePolicy;
 	public static fun values ()[Lai/nuxie/nux/NuxCachePolicy;
+}
+
+public final class ai/nuxie/nux/NuxCalendarAccess : java/lang/Enum {
+	public static final field Companion Lai/nuxie/nux/NuxCalendarAccess$Companion;
+	public static final field FULL Lai/nuxie/nux/NuxCalendarAccess;
+	public static final field WRITE_ONLY Lai/nuxie/nux/NuxCalendarAccess;
+	public static final fun fromWire (Ljava/lang/String;)Lai/nuxie/nux/NuxCalendarAccess;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getWireValue ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/nux/NuxCalendarAccess;
+	public static fun values ()[Lai/nuxie/nux/NuxCalendarAccess;
+}
+
+public final class ai/nuxie/nux/NuxCalendarAccess$Companion {
+	public final fun fromWire (Ljava/lang/String;)Lai/nuxie/nux/NuxCalendarAccess;
 }
 
 public final class ai/nuxie/nux/NuxColorSchemeMode : java/lang/Enum {
@@ -123,16 +199,53 @@ public final class ai/nuxie/nux/NuxDefaultAppAdapter : ai/nuxie/nux/NuxAppAdapte
 	public fun <init> ()V
 	public fun <init> (Landroid/content/Context;)V
 	public fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function2;)V
-	public fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function1;)V
-	public fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;)V
-	public fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;)V
-	public fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;)V
-	public synthetic fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function2;)V
+	public fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function1;)V
+	public fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function2;)V
+	public fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function1;)V
+	public fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;)V
+	public synthetic fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function1;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun batteryOptimizationStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun bluetoothStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun calendarStatus (Lai/nuxie/nux/NuxCalendarAccess;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun cameraStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun contactsStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun exactAlarmStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun localNetworkStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun locationStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun microphoneStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun motionStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun notificationStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun openAppSettings (Lai/nuxie/nux/NuxAppSettingsSection;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun openLink (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
-	public fun requestNotificationPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun overlayStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun photosAddOnlyStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun photosStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun remindersStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestBackgroundLocationPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestBluetoothPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestCalendarPermission (Lai/nuxie/nux/NuxCalendarAccess;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestCameraPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestContactsPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestExactAlarmPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestIgnoreBatteryOptimizations (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestLocalNetworkPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestLocationPermission (Lai/nuxie/nux/NuxLocationAccuracy;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestMicrophonePermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestMotionPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestNotificationPermission (ZLkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestOverlayPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestPhotosAddOnlyPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestPhotosPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestRemindersPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestScreenTimePermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestSpeechRecognitionPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun requestTrackingPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestUsageAccessPermission (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun screenTimeStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun speechRecognitionStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun trackingStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun usageAccessStatus (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static final fun validatedLinkUrl (Ljava/lang/String;)Ljava/lang/String;
 }
 
@@ -421,6 +534,44 @@ public final class ai/nuxie/nux/NuxFragment$Companion {
 	public static synthetic fun newInstance$default (Lai/nuxie/nux/NuxFragment$Companion;Lai/nuxie/nux/NuxSource;Lai/nuxie/nux/NuxConfiguration;ILjava/lang/Object;)Lai/nuxie/nux/NuxFragment;
 }
 
+public final class ai/nuxie/nux/NuxLimitedPermissionState : java/lang/Enum {
+	public static final field DENIED Lai/nuxie/nux/NuxLimitedPermissionState;
+	public static final field GRANTED Lai/nuxie/nux/NuxLimitedPermissionState;
+	public static final field LIMITED Lai/nuxie/nux/NuxLimitedPermissionState;
+	public static final field PROMPT Lai/nuxie/nux/NuxLimitedPermissionState;
+	public static final field UNKNOWN Lai/nuxie/nux/NuxLimitedPermissionState;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getWireValue ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/nux/NuxLimitedPermissionState;
+	public static fun values ()[Lai/nuxie/nux/NuxLimitedPermissionState;
+}
+
+public final class ai/nuxie/nux/NuxLimitedPermissionStatus {
+	public static final field Companion Lai/nuxie/nux/NuxLimitedPermissionStatus$Companion;
+	public static final field DENIED Lai/nuxie/nux/NuxLimitedPermissionStatus;
+	public static final field GRANTED Lai/nuxie/nux/NuxLimitedPermissionStatus;
+	public static final field LIMITED Lai/nuxie/nux/NuxLimitedPermissionStatus;
+	public static final field PROMPT Lai/nuxie/nux/NuxLimitedPermissionStatus;
+	public static final field UNKNOWN Lai/nuxie/nux/NuxLimitedPermissionStatus;
+	public fun <init> (Lai/nuxie/nux/NuxLimitedPermissionState;)V
+	public fun <init> (Lai/nuxie/nux/NuxLimitedPermissionState;Z)V
+	public synthetic fun <init> (Lai/nuxie/nux/NuxLimitedPermissionState;ZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Lai/nuxie/nux/NuxLimitedPermissionState;
+	public final fun component2 ()Z
+	public final fun copy (Lai/nuxie/nux/NuxLimitedPermissionState;Z)Lai/nuxie/nux/NuxLimitedPermissionStatus;
+	public static synthetic fun copy$default (Lai/nuxie/nux/NuxLimitedPermissionStatus;Lai/nuxie/nux/NuxLimitedPermissionState;ZILjava/lang/Object;)Lai/nuxie/nux/NuxLimitedPermissionStatus;
+	public static final fun denied (Z)Lai/nuxie/nux/NuxLimitedPermissionStatus;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCanPrompt ()Z
+	public final fun getState ()Lai/nuxie/nux/NuxLimitedPermissionState;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/nux/NuxLimitedPermissionStatus$Companion {
+	public final fun denied (Z)Lai/nuxie/nux/NuxLimitedPermissionStatus;
+}
+
 public final class ai/nuxie/nux/NuxLoadedBundle {
 	public final fun getAllowsHostExterns ()Z
 	public final fun getAllowsScripts ()Z
@@ -444,6 +595,56 @@ public final class ai/nuxie/nux/NuxLoader {
 }
 
 public final class ai/nuxie/nux/NuxLoader$Companion {
+}
+
+public final class ai/nuxie/nux/NuxLocationAccuracy : java/lang/Enum {
+	public static final field APPROXIMATE Lai/nuxie/nux/NuxLocationAccuracy;
+	public static final field PRECISE Lai/nuxie/nux/NuxLocationAccuracy;
+	public static final field UNKNOWN Lai/nuxie/nux/NuxLocationAccuracy;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getWireValue ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/nux/NuxLocationAccuracy;
+	public static fun values ()[Lai/nuxie/nux/NuxLocationAccuracy;
+}
+
+public final class ai/nuxie/nux/NuxLocationPermissionState : java/lang/Enum {
+	public static final field ALWAYS Lai/nuxie/nux/NuxLocationPermissionState;
+	public static final field DENIED Lai/nuxie/nux/NuxLocationPermissionState;
+	public static final field ONCE Lai/nuxie/nux/NuxLocationPermissionState;
+	public static final field PROMPT Lai/nuxie/nux/NuxLocationPermissionState;
+	public static final field UNKNOWN Lai/nuxie/nux/NuxLocationPermissionState;
+	public static final field WHEN_IN_USE Lai/nuxie/nux/NuxLocationPermissionState;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getWireValue ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/nux/NuxLocationPermissionState;
+	public static fun values ()[Lai/nuxie/nux/NuxLocationPermissionState;
+}
+
+public final class ai/nuxie/nux/NuxLocationPermissionStatus {
+	public static final field Companion Lai/nuxie/nux/NuxLocationPermissionStatus$Companion;
+	public static final field DENIED Lai/nuxie/nux/NuxLocationPermissionStatus;
+	public static final field PROMPT Lai/nuxie/nux/NuxLocationPermissionStatus;
+	public static final field UNKNOWN Lai/nuxie/nux/NuxLocationPermissionStatus;
+	public fun <init> (Lai/nuxie/nux/NuxLocationPermissionState;)V
+	public fun <init> (Lai/nuxie/nux/NuxLocationPermissionState;Lai/nuxie/nux/NuxLocationAccuracy;)V
+	public fun <init> (Lai/nuxie/nux/NuxLocationPermissionState;Lai/nuxie/nux/NuxLocationAccuracy;Z)V
+	public synthetic fun <init> (Lai/nuxie/nux/NuxLocationPermissionState;Lai/nuxie/nux/NuxLocationAccuracy;ZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Lai/nuxie/nux/NuxLocationPermissionState;
+	public final fun component2 ()Lai/nuxie/nux/NuxLocationAccuracy;
+	public final fun component3 ()Z
+	public final fun copy (Lai/nuxie/nux/NuxLocationPermissionState;Lai/nuxie/nux/NuxLocationAccuracy;Z)Lai/nuxie/nux/NuxLocationPermissionStatus;
+	public static synthetic fun copy$default (Lai/nuxie/nux/NuxLocationPermissionStatus;Lai/nuxie/nux/NuxLocationPermissionState;Lai/nuxie/nux/NuxLocationAccuracy;ZILjava/lang/Object;)Lai/nuxie/nux/NuxLocationPermissionStatus;
+	public static final fun denied (Z)Lai/nuxie/nux/NuxLocationPermissionStatus;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAccuracy ()Lai/nuxie/nux/NuxLocationAccuracy;
+	public final fun getCanPrompt ()Z
+	public final fun getState ()Lai/nuxie/nux/NuxLocationPermissionState;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/nux/NuxLocationPermissionStatus$Companion {
+	public final fun denied (Z)Lai/nuxie/nux/NuxLocationPermissionStatus;
 }
 
 public final class ai/nuxie/nux/NuxManifestAsset {
@@ -472,8 +673,8 @@ public final class ai/nuxie/nux/NuxManifestAsset {
 
 public final class ai/nuxie/nux/NuxManifestCapabilities {
 	public fun <init> ()V
-	public fun <init> (Ljava/util/List;Ljava/util/List;ZZZLjava/util/List;Ljava/util/List;)V
-	public synthetic fun <init> (Ljava/util/List;Ljava/util/List;ZZZLjava/util/List;Ljava/util/List;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (Ljava/util/List;Ljava/util/List;ZZZLjava/util/List;Ljava/util/List;Ljava/util/List;)V
+	public synthetic fun <init> (Ljava/util/List;Ljava/util/List;ZZZLjava/util/List;Ljava/util/List;Ljava/util/List;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun component1 ()Ljava/util/List;
 	public final fun component2 ()Ljava/util/List;
 	public final fun component3 ()Z
@@ -481,8 +682,9 @@ public final class ai/nuxie/nux/NuxManifestCapabilities {
 	public final fun component5 ()Z
 	public final fun component6 ()Ljava/util/List;
 	public final fun component7 ()Ljava/util/List;
-	public final fun copy (Ljava/util/List;Ljava/util/List;ZZZLjava/util/List;Ljava/util/List;)Lai/nuxie/nux/NuxManifestCapabilities;
-	public static synthetic fun copy$default (Lai/nuxie/nux/NuxManifestCapabilities;Ljava/util/List;Ljava/util/List;ZZZLjava/util/List;Ljava/util/List;ILjava/lang/Object;)Lai/nuxie/nux/NuxManifestCapabilities;
+	public final fun component8 ()Ljava/util/List;
+	public final fun copy (Ljava/util/List;Ljava/util/List;ZZZLjava/util/List;Ljava/util/List;Ljava/util/List;)Lai/nuxie/nux/NuxManifestCapabilities;
+	public static synthetic fun copy$default (Lai/nuxie/nux/NuxManifestCapabilities;Ljava/util/List;Ljava/util/List;ZZZLjava/util/List;Ljava/util/List;Ljava/util/List;ILjava/lang/Object;)Lai/nuxie/nux/NuxManifestCapabilities;
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getClientExterns ()Ljava/util/List;
 	public final fun getEntryEvents ()Ljava/util/List;
@@ -490,6 +692,7 @@ public final class ai/nuxie/nux/NuxManifestCapabilities {
 	public final fun getHasNativeShaders ()Z
 	public final fun getHasScripts ()Z
 	public final fun getLibraries ()Ljava/util/List;
+	public final fun getRequiredCapabilities ()Ljava/util/List;
 	public final fun getRequiredClientResources ()Ljava/util/List;
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
@@ -612,6 +815,31 @@ public final class ai/nuxie/nux/NuxPermissionState : java/lang/Enum {
 	public static fun values ()[Lai/nuxie/nux/NuxPermissionState;
 }
 
+public final class ai/nuxie/nux/NuxPermissionStatus {
+	public static final field Companion Lai/nuxie/nux/NuxPermissionStatus$Companion;
+	public static final field DENIED Lai/nuxie/nux/NuxPermissionStatus;
+	public static final field GRANTED Lai/nuxie/nux/NuxPermissionStatus;
+	public static final field PROMPT Lai/nuxie/nux/NuxPermissionStatus;
+	public static final field UNKNOWN Lai/nuxie/nux/NuxPermissionStatus;
+	public fun <init> (Lai/nuxie/nux/NuxPermissionState;)V
+	public fun <init> (Lai/nuxie/nux/NuxPermissionState;Z)V
+	public synthetic fun <init> (Lai/nuxie/nux/NuxPermissionState;ZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Lai/nuxie/nux/NuxPermissionState;
+	public final fun component2 ()Z
+	public final fun copy (Lai/nuxie/nux/NuxPermissionState;Z)Lai/nuxie/nux/NuxPermissionStatus;
+	public static synthetic fun copy$default (Lai/nuxie/nux/NuxPermissionStatus;Lai/nuxie/nux/NuxPermissionState;ZILjava/lang/Object;)Lai/nuxie/nux/NuxPermissionStatus;
+	public static final fun denied (Z)Lai/nuxie/nux/NuxPermissionStatus;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCanPrompt ()Z
+	public final fun getState ()Lai/nuxie/nux/NuxPermissionState;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/nux/NuxPermissionStatus$Companion {
+	public final fun denied (Z)Lai/nuxie/nux/NuxPermissionStatus;
+}
+
 public final class ai/nuxie/nux/NuxPlayBillingAdapter : ai/nuxie/nux/NuxStoreDelegate, java/lang/AutoCloseable {
 	public static final field Companion Lai/nuxie/nux/NuxPlayBillingAdapter$Companion;
 	public fun <init> ()V
@@ -621,8 +849,10 @@ public final class ai/nuxie/nux/NuxPlayBillingAdapter : ai/nuxie/nux/NuxStoreDel
 	public synthetic fun <init> (Landroid/content/Context;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public fun close ()V
 	public fun has (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun manageSubscriptions (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun product (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun purchase (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun redeemOfferCode (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun restore (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 }
 
@@ -827,8 +1057,12 @@ public final class ai/nuxie/nux/NuxSource$Remote : ai/nuxie/nux/NuxSource {
 
 public abstract interface class ai/nuxie/nux/NuxStoreDelegate {
 	public fun has (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun manageSubscriptions (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun manageSubscriptions$default (Lai/nuxie/nux/NuxStoreDelegate;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 	public abstract fun product (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public abstract fun purchase (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun redeemOfferCode (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun requestReview (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public abstract fun restore (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 }
 
@@ -929,6 +1163,25 @@ public final class ai/nuxie/nux/NuxStorePurchaseStatus : java/lang/Enum {
 	public final fun getWireValue ()Ljava/lang/String;
 	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/nux/NuxStorePurchaseStatus;
 	public static fun values ()[Lai/nuxie/nux/NuxStorePurchaseStatus;
+}
+
+public final class ai/nuxie/nux/NuxStoreReviewOutcome : java/lang/Enum {
+	public static final field COMPLETED Lai/nuxie/nux/NuxStoreReviewOutcome;
+	public static final field NOT_SHOWN Lai/nuxie/nux/NuxStoreReviewOutcome;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getWireValue ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/nux/NuxStoreReviewOutcome;
+	public static fun values ()[Lai/nuxie/nux/NuxStoreReviewOutcome;
+}
+
+public final class ai/nuxie/nux/NuxStoreSheetOutcome : java/lang/Enum {
+	public static final field CANCELED Lai/nuxie/nux/NuxStoreSheetOutcome;
+	public static final field COMPLETED Lai/nuxie/nux/NuxStoreSheetOutcome;
+	public static final field UNAVAILABLE Lai/nuxie/nux/NuxStoreSheetOutcome;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getWireValue ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/nux/NuxStoreSheetOutcome;
+	public static fun values ()[Lai/nuxie/nux/NuxStoreSheetOutcome;
 }
 
 public final class ai/nuxie/nux/NuxSurfaceView : android/widget/FrameLayout {

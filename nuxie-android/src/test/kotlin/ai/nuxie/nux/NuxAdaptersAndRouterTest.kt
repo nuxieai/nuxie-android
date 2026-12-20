@@ -115,6 +115,7 @@ class NuxAdaptersAndRouterTest {
         val adapter = NuxDefaultAppAdapter(
             contextProvider = { context },
             openLinkOverride = null,
+            openAppSettingsOverride = null,
             notificationStatusOverride = null,
             requestNotificationPermissionOverride = null,
             trackingStatusOverride = null,
@@ -127,7 +128,8 @@ class NuxAdaptersAndRouterTest {
             uriParser = { Uri.parse(it) },
             sdkIntProvider = { 34 },
             notificationsEnabledProvider = { true },
-            postNotificationsGrantedProvider = { true },
+            permissionGrantedProvider = { _, _ -> true },
+            manifestPermissionsProvider = { null },
             hasExplicitContext = true,
         )
 
@@ -162,12 +164,14 @@ class NuxAdaptersAndRouterTest {
 
         fun makeAdapter(
             sdkInt: Int,
-            postGranted: Boolean,
+            grantedPermissions: Set<String> = emptySet(),
             enabled: Boolean?,
-            requestOverride: (suspend () -> NuxPermissionState)? = null,
+            requestOverride: (suspend (Boolean) -> NuxPermissionStatus)? = null,
+            manifestPermissions: Set<String>? = null,
         ) = NuxDefaultAppAdapter(
             contextProvider = { context },
             openLinkOverride = null,
+            openAppSettingsOverride = null,
             notificationStatusOverride = null,
             requestNotificationPermissionOverride = requestOverride,
             trackingStatusOverride = null,
@@ -177,21 +181,40 @@ class NuxAdaptersAndRouterTest {
             uriParser = { Uri.parse(it) },
             sdkIntProvider = { sdkInt },
             notificationsEnabledProvider = { enabled },
-            postNotificationsGrantedProvider = { postGranted },
+            permissionGrantedProvider = { _, perm -> perm in grantedPermissions },
+            manifestPermissionsProvider = { manifestPermissions },
             hasExplicitContext = true,
         )
 
-        assertEquals(NuxPermissionState.GRANTED, makeAdapter(34, postGranted = true, enabled = true).notificationStatus())
-        assertEquals(NuxPermissionState.DENIED, makeAdapter(34, postGranted = true, enabled = false).notificationStatus())
-        assertEquals(NuxPermissionState.PROMPT, makeAdapter(34, postGranted = false, enabled = false).notificationStatus())
-        assertEquals(NuxPermissionState.GRANTED, makeAdapter(32, postGranted = false, enabled = true).notificationStatus())
-        assertEquals(NuxPermissionState.DENIED, makeAdapter(32, postGranted = false, enabled = false).notificationStatus())
-        assertEquals(NuxPermissionState.UNKNOWN, makeAdapter(23, postGranted = false, enabled = null).notificationStatus())
-        assertEquals(NuxPermissionState.UNKNOWN, makeAdapter(34, postGranted = true, enabled = true).trackingStatus())
+        val postNotif = setOf("android.permission.POST_NOTIFICATIONS")
+        assertEquals(NuxPermissionStatus.GRANTED, makeAdapter(34, grantedPermissions = postNotif, enabled = true).notificationStatus())
+        assertEquals(NuxPermissionStatus.DENIED, makeAdapter(34, grantedPermissions = postNotif, enabled = false).notificationStatus())
+        assertEquals(NuxPermissionStatus.PROMPT, makeAdapter(34, enabled = false).notificationStatus())
+        assertEquals(NuxPermissionStatus.GRANTED, makeAdapter(32, enabled = true).notificationStatus())
+        assertEquals(NuxPermissionStatus.DENIED, makeAdapter(32, enabled = false).notificationStatus())
+        assertEquals(NuxPermissionStatus.UNKNOWN, makeAdapter(23, enabled = null).notificationStatus())
+        assertEquals(NuxPermissionStatus.UNKNOWN, makeAdapter(34, grantedPermissions = postNotif, enabled = true).trackingStatus())
         assertEquals(
-            NuxPermissionState.GRANTED,
-            makeAdapter(34, postGranted = false, enabled = false, requestOverride = { NuxPermissionState.GRANTED })
+            NuxPermissionStatus.GRANTED,
+            makeAdapter(34, enabled = false, requestOverride = { NuxPermissionStatus.GRANTED })
                 .requestNotificationPermission(),
+        )
+        // Android 14+ Selected Photos ("limited") & Location precision ("precise" vs "approximate")
+        assertEquals(
+            NuxLimitedPermissionStatus.LIMITED,
+            makeAdapter(34, grantedPermissions = setOf("android.permission.READ_MEDIA_VISUAL_USER_SELECTED"), enabled = true).photosStatus(),
+        )
+        assertEquals(
+            NuxLocationPermissionStatus(NuxLocationPermissionState.WHEN_IN_USE, NuxLocationAccuracy.APPROXIMATE, false),
+            makeAdapter(34, grantedPermissions = setOf("android.permission.ACCESS_COARSE_LOCATION"), enabled = true).locationStatus(),
+        )
+        assertEquals(
+            NuxPermissionStatus.GRANTED,
+            makeAdapter(34, enabled = true).photosAddOnlyStatus(),
+        )
+        assertEquals(
+            NuxPermissionStatus.UNKNOWN,
+            makeAdapter(34, enabled = true, manifestPermissions = emptySet()).cameraStatus(),
         )
     }
 
@@ -724,10 +747,19 @@ class NuxAdaptersAndRouterTest {
                 return !url.contains("fail")
             }
 
-            override suspend fun notificationStatus(): NuxPermissionState = NuxPermissionState.GRANTED
-            override suspend fun requestNotificationPermission(): NuxPermissionState = NuxPermissionState.DENIED
-            override suspend fun trackingStatus(): NuxPermissionState = NuxPermissionState.UNKNOWN
-            override suspend fun requestTrackingPermission(): NuxPermissionState = NuxPermissionState.PROMPT
+            override suspend fun openAppSettings(section: NuxAppSettingsSection?): Boolean = section == NuxAppSettingsSection.NOTIFICATIONS
+            override suspend fun notificationStatus(): NuxPermissionStatus = NuxPermissionStatus.GRANTED
+            override suspend fun requestNotificationPermission(provisional: Boolean): NuxPermissionStatus =
+                NuxPermissionStatus.denied(canPrompt = true)
+            override suspend fun trackingStatus(): NuxPermissionStatus = NuxPermissionStatus.UNKNOWN
+            override suspend fun requestTrackingPermission(): NuxPermissionStatus = NuxPermissionStatus.PROMPT
+            override suspend fun requestPhotosPermission(): NuxLimitedPermissionStatus = NuxLimitedPermissionStatus.LIMITED
+            override suspend fun requestLocationPermission(accuracy: NuxLocationAccuracy?): NuxLocationPermissionStatus =
+                NuxLocationPermissionStatus(
+                    state = NuxLocationPermissionState.WHEN_IN_USE,
+                    accuracy = accuracy ?: NuxLocationAccuracy.PRECISE,
+                    canPrompt = false,
+                )
         }
         val fakeStore = object : NuxStoreDelegate {
             override suspend fun product(id: String): NuxStoreProduct? =
@@ -737,6 +769,12 @@ class NuxAdaptersAndRouterTest {
                 if (productId == "play_pro") NuxStorePurchaseStatus.COMPLETED else NuxStorePurchaseStatus.FAILED
 
             override suspend fun restore(): NuxStorePurchaseStatus = NuxStorePurchaseStatus.CANCELED
+
+            override suspend fun requestReview(): NuxStoreReviewOutcome = NuxStoreReviewOutcome.COMPLETED
+
+            override suspend fun manageSubscriptions(productId: String?): NuxStoreSheetOutcome = NuxStoreSheetOutcome.COMPLETED
+
+            override suspend fun redeemOfferCode(): NuxStoreSheetOutcome = NuxStoreSheetOutcome.CANCELED
         }
 
         val router = NuxExternRouter(
@@ -797,13 +835,62 @@ class NuxAdaptersAndRouterTest {
         assertEquals("invalid-url", (openBad as NuxExternResult.Failure).reason)
 
         assertEquals(
-            NuxExternResult.Fields(listOf(NuxValue.StringValue("granted"))),
+            NuxExternResult.Fields(listOf(NuxValue.StringValue("granted"), NuxValue.Bool(false))),
             router.route(NuxExternCall("nux/app", "notificationStatus", awaited = true), allowsHostExterns = true),
         )
         assertEquals(
-            NuxExternResult.Fields(listOf(NuxValue.StringValue("denied"))),
+            NuxExternResult.Fields(listOf(NuxValue.StringValue("denied"), NuxValue.Bool(true))),
             router.route(NuxExternCall("nux/app", "requestNotificationPermission", awaited = true), allowsHostExterns = true),
         )
+        assertEquals(
+            NuxExternResult.Fields(listOf(NuxValue.Bool(true))),
+            router.route(
+                NuxExternCall("nux/app", "openAppSettings", awaited = true, mapOf("section" to NuxValue.StringValue("notifications"))),
+                allowsHostExterns = true,
+            ),
+        )
+        assertEquals(
+            NuxExternResult.Fields(listOf(NuxValue.StringValue("limited"), NuxValue.Bool(true))),
+            router.route(NuxExternCall("nux/app", "requestPhotosPermission", awaited = true), allowsHostExterns = true),
+        )
+        assertEquals(
+            NuxExternResult.Fields(listOf(NuxValue.StringValue("when_in_use"), NuxValue.StringValue("approximate"), NuxValue.Bool(false))),
+            router.route(
+                NuxExternCall("nux/app", "requestLocationPermission", awaited = true, mapOf("accuracy" to NuxValue.StringValue("approximate"))),
+                allowsHostExterns = true,
+            ),
+        )
+        assertEquals(
+            NuxExternResult.Fields(listOf(NuxValue.StringValue("completed"))),
+            router.route(NuxExternCall("nux/store", "requestReview", awaited = true), allowsHostExterns = true),
+        )
+        assertEquals(
+            NuxExternResult.Fields(listOf(NuxValue.StringValue("completed"))),
+            router.route(NuxExternCall("nux/store", "manageSubscriptions", awaited = true), allowsHostExterns = true),
+        )
+        assertEquals(
+            NuxExternResult.Fields(listOf(NuxValue.StringValue("canceled"))),
+            router.route(NuxExternCall("nux/store", "redeemOfferCode", awaited = true), allowsHostExterns = true),
+        )
+
+        // Manifest parses requiredCapabilities
+        val manifestJson = """
+            {
+              "schema": "nux.bundle.v2",
+              "program": {
+                "key": "blobs/plan.bin",
+                "sha256": "${"a".repeat(64)}",
+                "sizeBytes": 128
+              },
+              "assets": [],
+              "capabilities": {
+                "libraries": ["nux/app", "nux/store"],
+                "requiredCapabilities": ["nux/app.camera", "nux/store.purchase"]
+              }
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val parsedManifest = NuxBundleManifest.parse(manifestJson)
+        assertEquals(listOf("nux/app.camera", "nux/store.purchase"), parsedManifest.capabilities?.requiredCapabilities)
 
         // Priority 2: built-in nux/store reads `android` argument (not `ios`)
         val iosOnlyProduct = router.route(

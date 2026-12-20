@@ -22,6 +22,8 @@ import ai.nuxie.sdk.nux.NuxStoreProduct as InternalStoreProduct
 import ai.nuxie.sdk.nux.NuxieStoreService
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import com.android.billingclient.api.AcknowledgePurchaseParams
 import com.android.billingclient.api.BillingClient
 import com.android.billingclient.api.BillingClientStateListener
@@ -107,6 +109,19 @@ enum class NuxStorePurchaseStatus(val wireValue: String) {
     PENDING("pending"),
 }
 
+/** Outcome of `nux/store`'s `requestReview` call (`ReviewOutcome.status`). */
+enum class NuxStoreReviewOutcome(val wireValue: String) {
+    COMPLETED("completed"),
+    NOT_SHOWN("not_shown"),
+}
+
+/** Outcome of `nux/store`'s `manageSubscriptions` or `redeemOfferCode` call (`StoreSheetOutcome.status`). */
+enum class NuxStoreSheetOutcome(val wireValue: String) {
+    COMPLETED("completed"),
+    CANCELED("canceled"),
+    UNAVAILABLE("unavailable"),
+}
+
 /** Store error classification mapped to Primer's structured `Failure.code`. */
 sealed class NuxStoreError(
     message: String,
@@ -119,7 +134,8 @@ sealed class NuxStoreError(
 
 /**
  * Minimal delegate answering `nux/store` client externs (`product`, `purchase`,
- * `restore`, and optional `has`) with zero Nuxie Cloud dependency.
+ * `restore`, `has`, `requestReview`, `manageSubscriptions`, `redeemOfferCode`)
+ * with zero Nuxie Cloud dependency.
  */
 interface NuxStoreDelegate {
     suspend fun product(id: String): NuxStoreProduct?
@@ -129,6 +145,13 @@ interface NuxStoreDelegate {
     suspend fun restore(): NuxStorePurchaseStatus
 
     suspend fun has(id: String): Boolean = product(id)?.owned ?: false
+
+    suspend fun requestReview(): NuxStoreReviewOutcome = NuxStoreReviewOutcome.NOT_SHOWN
+
+    suspend fun manageSubscriptions(productId: String? = null): NuxStoreSheetOutcome =
+        NuxStoreSheetOutcome.UNAVAILABLE
+
+    suspend fun redeemOfferCode(): NuxStoreSheetOutcome = NuxStoreSheetOutcome.UNAVAILABLE
 }
 
 /**
@@ -228,6 +251,39 @@ class NuxPlayBillingAdapter internal constructor(
             locale = localeProvider(),
         ) ?: return null
         return toPublicProduct(projected)
+    }
+
+    override suspend fun manageSubscriptions(productId: String?): NuxStoreSheetOutcome {
+        val context = contextProvider() ?: return NuxStoreSheetOutcome.UNAVAILABLE
+        val pkg = Uri.encode(context.packageName)
+        val url = if (!productId.isNullOrBlank()) {
+            "https://play.google.com/store/account/subscriptions?sku=${Uri.encode(productId)}&package=$pkg"
+        } else {
+            "https://play.google.com/store/account/subscriptions?package=$pkg"
+        }
+        return launchPlayStoreUrl(context, url)
+    }
+
+    override suspend fun redeemOfferCode(): NuxStoreSheetOutcome {
+        val context = contextProvider() ?: return NuxStoreSheetOutcome.UNAVAILABLE
+        return launchPlayStoreUrl(context, "https://play.google.com/redeem")
+    }
+
+    private suspend fun launchPlayStoreUrl(context: Context, url: String): NuxStoreSheetOutcome {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        val activity = NuxActivityResultBridge.findComponentActivity(context)
+        if (activity != null && runCatching { android.os.Looper.getMainLooper() != null }.getOrDefault(false)) {
+            val launched = NuxActivityResultBridge.launchForReturn(activity, intent)
+            return if (launched) NuxStoreSheetOutcome.COMPLETED else NuxStoreSheetOutcome.UNAVAILABLE
+        }
+        return runCatching {
+            context.startActivity(intent)
+            NuxStoreSheetOutcome.COMPLETED
+        }.getOrDefault(NuxStoreSheetOutcome.UNAVAILABLE)
     }
 
     override suspend fun has(id: String): Boolean {

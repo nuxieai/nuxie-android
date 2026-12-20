@@ -70,6 +70,7 @@ data class NuxManifestCapabilities(
     val hasNativeShaders: Boolean = false,
     val hasScripts: Boolean = false,
     val libraries: List<String> = emptyList(),
+    val requiredCapabilities: List<String> = emptyList(),
     val requiredClientResources: List<NuxManifestClientResource> = emptyList(),
 )
 
@@ -563,6 +564,9 @@ data class NuxBundleManifest(
             val libraries = optionalArray("libraries")?.map {
                 requireNonEmptyString(it, "capabilities.libraries[]")
             } ?: emptyList()
+            val requiredCapabilities = optionalArray("requiredCapabilities")?.map {
+                requireNonEmptyString(it, "capabilities.requiredCapabilities[]")
+            } ?: emptyList()
             val requiredClientResources = optionalArray("requiredClientResources")?.map { item ->
                 val e = item as? JsonObject ?: throw NuxError.InvalidManifest("requiredClientResources[] must be an object")
                 NuxManifestClientResource(
@@ -586,6 +590,7 @@ data class NuxBundleManifest(
                 hasNativeShaders = optBool("hasNativeShaders"),
                 hasScripts = optBool("hasScripts"),
                 libraries = libraries,
+                requiredCapabilities = requiredCapabilities,
                 requiredClientResources = requiredClientResources,
             )
         }
