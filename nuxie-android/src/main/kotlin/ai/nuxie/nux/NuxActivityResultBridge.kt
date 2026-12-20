@@ -6,7 +6,9 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.PickVisualMediaRequest
@@ -217,7 +219,7 @@ internal object NuxActivityResultBridge {
         limit: Int,
     ): List<Uri> {
         if (activity.isFinishing || activity.isDestroyed) {
-            return emptyList()
+            throw IllegalStateException("Host activity is not active")
         }
         val key = "nux_media_${keySequence.getAndIncrement()}"
         val deferred = CompletableDeferred<List<Uri>>()
@@ -228,16 +230,22 @@ internal object NuxActivityResultBridge {
                 deferred.complete(emptyList())
             }
         }
+        val effectiveLimit = limit.coerceAtLeast(1)
+        val platformMax = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching { MediaStore.getPickImagesMaxLimit() }.getOrDefault(100).coerceAtLeast(2)
+        } else {
+            100
+        }
+        val launcherMax = minOf(effectiveLimit, platformMax)
         return try {
             withContext(Dispatchers.Main.immediate) {
                 if (activity.isFinishing || activity.isDestroyed ||
                     activity.lifecycle.currentState == Lifecycle.State.DESTROYED
                 ) {
-                    deferred.complete(emptyList())
-                    return@withContext
+                    throw IllegalStateException("Host activity is destroyed")
                 }
                 activity.lifecycle.addObserver(destroyObserver)
-                if (limit <= 1) {
+                if (effectiveLimit <= 1) {
                     singleLauncher = activity.activityResultRegistry.register(
                         key,
                         ActivityResultContracts.PickVisualMedia(),
@@ -248,18 +256,14 @@ internal object NuxActivityResultBridge {
                 } else {
                     multiLauncher = activity.activityResultRegistry.register(
                         key,
-                        ActivityResultContracts.PickMultipleVisualMedia(limit),
+                        ActivityResultContracts.PickMultipleVisualMedia(launcherMax),
                     ) { uris ->
-                        deferred.complete(uris.take(limit))
+                        deferred.complete(uris.take(effectiveLimit))
                     }
                     multiLauncher?.launch(request)
                 }
             }
             deferred.await()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Throwable) {
-            emptyList()
         } finally {
             withContext(NonCancellable + Dispatchers.Main.immediate) {
                 runCatching { activity.lifecycle.removeObserver(destroyObserver) }
@@ -271,7 +275,7 @@ internal object NuxActivityResultBridge {
 
     suspend fun pickContact(activity: ComponentActivity): Uri? {
         if (activity.isFinishing || activity.isDestroyed) {
-            return null
+            throw IllegalStateException("Host activity is not active")
         }
         val key = "nux_contact_${keySequence.getAndIncrement()}"
         val deferred = CompletableDeferred<Uri?>()
@@ -286,8 +290,7 @@ internal object NuxActivityResultBridge {
                 if (activity.isFinishing || activity.isDestroyed ||
                     activity.lifecycle.currentState == Lifecycle.State.DESTROYED
                 ) {
-                    deferred.complete(null)
-                    return@withContext
+                    throw IllegalStateException("Host activity is destroyed")
                 }
                 activity.lifecycle.addObserver(destroyObserver)
                 launcher = activity.activityResultRegistry.register(
@@ -299,10 +302,6 @@ internal object NuxActivityResultBridge {
                 launcher?.launch(null)
             }
             deferred.await()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Throwable) {
-            null
         } finally {
             withContext(NonCancellable + Dispatchers.Main.immediate) {
                 runCatching { activity.lifecycle.removeObserver(destroyObserver) }

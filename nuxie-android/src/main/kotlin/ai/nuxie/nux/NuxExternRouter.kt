@@ -594,7 +594,8 @@ internal class NuxExternRouter(
                     ) ?: NuxMediaPickKind.IMAGES
                     val rawLimit = (call.arguments["limit"] as? NuxValue.Number)?.value
                     val limit = if (rawLimit != null && rawLimit.isFinite()) {
-                        kotlin.math.round(rawLimit).toInt().coerceAtLeast(1)
+                        val clamped = rawLimit.coerceIn(1.0, 100.0)
+                        kotlin.math.floor(clamped + 0.5).toInt().coerceIn(1, 100)
                     } else {
                         1
                     }

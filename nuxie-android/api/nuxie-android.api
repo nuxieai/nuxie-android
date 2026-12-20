@@ -270,24 +270,24 @@ public final class ai/nuxie/nux/NuxConfiguration {
 	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;)V
 	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;)V
 	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;)V
-	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Lai/nuxie/nux/NuxHealthAdapter;)V
-	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Lai/nuxie/nux/NuxHealthAdapter;Lai/nuxie/nux/NuxAuthAdapter;)V
-	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Lai/nuxie/nux/NuxHealthAdapter;Lai/nuxie/nux/NuxAuthAdapter;Lai/nuxie/nux/NuxSystemAdapter;)V
-	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Lai/nuxie/nux/NuxHealthAdapter;Lai/nuxie/nux/NuxAuthAdapter;Lai/nuxie/nux/NuxSystemAdapter;Ljava/util/Map;)V
-	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Lai/nuxie/nux/NuxHealthAdapter;Lai/nuxie/nux/NuxAuthAdapter;Lai/nuxie/nux/NuxSystemAdapter;Ljava/util/Map;Ljava/util/Map;)V
-	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Lai/nuxie/nux/NuxHealthAdapter;Lai/nuxie/nux/NuxAuthAdapter;Lai/nuxie/nux/NuxSystemAdapter;Ljava/util/Map;Ljava/util/Map;Z)V
-	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Lai/nuxie/nux/NuxHealthAdapter;Lai/nuxie/nux/NuxAuthAdapter;Lai/nuxie/nux/NuxSystemAdapter;Ljava/util/Map;Ljava/util/Map;ZLai/nuxie/nux/NuxHapticAdapter;)V
-	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Lai/nuxie/nux/NuxHealthAdapter;Lai/nuxie/nux/NuxAuthAdapter;Lai/nuxie/nux/NuxSystemAdapter;Ljava/util/Map;Ljava/util/Map;ZLai/nuxie/nux/NuxHapticAdapter;Lkotlin/jvm/functions/Function1;)V
-	public synthetic fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Lai/nuxie/nux/NuxHealthAdapter;Lai/nuxie/nux/NuxAuthAdapter;Lai/nuxie/nux/NuxSystemAdapter;Ljava/util/Map;Ljava/util/Map;ZLai/nuxie/nux/NuxHapticAdapter;Lkotlin/jvm/functions/Function1;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Ljava/util/Map;)V
+	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Ljava/util/Map;Ljava/util/Map;)V
+	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Ljava/util/Map;Ljava/util/Map;Z)V
+	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Ljava/util/Map;Ljava/util/Map;ZLai/nuxie/nux/NuxHapticAdapter;)V
+	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Ljava/util/Map;Ljava/util/Map;ZLai/nuxie/nux/NuxHapticAdapter;Lkotlin/jvm/functions/Function1;)V
+	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Ljava/util/Map;Ljava/util/Map;ZLai/nuxie/nux/NuxHapticAdapter;Lkotlin/jvm/functions/Function1;Lai/nuxie/nux/NuxHealthAdapter;)V
+	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Ljava/util/Map;Ljava/util/Map;ZLai/nuxie/nux/NuxHapticAdapter;Lkotlin/jvm/functions/Function1;Lai/nuxie/nux/NuxHealthAdapter;Lai/nuxie/nux/NuxAuthAdapter;)V
+	public fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Ljava/util/Map;Ljava/util/Map;ZLai/nuxie/nux/NuxHapticAdapter;Lkotlin/jvm/functions/Function1;Lai/nuxie/nux/NuxHealthAdapter;Lai/nuxie/nux/NuxAuthAdapter;Lai/nuxie/nux/NuxSystemAdapter;)V
+	public synthetic fun <init> (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Ljava/util/Map;Ljava/util/Map;ZLai/nuxie/nux/NuxHapticAdapter;Lkotlin/jvm/functions/Function1;Lai/nuxie/nux/NuxHealthAdapter;Lai/nuxie/nux/NuxAuthAdapter;Lai/nuxie/nux/NuxSystemAdapter;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun component1 ()Ljava/util/Map;
-	public final fun component10 ()Lai/nuxie/nux/NuxHealthAdapter;
-	public final fun component11 ()Lai/nuxie/nux/NuxAuthAdapter;
-	public final fun component12 ()Lai/nuxie/nux/NuxSystemAdapter;
-	public final fun component13 ()Ljava/util/Map;
-	public final fun component14 ()Ljava/util/Map;
-	public final fun component15 ()Z
-	public final fun component16 ()Lai/nuxie/nux/NuxHapticAdapter;
-	public final fun component17 ()Lkotlin/jvm/functions/Function1;
+	public final fun component10 ()Ljava/util/Map;
+	public final fun component11 ()Ljava/util/Map;
+	public final fun component12 ()Z
+	public final fun component13 ()Lai/nuxie/nux/NuxHapticAdapter;
+	public final fun component14 ()Lkotlin/jvm/functions/Function1;
+	public final fun component15 ()Lai/nuxie/nux/NuxHealthAdapter;
+	public final fun component16 ()Lai/nuxie/nux/NuxAuthAdapter;
+	public final fun component17 ()Lai/nuxie/nux/NuxSystemAdapter;
 	public final fun component2 ()Ljava/lang/String;
 	public final fun component3 ()Ljava/util/Map;
 	public final fun component4 ()Lai/nuxie/nux/NuxPresentationMode;
@@ -296,8 +296,8 @@ public final class ai/nuxie/nux/NuxConfiguration {
 	public final fun component7 ()Lai/nuxie/nux/NuxLoader;
 	public final fun component8 ()Lai/nuxie/nux/NuxAppAdapter;
 	public final fun component9 ()Lai/nuxie/nux/NuxStoreDelegate;
-	public final fun copy (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Lai/nuxie/nux/NuxHealthAdapter;Lai/nuxie/nux/NuxAuthAdapter;Lai/nuxie/nux/NuxSystemAdapter;Ljava/util/Map;Ljava/util/Map;ZLai/nuxie/nux/NuxHapticAdapter;Lkotlin/jvm/functions/Function1;)Lai/nuxie/nux/NuxConfiguration;
-	public static synthetic fun copy$default (Lai/nuxie/nux/NuxConfiguration;Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Lai/nuxie/nux/NuxHealthAdapter;Lai/nuxie/nux/NuxAuthAdapter;Lai/nuxie/nux/NuxSystemAdapter;Ljava/util/Map;Ljava/util/Map;ZLai/nuxie/nux/NuxHapticAdapter;Lkotlin/jvm/functions/Function1;ILjava/lang/Object;)Lai/nuxie/nux/NuxConfiguration;
+	public final fun copy (Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Ljava/util/Map;Ljava/util/Map;ZLai/nuxie/nux/NuxHapticAdapter;Lkotlin/jvm/functions/Function1;Lai/nuxie/nux/NuxHealthAdapter;Lai/nuxie/nux/NuxAuthAdapter;Lai/nuxie/nux/NuxSystemAdapter;)Lai/nuxie/nux/NuxConfiguration;
+	public static synthetic fun copy$default (Lai/nuxie/nux/NuxConfiguration;Ljava/util/Map;Ljava/lang/String;Ljava/util/Map;Lai/nuxie/nux/NuxPresentationMode;Lai/nuxie/nux/NuxColorSchemeMode;Ljava/io/File;Lai/nuxie/nux/NuxLoader;Lai/nuxie/nux/NuxAppAdapter;Lai/nuxie/nux/NuxStoreDelegate;Ljava/util/Map;Ljava/util/Map;ZLai/nuxie/nux/NuxHapticAdapter;Lkotlin/jvm/functions/Function1;Lai/nuxie/nux/NuxHealthAdapter;Lai/nuxie/nux/NuxAuthAdapter;Lai/nuxie/nux/NuxSystemAdapter;ILjava/lang/Object;)Lai/nuxie/nux/NuxConfiguration;
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getApp ()Lai/nuxie/nux/NuxAppAdapter;
 	public final fun getAuth ()Lai/nuxie/nux/NuxAuthAdapter;

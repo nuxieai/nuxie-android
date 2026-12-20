@@ -17,6 +17,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
@@ -178,28 +181,33 @@ class NuxDefaultAuthAdapter internal constructor(
     @SuppressLint("MissingPermission") // Runtime-checked via checkSelfPermission so core SDK never forces USE_BIOMETRIC into host manifests.
     override suspend fun biometricCapability(): NuxBiometricCapability {
         val ctx = contextProvider() ?: return NuxBiometricCapability.UNAVAILABLE
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
             return NuxBiometricCapability.UNAVAILABLE
         }
         if (ctx.checkSelfPermission(Manifest.permission.USE_BIOMETRIC) != PackageManager.PERMISSION_GRANTED) {
-            return NuxBiometricCapability.UNAVAILABLE
-        }
-        val manager = ctx.getSystemService(BiometricManager::class.java)
-            ?: return NuxBiometricCapability.UNAVAILABLE
-        val status = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-        } else {
-            @Suppress("DEPRECATION")
-            manager.canAuthenticate()
-        }
-        val available = status == BiometricManager.BIOMETRIC_SUCCESS
-        if (!available) {
             return NuxBiometricCapability.UNAVAILABLE
         }
         val pm = ctx.packageManager
         val hasFace = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
             pm.hasSystemFeature(PackageManager.FEATURE_FACE)
         val hasFingerprint = pm.hasSystemFeature(PackageManager.FEATURE_FINGERPRINT)
+        val available = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val manager = ctx.getSystemService(BiometricManager::class.java)
+                ?: return NuxBiometricCapability.UNAVAILABLE
+            val status = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            } else {
+                @Suppress("DEPRECATION")
+                manager.canAuthenticate()
+            }
+            status == BiometricManager.BIOMETRIC_SUCCESS
+        } else {
+            // Android 9 (API 28) has BiometricPrompt without BiometricManager; check hardware feature.
+            hasFingerprint
+        }
+        if (!available) {
+            return NuxBiometricCapability.UNAVAILABLE
+        }
         val kind = when {
             hasFace && !hasFingerprint -> NuxBiometricKind.FACE
             hasFingerprint -> NuxBiometricKind.FINGERPRINT
@@ -230,21 +238,45 @@ class NuxDefaultAuthAdapter internal constructor(
         val activity = NuxActivityResultBridge.findActivity(contextProvider())
             ?: return NuxWebAuthResult(NuxWebAuthStatus.FAILED)
         val pending = CompletableDeferred<String?>()
-        pendingWebCallbacks[scheme] = pending
+        if (pendingWebCallbacks.putIfAbsent(scheme, pending) != null) {
+            return NuxWebAuthResult(NuxWebAuthStatus.FAILED, null)
+        }
         return try {
             val customTabsIntent = CustomTabsIntent.Builder().build().intent.apply {
                 data = Uri.parse(validUrl)
+                if (ephemeral) {
+                    putExtra(EXTRA_ENABLE_EPHEMERAL_BROWSING, true)
+                }
             }
-            val resumed = NuxActivityResultBridge.launchActivityAndAwaitResume(activity, customTabsIntent)
-            val callbackUri = if (pending.isCompleted) {
-                pending.await()
-            } else {
-                null
-            }
-            when {
-                callbackUri != null -> NuxWebAuthResult(NuxWebAuthStatus.COMPLETED, callbackUri)
-                resumed -> NuxWebAuthResult(NuxWebAuthStatus.CANCELED, null)
-                else -> NuxWebAuthResult(NuxWebAuthStatus.FAILED, null)
+            coroutineScope {
+                val resumeJob = async {
+                    NuxActivityResultBridge.launchActivityAndAwaitResume(activity, customTabsIntent)
+                }
+                val callbackJob = async {
+                    pending.await()
+                }
+                try {
+                    select<NuxWebAuthResult> {
+                        callbackJob.onAwait { callbackUri ->
+                            if (callbackUri != null) {
+                                NuxWebAuthResult(NuxWebAuthStatus.COMPLETED, callbackUri)
+                            } else {
+                                NuxWebAuthResult(NuxWebAuthStatus.FAILED, null)
+                            }
+                        }
+                        resumeJob.onAwait { resumed ->
+                            val callbackUri = if (pending.isCompleted) pending.await() else null
+                            when {
+                                callbackUri != null -> NuxWebAuthResult(NuxWebAuthStatus.COMPLETED, callbackUri)
+                                resumed -> NuxWebAuthResult(NuxWebAuthStatus.CANCELED, null)
+                                else -> NuxWebAuthResult(NuxWebAuthStatus.FAILED, null)
+                            }
+                        }
+                    }
+                } finally {
+                    resumeJob.cancel()
+                    callbackJob.cancel()
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -286,6 +318,9 @@ class NuxDefaultAuthAdapter internal constructor(
                     val builder = BiometricPrompt.Builder(ctx)
                         .setTitle("Verify it's you")
                         .setSubtitle(subtitle)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        builder.setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                    }
                     if (allowPasscode) {
                         builder.setNegativeButton("Use PIN", ctx.mainExecutor) { _, _ ->
                             finish(NuxBiometricStatus.FALLBACK)
@@ -326,6 +361,8 @@ class NuxDefaultAuthAdapter internal constructor(
     }
 
     companion object {
+        private const val EXTRA_ENABLE_EPHEMERAL_BROWSING =
+            "androidx.browser.customtabs.extra.ENABLE_EPHEMERAL_BROWSING"
         private val pendingWebCallbacks = ConcurrentHashMap<String, CompletableDeferred<String?>>()
 
         private fun weakContextProvider(context: Context?): () -> Context? {

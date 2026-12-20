@@ -172,6 +172,16 @@ data class NuxConfiguration @JvmOverloads constructor(
      * `nux/store` handling.
      */
     val store: NuxStoreDelegate? = NuxPlayBillingAdapter(),
+    /** Custom handlers for client `send` externs keyed by `(library, name)`. */
+    val sendHandlers: Map<NuxExternKey, NuxExternHandler> = emptyMap(),
+    /** Custom handlers for client `source` externs keyed by `(library, name)`. */
+    val sourceHandlers: Map<NuxExternKey, NuxExternHandler> = emptyMap(),
+    /** Enables runtime haptic feedback for Primer `haptic` actions and `keyframes` `haptic` tracks (default: `true`). */
+    val hapticsEnabled: Boolean = true,
+    /** Optional custom haptic adapter overriding the default Android vibration engine. */
+    val hapticAdapter: NuxHapticAdapter? = null,
+    /** Optional terminal outcome callback invoked once when the experience finishes. */
+    val onOutcome: ((NuxOutcome) -> Unit)? = null,
     /**
      * Adapter answering `nux/health` client externs (`healthAvailability`,
      * `requestHealthAccess`). Defaults to [NuxUnavailableHealthAdapter] so core
@@ -191,14 +201,4 @@ data class NuxConfiguration @JvmOverloads constructor(
      * `pickContact`). Pass `null` to disable built-in `nux/system` handling.
      */
     val system: NuxSystemAdapter? = NuxDefaultSystemAdapter(),
-    /** Custom handlers for client `send` externs keyed by `(library, name)`. */
-    val sendHandlers: Map<NuxExternKey, NuxExternHandler> = emptyMap(),
-    /** Custom handlers for client `source` externs keyed by `(library, name)`. */
-    val sourceHandlers: Map<NuxExternKey, NuxExternHandler> = emptyMap(),
-    /** Enables runtime haptic feedback for Primer `haptic` actions and `keyframes` `haptic` tracks (default: `true`). */
-    val hapticsEnabled: Boolean = true,
-    /** Optional custom haptic adapter overriding the default Android vibration engine. */
-    val hapticAdapter: NuxHapticAdapter? = null,
-    /** Optional terminal outcome callback invoked once when the experience finishes. */
-    val onOutcome: ((NuxOutcome) -> Unit)? = null,
 )

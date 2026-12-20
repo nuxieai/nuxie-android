@@ -363,7 +363,7 @@ class NuxPhase3AdaptersAndRouterTest {
                 true,
                 mapOf(
                     "kind" to NuxValue.StringValue("videos"),
-                    "limit" to NuxValue.Number(3.0),
+                    "limit" to NuxValue.Number(2.5),
                 ),
             ),
             true,
@@ -389,6 +389,18 @@ class NuxPhase3AdaptersAndRouterTest {
             ),
             media,
         )
+
+        // Huge finite limit clamps safely to 100.
+        router.route(
+            NuxExternCall(
+                "nux/system",
+                "pickMedia",
+                true,
+                mapOf("kind" to NuxValue.StringValue("images"), "limit" to NuxValue.Number(1e20)),
+            ),
+            true,
+        )
+        assertEquals(NuxMediaPickKind.IMAGES to 100, capturedPick)
 
         val contact = router.route(NuxExternCall("nux/system", "pickContact", true), true)
         assertEquals(
