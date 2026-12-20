@@ -523,6 +523,7 @@ internal class NuxDevice(
     private val actorDispatcher: CoroutineDispatcher,
     private val clockMillis: () -> Long = { System.currentTimeMillis() },
     private val wallClock: () -> NuxClock = { NuxClock() },
+    private val environmentNow: () -> NuxMachineEnvironment = { NuxMachineEnvironment.default() },
     private val onEnded: (() -> Unit)? = null,
 ) {
     data class CopyIdentity(
@@ -987,8 +988,15 @@ internal class NuxDevice(
         admissionSnapshot = snap.copy(serverReadsReadyByEvent = updated)
     }
 
-    private fun probeServerReadsReady(s: NuxMachineSession): Map<String, Boolean>? =
+    private fun probeServerReadsReady(
+        s: NuxMachineSession,
+        nowMillis: Long,
+        refreshEnvironment: Boolean,
+    ): Map<String, Boolean>? =
         try {
+            if (refreshEnvironment && !s.recordOpen()) {
+                s.setEnvironment(environmentNow(), nowMillis)
+            }
             s.startEventServerReadsReadyMap()
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -1169,6 +1177,7 @@ internal class NuxDevice(
             val now = clockMillis()
             val world = worldNow()
             created.setClock(wallClock(), now)
+            created.setEnvironment(environmentNow(), now)
             created.setOnline(world.online, now)
             created.setClear(world.clear, now)
             return OpenedSession(
@@ -2102,7 +2111,7 @@ internal class NuxDevice(
                 }
                 val delivery = lane {
                     if (!liveAskStillValid()) return@lane NuxEdgeDelivery.Dropped
-                    runWhen(again = false, admitted = { liveAskStillValid() }) { s, _ ->
+                    runWhen(again = false, admitted = { liveAskStillValid() }) { s, now, directSession ->
                         if (liveAnswerGeneration.get() != answerGeneration ||
                             !satisfiesAnswerFreshnessFences(
                                 stateSequence = snapshot.stateSequence,
@@ -2121,7 +2130,11 @@ internal class NuxDevice(
                                     false to null
                                 } else {
                                     s.answer(answerBytes)
-                                    true to probeServerReadsReady(s)
+                                    true to probeServerReadsReady(
+                                        s = s,
+                                        nowMillis = now,
+                                        refreshEnvironment = directSession,
+                                    )
                                 }
                             }
                         }
@@ -2396,7 +2409,7 @@ internal class NuxDevice(
                 val delivery = runWhen(
                     again = false,
                     admitted = { scopeStillValid() },
-                ) { s, _ ->
+                ) { s, now, directSession ->
                     if (!scopeStillValid()) {
                         false to null
                     } else if (s.askIfCurrent() == null) {
@@ -2410,7 +2423,11 @@ internal class NuxDevice(
                             false to null
                         } else {
                             s.answer(data)
-                            true to probeServerReadsReady(s)
+                            true to probeServerReadsReady(
+                                s = s,
+                                nowMillis = now,
+                                refreshEnvironment = directSession,
+                            )
                         }
                     }
                 }
@@ -3945,13 +3962,21 @@ internal class NuxDevice(
         again: Boolean,
         admitted: () -> Boolean,
         body: (NuxMachineSession, Long) -> T,
+    ): NuxEdgeDelivery<T> = runWhen(again = again, admitted = admitted) { s, now, _ ->
+        body(s, now)
+    }
+
+    private suspend fun <T> runWhen(
+        again: Boolean,
+        admitted: () -> Boolean,
+        body: (NuxMachineSession, Long, Boolean) -> T,
     ): NuxEdgeDelivery<T> {
         if (ended) throw CancellationException("NuxDevice ended")
         val currentEdge = edge
         if (currentEdge != null) {
             val activePresenter = presenter
             if (activePresenter != null) {
-                when (val answered = activePresenter.server(admitted = admitted, block = body)) {
+                when (val answered = activePresenter.server(admitted = admitted) { s, now -> body(s, now, false) }) {
                     is NuxPresenterDelivery.Delivered -> {
                         currentEdge.flushDisk()
                         return NuxEdgeDelivery.Delivered(answered.value)
@@ -3965,7 +3990,7 @@ internal class NuxDevice(
                 var ranOnEdge = false
                 val delivered = currentEdge.server(nowMillis = now, admitted = admitted) { s ->
                     ranOnEdge = true
-                    body(s, now)
+                    body(s, now, false)
                 }
                 if (delivered is NuxEdgeDelivery.Delivered) {
                     currentEdge.flushDisk()
@@ -3989,7 +4014,7 @@ internal class NuxDevice(
         }
         if (!admitted()) return NuxEdgeDelivery.Dropped
         return try {
-            NuxEdgeDelivery.Delivered(direct { s -> body(s, clockMillis()) })
+            NuxEdgeDelivery.Delivered(direct { s -> body(s, clockMillis(), true) })
         } catch (_: NuxMachineError.Ended) {
             renew()
             if (!again) {
@@ -4002,7 +4027,7 @@ internal class NuxDevice(
                 throw NuxMachineError.Ended()
             }
             if (!admitted()) return NuxEdgeDelivery.Dropped
-            NuxEdgeDelivery.Delivered(direct { s -> body(s, clockMillis()) })
+            NuxEdgeDelivery.Delivered(direct { s -> body(s, clockMillis(), true) })
         }
     }
 

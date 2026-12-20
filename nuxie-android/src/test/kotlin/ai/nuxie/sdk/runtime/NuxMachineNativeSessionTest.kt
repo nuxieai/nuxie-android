@@ -1383,8 +1383,13 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
     var replyFailureCodes = mutableListOf<Int?>()
     var replyFailureReasons = mutableListOf<String?>()
     var hostFaultCodes = mutableListOf<Int>()
+    var recordOpenValue: Boolean = true
+    var lastEnvironmentDark: Boolean? = null
+    var lastEnvironmentReduceMotion: Boolean? = null
     var lastEnvironmentLocale: String? = null
     var lastEnvironmentPlatform: String? = null
+    var setEnvironmentCount: Int = 0
+    var onSetEnvironment: ((dark: Boolean, reduceMotion: Boolean, locale: String, platform: String, nowMillis: Long) -> Int)? = null
     var presentationBeginCalls = mutableListOf<Triple<Long, Long, Int>>()
     var presentationScrubCalls = mutableListOf<Triple<Long, Long, Float>>()
     var presentationReleaseCalls = mutableListOf<Pair<NuxMachineShown, Pair<Boolean, Float>>>()
@@ -1559,7 +1564,7 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
 
     override fun recordOpen(handle: Long, statusOut: IntArray): Boolean {
         statusOut[0] = NUX_MACHINE_OK
-        return true
+        return recordOpenValue
     }
 
     override fun setClock(handle: Long, callback: NativeMachineClockCallback, nowMillis: Long): Int {
@@ -1582,9 +1587,14 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
         platformUtf8: ByteArray,
         nowMillis: Long,
     ): Int {
-        lastEnvironmentLocale = localeUtf8.decodeToString()
-        lastEnvironmentPlatform = platformUtf8.decodeToString()
-        return NUX_MACHINE_OK
+        setEnvironmentCount++
+        lastEnvironmentDark = dark
+        lastEnvironmentReduceMotion = reduceMotion
+        val locale = localeUtf8.decodeToString()
+        val platform = platformUtf8.decodeToString()
+        lastEnvironmentLocale = locale
+        lastEnvironmentPlatform = platform
+        return onSetEnvironment?.invoke(dark, reduceMotion, locale, platform, nowMillis) ?: NUX_MACHINE_OK
     }
 
     override fun setPlace(

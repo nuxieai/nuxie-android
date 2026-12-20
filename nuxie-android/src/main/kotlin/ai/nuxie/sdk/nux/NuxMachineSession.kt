@@ -105,6 +105,9 @@ internal interface NuxMachineSession : AutoCloseable {
     /** Updates whether the person is in the app (`nux_machine_presence`). */
     fun setPresence(here: Boolean, nowMillis: Long)
 
+    /** Updates client display and accessibility environment (`nux_machine_environment`). */
+    fun setEnvironment(environment: NuxMachineEnvironment, nowMillis: Long) {}
+
     /** Returns the `ask_if_current` payload to send, or `null` if none is needed. */
     fun askIfCurrent(): ByteArray?
 

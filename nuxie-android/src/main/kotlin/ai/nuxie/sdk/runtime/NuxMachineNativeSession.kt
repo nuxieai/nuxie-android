@@ -1037,6 +1037,10 @@ internal class NuxMachineNativeSession internal constructor(
 
     private var handle: Long = handle
     private val toldRef = AtomicReference(NuxMachineTold())
+
+    @Volatile
+    internal var hasEnvironment: Boolean = false
+        private set
     private var capturingDeliveryEffects: Boolean = false
     private val capturedDeliveryEffects = mutableListOf<NuxieMachineEffectRow>()
 
@@ -1484,7 +1488,14 @@ internal class NuxMachineNativeSession internal constructor(
         return rows
     }
 
-    fun setEnvironment(environment: NuxMachineEnvironment, nowMillis: Long): List<NuxieMachineEffectRow> {
+    override fun setEnvironment(environment: NuxMachineEnvironment, nowMillis: Long) {
+        setEnvironmentWithEffects(environment, nowMillis)
+    }
+
+    internal fun setEnvironmentWithEffects(
+        environment: NuxMachineEnvironment,
+        nowMillis: Long,
+    ): List<NuxieMachineEffectRow> {
         val status = api.setEnvironment(
             handle = requireHandle(),
             dark = environment.dark,
@@ -1497,7 +1508,9 @@ internal class NuxMachineNativeSession internal constructor(
             platformUtf8 = environment.platform.encodeToByteArray(),
             nowMillis = nowMillis,
         )
-        return finishDeliveryStatus(status, "setEnvironment")
+        val rows = finishDeliveryStatus(status, "setEnvironment")
+        hasEnvironment = true
+        return rows
     }
 
     fun setPlace(instance: Long, place: NuxMachineScreenPlace, nowMillis: Long): List<NuxieMachineEffectRow> {

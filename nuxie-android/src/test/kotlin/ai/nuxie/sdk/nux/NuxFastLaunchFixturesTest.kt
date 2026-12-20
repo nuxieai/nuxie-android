@@ -2788,4 +2788,470 @@ class NuxFastLaunchFixturesTest {
             ioExecutor.shutdownNow()
         }
     }
+
+    @Test
+    fun askAnswerInstallsAndroidEnvironmentBeforeProbingConditionalPlatformRead() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(160_000L)
+        val planBytes = "plan-env-ask-probe".encodeToByteArray()
+        val pub = samplePublication("exp_env_ask_probe", planBytes)
+        val published = syncPublishedOf(listOf(pub), tag = "tag-env-ask-probe")
+        val emptyAnswerBytes = byteArrayOf(0x01, 0x02)
+
+        var currentEnv = NuxMachineEnvironment.default(reduceMotion = false)
+        val probeObservedEnvironments = mutableListOf<NuxMachineEnvironment?>()
+        val createdSessions = mutableListOf<FakeNuxMachineSession>()
+
+        val syncChannel = FakeNuxSyncChannel(
+            initialDistinctId = "user_env_ask",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        syncChannel.syncHandler = { _, _, _ ->
+            // Mutate environment between session open and ask() answer delivery to verify
+            // probeServerReadsReady refreshes the latest Android environment before probing.
+            currentEnv = NuxMachineEnvironment.default(reduceMotion = true)
+            syncChannel.emitSnapshot(
+                published = published,
+                assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                answers = mapOf(
+                    pub.experienceId to SyncPlanAnswer(
+                        plan = pub.plan.sha256,
+                        answer = SyncHex.encode(emptyAnswerBytes),
+                    ),
+                ),
+                answersSyncSequence = 1uL,
+                answersWereOpen = true,
+                answersPublishedTag = published.tag,
+            )
+        }
+
+        val services = testServices(
+            directory = File(tempDir, "env-ask-probe"),
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(
+            services.files.ingestVerifiedBlob(
+                pub.plan.sha256,
+                planBytes,
+                planBytes.size.toLong(),
+                durable = true,
+            ),
+        )
+
+        val host = NuxHost(
+            sessionFactory = { _ ->
+                FakeNuxMachineSession(starts = setOf("opened")).apply {
+                    requiresServerGate = true
+                    onStartEventServerReadsReadyMap = { session ->
+                        val env = session.lastEnvironment
+                        probeObservedEnvironments.add(env)
+                        // Mirrors a conditional server read guarded by `device.platform != "android"`
+                        // (or `!device.reduceMotion`): returns false when environment is missing/stale
+                        // and true only after Android's current environment is installed.
+                        val ready = env?.platform == NuxMachineEnvironment.PLATFORM_ANDROID &&
+                            env.reduceMotion
+                        mapOf("opened" to ready)
+                    }
+                    createdSessions.add(this)
+                }
+            },
+            presenterFactory = { req -> FakeNuxRecordPresenter(req) },
+            askWaitMillis = 500L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+            environmentNow = { currentEnv },
+        )
+
+        host.begin(services)
+        host.personIs(1L, "user_env_ask")
+        syncChannel.emitSnapshot(published = published, assetBaseUrl = URL("https://cdn.nuxie.test/nux/"))
+        advanceUntilIdle()
+
+        val device = host.device(pub.experienceId)
+        assertNotNull(device)
+        assertTrue(
+            "ask() answer path must install current Android environment before probing readiness",
+            device!!.isStartEventServerReadsReady("opened"),
+        )
+        assertEquals(1, probeObservedEnvironments.size)
+        assertEquals(NuxMachineEnvironment.PLATFORM_ANDROID, probeObservedEnvironments.single()?.platform)
+        assertEquals(true, probeObservedEnvironments.single()?.reduceMotion)
+        val deviceSession = createdSessions.last()
+        assertEquals(2, deviceSession.environmentLog.size)
+        assertEquals(false, deviceSession.environmentLog[0].first.reduceMotion)
+        assertEquals(true, deviceSession.environmentLog[1].first.reduceMotion)
+
+        // First-launch trigger presents cleanly instead of deadlocking on cached false readiness.
+        host.offer(NuxEvent("opened", atMillis = 160_050L, values = emptyMap(), person = 1L))
+        advanceUntilIdle()
+        assertEquals(1, host.recordsStarted)
+
+        host.end()
+    }
+
+    @Test
+    fun externalAnswerInstallsAndroidEnvironmentBeforeProbingConditionalPlatformRead() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(170_000L)
+        val planBytes = "plan-env-external-probe".encodeToByteArray()
+        val pub = samplePublication("exp_env_external_probe", planBytes)
+        val published = syncPublishedOf(listOf(pub), tag = "tag-env-external-probe")
+        val emptyAnswerBytes = byteArrayOf(0x03, 0x04)
+
+        var currentEnv = NuxMachineEnvironment.default(reduceMotion = false)
+        val probeObservedEnvironments = mutableListOf<NuxMachineEnvironment?>()
+
+        val syncChannel = FakeNuxSyncChannel(
+            initialDistinctId = "user_env_external",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        syncChannel.syncHandler = { _, _, _ ->
+            syncChannel.emitSnapshot(
+                published = published,
+                assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                answers = mapOf(
+                    pub.experienceId to SyncPlanAnswer(
+                        plan = pub.plan.sha256,
+                        answer = SyncHex.encode(emptyAnswerBytes),
+                    ),
+                ),
+                answersSyncSequence = 1uL,
+                answersWereOpen = true,
+                answersPublishedTag = published.tag,
+            )
+        }
+
+        val services = testServices(
+            directory = File(tempDir, "env-external-probe"),
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(
+            services.files.ingestVerifiedBlob(
+                pub.plan.sha256,
+                planBytes,
+                planBytes.size.toLong(),
+                durable = true,
+            ),
+        )
+
+        val host = NuxHost(
+            sessionFactory = { _ ->
+                FakeNuxMachineSession(starts = setOf("opened")).apply {
+                    requiresServerGate = true
+                    onStartEventServerReadsReadyMap = { session ->
+                        val env = session.lastEnvironment
+                        probeObservedEnvironments.add(env)
+                        val ready = env?.platform == NuxMachineEnvironment.PLATFORM_ANDROID &&
+                            env.reduceMotion
+                        mapOf("opened" to ready)
+                    }
+                }
+            },
+            presenterFactory = { req -> FakeNuxRecordPresenter(req) },
+            askWaitMillis = 500L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+            environmentNow = { currentEnv },
+        )
+
+        host.begin(services)
+        host.personIs(1L, "user_env_external")
+        syncChannel.emitSnapshot(published = published, assetBaseUrl = URL("https://cdn.nuxie.test/nux/"))
+        advanceUntilIdle()
+
+        // First ask() answer probed with reduceMotion=false -> conditional read still unready.
+        val device = host.device(pub.experienceId)!!
+        assertFalse(device.isStartEventServerReadsReady("opened"))
+        host.offer(NuxEvent("opened", atMillis = 170_050L, values = emptyMap(), person = 1L))
+        advanceUntilIdle()
+        assertEquals(0, host.recordsStarted)
+
+        // Update environment and push external sync snapshot (`applyExternalAnswer` path).
+        currentEnv = NuxMachineEnvironment.default(reduceMotion = true)
+        syncChannel.emitSnapshot(
+            published = published,
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+            answers = mapOf(
+                pub.experienceId to SyncPlanAnswer(
+                    plan = pub.plan.sha256,
+                    answer = SyncHex.encode(emptyAnswerBytes),
+                ),
+            ),
+            answersSyncSequence = 2uL,
+            answersWereOpen = true,
+            answersPublishedTag = published.tag,
+        )
+        advanceUntilIdle()
+
+        assertTrue(
+            "applyExternalAnswer path must install current Android environment before probing readiness",
+            device.isStartEventServerReadsReady("opened"),
+        )
+        assertEquals(2, probeObservedEnvironments.size)
+        assertEquals(false, probeObservedEnvironments[0]?.reduceMotion)
+        assertEquals(true, probeObservedEnvironments[1]?.reduceMotion)
+        assertEquals(NuxMachineEnvironment.PLATFORM_ANDROID, probeObservedEnvironments[1]?.platform)
+        assertEquals(1, host.recordsStarted)
+
+        host.end()
+    }
+
+    @Test
+    fun answerArrivingWithOpenRecordDoesNotOverwritePresenterEnvironmentOrDropEffects() = runTest {
+        // --- Sub-case A: Active NuxMachineSheetPresenter + NuxMachineEdge with Activity dark override ---
+        run {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val clock = AtomicLong(180_000L)
+            val planBytes = byteArrayOf(1)
+            val pub = samplePublication("exp_env_open_edge", planBytes)
+            val published = syncPublishedOf(listOf(pub), tag = "tag-env-open-edge")
+            val answerBytes = byteArrayOf(0x05, 0x06)
+
+            val syncChannel = FakeNuxSyncChannel(
+                initialDistinctId = "user_env_open_edge",
+                publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+                defaultPublicationEnvironment = "test",
+            )
+            syncChannel.syncHandler = { _, _, _ ->
+                syncChannel.emitSnapshot(
+                    published = published,
+                    assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                    answers = mapOf(
+                        pub.experienceId to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(answerBytes),
+                        ),
+                    ),
+                    answersSyncSequence = 1uL,
+                    answersWereOpen = true,
+                    answersPublishedTag = published.tag,
+                )
+            }
+
+            val services = testServices(
+                directory = File(tempDir, "env-open-edge"),
+                syncChannel = syncChannel,
+                ioDispatcher = dispatcher,
+            )
+            assertNotNull(
+                services.files.ingestVerifiedBlob(
+                    pub.plan.sha256,
+                    planBytes,
+                    planBytes.size.toLong(),
+                    durable = true,
+                ),
+            )
+
+            val machineApi = RecordingMachineNativeApi().apply {
+                recordOpenValue = false
+                askIfCurrentResult = nuxAskBytes(hasCopy = false)
+                startEventsResult = arrayOf(
+                    NativeMachineStartEvent("opened", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+                )
+                startEntryRequiresServerStatus = NUX_MACHINE_OK
+                startEntryRequiresServerByIndex[0] = true
+                startEntryServerReadsReadyStatus = NUX_MACHINE_OK
+                startEntryServerReadsReadyByIndex[0] = true
+                onStartWith = {
+                    recordOpenValue = true
+                    presentedResult = arrayOf(
+                        NativeMachinePresented(
+                            journey = 1L,
+                            instance = 10L,
+                            route = "first",
+                            presentation = 2,
+                            detents = emptyArray(),
+                            swipePolicyKind = 0,
+                            swipeControl = null,
+                            swipeDownWould = 0,
+                            swipeBackWould = 0,
+                            pageJourney = 1L,
+                            pageInstance = 10L,
+                        ),
+                    )
+                    NUX_MACHINE_OK
+                }
+            }
+
+            val presenterEnv = NuxMachineEnvironment.default(dark = true)
+            val baseHost = noopSegmentHost()
+            val darkSegmentHost = object : NuxMachineSegmentHost by baseHost {
+                override fun currentEnvironment(): NuxMachineEnvironment = presenterEnv
+            }
+
+            val host = NuxHost(
+                sessionFactory = { bytes -> NuxMachineNativeSession.open(bytes, machineApi) },
+                presenterFactory = { req ->
+                    NuxMachineSheetPresenter(
+                        segmentHost = darkSegmentHost,
+                        edgeBuilder = { rawSession, onReport ->
+                            NuxMachineEdge(
+                                session = rawSession as NuxMachineNativeSession,
+                                store = req.store,
+                                byteSource = NuxByteSource(
+                                    publication = req.publication,
+                                    base = req.assetBase,
+                                    files = req.files,
+                                    onAskingChanged = req.onDownloadChanged,
+                                    ioDispatcher = dispatcher,
+                                    mediaScheduler = req.mediaScheduler,
+                                ),
+                                keepDisk = req.keepDisk,
+                                tracked = req.tracked,
+                                serverCall = req.serverCall,
+                                onReport = onReport,
+                                runtime = NuxieRuntime(NuxMachineEdgeTest.FakeTypedRuntimeNative()),
+                                platformFontBytes = { byteArrayOf(0, 1, 0, 0) },
+                                dispatcher = dispatcher,
+                                presenterDispatcher = dispatcher,
+                                runtimeDispatcher = dispatcher,
+                                workDispatcher = dispatcher,
+                                revalidateStartAdmission = req.revalidateStartAdmission,
+                                isStartAdmittedAtDelivery = req.isStartAdmittedAtDelivery,
+                                checkServerReadsReadyAtDelivery = req.checkServerReadsReadyAtDelivery,
+                                onServerReadsNotReadyAtDelivery = req.onServerReadsNotReadyAtDelivery,
+                            )
+                        },
+                        mainDispatcher = dispatcher,
+                    )
+                },
+                askWaitMillis = 500L,
+                actorDispatcher = dispatcher,
+                ioDispatcher = dispatcher,
+                clockMillis = { clock.get() },
+                environmentNow = { NuxMachineEnvironment.default(dark = false) },
+            )
+
+            host.begin(services)
+            host.personIs(1L, "user_env_open_edge")
+            syncChannel.emitSnapshot(published = published, assetBaseUrl = URL("https://cdn.nuxie.test/nux/"))
+            advanceUntilIdle()
+
+            host.offer(NuxEvent("opened", atMillis = 180_050L, values = emptyMap(), person = 1L))
+            advanceUntilIdle()
+            assertEquals(1, host.recordsStarted)
+            assertEquals(true, machineApi.lastEnvironmentDark)
+            val setEnvCountWhileOpen = machineApi.setEnvironmentCount
+
+            // External answer arrives while the record is actively open on the presenter edge.
+            syncChannel.emitSnapshot(
+                published = published,
+                assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                answers = mapOf(
+                    pub.experienceId to SyncPlanAnswer(
+                        plan = pub.plan.sha256,
+                        answer = SyncHex.encode(byteArrayOf(0x07, 0x08)),
+                    ),
+                ),
+                answersSyncSequence = 2uL,
+                answersWereOpen = true,
+                answersPublishedTag = published.tag,
+            )
+            advanceUntilIdle()
+
+            assertEquals(
+                "Active presenter environment must not be overwritten by NuxDevice appContext environment",
+                true,
+                machineApi.lastEnvironmentDark,
+            )
+            assertEquals(
+                "NuxDevice must not inject an extra setEnvironment call onto an active edge record",
+                setEnvCountWhileOpen,
+                machineApi.setEnvironmentCount,
+            )
+
+            host.end()
+        }
+
+        // --- Sub-case B: Direct NuxDevice path (no edge) with session.recordOpen() == true ---
+        run {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val clock = AtomicLong(190_000L)
+            val planBytes = "plan-env-direct-open".encodeToByteArray()
+            val pub = samplePublication("exp_env_direct_open", planBytes)
+            val published = syncPublishedOf(listOf(pub), tag = "tag-env-direct-open")
+
+            val syncChannel = FakeNuxSyncChannel(
+                initialDistinctId = "user_env_direct_open",
+                publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+                defaultPublicationEnvironment = "test",
+            )
+            syncChannel.syncHandler = { _, _, _ ->
+                syncChannel.emitSnapshot(
+                    published = published,
+                    assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                    answers = mapOf(
+                        pub.experienceId to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(byteArrayOf(0x09)),
+                        ),
+                    ),
+                    answersSyncSequence = 1uL,
+                    answersWereOpen = true,
+                    answersPublishedTag = published.tag,
+                )
+            }
+
+            val session = FakeNuxMachineSession(starts = setOf("opened")).apply {
+                requiresServerGate = true
+                serverReadsReadyByEvent = mutableMapOf("opened" to true)
+            }
+            val disk = NuxDisk(File(tempDir, "env-direct-open-disk"))
+            val device = NuxDevice(
+                kept = NuxDisk.Kept(person = 1L, experience = pub.experienceId, plan = pub.plan.sha256),
+                openSession = { session },
+                deviceSync = syncChannel,
+                disk = disk,
+                tracks = null,
+                refusal = NuxRefusal(),
+                askWaitMillis = 500L,
+                appHere = { true },
+                worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+                allowedDeviceDistinctIds = { setOf("user_env_direct_open") },
+                actorDispatcher = dispatcher,
+                clockMillis = { clock.get() },
+                environmentNow = { NuxMachineEnvironment.default(reduceMotion = true) },
+            )
+
+            device.launch()
+            advanceUntilIdle()
+            assertEquals(1, session.answersReceived.size)
+            assertEquals(2, session.environmentLog.size)
+
+            // Simulate an open record on the session directly without an attached edge.
+            session.openRecord = true
+            val envCallsBefore = session.environmentLog.size
+
+            syncChannel.emitSnapshot(
+                published = published,
+                assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                answers = mapOf(
+                    pub.experienceId to SyncPlanAnswer(
+                        plan = pub.plan.sha256,
+                        answer = SyncHex.encode(byteArrayOf(0x0A)),
+                    ),
+                ),
+                answersSyncSequence = 2uL,
+                answersWereOpen = true,
+                answersPublishedTag = published.tag,
+            )
+            device.receiveSyncSnapshot(syncChannel.state.value)
+            advanceUntilIdle()
+
+            assertEquals(2, session.answersReceived.size)
+            assertEquals(
+                "probeServerReadsReady must not call setEnvironment when recordOpen() is true",
+                envCallsBefore,
+                session.environmentLog.size,
+            )
+
+            device.end()
+        }
+    }
 }

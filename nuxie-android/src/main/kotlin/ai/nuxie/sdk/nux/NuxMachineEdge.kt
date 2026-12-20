@@ -511,6 +511,27 @@ internal class NuxMachineEdge(
                 return@inTurn
             }
             if (checkServerReadsReadyAtDelivery) {
+                if (!session.hasEnvironment) {
+                    try {
+                        if (!session.recordOpen()) {
+                            val envRows = session.setEnvironmentWithEffects(
+                                NuxMachineEnvironment.default(),
+                                effectiveNow,
+                            )
+                            if (envRows.isNotEmpty()) {
+                                finishDelivery(envRows, effectiveNow)
+                                if (closed || faulted != null) {
+                                    return@inTurn
+                                }
+                            }
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        handleDeliveryError(error, "start($event)", effectiveNow)
+                        return@inTurn
+                    }
+                }
                 val readsReady = try {
                     session.startEventServerReadsReady(event)
                 } catch (cancelled: CancellationException) {
@@ -751,7 +772,7 @@ internal class NuxMachineEdge(
                 runCatching { page.player.setReduceMotion(environment.reduceMotion) }
                 runCatching { page.player.setReduceTransparency(environment.reduceTransparency) }
             }
-            val rows = session.setEnvironment(environment, nowMillis)
+            val rows = session.setEnvironmentWithEffects(environment, nowMillis)
             finishDelivery(rows, nowMillis)
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -5362,6 +5383,7 @@ internal object NuxDefaultRunnerFactory {
             presenterFactory = presenterFactory,
             connectionWatcher = AndroidNuxConnectionWatcher(appContext),
             timeZoneWatcher = AndroidNuxTimeZoneWatcher(appContext),
+            environmentNow = { NuxMachineEnvironment.fromContext(appContext) },
         )
     }
 
