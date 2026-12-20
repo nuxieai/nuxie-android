@@ -388,6 +388,7 @@ genrule(
 COMPOSE_SDK_DEPS = [
     "@compose_maven//:androidx_browser_browser",
     "@compose_maven//:androidx_fragment_fragment",
+    "@compose_maven//:androidx_lifecycle_lifecycle_common_jvm",
     "@compose_maven//:androidx_sqlite_sqlite_framework",
     "@compose_maven//:com_android_billingclient_billing",
     "@compose_maven//:com_google_android_material_material",
