@@ -70,8 +70,8 @@ data class NuxManifestCapabilities(
     val hasNativeShaders: Boolean = false,
     val hasScripts: Boolean = false,
     val libraries: List<String> = emptyList(),
-    val requiredCapabilities: List<String> = emptyList(),
     val requiredClientResources: List<NuxManifestClientResource> = emptyList(),
+    val requiredCapabilities: List<String> = emptyList(),
 )
 
 /** Metadata about the Ed25519 signature that verified a signed standalone bundle. */
@@ -590,8 +590,8 @@ data class NuxBundleManifest(
                 hasNativeShaders = optBool("hasNativeShaders"),
                 hasScripts = optBool("hasScripts"),
                 libraries = libraries,
-                requiredCapabilities = requiredCapabilities,
                 requiredClientResources = requiredClientResources,
+                requiredCapabilities = requiredCapabilities,
             )
         }
     }

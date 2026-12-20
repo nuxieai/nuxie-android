@@ -254,34 +254,36 @@ class NuxPlayBillingAdapter internal constructor(
     }
 
     override suspend fun manageSubscriptions(productId: String?): NuxStoreSheetOutcome {
-        val context = contextProvider() ?: return NuxStoreSheetOutcome.UNAVAILABLE
-        val pkg = Uri.encode(context.packageName)
-        val url = if (!productId.isNullOrBlank()) {
-            "https://play.google.com/store/account/subscriptions?sku=${Uri.encode(productId)}&package=$pkg"
+        val launchContext = activityProvider() ?: contextProvider() ?: return NuxStoreSheetOutcome.UNAVAILABLE
+        val pkg = Uri.encode(launchContext.packageName)
+        val rawSku = productId?.trim()?.takeIf { it.isNotEmpty() }
+        val resolvedSku = rawSku?.let { NuxieStoreService.parseProductId(it)?.storeProductId ?: it }
+        val url = if (!resolvedSku.isNullOrBlank()) {
+            "https://play.google.com/store/account/subscriptions?sku=${Uri.encode(resolvedSku)}&package=$pkg"
         } else {
             "https://play.google.com/store/account/subscriptions?package=$pkg"
         }
-        return launchPlayStoreUrl(context, url)
+        return launchPlayStoreUrl(launchContext, url)
     }
 
     override suspend fun redeemOfferCode(): NuxStoreSheetOutcome {
-        val context = contextProvider() ?: return NuxStoreSheetOutcome.UNAVAILABLE
-        return launchPlayStoreUrl(context, "https://play.google.com/redeem")
+        val launchContext = activityProvider() ?: contextProvider() ?: return NuxStoreSheetOutcome.UNAVAILABLE
+        return launchPlayStoreUrl(launchContext, "https://play.google.com/redeem")
     }
 
-    private suspend fun launchPlayStoreUrl(context: Context, url: String): NuxStoreSheetOutcome {
+    private suspend fun launchPlayStoreUrl(launchContext: Context, url: String): NuxStoreSheetOutcome {
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-            if (context !is Activity) {
+            if (launchContext !is Activity) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         }
-        val activity = NuxActivityResultBridge.findComponentActivity(context)
+        val activity = NuxActivityResultBridge.findComponentActivity(launchContext)
         if (activity != null && runCatching { android.os.Looper.getMainLooper() != null }.getOrDefault(false)) {
             val launched = NuxActivityResultBridge.launchForReturn(activity, intent)
             return if (launched) NuxStoreSheetOutcome.COMPLETED else NuxStoreSheetOutcome.UNAVAILABLE
         }
         return runCatching {
-            context.startActivity(intent)
+            launchContext.startActivity(intent)
             NuxStoreSheetOutcome.COMPLETED
         }.getOrDefault(NuxStoreSheetOutcome.UNAVAILABLE)
     }
