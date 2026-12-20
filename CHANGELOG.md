@@ -1,15 +1,18 @@
 # Changelog
 
-## 0.12.1
+## 0.13.0
 
-Updates the embedded runtime to [nux-android-v0.14.0](https://github.com/nuxieai/nux/releases/tag/nux-android-v0.14.0).
+- Updates the embedded runtime from `nux-android-v0.13.0` to [nux-android-v0.16.0](https://github.com/nuxieai/nux/releases/tag/nux-android-v0.16.0).
+- **Breaking standalone bundle format change (`PRMP` v30 → v35):** `NuxBundleManifest.MIN_SUPPORTED_PLAN_FORMAT` and `SUPPORTED_PLAN_FORMAT` enforce a strict `PRMP` v35 floor to match `nux-android-v0.16.0`. Standalone `.nux` bundles built for `0.12.0` (`planFormat: 30`) or earlier pre-v35 plans are rejected by manifest and binary-header validation. Rebuild standalone bundles with a PRMP v35-compatible `nux` compiler, re-sign signed bundles, and increment the bundle `version` when anti-rollback protection is enabled (since `NuxAntiRollbackStore` rejects modified manifests at the same version).
+- Adds multi-tier Android `Vibrator` / `VibratorManager` haptic playback (Phase 1 + Phase 2) via `NuxHapticAdapter`, `NuxHapticPreset`, `NuxHapticPulse`, and `NuxieConfiguration.hapticsEnabled` / `hapticAdapter`, supporting Luau scripting haptic host commands, Exit & Follow tracks, reusable `haptic <name>` tokens, and lifecycle-aware cancellation.
+- Adds Phase 3C host-extensible auth, health, and system adapters (`NuxAuthAdapter` / `NuxDefaultAuthAdapter`, `NuxHealthAdapter` / `NuxUnavailableHealthAdapter`, and `NuxSystemAdapter` / `NuxDefaultSystemAdapter`) wired through `NuxExternRouter`, `NuxActivityResultBridge`, `NuxFragment`, `NuxSurfaceView`, and `NuxSession`.
+- Expands `NuxAppAdapter` with exhaustive Android permission status & request APIs (including PRMP v35 `can_prompt` reporting), `openAppSettings(section)`, Play Store review/sheet outcomes (`NuxStoreReviewOutcome`, `NuxStoreSheetOutcome`), and `NuxManifestCapabilities.requiredCapabilities` / `hasHaptics`.
+- Adopts Screen-1 asset promotion, deferred held reads, server-gate revalidation after async pre-start reads, off-screen disk prefetch retry hardening, and `NuxDevice` 421 reset fencing / `stateSequence` renewal floor parity.
 
-**Breaking standalone bundle format change (`PRMP` v30 → v33):** `NuxBundleManifest.SUPPORTED_PLAN_FORMAT` is updated from `30` to `33` to match `nux-android-v0.14.0`. Standalone `.nux` bundles built for `0.12.0` (`planFormat: 30`) will be rejected by manifest and binary-header validation. Consumers using standalone bundles must rebuild with a PRMP v33-compatible `nux` compiler (`0.14.0+`), re-sign signed bundles, and increment the bundle `version` when anti-rollback protection is enabled (since `NuxAntiRollbackStore` rejects modified manifests at the same version).
+Nux Android 0.16.0
 
-Nux Android 0.14.0
-
-Source: `611beb370e111ac9f621fcf730e29c3c3b309b46`
-C ABI runtime: `0.14.0@611beb370e111ac9f621fcf730e29c3c3b309b46`
+Source: `3cbc514bf1d5955d051bb631bfe73e5c288f2b6b`
+C ABI runtime: `0.16.0@3cbc514bf1d5955d051bb631bfe73e5c288f2b6b`
 
 Pinned release cut:
 
@@ -21,9 +24,9 @@ Pinned release cut:
 - Features: android-authored-wgsl, android-vulkan, machine, scripting
 - Luau bytecode versions: 3..=11
 
-Archive bytes: 7975580
-Expanded bytes: 15464675
-Archive SHA-256: `9f536ee2fcdfe8f17a8656d9789c02cd0d6b0e1b6645ddb69b25c03f820159d6`
+Archive bytes: 8011679
+Expanded bytes: 14695111
+Archive SHA-256: `4bb13d16ce92bf7237ea8979f08699ab9924c7a374262ac8499bc26c4c6e9c50`
 
 ## 0.12.0
 
