@@ -28,6 +28,7 @@ import ai.nuxie.sdk.runtime.NUX_MACHINE_JNI_UNAVAILABLE
 import ai.nuxie.sdk.runtime.NUX_MACHINE_OK
 import ai.nuxie.sdk.runtime.NUX_MACHINE_PLACE_CLIENT
 import ai.nuxie.sdk.runtime.NUX_MACHINE_PLACE_SERVER
+import ai.nuxie.sdk.runtime.NativeMachinePresented
 import ai.nuxie.sdk.runtime.NativeMachineResourceInfo
 import ai.nuxie.sdk.runtime.NativeMachineStartEvent
 import ai.nuxie.sdk.runtime.NuxMachineNativeApi
@@ -5319,6 +5320,3230 @@ class NuxFastLaunchBootstrapTest {
         assertEquals(1, metrics.snapshot().blockingSyncWaitsBeforePaint)
 
         syncGate.complete(Unit)
+        host.end()
+    }
+
+    private class NoOpSegmentHost : NuxMachineSegmentHost {
+        var presentCount = 0
+        var releasedCount = 0
+
+        override fun present(
+            pages: List<NuxMachinePresented>,
+            over: NuxMachineShown?,
+            onResult: (NuxMachineSegmentPresentResult) -> Unit,
+        ) {
+            presentCount += 1
+            onResult(NuxMachineSegmentPresentResult.Presented)
+        }
+
+        override fun setPages(
+            segmentId: NuxMachineShown,
+            pages: List<NuxMachinePresented>,
+            onComplete: () -> Unit,
+        ) {
+            onComplete()
+        }
+
+        override fun dismiss(
+            segmentId: NuxMachineShown,
+            animated: Boolean,
+            onComplete: () -> Unit,
+        ) {
+            onComplete()
+        }
+
+        override fun onReleased() {
+            releasedCount += 1
+        }
+    }
+
+    private fun testPresentedPage(instance: Long, route: String): NativeMachinePresented =
+        NativeMachinePresented(
+            journey = 1L,
+            instance = instance,
+            route = route,
+            presentation = 2,
+            detents = emptyArray(),
+            swipePolicyKind = 0,
+            swipeControl = null,
+            swipeDownWould = 0,
+            swipeBackWould = 0,
+            pageJourney = 1L,
+            pageInstance = instance,
+        )
+
+    @Test
+    fun serverGatedEdgeStartRevokedByCountedEventPromotionDuringPreStartReadsRequeuesAndStartsAfterReconciliation() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(40_000L)
+        val planBytes = "edge-reval-counted-plan".encodeToByteArray()
+        val (signedEntry, pub) = signDevEntry("exp_edge_counted", "v1", planBytes)
+        val published = SyncPublished(tag = "tag-edge-counted-1", experiences = listOf(signedEntry))
+        val initialAnswerBytes = byteArrayOf(0x11, 0x01)
+        val reconciledAnswerBytes = byteArrayOf(0x11, 0x02)
+
+        val answersApplied = CopyOnWriteArrayList<ByteArray>()
+        val startWithCalls = AtomicInteger(0)
+        var recordOpenNow = false
+        val delegateApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryRequiresServerStatus = NUX_MACHINE_OK
+            startEntryRequiresServerByIndex[0] = true
+            startEntryClientReadsByIndex[0] = intArrayOf(5)
+            askIfCurrentResult = nuxAskBytes(hasCopy = false)
+            presentedResult = arrayOf(testPresentedPage(instance = 501L, route = "offer"))
+            onStartWith = {
+                startWithCalls.incrementAndGet()
+                recordOpenNow = true
+                NUX_MACHINE_OK
+            }
+        }
+        val machineApi = object : NuxMachineNativeApi by delegateApi {
+            override fun recordOpen(handle: Long, statusOut: IntArray): Boolean {
+                statusOut[0] = NUX_MACHINE_OK
+                return recordOpenNow
+            }
+
+            override fun answer(handle: Long, bytes: ByteArray): Int {
+                answersApplied.add(bytes.copyOf())
+                return NUX_MACHINE_OK
+            }
+        }
+
+        val reconciledSyncGate = CompletableDeferred<Unit>()
+        val syncCallCount = AtomicInteger(0)
+        val syncChannel = FakeNuxSyncChannel(
+            initialDistinctId = "user_edge_counted",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        syncChannel.syncHandler = { _, _, _ ->
+            when (syncCallCount.incrementAndGet()) {
+                1 -> syncChannel.emitSnapshot(
+                    published = published,
+                    assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                    answers = mapOf(
+                        "exp_edge_counted" to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(initialAnswerBytes),
+                        ),
+                    ),
+                    answersSyncSequence = 1uL,
+                    answersWereOpen = true,
+                    answersPublishedTag = published.tag,
+                    pendingReconciledSync = false,
+                )
+                else -> {
+                    reconciledSyncGate.await()
+                    syncChannel.emitSnapshot(
+                        published = published,
+                        assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                        answers = mapOf(
+                            "exp_edge_counted" to SyncPlanAnswer(
+                                plan = pub.plan.sha256,
+                                answer = SyncHex.encode(reconciledAnswerBytes),
+                            ),
+                        ),
+                        answersSyncSequence = 2uL,
+                        answersWereOpen = true,
+                        answersPublishedTag = published.tag,
+                        pendingReconciledSync = false,
+                    )
+                }
+            }
+        }
+
+        val services = testServices(
+            File(tempDir, "edge-reval-counted"),
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val preStartEntered1 = CompletableDeferred<Unit>()
+        val preStartGate1 = CompletableDeferred<Unit>()
+        val preStartWaitCount = AtomicInteger(0)
+        val presenters = mutableListOf<NuxMachineSheetPresenter>()
+        val segmentHosts = mutableListOf<NoOpSegmentHost>()
+        val edgeCloseCount = AtomicInteger(0)
+        val testDiskLane = NuxDurableDiskLane.fromDispatcher(dispatcher)
+
+        val host = NuxHost(
+            sessionFactory = { bytes -> NuxMachineNativeSession.open(bytes, machineApi) },
+            presenterFactory = NuxRecordPresenterFactory { request ->
+                assertNotNull(
+                    "Server-gated start must thread revalidateStartAdmission into presenter request",
+                    request.revalidateStartAdmission,
+                )
+                val segmentHost = NoOpSegmentHost().also { segmentHosts.add(it) }
+                NuxMachineSheetPresenter(
+                    segmentHost = segmentHost,
+                    edgeBuilder = { rawSession, onReport ->
+                        NuxMachineEdge(
+                            session = rawSession as NuxMachineNativeSession,
+                            store = request.store,
+                            byteSource = object : NuxMachineByteSource {
+                                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+                            },
+                            keepDisk = request.keepDisk,
+                            tracked = request.tracked,
+                            serverCall = request.serverCall,
+                            onReport = onReport,
+                            dispatcher = dispatcher,
+                            presenterDispatcher = dispatcher,
+                            workDispatcher = dispatcher,
+                            preStartReadWaiter = {
+                                if (preStartWaitCount.incrementAndGet() == 1) {
+                                    preStartEntered1.complete(Unit)
+                                    preStartGate1.await()
+                                }
+                            },
+                            revalidateStartAdmission = request.revalidateStartAdmission,
+                            isStartAdmittedAtDelivery = request.isStartAdmittedAtDelivery,
+                            renderPages = false,
+                            diskPersistLane = testDiskLane,
+                        )
+                    },
+                    onEdgeClosed = { edgeCloseCount.incrementAndGet() },
+                    mainDispatcher = dispatcher,
+                    clockMillis = { clock.get() },
+                ).also { presenters.add(it) }
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(1L, "user_edge_counted")
+        syncChannel.emitSnapshot(
+            published = published,
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+        )
+        advanceUntilIdle()
+
+        val device = requireNotNull(host.device("exp_edge_counted"))
+        assertTrue(device.liveAnswerAdmitted)
+        assertEquals(1, answersApplied.size)
+        assertArrayEquals(initialAnswerBytes, answersApplied.last())
+
+        // Offer server-gated event: enters NuxMachineEdge.start() and suspends in async pre-start reads.
+        clock.set(40_100L)
+        host.offer(NuxEvent("go", atMillis = 40_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertTrue("Expected NuxMachineEdge.start() to suspend on pre-start reads", preStartEntered1.isCompleted)
+        assertEquals(1, presenters.size)
+        assertEquals(0, startWithCalls.get())
+
+        // While suspended in pre-start reads, a counted-event promotion revokes liveAnswerAdmitted!
+        syncChannel.emitSnapshot(
+            published = published,
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+            answers = mapOf(
+                "exp_edge_counted" to SyncPlanAnswer(
+                    plan = pub.plan.sha256,
+                    answer = SyncHex.encode(initialAnswerBytes),
+                ),
+            ),
+            answersSyncSequence = 1uL,
+            answersWereOpen = true,
+            answersPublishedTag = published.tag,
+            pendingReconciledSync = true,
+        )
+        runCurrent()
+        assertFalse(device.liveAnswerAdmitted)
+
+        // Release pre-start reads: revalidation MUST return false, skip session.startWith(),
+        // release presenter #1 cleanly, hand session back via device.recordOver, and re-queue!
+        preStartGate1.complete(Unit)
+        runCurrent()
+
+        assertEquals("session.startWith() must NOT be called when admission was revoked", 0, startWithCalls.get())
+        assertEquals("Revoked start must not count toward host.recordsStarted", 0, host.recordsStarted)
+        assertEquals(NuxRecordStatus.DID_NOT_START, presenters[0].status)
+        assertEquals(1, segmentHosts[0].releasedCount)
+        assertEquals("First presenter edge must close cleanly", 1, edgeCloseCount.get())
+        assertEquals("Session must not be renewed/faulted on revoked pre-start admission", 1, delegateApi.sessionOpenCount)
+        assertEquals("Only attempt #1 should have launched while reconciliation is pending", 1, presenters.size)
+
+        // Complete the reconciled sync with fresh answer #2: re-queued start must now launch cleanly!
+        reconciledSyncGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertTrue(device.liveAnswerAdmitted)
+        assertEquals(2, answersApplied.size)
+        assertArrayEquals(reconciledAnswerBytes, answersApplied.last())
+        assertEquals("Re-queued start must create attempt #2 and open cleanly", 2, presenters.size)
+        assertEquals("session.startWith() must run exactly once on the reconciled attempt", 1, startWithCalls.get())
+        assertEquals("Exactly one committed record start should be counted", 1, host.recordsStarted)
+        assertEquals(NuxRecordStatus.OPEN, presenters[1].status)
+        assertEquals(1, segmentHosts[1].presentCount)
+
+        host.end()
+    }
+
+    @Test
+    fun serverGatedEdgeStartRevokedBy421RegionRedirectDuringPreStartReadsRequeuesAndStartsInNewRegion() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(50_000L)
+        val planBytes = "edge-reval-421-plan".encodeToByteArray()
+        val (signedEntry, pub) = signDevEntry("exp_edge_421", "v1", planBytes)
+        val published = SyncPublished(tag = "tag-edge-421-1", experiences = listOf(signedEntry))
+        val regionA = URL("https://region-a.nuxie.test")
+        val regionB = URL("https://region-b.nuxie.test")
+        val regionAAssetBase = URL("https://cdn-region-a.nuxie.test/nux/")
+        val regionBAssetBase = URL("https://cdn-region-b.nuxie.test/nux/")
+        val regionAAnswerBytes = byteArrayOf(0x21, 0x0A)
+        val regionBAnswerBytes = byteArrayOf(0x21, 0x0B)
+
+        val answersApplied = CopyOnWriteArrayList<ByteArray>()
+        val startWithCalls = AtomicInteger(0)
+        var recordOpenNow = false
+        val delegateApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryRequiresServerStatus = NUX_MACHINE_OK
+            startEntryRequiresServerByIndex[0] = true
+            startEntryClientReadsByIndex[0] = intArrayOf(5)
+            askIfCurrentResult = nuxAskBytes(hasCopy = false)
+            presentedResult = arrayOf(testPresentedPage(instance = 502L, route = "offer_421"))
+            onStartWith = {
+                startWithCalls.incrementAndGet()
+                recordOpenNow = true
+                NUX_MACHINE_OK
+            }
+        }
+        val machineApi = object : NuxMachineNativeApi by delegateApi {
+            override fun recordOpen(handle: Long, statusOut: IntArray): Boolean {
+                statusOut[0] = NUX_MACHINE_OK
+                return recordOpenNow
+            }
+
+            override fun answer(handle: Long, bytes: ByteArray): Int {
+                answersApplied.add(bytes.copyOf())
+                return NUX_MACHINE_OK
+            }
+        }
+
+        val regionBSyncGate = CompletableDeferred<Unit>()
+        val syncCallCount = AtomicInteger(0)
+        val syncChannel = FakeNuxSyncChannel(
+            initialDistinctId = "user_edge_421",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        syncChannel.syncHandler = { _, _, _ ->
+            when (syncCallCount.incrementAndGet()) {
+                1 -> syncChannel.emitSnapshot(
+                    published = published,
+                    assetBaseUrl = regionAAssetBase,
+                    home = regionA,
+                    answers = mapOf(
+                        "exp_edge_421" to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(regionAAnswerBytes),
+                        ),
+                    ),
+                    answersSyncSequence = 1uL,
+                    answersWereOpen = true,
+                    answersPublishedTag = published.tag,
+                )
+                else -> {
+                    regionBSyncGate.await()
+                    syncChannel.emitSnapshot(
+                        published = published,
+                        assetBaseUrl = regionBAssetBase,
+                        home = regionB,
+                        answers = mapOf(
+                            "exp_edge_421" to SyncPlanAnswer(
+                                plan = pub.plan.sha256,
+                                answer = SyncHex.encode(regionBAnswerBytes),
+                            ),
+                        ),
+                        answersSyncSequence = 1uL,
+                        answersWereOpen = true,
+                        answersPublishedTag = published.tag,
+                        pendingRegionFactsReset = false,
+                    )
+                }
+            }
+        }
+
+        val services = testServices(
+            File(tempDir, "edge-reval-421"),
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val preStartEntered1 = CompletableDeferred<Unit>()
+        val preStartGate1 = CompletableDeferred<Unit>()
+        val preStartWaitCount = AtomicInteger(0)
+        val presenters = mutableListOf<NuxMachineSheetPresenter>()
+        val segmentHosts = mutableListOf<NoOpSegmentHost>()
+        val observedAssetBases = mutableListOf<URI>()
+        val testDiskLane = NuxDurableDiskLane.fromDispatcher(dispatcher)
+
+        val host = NuxHost(
+            sessionFactory = { bytes -> NuxMachineNativeSession.open(bytes, machineApi) },
+            presenterFactory = NuxRecordPresenterFactory { request ->
+                observedAssetBases.add(request.assetBase)
+                val segmentHost = NoOpSegmentHost().also { segmentHosts.add(it) }
+                NuxMachineSheetPresenter(
+                    segmentHost = segmentHost,
+                    edgeBuilder = { rawSession, onReport ->
+                        NuxMachineEdge(
+                            session = rawSession as NuxMachineNativeSession,
+                            store = request.store,
+                            byteSource = object : NuxMachineByteSource {
+                                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+                            },
+                            keepDisk = request.keepDisk,
+                            tracked = request.tracked,
+                            serverCall = request.serverCall,
+                            onReport = onReport,
+                            dispatcher = dispatcher,
+                            presenterDispatcher = dispatcher,
+                            workDispatcher = dispatcher,
+                            preStartReadWaiter = {
+                                if (preStartWaitCount.incrementAndGet() == 1) {
+                                    preStartEntered1.complete(Unit)
+                                    preStartGate1.await()
+                                }
+                            },
+                            revalidateStartAdmission = request.revalidateStartAdmission,
+                            isStartAdmittedAtDelivery = request.isStartAdmittedAtDelivery,
+                            renderPages = false,
+                            diskPersistLane = testDiskLane,
+                        )
+                    },
+                    mainDispatcher = dispatcher,
+                    clockMillis = { clock.get() },
+                ).also { presenters.add(it) }
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(1L, "user_edge_421")
+        syncChannel.emitSnapshot(
+            published = published,
+            assetBaseUrl = regionAAssetBase,
+            home = regionA,
+        )
+        advanceUntilIdle()
+
+        val device = requireNotNull(host.device("exp_edge_421"))
+        assertTrue(device.liveAnswerAdmitted)
+
+        clock.set(50_100L)
+        host.offer(NuxEvent("go", atMillis = 50_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertTrue(preStartEntered1.isCompleted)
+        assertEquals(0, startWithCalls.get())
+
+        // 421 region redirect clears answers and advances answersResetEpoch while pre-start reads suspend.
+        syncChannel.emitSnapshot(
+            published = published,
+            assetBaseUrl = regionAAssetBase,
+            home = regionB,
+            answers = emptyMap(),
+            answersSyncSequence = 0uL,
+            answersWereOpen = false,
+            answersPublishedTag = null,
+            pendingRegionFactsReset = true,
+        )
+        runCurrent()
+        assertFalse(device.liveAnswerAdmitted)
+
+        preStartGate1.complete(Unit)
+        runCurrent()
+
+        assertEquals(0, startWithCalls.get())
+        assertEquals(0, host.recordsStarted)
+        assertEquals(NuxRecordStatus.DID_NOT_START, presenters[0].status)
+        assertEquals(1, segmentHosts[0].releasedCount)
+        assertEquals(1, presenters.size)
+
+        // Release Region B sync with Region B's asset base URL: fresh Region B answer lands,
+        // the re-queued record rebinds to Region B's listing, and opens cleanly!
+        regionBSyncGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertTrue(device.liveAnswerAdmitted)
+        assertArrayEquals(regionBAnswerBytes, answersApplied.last())
+        assertEquals(2, presenters.size)
+        assertEquals(1, startWithCalls.get())
+        assertEquals(1, host.recordsStarted)
+        assertEquals(
+            listOf(URI(regionAAssetBase.toExternalForm()), URI(regionBAssetBase.toExternalForm())),
+            observedAssetBases,
+        )
+        assertEquals(NuxRecordStatus.OPEN, presenters[1].status)
+
+        host.end()
+    }
+
+    @Test
+    fun serverGatedEdgeStartRevokedByCatalogAdvanceDuringPreStartReadsRequeuesAndStartsOnFreshTag() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(60_000L)
+        val planBytes = "edge-reval-catalog-plan".encodeToByteArray()
+        val (signedEntry, pub) = signDevEntry("exp_edge_cat", "v1", planBytes)
+        val publishedV1 = SyncPublished(tag = "tag-edge-cat-1", experiences = listOf(signedEntry))
+        val publishedV2 = SyncPublished(tag = "tag-edge-cat-2", experiences = listOf(signedEntry))
+        val v1AnswerBytes = byteArrayOf(0x31, 0x01)
+        val v2AnswerBytes = byteArrayOf(0x31, 0x02)
+
+        val answersApplied = CopyOnWriteArrayList<ByteArray>()
+        val startWithCalls = AtomicInteger(0)
+        var recordOpenNow = false
+        val delegateApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryRequiresServerStatus = NUX_MACHINE_OK
+            startEntryRequiresServerByIndex[0] = true
+            startEntryClientReadsByIndex[0] = intArrayOf(5)
+            askIfCurrentResult = nuxAskBytes(hasCopy = false)
+            presentedResult = arrayOf(testPresentedPage(instance = 503L, route = "offer_cat"))
+            onStartWith = {
+                startWithCalls.incrementAndGet()
+                recordOpenNow = true
+                NUX_MACHINE_OK
+            }
+        }
+        val machineApi = object : NuxMachineNativeApi by delegateApi {
+            override fun recordOpen(handle: Long, statusOut: IntArray): Boolean {
+                statusOut[0] = NUX_MACHINE_OK
+                return recordOpenNow
+            }
+
+            override fun answer(handle: Long, bytes: ByteArray): Int {
+                answersApplied.add(bytes.copyOf())
+                return NUX_MACHINE_OK
+            }
+        }
+
+        val v2SyncGate = CompletableDeferred<Unit>()
+        val syncCallCount = AtomicInteger(0)
+        val syncChannel = FakeNuxSyncChannel(
+            initialDistinctId = "user_edge_cat",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        syncChannel.syncHandler = { _, _, _ ->
+            when (syncCallCount.incrementAndGet()) {
+                1 -> syncChannel.emitSnapshot(
+                    published = publishedV1,
+                    assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                    answers = mapOf(
+                        "exp_edge_cat" to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(v1AnswerBytes),
+                        ),
+                    ),
+                    answersSyncSequence = 1uL,
+                    answersWereOpen = true,
+                    answersPublishedTag = publishedV1.tag,
+                )
+                else -> {
+                    v2SyncGate.await()
+                    syncChannel.emitSnapshot(
+                        published = publishedV2,
+                        assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                        answers = mapOf(
+                            "exp_edge_cat" to SyncPlanAnswer(
+                                plan = pub.plan.sha256,
+                                answer = SyncHex.encode(v2AnswerBytes),
+                            ),
+                        ),
+                        answersSyncSequence = 2uL,
+                        answersWereOpen = true,
+                        answersPublishedTag = publishedV2.tag,
+                    )
+                }
+            }
+        }
+
+        val services = testServices(
+            File(tempDir, "edge-reval-cat"),
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val preStartEntered1 = CompletableDeferred<Unit>()
+        val preStartGate1 = CompletableDeferred<Unit>()
+        val preStartWaitCount = AtomicInteger(0)
+        val presenters = mutableListOf<NuxMachineSheetPresenter>()
+        val segmentHosts = mutableListOf<NoOpSegmentHost>()
+
+        val host = NuxHost(
+            sessionFactory = { bytes -> NuxMachineNativeSession.open(bytes, machineApi) },
+            presenterFactory = NuxRecordPresenterFactory { request ->
+                val segmentHost = NoOpSegmentHost().also { segmentHosts.add(it) }
+                NuxMachineSheetPresenter(
+                    segmentHost = segmentHost,
+                    edgeBuilder = { rawSession, onReport ->
+                        NuxMachineEdge(
+                            session = rawSession as NuxMachineNativeSession,
+                            store = request.store,
+                            byteSource = object : NuxMachineByteSource {
+                                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+                            },
+                            keepDisk = request.keepDisk,
+                            tracked = request.tracked,
+                            serverCall = request.serverCall,
+                            onReport = onReport,
+                            dispatcher = dispatcher,
+                            presenterDispatcher = dispatcher,
+                            workDispatcher = dispatcher,
+                            preStartReadWaiter = {
+                                if (preStartWaitCount.incrementAndGet() == 1) {
+                                    preStartEntered1.complete(Unit)
+                                    preStartGate1.await()
+                                }
+                            },
+                            revalidateStartAdmission = request.revalidateStartAdmission,
+                            isStartAdmittedAtDelivery = request.isStartAdmittedAtDelivery,
+                            renderPages = false,
+                            diskPersistLane = request.diskPersistLane,
+                        )
+                    },
+                    mainDispatcher = dispatcher,
+                    clockMillis = { clock.get() },
+                ).also { presenters.add(it) }
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(1L, "user_edge_cat")
+        syncChannel.emitSnapshot(
+            published = publishedV1,
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+        )
+        advanceUntilIdle()
+
+        val device = requireNotNull(host.device("exp_edge_cat"))
+        assertTrue(device.liveAnswerAdmitted)
+
+        clock.set(60_100L)
+        host.offer(NuxEvent("go", atMillis = 60_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertTrue(preStartEntered1.isCompleted)
+        assertEquals(0, startWithCalls.get())
+
+        // Catalog tag advances to v2 while answers still belong to tag v1!
+        syncChannel.emitSnapshot(
+            published = publishedV2,
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+            answers = mapOf(
+                "exp_edge_cat" to SyncPlanAnswer(
+                    plan = pub.plan.sha256,
+                    answer = SyncHex.encode(v1AnswerBytes),
+                ),
+            ),
+            answersSyncSequence = 1uL,
+            answersWereOpen = true,
+            answersPublishedTag = publishedV1.tag,
+        )
+        runCurrent()
+        assertFalse(device.liveAnswerAdmitted)
+
+        preStartGate1.complete(Unit)
+        runCurrent()
+
+        assertEquals(0, startWithCalls.get())
+        assertEquals(NuxRecordStatus.DID_NOT_START, presenters[0].status)
+        assertEquals(1, segmentHosts[0].releasedCount)
+        assertEquals(1, presenters.size)
+
+        // Fresh v2 answer lands -> re-queued start proceeds cleanly!
+        v2SyncGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertTrue(device.liveAnswerAdmitted)
+        assertArrayEquals(v2AnswerBytes, answersApplied.last())
+        assertEquals(2, presenters.size)
+        assertEquals(1, startWithCalls.get())
+        assertEquals(NuxRecordStatus.OPEN, presenters[1].status)
+
+        host.end()
+    }
+
+    @Test
+    fun validServerGatedAndClientReadyEdgeStartsOpenInOneAttemptAcrossAsyncPreStartReads() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(70_000L)
+        val planBytes = "edge-reval-mixed-plan".encodeToByteArray()
+        val (signedEntry, pub) = signDevEntry("exp_edge_mixed", "v1", planBytes)
+        val published = SyncPublished(tag = "tag-edge-mixed-1", experiences = listOf(signedEntry))
+        val answerBytes = byteArrayOf(0x41, 0x01)
+
+        val startWithCalls = AtomicInteger(0)
+        var recordOpenNow = false
+        val delegateApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("assigned_go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+                NativeMachineStartEvent("quick_go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryRequiresServerStatus = NUX_MACHINE_OK
+            startEntryRequiresServerByIndex[0] = true
+            startEntryRequiresServerByIndex[1] = false
+            startEntryClientReadsByIndex[0] = intArrayOf(5)
+            startEntryClientReadsByIndex[1] = intArrayOf(6)
+            askIfCurrentResult = nuxAskBytes(hasCopy = false)
+            presentedResult = arrayOf(testPresentedPage(instance = 504L, route = "mixed_page"))
+            onStartWith = {
+                startWithCalls.incrementAndGet()
+                recordOpenNow = true
+                NUX_MACHINE_OK
+            }
+        }
+        val machineApi = object : NuxMachineNativeApi by delegateApi {
+            override fun recordOpen(handle: Long, statusOut: IntArray): Boolean {
+                statusOut[0] = NUX_MACHINE_OK
+                return recordOpenNow
+            }
+        }
+
+        val syncChannel = FakeNuxSyncChannel(
+            initialDistinctId = "user_edge_mixed",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        syncChannel.syncHandler = { _, _, _ ->
+            syncChannel.emitSnapshot(
+                published = published,
+                assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                answers = mapOf(
+                    "exp_edge_mixed" to SyncPlanAnswer(
+                        plan = pub.plan.sha256,
+                        answer = SyncHex.encode(answerBytes),
+                    ),
+                ),
+                answersSyncSequence = 1uL,
+                answersWereOpen = true,
+                answersPublishedTag = published.tag,
+                pendingReconciledSync = false,
+            )
+        }
+
+        val services = testServices(
+            File(tempDir, "edge-reval-mixed"),
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val gates = ArrayDeque<CompletableDeferred<Unit>>()
+        val entered = ArrayDeque<CompletableDeferred<Unit>>()
+        val capturedRevalidators = mutableListOf<Boolean>()
+        val presenters = mutableListOf<NuxMachineSheetPresenter>()
+
+        val host = NuxHost(
+            sessionFactory = { bytes -> NuxMachineNativeSession.open(bytes, machineApi) },
+            presenterFactory = NuxRecordPresenterFactory { request ->
+                capturedRevalidators.add(request.revalidateStartAdmission != null)
+                val enterDeferred = CompletableDeferred<Unit>().also { entered.addLast(it) }
+                val gateDeferred = CompletableDeferred<Unit>().also { gates.addLast(it) }
+                NuxMachineSheetPresenter(
+                    segmentHost = NoOpSegmentHost(),
+                    edgeBuilder = { rawSession, onReport ->
+                        NuxMachineEdge(
+                            session = rawSession as NuxMachineNativeSession,
+                            store = request.store,
+                            byteSource = object : NuxMachineByteSource {
+                                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+                            },
+                            keepDisk = request.keepDisk,
+                            tracked = request.tracked,
+                            serverCall = request.serverCall,
+                            onReport = onReport,
+                            dispatcher = dispatcher,
+                            presenterDispatcher = dispatcher,
+                            workDispatcher = dispatcher,
+                            preStartReadWaiter = {
+                                enterDeferred.complete(Unit)
+                                gateDeferred.await()
+                            },
+                            revalidateStartAdmission = request.revalidateStartAdmission,
+                            isStartAdmittedAtDelivery = request.isStartAdmittedAtDelivery,
+                            renderPages = false,
+                            diskPersistLane = request.diskPersistLane,
+                        )
+                    },
+                    mainDispatcher = dispatcher,
+                    clockMillis = { clock.get() },
+                ).also { presenters.add(it) }
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(1L, "user_edge_mixed")
+        syncChannel.emitSnapshot(
+            published = published,
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+        )
+        advanceUntilIdle()
+
+        // 1. Server-gated start whose admission stays valid across async pre-start reads opens in 1 attempt.
+        clock.set(70_100L)
+        host.offer(NuxEvent("assigned_go", atMillis = 70_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertTrue(entered.removeFirst().isCompleted)
+        assertEquals(listOf(true), capturedRevalidators)
+        gates.removeFirst().complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(1, presenters.size)
+        assertEquals(1, startWithCalls.get())
+        assertEquals(NuxRecordStatus.OPEN, presenters[0].status)
+
+        // Dismiss first record cleanly so the experience can start `quick_go`.
+        recordOpenNow = false
+        host.dismiss()
+        advanceUntilIdle()
+
+        // 2. Client-ready start has revalidateStartAdmission == null and is unaffected even if
+        //    counted-event promotion occurs during its async pre-start reads!
+        clock.set(70_200L)
+        host.offer(NuxEvent("quick_go", atMillis = 70_200L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertTrue(entered.removeFirst().isCompleted)
+        assertEquals(listOf(true, false), capturedRevalidators)
+
+        syncChannel.emitSnapshot(
+            published = published,
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+            answers = mapOf(
+                "exp_edge_mixed" to SyncPlanAnswer(
+                    plan = pub.plan.sha256,
+                    answer = SyncHex.encode(answerBytes),
+                ),
+            ),
+            answersSyncSequence = 1uL,
+            answersWereOpen = true,
+            answersPublishedTag = published.tag,
+            pendingReconciledSync = true,
+        )
+        runCurrent()
+        gates.removeFirst().complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(2, presenters.size)
+        assertEquals(2, startWithCalls.get())
+        assertEquals(NuxRecordStatus.OPEN, presenters[1].status)
+
+        host.end()
+    }
+
+    @Test
+    fun serverGatedEdgeStartRevokedWhileQueuedOnRuntimeDispatcherRequeuesWithoutCallingStartWith() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val runtimeQueue = ArrayDeque<Runnable>()
+        val heldRuntimeDispatcher = object : kotlinx.coroutines.CoroutineDispatcher() {
+            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                runtimeQueue.addLast(block)
+            }
+        }
+        fun drainRuntime() {
+            while (runtimeQueue.isNotEmpty()) {
+                runtimeQueue.removeFirst().run()
+            }
+        }
+
+        val clock = AtomicLong(80_000L)
+        val planBytes = "edge-reval-runtime-lane-plan".encodeToByteArray()
+        val (signedEntry, pub) = signDevEntry("exp_edge_rt_lane", "v1", planBytes)
+        val published = SyncPublished(tag = "tag-edge-rt-1", experiences = listOf(signedEntry))
+        val initialAnswerBytes = byteArrayOf(0x51, 0x01)
+        val reconciledAnswerBytes = byteArrayOf(0x51, 0x02)
+
+        val answersApplied = CopyOnWriteArrayList<ByteArray>()
+        val startWithCalls = AtomicInteger(0)
+        var recordOpenNow = false
+        val delegateApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryRequiresServerStatus = NUX_MACHINE_OK
+            startEntryRequiresServerByIndex[0] = true
+            startEntryClientReadsByIndex[0] = intArrayOf(5)
+            askIfCurrentResult = nuxAskBytes(hasCopy = false)
+            presentedResult = arrayOf(testPresentedPage(instance = 505L, route = "rt_offer"))
+            onStartWith = {
+                startWithCalls.incrementAndGet()
+                recordOpenNow = true
+                NUX_MACHINE_OK
+            }
+        }
+        val machineApi = object : NuxMachineNativeApi by delegateApi {
+            override fun recordOpen(handle: Long, statusOut: IntArray): Boolean {
+                statusOut[0] = NUX_MACHINE_OK
+                return recordOpenNow
+            }
+
+            override fun answer(handle: Long, bytes: ByteArray): Int {
+                answersApplied.add(bytes.copyOf())
+                return NUX_MACHINE_OK
+            }
+        }
+
+        val reconciledSyncGate = CompletableDeferred<Unit>()
+        val syncCallCount = AtomicInteger(0)
+        val syncChannel = FakeNuxSyncChannel(
+            initialDistinctId = "user_edge_rt_lane",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        syncChannel.syncHandler = { _, _, _ ->
+            when (syncCallCount.incrementAndGet()) {
+                1 -> syncChannel.emitSnapshot(
+                    published = published,
+                    assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                    answers = mapOf(
+                        "exp_edge_rt_lane" to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(initialAnswerBytes),
+                        ),
+                    ),
+                    answersSyncSequence = 1uL,
+                    answersWereOpen = true,
+                    answersPublishedTag = published.tag,
+                )
+                else -> {
+                    reconciledSyncGate.await()
+                    syncChannel.emitSnapshot(
+                        published = published,
+                        assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                        answers = mapOf(
+                            "exp_edge_rt_lane" to SyncPlanAnswer(
+                                plan = pub.plan.sha256,
+                                answer = SyncHex.encode(reconciledAnswerBytes),
+                            ),
+                        ),
+                        answersSyncSequence = 2uL,
+                        answersWereOpen = true,
+                        answersPublishedTag = published.tag,
+                        pendingReconciledSync = false,
+                    )
+                }
+            }
+        }
+
+        val services = testServices(
+            File(tempDir, "edge-reval-rt"),
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val presenters = mutableListOf<NuxMachineSheetPresenter>()
+        val revalidatedAttempt1 = CompletableDeferred<Unit>()
+        val host = NuxHost(
+            sessionFactory = { bytes -> NuxMachineNativeSession.open(bytes, machineApi) },
+            presenterFactory = NuxRecordPresenterFactory { request ->
+                val attempt = presenters.size + 1
+                NuxMachineSheetPresenter(
+                    segmentHost = NoOpSegmentHost(),
+                    edgeBuilder = { rawSession, onReport ->
+                        NuxMachineEdge(
+                            session = rawSession as NuxMachineNativeSession,
+                            store = request.store,
+                            byteSource = object : NuxMachineByteSource {
+                                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+                            },
+                            keepDisk = request.keepDisk,
+                            tracked = request.tracked,
+                            serverCall = request.serverCall,
+                            onReport = onReport,
+                            dispatcher = dispatcher,
+                            presenterDispatcher = dispatcher,
+                            runtimeDispatcher = heldRuntimeDispatcher,
+                            workDispatcher = dispatcher,
+                            preStartReadWaiter = {},
+                            revalidateStartAdmission = request.revalidateStartAdmission?.let { base ->
+                                {
+                                    val ok = base()
+                                    if (attempt == 1) {
+                                        revalidatedAttempt1.complete(Unit)
+                                    }
+                                    ok
+                                }
+                            },
+                            isStartAdmittedAtDelivery = request.isStartAdmittedAtDelivery,
+                            renderPages = false,
+                            diskPersistLane = request.diskPersistLane,
+                        )
+                    },
+                    mainDispatcher = dispatcher,
+                    clockMillis = { clock.get() },
+                ).also { presenters.add(it) }
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(1L, "user_edge_rt_lane")
+        syncChannel.emitSnapshot(published = published, assetBaseUrl = URL("https://cdn.nuxie.test/nux/"))
+        advanceUntilIdle()
+
+        clock.set(80_100L)
+        host.offer(NuxEvent("go", atMillis = 80_100L, values = emptyMap(), person = 1L))
+        // Drain pre-start runtime turns (tellEnvironment / tellPresences) until async
+        // revalidateStartAdmission completes and queues startWith's inTurn on heldRuntimeDispatcher.
+        repeat(20) {
+            if (revalidatedAttempt1.isCompleted) return@repeat
+            runCurrent()
+            if (!revalidatedAttempt1.isCompleted && runtimeQueue.isNotEmpty()) {
+                drainRuntime()
+            }
+        }
+        assertTrue(
+            "Expected async revalidateStartAdmission to complete before runtime turn",
+            revalidatedAttempt1.isCompleted,
+        )
+        runCurrent()
+        assertEquals(1, presenters.size)
+        assertTrue("Expected native start turn to be queued on runtime dispatcher", runtimeQueue.isNotEmpty())
+        assertEquals(0, startWithCalls.get())
+
+        // Publish pendingReconciledSync = true AFTER async revalidateStartAdmission already passed,
+        // while inTurn is queued on heldRuntimeDispatcher!
+        syncChannel.emitSnapshot(
+            published = published,
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+            answers = mapOf(
+                "exp_edge_rt_lane" to SyncPlanAnswer(
+                    plan = pub.plan.sha256,
+                    answer = SyncHex.encode(initialAnswerBytes),
+                ),
+            ),
+            answersSyncSequence = 1uL,
+            answersWereOpen = true,
+            answersPublishedTag = published.tag,
+            pendingReconciledSync = true,
+        )
+        // Release runtime dispatcher WITHOUT even letting actorDispatcher consume the Flow first!
+        drainRuntime()
+        repeat(6) {
+            runCurrent()
+            drainRuntime()
+        }
+
+        assertEquals(
+            "Delivery-point check inside inTurn MUST prevent session.startWith() after late revocation",
+            0,
+            startWithCalls.get(),
+        )
+        assertEquals(NuxRecordStatus.DID_NOT_START, presenters[0].status)
+        assertEquals(1, presenters.size)
+
+        // Release reconciled sync: re-queued start must now launch cleanly!
+        reconciledSyncGate.complete(Unit)
+        repeat(10) {
+            runCurrent()
+            drainRuntime()
+        }
+        assertArrayEquals(reconciledAnswerBytes, answersApplied.last())
+        assertEquals(2, presenters.size)
+        assertEquals(1, startWithCalls.get())
+        assertEquals(NuxRecordStatus.OPEN, presenters[1].status)
+
+        val endJob = launch(dispatcher) { host.end() }
+        repeat(10) {
+            runCurrent()
+            drainRuntime()
+        }
+        endJob.join()
+    }
+
+    @Test
+    fun concurrentSyncHeldCopyReadSurvivesRevokedGatedStartWithoutCancellation() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(90_000L)
+        val planBytes = "edge-reval-held-copy-plan".encodeToByteArray()
+        val (signedEntry, pub) = signDevEntry("exp_edge_held", "v1", planBytes)
+        val published = SyncPublished(tag = "tag-edge-held-1", experiences = listOf(signedEntry))
+        val initialAnswerBytes = byteArrayOf(0x61, 0x01)
+        val reconciledAnswerBytes = byteArrayOf(0x61, 0x02)
+
+        val startWithCalls = AtomicInteger(0)
+        var recordOpenNow = false
+        val delegateApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryRequiresServerStatus = NUX_MACHINE_OK
+            startEntryRequiresServerByIndex[0] = true
+            startEntryClientReadsByIndex[0] = intArrayOf(5)
+            askIfCurrentResult = nuxAskBytes(hasCopy = false)
+            presentedResult = arrayOf(testPresentedPage(instance = 506L, route = "held_offer"))
+            onStartWith = {
+                startWithCalls.incrementAndGet()
+                recordOpenNow = true
+                NUX_MACHINE_OK
+            }
+        }
+        val machineApi = object : NuxMachineNativeApi by delegateApi {
+            override fun recordOpen(handle: Long, statusOut: IntArray): Boolean {
+                statusOut[0] = NUX_MACHINE_OK
+                return recordOpenNow
+            }
+        }
+
+        val reconciledSyncGate = CompletableDeferred<Unit>()
+        val syncCallCount = AtomicInteger(0)
+        val syncChannel = FakeNuxSyncChannel(
+            initialDistinctId = "user_edge_held",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        syncChannel.syncHandler = { _, _, _ ->
+            when (syncCallCount.incrementAndGet()) {
+                1 -> syncChannel.emitSnapshot(
+                    published = published,
+                    assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                    answers = mapOf(
+                        "exp_edge_held" to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(initialAnswerBytes),
+                        ),
+                    ),
+                    answersSyncSequence = 1uL,
+                    answersWereOpen = true,
+                    answersPublishedTag = published.tag,
+                )
+                else -> {
+                    reconciledSyncGate.await()
+                    syncChannel.emitSnapshot(
+                        published = published,
+                        assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                        answers = mapOf(
+                            "exp_edge_held" to SyncPlanAnswer(
+                                plan = pub.plan.sha256,
+                                answer = SyncHex.encode(reconciledAnswerBytes),
+                            ),
+                        ),
+                        answersSyncSequence = 2uL,
+                        answersWereOpen = true,
+                        answersPublishedTag = published.tag,
+                        pendingReconciledSync = false,
+                    )
+                }
+            }
+        }
+
+        val services = testServices(
+            File(tempDir, "edge-reval-held"),
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val preStartEntered1 = CompletableDeferred<Unit>()
+        val preStartGate1 = CompletableDeferred<Unit>()
+        val preStartWaitCount = AtomicInteger(0)
+        val presenters = mutableListOf<NuxMachineSheetPresenter>()
+
+        val host = NuxHost(
+            sessionFactory = { bytes -> NuxMachineNativeSession.open(bytes, machineApi) },
+            presenterFactory = NuxRecordPresenterFactory { request ->
+                NuxMachineSheetPresenter(
+                    segmentHost = NoOpSegmentHost(),
+                    edgeBuilder = { rawSession, onReport ->
+                        NuxMachineEdge(
+                            session = rawSession as NuxMachineNativeSession,
+                            store = request.store,
+                            byteSource = object : NuxMachineByteSource {
+                                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+                            },
+                            keepDisk = request.keepDisk,
+                            tracked = request.tracked,
+                            serverCall = request.serverCall,
+                            onReport = onReport,
+                            dispatcher = dispatcher,
+                            presenterDispatcher = dispatcher,
+                            workDispatcher = dispatcher,
+                            preStartReadWaiter = {
+                                if (preStartWaitCount.incrementAndGet() == 1) {
+                                    preStartEntered1.complete(Unit)
+                                    preStartGate1.await()
+                                }
+                            },
+                            revalidateStartAdmission = request.revalidateStartAdmission,
+                            isStartAdmittedAtDelivery = request.isStartAdmittedAtDelivery,
+                            renderPages = false,
+                            diskPersistLane = request.diskPersistLane,
+                        )
+                    },
+                    mainDispatcher = dispatcher,
+                    clockMillis = { clock.get() },
+                ).also { presenters.add(it) }
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(1L, "user_edge_held")
+        syncChannel.emitSnapshot(published = published, assetBaseUrl = URL("https://cdn.nuxie.test/nux/"))
+        advanceUntilIdle()
+
+        clock.set(90_100L)
+        host.offer(NuxEvent("go", atMillis = 90_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertTrue(preStartEntered1.isCompleted)
+
+        // While pre-start reads are suspended, a concurrent sync collects held copies
+        // (queuing presenter.server() behind start()) AND counted-event promotion revokes admission!
+        val concurrentSyncDeferred = async(dispatcher) {
+            syncChannel.sync(open = true, forceFullSync = false)
+        }
+        val heldCopiesDeferred = async(dispatcher) {
+            host.collectHeldCopiesForTesting()
+        }
+        syncChannel.emitSnapshot(
+            published = published,
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+            answers = mapOf(
+                "exp_edge_held" to SyncPlanAnswer(
+                    plan = pub.plan.sha256,
+                    answer = SyncHex.encode(initialAnswerBytes),
+                ),
+            ),
+            answersSyncSequence = 1uL,
+            answersWereOpen = true,
+            answersPublishedTag = published.tag,
+            pendingReconciledSync = true,
+        )
+        runCurrent()
+
+        // Release pre-start reads: start rejects cleanly AND concurrent held-copy reads MUST NOT fail/cancel!
+        preStartGate1.complete(Unit)
+        runCurrent()
+
+        assertEquals(0, startWithCalls.get())
+        assertTrue("collectHeldCopies must complete cleanly without CancellationException", heldCopiesDeferred.isCompleted)
+        assertTrue(heldCopiesDeferred.await().copies.isEmpty())
+        assertFalse("Concurrent sync must NOT be cancelled by rejected start", concurrentSyncDeferred.isCancelled)
+
+        reconciledSyncGate.complete(Unit)
+        advanceUntilIdle()
+
+        val synced = concurrentSyncDeferred.await()
+        assertEquals(2uL, synced.answersSyncSequence)
+        assertEquals(2, presenters.size)
+        assertEquals(1, startWithCalls.get())
+        assertEquals(NuxRecordStatus.OPEN, presenters[1].status)
+
+        host.end()
+    }
+
+    @Test
+    fun backgroundForegroundDuringRevokedPreStartReadsDoesNotStrandRequeuedEvent() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(100_000L)
+        val planBytes = "edge-reval-bgfg-plan".encodeToByteArray()
+        val (signedEntry, pub) = signDevEntry("exp_edge_bgfg", "v1", planBytes)
+        val published = SyncPublished(tag = "tag-edge-bgfg-1", experiences = listOf(signedEntry))
+        val initialAnswerBytes = byteArrayOf(0x71, 0x01)
+        val reconciledAnswerBytes = byteArrayOf(0x71, 0x02)
+
+        val answersApplied = CopyOnWriteArrayList<ByteArray>()
+        val startWithCalls = AtomicInteger(0)
+        var recordOpenNow = false
+        val delegateApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryRequiresServerStatus = NUX_MACHINE_OK
+            startEntryRequiresServerByIndex[0] = true
+            startEntryClientReadsByIndex[0] = intArrayOf(5)
+            askIfCurrentResult = nuxAskBytes(hasCopy = false)
+            presentedResult = arrayOf(testPresentedPage(instance = 507L, route = "bgfg_offer"))
+            onStartWith = {
+                startWithCalls.incrementAndGet()
+                recordOpenNow = true
+                NUX_MACHINE_OK
+            }
+        }
+        val machineApi = object : NuxMachineNativeApi by delegateApi {
+            override fun recordOpen(handle: Long, statusOut: IntArray): Boolean {
+                statusOut[0] = NUX_MACHINE_OK
+                return recordOpenNow
+            }
+
+            override fun answer(handle: Long, bytes: ByteArray): Int {
+                answersApplied.add(bytes.copyOf())
+                return NUX_MACHINE_OK
+            }
+        }
+
+        val reconciledSyncGate = CompletableDeferred<Unit>()
+        val syncCallCount = AtomicInteger(0)
+        val syncChannel = FakeNuxSyncChannel(
+            initialDistinctId = "user_edge_bgfg",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        syncChannel.syncHandler = { _, _, _ ->
+            when (syncCallCount.incrementAndGet()) {
+                1 -> syncChannel.emitSnapshot(
+                    published = published,
+                    assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                    answers = mapOf(
+                        "exp_edge_bgfg" to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(initialAnswerBytes),
+                        ),
+                    ),
+                    answersSyncSequence = 1uL,
+                    answersWereOpen = true,
+                    answersPublishedTag = published.tag,
+                )
+                2 -> {
+                    // Simulate foreground ask returning while reconciliation is STILL pending,
+                    // proving refreshCurrencyForGatedStart retains and retries after the ask settles!
+                    syncChannel.emitSnapshot(
+                        published = published,
+                        assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                        answers = mapOf(
+                            "exp_edge_bgfg" to SyncPlanAnswer(
+                                plan = pub.plan.sha256,
+                                answer = SyncHex.encode(initialAnswerBytes),
+                            ),
+                        ),
+                        answersSyncSequence = 1uL,
+                        answersWereOpen = true,
+                        answersPublishedTag = published.tag,
+                        pendingReconciledSync = true,
+                    )
+                }
+                else -> {
+                    reconciledSyncGate.await()
+                    syncChannel.emitSnapshot(
+                        published = published,
+                        assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                        answers = mapOf(
+                            "exp_edge_bgfg" to SyncPlanAnswer(
+                                plan = pub.plan.sha256,
+                                answer = SyncHex.encode(reconciledAnswerBytes),
+                            ),
+                        ),
+                        answersSyncSequence = 2uL,
+                        answersWereOpen = true,
+                        answersPublishedTag = published.tag,
+                        pendingReconciledSync = false,
+                    )
+                }
+            }
+        }
+
+        val services = testServices(
+            File(tempDir, "edge-reval-bgfg"),
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val preStartEntered1 = CompletableDeferred<Unit>()
+        val preStartGate1 = CompletableDeferred<Unit>()
+        val preStartWaitCount = AtomicInteger(0)
+        val presenters = mutableListOf<NuxMachineSheetPresenter>()
+
+        val host = NuxHost(
+            sessionFactory = { bytes -> NuxMachineNativeSession.open(bytes, machineApi) },
+            presenterFactory = NuxRecordPresenterFactory { request ->
+                NuxMachineSheetPresenter(
+                    segmentHost = NoOpSegmentHost(),
+                    edgeBuilder = { rawSession, onReport ->
+                        NuxMachineEdge(
+                            session = rawSession as NuxMachineNativeSession,
+                            store = request.store,
+                            byteSource = object : NuxMachineByteSource {
+                                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+                            },
+                            keepDisk = request.keepDisk,
+                            tracked = request.tracked,
+                            serverCall = request.serverCall,
+                            onReport = onReport,
+                            dispatcher = dispatcher,
+                            presenterDispatcher = dispatcher,
+                            workDispatcher = dispatcher,
+                            preStartReadWaiter = {
+                                if (preStartWaitCount.incrementAndGet() == 1) {
+                                    preStartEntered1.complete(Unit)
+                                    preStartGate1.await()
+                                }
+                            },
+                            revalidateStartAdmission = request.revalidateStartAdmission,
+                            isStartAdmittedAtDelivery = request.isStartAdmittedAtDelivery,
+                            renderPages = false,
+                            diskPersistLane = request.diskPersistLane,
+                        )
+                    },
+                    mainDispatcher = dispatcher,
+                    clockMillis = { clock.get() },
+                ).also { presenters.add(it) }
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(1L, "user_edge_bgfg")
+        syncChannel.emitSnapshot(published = published, assetBaseUrl = URL("https://cdn.nuxie.test/nux/"))
+        advanceUntilIdle()
+
+        clock.set(100_100L)
+        host.offer(NuxEvent("go", atMillis = 100_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertTrue(preStartEntered1.isCompleted)
+
+        // Counted-event promotion + background/foreground cycle during suspended pre-start reads!
+        syncChannel.emitSnapshot(
+            published = published,
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+            answers = mapOf(
+                "exp_edge_bgfg" to SyncPlanAnswer(
+                    plan = pub.plan.sha256,
+                    answer = SyncHex.encode(initialAnswerBytes),
+                ),
+            ),
+            answersSyncSequence = 1uL,
+            answersWereOpen = true,
+            answersPublishedTag = published.tag,
+            pendingReconciledSync = true,
+        )
+        host.presence(false)
+        host.presence(true)
+        runCurrent()
+
+        preStartGate1.complete(Unit)
+        runCurrent()
+
+        assertEquals(0, startWithCalls.get())
+        assertEquals(NuxRecordStatus.DID_NOT_START, presenters[0].status)
+
+        // Release reconciled sync: re-queued event MUST NOT be stranded!
+        reconciledSyncGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertTrue("Expected gated refresh to run after foreground ask settled", syncCallCount.get() >= 3)
+        assertArrayEquals(reconciledAnswerBytes, answersApplied.last())
+        assertEquals(2, presenters.size)
+        assertEquals(1, startWithCalls.get())
+        assertEquals(1, host.recordsStarted)
+        assertEquals(NuxRecordStatus.OPEN, presenters[1].status)
+
+        host.end()
+    }
+
+    @Test
+    fun backgroundDuringRevokedPreStartReadsPreservesPresenceAcrossRequeuedRetry() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(110_000L)
+        val planBytes = "edge-reval-bg-presence-plan".encodeToByteArray()
+        val (signedEntry, pub) = signDevEntry("exp_edge_bg_presence", "v1", planBytes)
+        val published = SyncPublished(tag = "tag-edge-bg-pres-1", experiences = listOf(signedEntry))
+        val initialAnswerBytes = byteArrayOf(0x81.toByte(), 0x01)
+        val reconciledAnswerBytes = byteArrayOf(0x81.toByte(), 0x02)
+
+        val startWithCalls = AtomicInteger(0)
+        var recordOpenNow = false
+        val delegateApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryRequiresServerStatus = NUX_MACHINE_OK
+            startEntryRequiresServerByIndex[0] = true
+            startEntryClientReadsByIndex[0] = intArrayOf(5)
+            askIfCurrentResult = nuxAskBytes(hasCopy = false)
+            presentedResult = arrayOf(testPresentedPage(instance = 508L, route = "bg_pres_offer"))
+            onStartWith = {
+                startWithCalls.incrementAndGet()
+                recordOpenNow = true
+                NUX_MACHINE_OK
+            }
+        }
+        val machineApi = object : NuxMachineNativeApi by delegateApi {
+            override fun recordOpen(handle: Long, statusOut: IntArray): Boolean {
+                statusOut[0] = NUX_MACHINE_OK
+                return recordOpenNow
+            }
+        }
+
+        val reconciledSyncGate = CompletableDeferred<Unit>()
+        val syncCallCount = AtomicInteger(0)
+        val syncChannel = FakeNuxSyncChannel(
+            initialDistinctId = "user_edge_bg_pres",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        syncChannel.syncHandler = { _, _, _ ->
+            when (syncCallCount.incrementAndGet()) {
+                1 -> syncChannel.emitSnapshot(
+                    published = published,
+                    assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                    answers = mapOf(
+                        "exp_edge_bg_presence" to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(initialAnswerBytes),
+                        ),
+                    ),
+                    answersSyncSequence = 1uL,
+                    answersWereOpen = true,
+                    answersPublishedTag = published.tag,
+                )
+                else -> {
+                    reconciledSyncGate.await()
+                    syncChannel.emitSnapshot(
+                        published = published,
+                        assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                        answers = mapOf(
+                            "exp_edge_bg_presence" to SyncPlanAnswer(
+                                plan = pub.plan.sha256,
+                                answer = SyncHex.encode(reconciledAnswerBytes),
+                            ),
+                        ),
+                        answersSyncSequence = 2uL,
+                        answersWereOpen = true,
+                        answersPublishedTag = published.tag,
+                        pendingReconciledSync = false,
+                    )
+                }
+            }
+        }
+
+        val services = testServices(
+            File(tempDir, "edge-reval-bg-pres"),
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val preStartEntered1 = CompletableDeferred<Unit>()
+        val preStartGate1 = CompletableDeferred<Unit>()
+        val preStartWaitCount = AtomicInteger(0)
+        val presenters = mutableListOf<NuxMachineSheetPresenter>()
+
+        val host = NuxHost(
+            sessionFactory = { bytes -> NuxMachineNativeSession.open(bytes, machineApi) },
+            presenterFactory = NuxRecordPresenterFactory { request ->
+                NuxMachineSheetPresenter(
+                    segmentHost = NoOpSegmentHost(),
+                    edgeBuilder = { rawSession, onReport ->
+                        NuxMachineEdge(
+                            session = rawSession as NuxMachineNativeSession,
+                            store = request.store,
+                            byteSource = object : NuxMachineByteSource {
+                                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+                            },
+                            keepDisk = request.keepDisk,
+                            tracked = request.tracked,
+                            serverCall = request.serverCall,
+                            onReport = onReport,
+                            dispatcher = dispatcher,
+                            presenterDispatcher = dispatcher,
+                            workDispatcher = dispatcher,
+                            preStartReadWaiter = {
+                                if (preStartWaitCount.incrementAndGet() == 1) {
+                                    preStartEntered1.complete(Unit)
+                                    preStartGate1.await()
+                                }
+                            },
+                            revalidateStartAdmission = request.revalidateStartAdmission,
+                            isStartAdmittedAtDelivery = request.isStartAdmittedAtDelivery,
+                            renderPages = false,
+                            diskPersistLane = request.diskPersistLane,
+                        )
+                    },
+                    mainDispatcher = dispatcher,
+                    clockMillis = { clock.get() },
+                ).also { presenters.add(it) }
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(1L, "user_edge_bg_pres")
+        syncChannel.emitSnapshot(published = published, assetBaseUrl = URL("https://cdn.nuxie.test/nux/"))
+        advanceUntilIdle()
+
+        clock.set(110_100L)
+        host.offer(NuxEvent("go", atMillis = 110_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertTrue(preStartEntered1.isCompleted)
+
+        // App backgrounds AND counted-event promotion revokes admission while pre-start reads suspend.
+        clock.set(110_200L)
+        host.presence(false)
+        syncChannel.emitSnapshot(
+            published = published,
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+            answers = mapOf(
+                "exp_edge_bg_presence" to SyncPlanAnswer(
+                    plan = pub.plan.sha256,
+                    answer = SyncHex.encode(initialAnswerBytes),
+                ),
+            ),
+            answersSyncSequence = 1uL,
+            answersWereOpen = true,
+            answersPublishedTag = published.tag,
+            pendingReconciledSync = true,
+        )
+        runCurrent()
+
+        preStartGate1.complete(Unit)
+        runCurrent()
+
+        assertEquals(0, startWithCalls.get())
+        assertEquals(0, host.recordsStarted)
+        val device = requireNotNull(host.device("exp_edge_bg_presence"))
+        assertEquals("Background presence must be preserved on device after revoked start", false, device.told.here)
+
+        // Complete reconciled sync while app remains backgrounded -> retry opens knowing app is backgrounded!
+        reconciledSyncGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(2, presenters.size)
+        assertEquals(1, startWithCalls.get())
+        assertEquals(1, host.recordsStarted)
+        assertEquals(false, device.told.here)
+        assertEquals("Replacement presenter must inherit backgrounded presence", false, presenters[1].here)
+
+        host.end()
+    }
+
+    @Test
+    fun foregroundAskStartingDuringExternalAnswerDrainDoesNotStrandGatedRefresh() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(120_000L)
+        val planBytes = "edge-reval-drain-ask-plan".encodeToByteArray()
+        val (signedEntry, pub) = signDevEntry("exp_edge_drain_ask", "v1", planBytes)
+        val published = SyncPublished(tag = "tag-edge-drain-ask-1", experiences = listOf(signedEntry))
+        val initialAnswerBytes = byteArrayOf(0x91.toByte(), 0x01)
+        val pendingAnswerBytes = byteArrayOf(0x91.toByte(), 0x02)
+        val reconciledAnswerBytes = byteArrayOf(0x91.toByte(), 0x03)
+
+        val answersApplied = CopyOnWriteArrayList<ByteArray>()
+        val startWithCalls = AtomicInteger(0)
+        var recordOpenNow = false
+        val delegateApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryRequiresServerStatus = NUX_MACHINE_OK
+            startEntryRequiresServerByIndex[0] = true
+            startEntryClientReadsByIndex[0] = intArrayOf(5)
+            askIfCurrentResult = nuxAskBytes(hasCopy = false)
+            presentedResult = arrayOf(testPresentedPage(instance = 509L, route = "drain_ask_offer"))
+            onStartWith = {
+                startWithCalls.incrementAndGet()
+                recordOpenNow = true
+                NUX_MACHINE_OK
+            }
+        }
+        val machineApi = object : NuxMachineNativeApi by delegateApi {
+            override fun recordOpen(handle: Long, statusOut: IntArray): Boolean {
+                statusOut[0] = NUX_MACHINE_OK
+                return recordOpenNow
+            }
+
+            override fun answer(handle: Long, bytes: ByteArray): Int {
+                answersApplied.add(bytes.copyOf())
+                return NUX_MACHINE_OK
+            }
+        }
+
+        val foregroundAskEntered = CompletableDeferred<Unit>()
+        val foregroundAskGate = CompletableDeferred<Unit>()
+        val syncCallCount = AtomicInteger(0)
+        val syncChannel = FakeNuxSyncChannel(
+            initialDistinctId = "user_edge_drain_ask",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        syncChannel.syncHandler = { _, _, _ ->
+            when (syncCallCount.incrementAndGet()) {
+                1 -> syncChannel.emitSnapshot(
+                    published = published,
+                    assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                    answers = mapOf(
+                        "exp_edge_drain_ask" to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(initialAnswerBytes),
+                        ),
+                    ),
+                    answersSyncSequence = 1uL,
+                    answersWereOpen = true,
+                    answersPublishedTag = published.tag,
+                )
+                2 -> {
+                    // Foreground ask runs during external-answer draining and returns a newer
+                    // answer that is STILL pending reconciliation (so it does NOT admit!).
+                    foregroundAskEntered.complete(Unit)
+                    foregroundAskGate.await()
+                    syncChannel.emitSnapshot(
+                        published = published,
+                        assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                        answers = mapOf(
+                            "exp_edge_drain_ask" to SyncPlanAnswer(
+                                plan = pub.plan.sha256,
+                                answer = SyncHex.encode(pendingAnswerBytes),
+                            ),
+                        ),
+                        answersSyncSequence = 2uL,
+                        answersWereOpen = true,
+                        answersPublishedTag = published.tag,
+                        pendingReconciledSync = true,
+                    )
+                }
+                else -> syncChannel.emitSnapshot(
+                    published = published,
+                    assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                    answers = mapOf(
+                        "exp_edge_drain_ask" to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(reconciledAnswerBytes),
+                        ),
+                    ),
+                    answersSyncSequence = 3uL,
+                    answersWereOpen = true,
+                    answersPublishedTag = published.tag,
+                    pendingReconciledSync = false,
+                )
+            }
+        }
+
+        val services = testServices(
+            File(tempDir, "edge-reval-drain-ask"),
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val preStartEntered1 = CompletableDeferred<Unit>()
+        val preStartGate1 = CompletableDeferred<Unit>()
+        val preStartWaitCount = AtomicInteger(0)
+        val presenters = mutableListOf<NuxMachineSheetPresenter>()
+        val host = NuxHost(
+            sessionFactory = { bytes -> NuxMachineNativeSession.open(bytes, machineApi) },
+            presenterFactory = NuxRecordPresenterFactory { request ->
+                NuxMachineSheetPresenter(
+                    segmentHost = NoOpSegmentHost(),
+                    edgeBuilder = { rawSession, onReport ->
+                        NuxMachineEdge(
+                            session = rawSession as NuxMachineNativeSession,
+                            store = request.store,
+                            byteSource = object : NuxMachineByteSource {
+                                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+                            },
+                            keepDisk = request.keepDisk,
+                            tracked = request.tracked,
+                            serverCall = request.serverCall,
+                            onReport = onReport,
+                            dispatcher = dispatcher,
+                            presenterDispatcher = dispatcher,
+                            workDispatcher = dispatcher,
+                            preStartReadWaiter = {
+                                if (preStartWaitCount.incrementAndGet() == 1) {
+                                    preStartEntered1.complete(Unit)
+                                    preStartGate1.await()
+                                }
+                            },
+                            revalidateStartAdmission = request.revalidateStartAdmission,
+                            isStartAdmittedAtDelivery = request.isStartAdmittedAtDelivery,
+                            renderPages = false,
+                            diskPersistLane = request.diskPersistLane,
+                        )
+                    },
+                    mainDispatcher = dispatcher,
+                    clockMillis = { clock.get() },
+                ).also { presenters.add(it) }
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(1L, "user_edge_drain_ask")
+        syncChannel.emitSnapshot(published = published, assetBaseUrl = URL("https://cdn.nuxie.test/nux/"))
+        advanceUntilIdle()
+
+        val device = requireNotNull(host.device("exp_edge_drain_ask"))
+        clock.set(120_100L)
+        host.offer(NuxEvent("go", atMillis = 120_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertTrue(preStartEntered1.isCompleted)
+
+        // Hold the device lane briefly while an external answer queues behind it so
+        // refreshCurrencyForGatedStart() suspends in externalAnswerTail.join()!
+        val laneHoldEntered = CompletableDeferred<Unit>()
+        val laneHoldGate = CompletableDeferred<Unit>()
+        val holdJob = launch(dispatcher) {
+            device.holdingLane {
+                laneHoldEntered.complete(Unit)
+                laneHoldGate.await()
+            }
+        }
+        runCurrent()
+        assertTrue(laneHoldEntered.isCompleted)
+
+        // Emit a pending-reconciled external answer snapshot (queues on externalAnswerTail behind laneHold).
+        syncChannel.emitSnapshot(
+            published = published,
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+            answers = mapOf(
+                "exp_edge_drain_ask" to SyncPlanAnswer(
+                    plan = pub.plan.sha256,
+                    answer = SyncHex.encode(pendingAnswerBytes),
+                ),
+            ),
+            answersSyncSequence = 2uL,
+            answersWereOpen = true,
+            answersPublishedTag = published.tag,
+            pendingReconciledSync = true,
+        )
+        runCurrent()
+
+        // Release pre-start reads -> admission is revoked, record re-queues, and
+        // refreshCurrencyForGatedStart() starts waiting on hand-back + externalAnswerTail.
+        preStartGate1.complete(Unit)
+        runCurrent()
+        assertEquals(0, startWithCalls.get())
+
+        // While refreshCurrencyForGatedStart() is suspended on hand-back / external answer drain,
+        // trigger a background->foreground cycle that starts a foreground ask!
+        host.presence(false)
+        host.presence(true)
+        runCurrent()
+
+        // Release the held device lane so externalAnswerTail finishes and the foreground ask runs.
+        laneHoldGate.complete(Unit)
+        holdJob.join()
+        runCurrent()
+        assertTrue("Expected foreground ask to start during drain window", foregroundAskEntered.isCompleted)
+
+        // Foreground ask returns a still-pending-reconciled snapshot (seq 2); refreshCurrencyForGatedStart()
+        // MUST loop after the foreground ask settles and run sync #3 to admit seq 3!
+        foregroundAskGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertTrue("Expected refreshCurrencyForGatedStart to trigger sync #3 after pending foreground ask", syncCallCount.get() >= 3)
+        assertArrayEquals(reconciledAnswerBytes, answersApplied.last())
+        assertEquals(2, presenters.size)
+        assertEquals(1, startWithCalls.get())
+        assertEquals(1, host.recordsStarted)
+        assertEquals(NuxRecordStatus.OPEN, presenters[1].status)
+
+        host.end()
+    }
+
+    @Test
+    fun serverGatedEdgeStartFencesAdmittedAnswerWhenPendingReconciliationOmitsHave() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(130_000L)
+        val planBytes = "edge-reval-omit-have-plan".encodeToByteArray()
+        val (signedEntry, pub) = signDevEntry("exp_edge_omit_have", "v1", planBytes)
+        val published = SyncPublished(tag = "tag-edge-omit-have-1", experiences = listOf(signedEntry))
+        val answer1Bytes = byteArrayOf(0xA1.toByte(), 0x01)
+        val answer2Bytes = byteArrayOf(0xA1.toByte(), 0x02)
+
+        val answersApplied = CopyOnWriteArrayList<ByteArray>()
+        val answerAtStartWith = CopyOnWriteArrayList<ByteArray>()
+        var recordOpenNow = false
+        val delegateApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryRequiresServerStatus = NUX_MACHINE_OK
+            startEntryRequiresServerByIndex[0] = true
+            startEntryClientReadsByIndex[0] = intArrayOf(5)
+            askIfCurrentResult = nuxAskBytes(hasCopy = false)
+            presentedResult = arrayOf(testPresentedPage(instance = 510L, route = "omit_have_offer"))
+            onStartWith = {
+                answersApplied.lastOrNull()?.let { answerAtStartWith.add(it.copyOf()) }
+                recordOpenNow = true
+                NUX_MACHINE_OK
+            }
+        }
+        val machineApi = object : NuxMachineNativeApi by delegateApi {
+            override fun recordOpen(handle: Long, statusOut: IntArray): Boolean {
+                statusOut[0] = NUX_MACHINE_OK
+                return recordOpenNow
+            }
+
+            override fun answer(handle: Long, bytes: ByteArray): Int {
+                answersApplied.add(bytes.copyOf())
+                return NUX_MACHINE_OK
+            }
+        }
+
+        val syncCallCount = AtomicInteger(0)
+        val syncChannel = FakeNuxSyncChannel(
+            initialDistinctId = "user_edge_omit_have",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        syncChannel.syncHandler = { _, _, _ ->
+            when (syncCallCount.incrementAndGet()) {
+                1 -> syncChannel.emitSnapshot(
+                    published = published,
+                    assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                    answers = mapOf(
+                        "exp_edge_omit_have" to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(answer1Bytes),
+                        ),
+                    ),
+                    answersSyncSequence = 1uL,
+                    answersWereOpen = true,
+                    answersPublishedTag = published.tag,
+                )
+                else -> syncChannel.currentState()
+            }
+        }
+
+        val services = testServices(
+            File(tempDir, "edge-reval-omit-have"),
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val preStartEntered1 = CompletableDeferred<Unit>()
+        val preStartGate1 = CompletableDeferred<Unit>()
+        val preStartWaitCount = AtomicInteger(0)
+        val presenters = mutableListOf<NuxMachineSheetPresenter>()
+        val testDiskLane = NuxDurableDiskLane.fromDispatcher(dispatcher)
+
+        val host = NuxHost(
+            sessionFactory = { bytes -> NuxMachineNativeSession.open(bytes, machineApi) },
+            presenterFactory = NuxRecordPresenterFactory { request ->
+                NuxMachineSheetPresenter(
+                    segmentHost = NoOpSegmentHost(),
+                    edgeBuilder = { rawSession, onReport ->
+                        NuxMachineEdge(
+                            session = rawSession as NuxMachineNativeSession,
+                            store = request.store,
+                            byteSource = object : NuxMachineByteSource {
+                                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+                            },
+                            keepDisk = request.keepDisk,
+                            tracked = request.tracked,
+                            serverCall = request.serverCall,
+                            onReport = onReport,
+                            dispatcher = dispatcher,
+                            presenterDispatcher = dispatcher,
+                            workDispatcher = dispatcher,
+                            preStartReadWaiter = {
+                                if (preStartWaitCount.incrementAndGet() == 1) {
+                                    preStartEntered1.complete(Unit)
+                                    preStartGate1.await()
+                                }
+                            },
+                            revalidateStartAdmission = request.revalidateStartAdmission,
+                            isStartAdmittedAtDelivery = request.isStartAdmittedAtDelivery,
+                            renderPages = false,
+                            diskPersistLane = testDiskLane,
+                        )
+                    },
+                    mainDispatcher = dispatcher,
+                    clockMillis = { clock.get() },
+                ).also { presenters.add(it) }
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(1L, "user_edge_omit_have")
+        syncChannel.emitSnapshot(published = published, assetBaseUrl = URL("https://cdn.nuxie.test/nux/"))
+        advanceUntilIdle()
+
+        clock.set(130_100L)
+        host.offer(NuxEvent("go", atMillis = 130_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertTrue(preStartEntered1.isCompleted)
+
+        // Emit a pending-reconciliation snapshot where `have` was omitted (`answersSyncSequence = 0uL`,
+        // `answersOmittedHave = true`, `pendingReconciledSync = true`), THEN emit reconciled answer #2
+        // (queued behind start() on the presenter lane) BEFORE releasing pre-start reads!
+        syncChannel.emitSnapshot(
+            published = published,
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+            answers = emptyMap(),
+            answersSyncSequence = 0uL,
+            answersOmittedHave = true,
+            answersWereOpen = true,
+            answersPublishedTag = null,
+            pendingReconciledSync = true,
+        )
+        runCurrent()
+
+        syncChannel.emitSnapshot(
+            published = published,
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+            answers = mapOf(
+                "exp_edge_omit_have" to SyncPlanAnswer(
+                    plan = pub.plan.sha256,
+                    answer = SyncHex.encode(answer2Bytes),
+                ),
+            ),
+            answersSyncSequence = 2uL,
+            answersOmittedHave = false,
+            answersWereOpen = true,
+            answersPublishedTag = published.tag,
+            pendingReconciledSync = false,
+        )
+        runCurrent()
+
+        // Release pre-start reads: barrier MUST fence answer #1 even though pending snapshot had seq=0,
+        // so startWith() NEVER runs with answer #1 and runs ONCE with reconciled answer #2!
+        preStartGate1.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(1, answerAtStartWith.size)
+        assertArrayEquals(
+            "session.startWith() must execute with reconciled answer #2, never stale answer #1",
+            answer2Bytes,
+            answerAtStartWith.single(),
+        )
+        assertEquals(2, presenters.size)
+        assertEquals(1, host.recordsStarted)
+        assertEquals(NuxRecordStatus.OPEN, presenters[1].status)
+
+        host.end()
+    }
+
+    @Test
+    fun revokedGatedStartReconcilingWhileBackgroundedWithNoActivitySurvivesAndOpensOnForeground() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(140_000L)
+        val planBytes = "edge-reval-bg-no-act-plan".encodeToByteArray()
+        val (signedEntry, pub) = signDevEntry("exp_edge_bg_no_act", "v1", planBytes)
+        val published = SyncPublished(tag = "tag-edge-bg-no-act-1", experiences = listOf(signedEntry))
+        val initialAnswerBytes = byteArrayOf(0xB1.toByte(), 0x01)
+        val reconciledAnswerBytes = byteArrayOf(0xB1.toByte(), 0x02)
+
+        val startWithCalls = AtomicInteger(0)
+        var recordOpenNow = false
+        val delegateApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryRequiresServerStatus = NUX_MACHINE_OK
+            startEntryRequiresServerByIndex[0] = true
+            startEntryClientReadsByIndex[0] = intArrayOf(5)
+            askIfCurrentResult = nuxAskBytes(hasCopy = false)
+            presentedResult = arrayOf(testPresentedPage(instance = 511L, route = "bg_no_act_offer"))
+            onStartWith = {
+                startWithCalls.incrementAndGet()
+                recordOpenNow = true
+                NUX_MACHINE_OK
+            }
+        }
+        val machineApi = object : NuxMachineNativeApi by delegateApi {
+            override fun recordOpen(handle: Long, statusOut: IntArray): Boolean {
+                statusOut[0] = NUX_MACHINE_OK
+                return recordOpenNow
+            }
+        }
+
+        val reconciledSyncGate = CompletableDeferred<Unit>()
+        val syncCallCount = AtomicInteger(0)
+        val syncChannel = FakeNuxSyncChannel(
+            initialDistinctId = "user_edge_bg_no_act",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        syncChannel.syncHandler = { _, _, _ ->
+            when (syncCallCount.incrementAndGet()) {
+                1 -> syncChannel.emitSnapshot(
+                    published = published,
+                    assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                    answers = mapOf(
+                        "exp_edge_bg_no_act" to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(initialAnswerBytes),
+                        ),
+                    ),
+                    answersSyncSequence = 1uL,
+                    answersWereOpen = true,
+                    answersPublishedTag = published.tag,
+                )
+                else -> {
+                    reconciledSyncGate.await()
+                    syncChannel.emitSnapshot(
+                        published = published,
+                        assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                        answers = mapOf(
+                            "exp_edge_bg_no_act" to SyncPlanAnswer(
+                                plan = pub.plan.sha256,
+                                answer = SyncHex.encode(reconciledAnswerBytes),
+                            ),
+                        ),
+                        answersSyncSequence = 2uL,
+                        answersWereOpen = true,
+                        answersPublishedTag = published.tag,
+                        pendingReconciledSync = false,
+                    )
+                }
+            }
+        }
+
+        val services = testServices(
+            File(tempDir, "edge-reval-bg-no-act"),
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        var activityAvailable = true
+        val preStartEntered1 = CompletableDeferred<Unit>()
+        val preStartGate1 = CompletableDeferred<Unit>()
+        val preStartWaitCount = AtomicInteger(0)
+        val presenters = mutableListOf<NuxMachineSheetPresenter>()
+        val testDiskLane = NuxDurableDiskLane.fromDispatcher(dispatcher)
+
+        val host = NuxHost(
+            sessionFactory = { bytes -> NuxMachineNativeSession.open(bytes, machineApi) },
+            presenterFactory = NuxRecordPresenterFactory { request ->
+                // Mirror production NuxDefaultRunnerFactory + NuxieLifecycleCoordinator:
+                // no started Activity while backgrounded -> returns null!
+                if (!activityAvailable) return@NuxRecordPresenterFactory null
+                NuxMachineSheetPresenter(
+                    segmentHost = NoOpSegmentHost(),
+                    edgeBuilder = { rawSession, onReport ->
+                        NuxMachineEdge(
+                            session = rawSession as NuxMachineNativeSession,
+                            store = request.store,
+                            byteSource = object : NuxMachineByteSource {
+                                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+                            },
+                            keepDisk = request.keepDisk,
+                            tracked = request.tracked,
+                            serverCall = request.serverCall,
+                            onReport = onReport,
+                            dispatcher = dispatcher,
+                            presenterDispatcher = dispatcher,
+                            workDispatcher = dispatcher,
+                            preStartReadWaiter = {
+                                if (preStartWaitCount.incrementAndGet() == 1) {
+                                    preStartEntered1.complete(Unit)
+                                    preStartGate1.await()
+                                }
+                            },
+                            revalidateStartAdmission = request.revalidateStartAdmission,
+                            isStartAdmittedAtDelivery = request.isStartAdmittedAtDelivery,
+                            renderPages = false,
+                            diskPersistLane = testDiskLane,
+                        )
+                    },
+                    mainDispatcher = dispatcher,
+                    clockMillis = { clock.get() },
+                ).also { presenters.add(it) }
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(1L, "user_edge_bg_no_act")
+        syncChannel.emitSnapshot(published = published, assetBaseUrl = URL("https://cdn.nuxie.test/nux/"))
+        advanceUntilIdle()
+
+        clock.set(140_100L)
+        host.offer(NuxEvent("go", atMillis = 140_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertTrue(preStartEntered1.isCompleted)
+
+        // App backgrounds (Activity stops -> presenterFactory returns null) and admission is revoked.
+        activityAvailable = false
+        host.presence(false)
+        syncChannel.emitSnapshot(
+            published = published,
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+            answers = mapOf(
+                "exp_edge_bg_no_act" to SyncPlanAnswer(
+                    plan = pub.plan.sha256,
+                    answer = SyncHex.encode(initialAnswerBytes),
+                ),
+            ),
+            answersSyncSequence = 1uL,
+            answersWereOpen = true,
+            answersPublishedTag = published.tag,
+            pendingReconciledSync = true,
+        )
+        runCurrent()
+
+        preStartGate1.complete(Unit)
+        runCurrent()
+        assertEquals(0, startWithCalls.get())
+        assertEquals(0, host.recordsStarted)
+
+        // Reconciliation completes WHILE app is STILL backgrounded with no Activity!
+        // The re-queued record must stay deferred rather than closing permanently!
+        reconciledSyncGate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(0, startWithCalls.get())
+        assertEquals(0, host.recordsStarted)
+        assertEquals(1, presenters.size)
+
+        // App returns to foreground (Activity started + presence(true)): deferred record opens cleanly!
+        activityAvailable = true
+        host.presence(true)
+        advanceUntilIdle()
+
+        assertEquals(2, presenters.size)
+        assertEquals(1, startWithCalls.get())
+        assertEquals(1, host.recordsStarted)
+        assertEquals(NuxRecordStatus.OPEN, presenters[1].status)
+
+        host.end()
+    }
+
+    @Test
+    fun supersededGatedRefreshFollowsReplacementAskAndRetriesWhenStillPending() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(150_000L)
+        val planBytes = "edge-reval-superseded-plan".encodeToByteArray()
+        val (signedEntry, pub) = signDevEntry("exp_edge_superseded", "v1", planBytes)
+        val published = SyncPublished(tag = "tag-edge-superseded-1", experiences = listOf(signedEntry))
+        val answer1Bytes = byteArrayOf(0xC1.toByte(), 0x01)
+        val answer2Bytes = byteArrayOf(0xC1.toByte(), 0x02)
+        val answer3Bytes = byteArrayOf(0xC1.toByte(), 0x03)
+
+        val answersApplied = CopyOnWriteArrayList<ByteArray>()
+        val startWithCalls = AtomicInteger(0)
+        var recordOpenNow = false
+        val delegateApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryRequiresServerStatus = NUX_MACHINE_OK
+            startEntryRequiresServerByIndex[0] = true
+            startEntryClientReadsByIndex[0] = intArrayOf(5)
+            askIfCurrentResult = nuxAskBytes(hasCopy = false)
+            presentedResult = arrayOf(testPresentedPage(instance = 512L, route = "superseded_offer"))
+            onStartWith = {
+                startWithCalls.incrementAndGet()
+                recordOpenNow = true
+                NUX_MACHINE_OK
+            }
+        }
+        val machineApi = object : NuxMachineNativeApi by delegateApi {
+            override fun recordOpen(handle: Long, statusOut: IntArray): Boolean {
+                statusOut[0] = NUX_MACHINE_OK
+                return recordOpenNow
+            }
+
+            override fun answer(handle: Long, bytes: ByteArray): Int {
+                answersApplied.add(bytes.copyOf())
+                return NUX_MACHINE_OK
+            }
+        }
+
+        val gatedRefreshAskEntered = CompletableDeferred<Unit>()
+        val gatedRefreshAskGate = CompletableDeferred<Unit>()
+        val foregroundReplacementEntered = CompletableDeferred<Unit>()
+        val foregroundReplacementGate = CompletableDeferred<Unit>()
+        val syncCallCount = AtomicInteger(0)
+        val syncChannel = FakeNuxSyncChannel(
+            initialDistinctId = "user_edge_superseded",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        syncChannel.syncHandler = { _, _, _ ->
+            when (syncCallCount.incrementAndGet()) {
+                1 -> syncChannel.emitSnapshot(
+                    published = published,
+                    assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                    answers = mapOf(
+                        "exp_edge_superseded" to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(answer1Bytes),
+                        ),
+                    ),
+                    answersSyncSequence = 1uL,
+                    answersWereOpen = true,
+                    answersPublishedTag = published.tag,
+                )
+                2 -> {
+                    // Gated refresh ask #2 will be superseded by a foreground ask while held here!
+                    gatedRefreshAskEntered.complete(Unit)
+                    gatedRefreshAskGate.await()
+                    syncChannel.currentState()
+                }
+                3 -> {
+                    // Superseding foreground ask #3 returns a still-pending reconciliation snapshot!
+                    foregroundReplacementEntered.complete(Unit)
+                    foregroundReplacementGate.await()
+                    syncChannel.emitSnapshot(
+                        published = published,
+                        assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                        answers = mapOf(
+                            "exp_edge_superseded" to SyncPlanAnswer(
+                                plan = pub.plan.sha256,
+                                answer = SyncHex.encode(answer2Bytes),
+                            ),
+                        ),
+                        answersSyncSequence = 2uL,
+                        answersWereOpen = true,
+                        answersPublishedTag = published.tag,
+                        pendingReconciledSync = true,
+                    )
+                }
+                else -> syncChannel.emitSnapshot(
+                    published = published,
+                    assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                    answers = mapOf(
+                        "exp_edge_superseded" to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(answer3Bytes),
+                        ),
+                    ),
+                    answersSyncSequence = 3uL,
+                    answersWereOpen = true,
+                    answersPublishedTag = published.tag,
+                    pendingReconciledSync = false,
+                )
+            }
+        }
+
+        val services = testServices(
+            File(tempDir, "edge-reval-superseded"),
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val preStartEntered1 = CompletableDeferred<Unit>()
+        val preStartGate1 = CompletableDeferred<Unit>()
+        val preStartWaitCount = AtomicInteger(0)
+        val presenters = mutableListOf<NuxMachineSheetPresenter>()
+        val testDiskLane = NuxDurableDiskLane.fromDispatcher(dispatcher)
+
+        val host = NuxHost(
+            sessionFactory = { bytes -> NuxMachineNativeSession.open(bytes, machineApi) },
+            presenterFactory = NuxRecordPresenterFactory { request ->
+                NuxMachineSheetPresenter(
+                    segmentHost = NoOpSegmentHost(),
+                    edgeBuilder = { rawSession, onReport ->
+                        NuxMachineEdge(
+                            session = rawSession as NuxMachineNativeSession,
+                            store = request.store,
+                            byteSource = object : NuxMachineByteSource {
+                                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+                            },
+                            keepDisk = request.keepDisk,
+                            tracked = request.tracked,
+                            serverCall = request.serverCall,
+                            onReport = onReport,
+                            dispatcher = dispatcher,
+                            presenterDispatcher = dispatcher,
+                            workDispatcher = dispatcher,
+                            preStartReadWaiter = {
+                                if (preStartWaitCount.incrementAndGet() == 1) {
+                                    preStartEntered1.complete(Unit)
+                                    preStartGate1.await()
+                                }
+                            },
+                            revalidateStartAdmission = request.revalidateStartAdmission,
+                            isStartAdmittedAtDelivery = request.isStartAdmittedAtDelivery,
+                            renderPages = false,
+                            diskPersistLane = testDiskLane,
+                        )
+                    },
+                    mainDispatcher = dispatcher,
+                    clockMillis = { clock.get() },
+                ).also { presenters.add(it) }
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(1L, "user_edge_superseded")
+        syncChannel.emitSnapshot(published = published, assetBaseUrl = URL("https://cdn.nuxie.test/nux/"))
+        advanceUntilIdle()
+
+        clock.set(150_100L)
+        host.offer(NuxEvent("go", atMillis = 150_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertTrue(preStartEntered1.isCompleted)
+
+        // Revoke admission and release pre-start reads -> gated refresh dispatches sync #2!
+        syncChannel.emitSnapshot(
+            published = published,
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+            answers = mapOf(
+                "exp_edge_superseded" to SyncPlanAnswer(
+                    plan = pub.plan.sha256,
+                    answer = SyncHex.encode(answer1Bytes),
+                ),
+            ),
+            answersSyncSequence = 1uL,
+            answersWereOpen = true,
+            answersPublishedTag = published.tag,
+            pendingReconciledSync = true,
+        )
+        runCurrent()
+        preStartGate1.complete(Unit)
+        runCurrent()
+        assertTrue("Expected gated refresh to dispatch sync #2", gatedRefreshAskEntered.isCompleted)
+        assertEquals(0, startWithCalls.get())
+
+        // Background + foreground AFTER gated refresh dispatched: foreground ask #3 supersedes ask #2!
+        host.presence(false)
+        host.presence(true)
+        runCurrent()
+        assertTrue("Expected superseding foreground ask #3 to start", foregroundReplacementEntered.isCompleted)
+
+        // Release ask #3 (still pending reconciliation): gated refresh MUST follow supersession
+        // and dispatch sync #4 so the re-queued record launches cleanly with answer #3!
+        foregroundReplacementGate.complete(Unit)
+        gatedRefreshAskGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertTrue("Expected follow-up gated refresh sync #4 after superseding ask settled", syncCallCount.get() >= 4)
+        assertArrayEquals(answer3Bytes, answersApplied.last())
+        assertEquals(2, presenters.size)
+        assertEquals(1, startWithCalls.get())
+        assertEquals(1, host.recordsStarted)
+        assertEquals(NuxRecordStatus.OPEN, presenters[1].status)
+
+        host.end()
+    }
+
+    @Test
+    fun serverGatedEdgeStartRejectsSupersededAnswerWhenPendingAndReconciledArriveWhileQueuedOnRuntimeDispatcher() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val runtimeQueue = ArrayDeque<Runnable>()
+        val heldRuntimeDispatcher = object : kotlinx.coroutines.CoroutineDispatcher() {
+            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                runtimeQueue.addLast(block)
+            }
+        }
+        fun drainRuntime() {
+            while (runtimeQueue.isNotEmpty()) {
+                runtimeQueue.removeFirst().run()
+            }
+        }
+
+        val clock = AtomicLong(160_000L)
+        val planBytes = "edge-reval-superseded-rt-plan".encodeToByteArray()
+        val (signedEntry, pub) = signDevEntry("exp_edge_sup_rt", "v1", planBytes)
+        val published = SyncPublished(tag = "tag-edge-sup-rt-1", experiences = listOf(signedEntry))
+        val answer1Bytes = byteArrayOf(0xD1.toByte(), 0x01)
+        val answer2Bytes = byteArrayOf(0xD1.toByte(), 0x02)
+
+        val answersApplied = CopyOnWriteArrayList<ByteArray>()
+        val answerAtStartWith = CopyOnWriteArrayList<ByteArray>()
+        var recordOpenNow = false
+        val delegateApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryRequiresServerStatus = NUX_MACHINE_OK
+            startEntryRequiresServerByIndex[0] = true
+            startEntryClientReadsByIndex[0] = intArrayOf(5)
+            askIfCurrentResult = nuxAskBytes(hasCopy = false)
+            presentedResult = arrayOf(testPresentedPage(instance = 513L, route = "sup_rt_offer"))
+            onStartWith = {
+                answersApplied.lastOrNull()?.let { answerAtStartWith.add(it.copyOf()) }
+                recordOpenNow = true
+                NUX_MACHINE_OK
+            }
+        }
+        val machineApi = object : NuxMachineNativeApi by delegateApi {
+            override fun recordOpen(handle: Long, statusOut: IntArray): Boolean {
+                statusOut[0] = NUX_MACHINE_OK
+                return recordOpenNow
+            }
+
+            override fun answer(handle: Long, bytes: ByteArray): Int {
+                answersApplied.add(bytes.copyOf())
+                return NUX_MACHINE_OK
+            }
+        }
+
+        val syncCallCount = AtomicInteger(0)
+        val syncChannel = FakeNuxSyncChannel(
+            initialDistinctId = "user_edge_sup_rt",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        syncChannel.syncHandler = { _, _, _ ->
+            when (syncCallCount.incrementAndGet()) {
+                1 -> syncChannel.emitSnapshot(
+                    published = published,
+                    assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                    answers = mapOf(
+                        "exp_edge_sup_rt" to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(answer1Bytes),
+                        ),
+                    ),
+                    answersSyncSequence = 1uL,
+                    answersWereOpen = true,
+                    answersPublishedTag = published.tag,
+                )
+                else -> syncChannel.currentState()
+            }
+        }
+
+        val services = testServices(
+            File(tempDir, "edge-reval-sup-rt"),
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val presenters = mutableListOf<NuxMachineSheetPresenter>()
+        val revalidatedAttempt1 = CompletableDeferred<Unit>()
+        val testDiskLane = NuxDurableDiskLane.fromDispatcher(dispatcher)
+        val host = NuxHost(
+            sessionFactory = { bytes -> NuxMachineNativeSession.open(bytes, machineApi) },
+            presenterFactory = NuxRecordPresenterFactory { request ->
+                val attempt = presenters.size + 1
+                NuxMachineSheetPresenter(
+                    segmentHost = NoOpSegmentHost(),
+                    edgeBuilder = { rawSession, onReport ->
+                        NuxMachineEdge(
+                            session = rawSession as NuxMachineNativeSession,
+                            store = request.store,
+                            byteSource = object : NuxMachineByteSource {
+                                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+                            },
+                            keepDisk = request.keepDisk,
+                            tracked = request.tracked,
+                            serverCall = request.serverCall,
+                            onReport = onReport,
+                            dispatcher = dispatcher,
+                            presenterDispatcher = dispatcher,
+                            runtimeDispatcher = heldRuntimeDispatcher,
+                            workDispatcher = dispatcher,
+                            preStartReadWaiter = {},
+                            revalidateStartAdmission = request.revalidateStartAdmission?.let { base ->
+                                {
+                                    val ok = base()
+                                    if (attempt == 1) revalidatedAttempt1.complete(Unit)
+                                    ok
+                                }
+                            },
+                            isStartAdmittedAtDelivery = request.isStartAdmittedAtDelivery,
+                            renderPages = false,
+                            diskPersistLane = testDiskLane,
+                        )
+                    },
+                    mainDispatcher = dispatcher,
+                    clockMillis = { clock.get() },
+                ).also { presenters.add(it) }
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(1L, "user_edge_sup_rt")
+        syncChannel.emitSnapshot(published = published, assetBaseUrl = URL("https://cdn.nuxie.test/nux/"))
+        advanceUntilIdle()
+
+        clock.set(160_100L)
+        host.offer(NuxEvent("go", atMillis = 160_100L, values = emptyMap(), person = 1L))
+        repeat(20) {
+            if (revalidatedAttempt1.isCompleted) return@repeat
+            runCurrent()
+            if (!revalidatedAttempt1.isCompleted && runtimeQueue.isNotEmpty()) {
+                drainRuntime()
+            }
+        }
+        assertTrue(revalidatedAttempt1.isCompleted)
+        runCurrent()
+        assertTrue(runtimeQueue.isNotEmpty())
+        assertTrue(answerAtStartWith.isEmpty())
+
+        // Publish BOTH pending reconciliation AND reconciled answer #2 BEFORE host actor consumes
+        // either snapshot and BEFORE releasing heldRuntimeDispatcher!
+        syncChannel.emitSnapshot(
+            published = published,
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+            answers = mapOf(
+                "exp_edge_sup_rt" to SyncPlanAnswer(
+                    plan = pub.plan.sha256,
+                    answer = SyncHex.encode(answer1Bytes),
+                ),
+            ),
+            answersSyncSequence = 1uL,
+            answersWereOpen = true,
+            answersPublishedTag = published.tag,
+            pendingReconciledSync = true,
+        )
+        syncChannel.emitSnapshot(
+            published = published,
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+            answers = mapOf(
+                "exp_edge_sup_rt" to SyncPlanAnswer(
+                    plan = pub.plan.sha256,
+                    answer = SyncHex.encode(answer2Bytes),
+                ),
+            ),
+            answersSyncSequence = 2uL,
+            answersWereOpen = true,
+            answersPublishedTag = published.tag,
+            pendingReconciledSync = false,
+        )
+
+        // Release runtime dispatcher directly: delivery-point gate must reject stale answer #1,
+        // re-queue, apply answer #2, and call startWith() ONCE against answer #2!
+        drainRuntime()
+        repeat(20) {
+            runCurrent()
+            drainRuntime()
+        }
+
+        assertEquals(1, answerAtStartWith.size)
+        assertArrayEquals(
+            "session.startWith() must never run against superseded answer #1",
+            answer2Bytes,
+            answerAtStartWith.single(),
+        )
+        assertEquals(2, presenters.size)
+        assertEquals(1, host.recordsStarted)
+        assertEquals(NuxRecordStatus.OPEN, presenters[1].status)
+
+        val endJob = launch(dispatcher) { host.end() }
+        repeat(20) {
+            runCurrent()
+            drainRuntime()
+        }
+        endJob.join()
+    }
+
+    @Test
+    fun delayedStalePendingReconciliationSnapshotDoesNotInvalidateNewerDirectAdmission() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val planSha = sha256Hex("stale-barrier-plan".encodeToByteArray())
+        val published = SyncPublished(tag = "tag-stale-barrier", experiences = emptyList())
+        val ans1 = SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(byteArrayOf(0x01)))
+        val ans2 = SyncPlanAnswer(plan = planSha, answer = SyncHex.encode(byteArrayOf(0x02)))
+
+        val session = FakeNuxMachineSession(starts = setOf("go")).apply {
+            requiresServerGate = true
+            askPayload = nuxAskBytes(hasCopy = false)
+        }
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_stale_barrier")
+        val directReconciledSnap = SyncStateSnapshot(
+            installId = syncChannel.installState().installId,
+            distinctId = "user_stale_barrier",
+            stateSequence = 4uL,
+            facts = SyncFacts(revision = 2L),
+            published = published,
+            records = emptyList(),
+            answers = mapOf("exp_stale_barrier" to ans2),
+            answersSyncSequence = 2uL,
+            answersWereOpen = true,
+            answersPublishedTag = published.tag,
+        ).apply {
+            pendingReconciledSync = false
+        }
+        val delayedPendingSnap = SyncStateSnapshot(
+            installId = syncChannel.installState().installId,
+            distinctId = "user_stale_barrier",
+            stateSequence = 3uL,
+            facts = SyncFacts(revision = 1L),
+            published = published,
+            records = emptyList(),
+            answers = mapOf("exp_stale_barrier" to ans1),
+            answersSyncSequence = 1uL,
+            answersWereOpen = true,
+            answersPublishedTag = published.tag,
+        ).apply {
+            pendingReconciledSync = true
+        }
+
+        val syncCalls = AtomicInteger(0)
+        syncChannel.syncHandler = { _, _, _ ->
+            syncCalls.incrementAndGet()
+            directReconciledSnap
+        }
+
+        val device = NuxDevice(
+            kept = NuxDisk.Kept(person = 1L, experience = "exp_stale_barrier", plan = planSha),
+            openSession = { session },
+            deviceSync = syncChannel,
+            disk = NuxDisk(File(tempDir, "nux-disk-stale-barrier")),
+            tracks = null,
+            refusal = NuxRefusal(),
+            askWaitMillis = 1_000L,
+            appHere = { true },
+            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+            allowedDeviceDistinctIds = { setOf("user_stale_barrier") },
+            actorDispatcher = dispatcher,
+        )
+
+        // Direct launch ask admits seq=2 at stateSequence=4.
+        device.launch()
+        advanceUntilIdle()
+        assertTrue("Direct reconciled answer #2 at stateSequence=4 must be admitted", device.liveAnswerAdmitted)
+        assertEquals(1, syncCalls.get())
+
+        // Delayed streamed pending snapshot from older stateSequence=3 arrives after direct admission
+        // at stateSequence=4 -> MUST NOT raise barrier to 2 or invalidate direct admission!
+        withContext(dispatcher) {
+            device.receiveSyncSnapshot(delayedPendingSnap)
+            device.receiveSyncSnapshot(directReconciledSnap)
+        }
+        advanceUntilIdle()
+
+        assertTrue(
+            "Older delayed pending snapshot (stateSeq=3) must not invalidate newer direct admission (stateSeq=4)",
+            device.liveAnswerAdmitted,
+        )
+        assertEquals(1, syncCalls.get())
+        device.end()
+    }
+
+    @Test
+    fun presenceOrderPreservedWhenClosedEdgeDeliveryReclaimsHandBackAheadOfRecordOver() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(170_000L)
+        val planBytes = "edge-reval-pres-order-plan".encodeToByteArray()
+        val (signedEntry, pub) = signDevEntry("exp_edge_pres_order", "v1", planBytes)
+        val published = SyncPublished(tag = "tag-edge-pres-order-1", experiences = listOf(signedEntry))
+        val answer1Bytes = byteArrayOf(0xE1.toByte(), 0x01)
+        val answer2Bytes = byteArrayOf(0xE1.toByte(), 0x02)
+
+        val startWithCalls = AtomicInteger(0)
+        var recordOpenNow = false
+        val delegateApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryRequiresServerStatus = NUX_MACHINE_OK
+            startEntryRequiresServerByIndex[0] = true
+            startEntryClientReadsByIndex[0] = intArrayOf(5)
+            askIfCurrentResult = nuxAskBytes(hasCopy = false)
+            presentedResult = arrayOf(testPresentedPage(instance = 514L, route = "pres_order_offer"))
+            onStartWith = {
+                startWithCalls.incrementAndGet()
+                recordOpenNow = true
+                NUX_MACHINE_OK
+            }
+        }
+        val presenceCalls = mutableListOf<Pair<Boolean, Long>>()
+        val machineApi = object : NuxMachineNativeApi by delegateApi {
+            override fun recordOpen(handle: Long, statusOut: IntArray): Boolean {
+                statusOut[0] = NUX_MACHINE_OK
+                return recordOpenNow
+            }
+
+            override fun setPresence(handle: Long, here: Boolean, nowMillis: Long): Int {
+                presenceCalls.add(here to nowMillis)
+                return delegateApi.setPresence(handle, here, nowMillis)
+            }
+        }
+
+        val reconciledSyncGate = CompletableDeferred<Unit>()
+        val syncCallCount = AtomicInteger(0)
+        val syncChannel = FakeNuxSyncChannel(
+            initialDistinctId = "user_edge_pres_order",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        syncChannel.syncHandler = { _, _, _ ->
+            when (syncCallCount.incrementAndGet()) {
+                1 -> syncChannel.emitSnapshot(
+                    published = published,
+                    assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                    answers = mapOf(
+                        "exp_edge_pres_order" to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(answer1Bytes),
+                        ),
+                    ),
+                    answersSyncSequence = 1uL,
+                    answersWereOpen = true,
+                    answersPublishedTag = published.tag,
+                )
+                else -> {
+                    reconciledSyncGate.await()
+                    syncChannel.emitSnapshot(
+                        published = published,
+                        assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                        answers = mapOf(
+                            "exp_edge_pres_order" to SyncPlanAnswer(
+                                plan = pub.plan.sha256,
+                                answer = SyncHex.encode(answer2Bytes),
+                            ),
+                        ),
+                        answersSyncSequence = 2uL,
+                        answersWereOpen = true,
+                        answersPublishedTag = published.tag,
+                        pendingReconciledSync = false,
+                    )
+                }
+            }
+        }
+
+        val services = testServices(
+            File(tempDir, "edge-reval-pres-order"),
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        val preStartEntered1 = CompletableDeferred<Unit>()
+        val preStartGate1 = CompletableDeferred<Unit>()
+        val preStartWaitCount = AtomicInteger(0)
+        val presenters = mutableListOf<NuxMachineSheetPresenter>()
+        val testDiskLane = NuxDurableDiskLane.fromDispatcher(dispatcher)
+        val host = NuxHost(
+            sessionFactory = { bytes -> NuxMachineNativeSession.open(bytes, machineApi) },
+            presenterFactory = NuxRecordPresenterFactory { request ->
+                NuxMachineSheetPresenter(
+                    segmentHost = NoOpSegmentHost(),
+                    edgeBuilder = { rawSession, onReport ->
+                        NuxMachineEdge(
+                            session = rawSession as NuxMachineNativeSession,
+                            store = request.store,
+                            byteSource = object : NuxMachineByteSource {
+                                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+                            },
+                            keepDisk = request.keepDisk,
+                            tracked = request.tracked,
+                            serverCall = request.serverCall,
+                            onReport = onReport,
+                            dispatcher = dispatcher,
+                            presenterDispatcher = dispatcher,
+                            workDispatcher = dispatcher,
+                            preStartReadWaiter = {
+                                if (preStartWaitCount.incrementAndGet() == 1) {
+                                    preStartEntered1.complete(Unit)
+                                    preStartGate1.await()
+                                }
+                            },
+                            revalidateStartAdmission = request.revalidateStartAdmission,
+                            isStartAdmittedAtDelivery = request.isStartAdmittedAtDelivery,
+                            renderPages = false,
+                            diskPersistLane = testDiskLane,
+                        )
+                    },
+                    mainDispatcher = dispatcher,
+                    clockMillis = { clock.get() },
+                ).also { presenters.add(it) }
+            },
+            askWaitMillis = 100L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(1L, "user_edge_pres_order")
+        syncChannel.emitSnapshot(published = published, assetBaseUrl = URL("https://cdn.nuxie.test/nux/"))
+        advanceUntilIdle()
+
+        val device = requireNotNull(host.device("exp_edge_pres_order"))
+        clock.set(170_100L)
+        host.offer(NuxEvent("go", atMillis = 170_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertTrue(preStartEntered1.isCompleted)
+
+        // Hold device lane while background->foreground cycle and askWait timeout occur during
+        // revoked pre-start reads, so a queued delivery reclaims the closed edge BEFORE recordOver's
+        // hand-back lane item runs!
+        val laneHoldEntered = CompletableDeferred<Unit>()
+        val laneHoldGate = CompletableDeferred<Unit>()
+        val holdJob = launch(dispatcher) {
+            device.holdingLane {
+                laneHoldEntered.complete(Unit)
+                laneHoldGate.await()
+            }
+        }
+        runCurrent()
+        assertTrue(laneHoldEntered.isCompleted)
+
+        clock.set(170_200L)
+        host.presence(false)
+        runCurrent()
+        clock.set(170_300L)
+        host.presence(true)
+        syncChannel.emitSnapshot(
+            published = published,
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+            answers = mapOf(
+                "exp_edge_pres_order" to SyncPlanAnswer(
+                    plan = pub.plan.sha256,
+                    answer = SyncHex.encode(answer1Bytes),
+                ),
+            ),
+            answersSyncSequence = 1uL,
+            answersWereOpen = true,
+            answersPublishedTag = published.tag,
+            pendingReconciledSync = true,
+        )
+        runCurrent()
+        // Expire askWaitMillis so the foreground notice is admitted while device lane is held.
+        advanceTimeBy(200L)
+        runCurrent()
+
+        // Release pre-start reads (revokes start & calls recordOver while lane is still held),
+        // advance clock before releasing laneHoldGate so any synthetic duplicate Return(now) +
+        // backwards Return(170_300L) would be caught, then release the lane hold and reconciled sync!
+        preStartGate1.complete(Unit)
+        runCurrent()
+        clock.set(170_400L)
+        laneHoldGate.complete(Unit)
+        holdJob.join()
+        reconciledSyncGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(2, presenters.size)
+        assertEquals(1, startWithCalls.get())
+        assertEquals(1, host.recordsStarted)
+        val afterStartPresences = presenceCalls.filter { it.second >= 170_200L }
+        assertEquals(
+            "Presence transitions must be delivered once in strict monotonic timestamp order without synthetic duplicates",
+            listOf(false to 170_200L, true to 170_300L),
+            afterStartPresences,
+        )
+        assertEquals("Session must end foregrounded after background->foreground cycle", true, device.told.here)
+        assertEquals("Replacement presenter must end foregrounded", true, presenters[1].here)
+
+        host.end()
+    }
+
+    @Test
+    fun presenceOrderPreservedWhenReconciledRunsAheadOfHandingBackWhileEdgeNotYetClosed() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(175_000L)
+        val presenceCalls = mutableListOf<Pair<Boolean, Long>>()
+        val baseSession = FakeNuxMachineSession()
+        val session = object : NuxMachineSession by baseSession {
+            override fun setPresence(here: Boolean, nowMillis: Long) {
+                presenceCalls.add(here to nowMillis)
+                baseSession.setPresence(here, nowMillis)
+            }
+        }
+        val device = NuxDevice(
+            kept = NuxDisk.Kept(person = 1L, experience = "exp_edge_open_handback", plan = "plan_open_hb"),
+            openSession = { session },
+            deviceSync = null,
+            disk = NuxDisk(File(tempDir, "nux-disk-open-handback")),
+            tracks = null,
+            refusal = NuxRefusal(),
+            askWaitMillis = 100L,
+            appHere = { true },
+            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+            actorDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        device.launch()
+        advanceUntilIdle()
+        presenceCalls.clear()
+
+        val waitingPresences = mutableListOf<NuxPresenceNotice>()
+        val basePresenter = FakeNuxRecordPresenter()
+        val fakePresenter = object : NuxRecordPresenter by basePresenter {
+            override fun receivePresence(here: Boolean, atMillis: Long): Long? {
+                if (waitingPresences.lastOrNull()?.here == here) return null
+                waitingPresences.add(NuxPresenceNotice(here = here, atMillis = atMillis))
+                return atMillis
+            }
+
+            override fun drainWaitingPresences(): List<NuxPresenceNotice> {
+                val drained = waitingPresences.toList()
+                waitingPresences.clear()
+                return drained
+            }
+        }
+        val fakeEdge = object : NuxRecordEdge {
+            override var isClosed: Boolean = false
+            override suspend fun <T> server(
+                nowMillis: Long,
+                admitted: () -> Boolean,
+                body: (NuxMachineSession) -> T,
+            ): NuxEdgeDelivery<T> {
+                if (!admitted()) return NuxEdgeDelivery.Dropped
+                return NuxEdgeDelivery.Delivered(body(session))
+            }
+
+            override suspend fun flushDisk() = Unit
+
+            override suspend fun close() {
+                isClosed = true
+            }
+        }
+        device.free(fakePresenter)
+        device.lend(fakePresenter) { fakeEdge }
+        runCurrent()
+
+        // Hold device lane while Leave(t1) lands in fakePresenter, Return(t2) arrives in notices
+        // after askWait settles, and recordOver(fakePresenter) runs while fakeEdge.isClosed is still false.
+        val laneHoldEntered = CompletableDeferred<Unit>()
+        val laneHoldGate = CompletableDeferred<Unit>()
+        val holdJob = launch(dispatcher) {
+            device.holdingLane {
+                laneHoldEntered.complete(Unit)
+                laneHoldGate.await()
+            }
+        }
+        runCurrent()
+        assertTrue(laneHoldEntered.isCompleted)
+
+        // Leave(t1) goes to fakePresenter's waiting queue (undelivered while edge is open).
+        clock.set(175_100L)
+        device.presence(here = false)
+        // Return(t2) starts ASKING so Return(t2) stays queued in device notices.
+        clock.set(175_200L)
+        device.presence(here = true)
+        runCurrent()
+        // Expire askWaitMillis while lane is still held -> queues reconciled(RELEASED) ahead of handingBack.
+        advanceTimeBy(200L)
+        runCurrent()
+
+        // Relinquish presenter while fakeEdge is STILL open (isClosed == false), just like async sheet end().
+        assertFalse(fakeEdge.isClosed)
+        device.recordOver(fakePresenter)
+        runCurrent()
+
+        // Advance clock before releasing lane so any synthetic Return(now) + backwards Return(t2) would fail.
+        clock.set(175_400L)
+        laneHoldGate.complete(Unit)
+        holdJob.join()
+        advanceUntilIdle()
+
+        assertTrue("Edge must have been closed during in-lane hand-back", fakeEdge.isClosed)
+        assertEquals(
+            "Undelivered Leave(t1) from relinquished presenter must precede Return(t2) even when edge was not yet closed",
+            listOf(false to 175_100L, true to 175_200L),
+            presenceCalls,
+        )
+        assertEquals(true, device.told.here)
+
+        device.end()
+    }
+
+    @Test
+    fun foregroundUnavailablePresenterDoesNotPermanentlyBlockSubsequentOffers() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val clock = AtomicLong(180_000L)
+        val planBytes = "edge-reval-fg-null-plan".encodeToByteArray()
+        val (signedEntry, pub) = signDevEntry("exp_edge_fg_null", "v1", planBytes)
+        val published = SyncPublished(tag = "tag-edge-fg-null-1", experiences = listOf(signedEntry))
+        val answer1Bytes = byteArrayOf(0xF1.toByte(), 0x01)
+        val answer2Bytes = byteArrayOf(0xF1.toByte(), 0x02)
+
+        val startWithCalls = AtomicInteger(0)
+        var recordOpenNow = false
+        val delegateApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryRequiresServerStatus = NUX_MACHINE_OK
+            startEntryRequiresServerByIndex[0] = true
+            startEntryClientReadsByIndex[0] = intArrayOf(5)
+            askIfCurrentResult = nuxAskBytes(hasCopy = false)
+            presentedResult = arrayOf(testPresentedPage(instance = 515L, route = "fg_null_offer"))
+            onStartWith = {
+                startWithCalls.incrementAndGet()
+                recordOpenNow = true
+                NUX_MACHINE_OK
+            }
+        }
+        val machineApi = object : NuxMachineNativeApi by delegateApi {
+            override fun recordOpen(handle: Long, statusOut: IntArray): Boolean {
+                statusOut[0] = NUX_MACHINE_OK
+                return recordOpenNow
+            }
+        }
+
+        val reconciledSyncGate = CompletableDeferred<Unit>()
+        val syncCallCount = AtomicInteger(0)
+        val syncChannel = FakeNuxSyncChannel(
+            initialDistinctId = "user_edge_fg_null",
+            publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+            defaultPublicationEnvironment = "test",
+        )
+        syncChannel.syncHandler = { _, _, _ ->
+            when (syncCallCount.incrementAndGet()) {
+                1 -> syncChannel.emitSnapshot(
+                    published = published,
+                    assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                    answers = mapOf(
+                        "exp_edge_fg_null" to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(answer1Bytes),
+                        ),
+                    ),
+                    answersSyncSequence = 1uL,
+                    answersWereOpen = true,
+                    answersPublishedTag = published.tag,
+                )
+                else -> {
+                    reconciledSyncGate.await()
+                    syncChannel.emitSnapshot(
+                        published = published,
+                        assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                        answers = mapOf(
+                            "exp_edge_fg_null" to SyncPlanAnswer(
+                                plan = pub.plan.sha256,
+                                answer = SyncHex.encode(answer2Bytes),
+                            ),
+                        ),
+                        answersSyncSequence = 2uL,
+                        answersWereOpen = true,
+                        answersPublishedTag = published.tag,
+                        pendingReconciledSync = false,
+                    )
+                }
+            }
+        }
+
+        val services = testServices(
+            File(tempDir, "edge-reval-fg-null"),
+            syncChannel = syncChannel,
+            ioDispatcher = dispatcher,
+        )
+        assertNotNull(services.files.ingestVerifiedBlob(pub.plan.sha256, planBytes, planBytes.size.toLong(), durable = true))
+
+        var activityAvailable = true
+        val preStartEntered1 = CompletableDeferred<Unit>()
+        val preStartGate1 = CompletableDeferred<Unit>()
+        val preStartWaitCount = AtomicInteger(0)
+        val presenters = mutableListOf<NuxMachineSheetPresenter>()
+        val testDiskLane = NuxDurableDiskLane.fromDispatcher(dispatcher)
+        val host = NuxHost(
+            sessionFactory = { bytes -> NuxMachineNativeSession.open(bytes, machineApi) },
+            presenterFactory = NuxRecordPresenterFactory { request ->
+                if (!activityAvailable) return@NuxRecordPresenterFactory null
+                NuxMachineSheetPresenter(
+                    segmentHost = NoOpSegmentHost(),
+                    edgeBuilder = { rawSession, onReport ->
+                        NuxMachineEdge(
+                            session = rawSession as NuxMachineNativeSession,
+                            store = request.store,
+                            byteSource = object : NuxMachineByteSource {
+                                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+                            },
+                            keepDisk = request.keepDisk,
+                            tracked = request.tracked,
+                            serverCall = request.serverCall,
+                            onReport = onReport,
+                            dispatcher = dispatcher,
+                            presenterDispatcher = dispatcher,
+                            workDispatcher = dispatcher,
+                            preStartReadWaiter = {
+                                if (preStartWaitCount.incrementAndGet() == 1) {
+                                    preStartEntered1.complete(Unit)
+                                    preStartGate1.await()
+                                }
+                            },
+                            revalidateStartAdmission = request.revalidateStartAdmission,
+                            isStartAdmittedAtDelivery = request.isStartAdmittedAtDelivery,
+                            renderPages = false,
+                            diskPersistLane = testDiskLane,
+                        )
+                    },
+                    mainDispatcher = dispatcher,
+                    clockMillis = { clock.get() },
+                ).also { presenters.add(it) }
+            },
+            askWaitMillis = 1_000L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            clockMillis = { clock.get() },
+        )
+
+        host.begin(services)
+        host.personIs(1L, "user_edge_fg_null")
+        syncChannel.emitSnapshot(published = published, assetBaseUrl = URL("https://cdn.nuxie.test/nux/"))
+        advanceUntilIdle()
+
+        clock.set(180_100L)
+        host.offer(NuxEvent("go", atMillis = 180_100L, values = emptyMap(), person = 1L))
+        runCurrent()
+        assertTrue(preStartEntered1.isCompleted)
+
+        // Revoke admission while app stays foregrounded (appHere == true), and simulate
+        // Activity replacement making presenterFactory temporarily return null.
+        activityAvailable = false
+        syncChannel.emitSnapshot(
+            published = published,
+            assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+            answers = mapOf(
+                "exp_edge_fg_null" to SyncPlanAnswer(
+                    plan = pub.plan.sha256,
+                    answer = SyncHex.encode(answer1Bytes),
+                ),
+            ),
+            answersSyncSequence = 1uL,
+            answersWereOpen = true,
+            answersPublishedTag = published.tag,
+            pendingReconciledSync = true,
+        )
+        runCurrent()
+        preStartGate1.complete(Unit)
+        runCurrent()
+
+        reconciledSyncGate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(0, startWithCalls.get())
+
+        // Replacement Activity becomes available WITHOUT any background->foreground transition:
+        // a subsequent offer for the Experience MUST succeed cleanly (never permanently blocked)!
+        activityAvailable = true
+        clock.set(180_200L)
+        host.offer(NuxEvent("go", atMillis = 180_200L, values = emptyMap(), person = 1L))
+        advanceUntilIdle()
+
+        assertEquals(2, presenters.size)
+        assertEquals(1, startWithCalls.get())
+        assertEquals(1, host.recordsStarted)
+        assertEquals(NuxRecordStatus.OPEN, presenters[1].status)
+
         host.end()
     }
 }

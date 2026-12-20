@@ -429,6 +429,10 @@ internal class NuxMachineSheetPresenter(
         received.receive(here = here, atMillis = atMillis)
     }
 
+    override fun drainWaitingPresences(): List<NuxPresenceNotice> = synchronized(lock) {
+        received.drainAll()
+    }
+
     override suspend fun tellPresences(receivedAtMillis: Long) {
         if (activeEdge() == null || isLaneStopped()) return
         runInLane(fallback = {}) {

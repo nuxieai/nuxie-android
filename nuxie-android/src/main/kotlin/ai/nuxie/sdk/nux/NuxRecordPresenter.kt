@@ -57,6 +57,24 @@ internal class NuxPresenceQueue {
     }
 
     fun takeFirst(): NuxPresenceNotice? = if (queue.isEmpty()) null else queue.removeFirst()
+
+    fun drainAll(): List<NuxPresenceNotice> {
+        if (queue.isEmpty()) return emptyList()
+        val drained = queue.toList()
+        queue.clear()
+        return drained
+    }
+
+    fun prepend(notices: List<NuxPresenceNotice>) {
+        if (notices.isEmpty()) return
+        val combined = ArrayList<NuxPresenceNotice>(notices.size + queue.size)
+        combined.addAll(notices)
+        combined.addAll(queue)
+        queue.clear()
+        for (notice in combined) {
+            receive(here = notice.here, atMillis = notice.atMillis)
+        }
+    }
 }
 
 /** Result of running a server delivery directly on a [NuxRecordEdge]. */
@@ -77,6 +95,10 @@ internal sealed class NuxPresenterDelivery<out T> {
  * Mirrors iOS `NuxMachineEdge`'s device-facing interface.
  */
 internal interface NuxRecordEdge {
+    /** Whether this edge has already closed and relinquished ownership of its session. */
+    val isClosed: Boolean
+        get() = false
+
     /**
      * Runs [block] on the lent [NuxMachineSession] if [admitted] returns `true`
      * at the delivery point; returns [NuxEdgeDelivery.Dropped] when dropped by [admitted].
@@ -109,6 +131,7 @@ internal interface NuxRecordPresenter {
     var onScreenClaimChanged: (() -> Unit)?
 
     fun receivePresence(here: Boolean, atMillis: Long): Long?
+    fun drainWaitingPresences(): List<NuxPresenceNotice> = emptyList()
     suspend fun tellPresences(receivedAtMillis: Long)
     fun world(word: NuxMachineWorldWord)
 
@@ -174,6 +197,8 @@ internal data class NuxRecordPresenterRequest(
     val onOpenWebSurface: (suspend (NuxWebSurfaceOpenRequest) -> Boolean)? = null,
     val diskPersistLane: NuxDurableDiskLane? = null,
     val mediaScheduler: NuxMediaScheduler? = null,
+    val revalidateStartAdmission: (suspend () -> Boolean)? = null,
+    val isStartAdmittedAtDelivery: (() -> Boolean)? = null,
 )
 
 /** Creates a [NuxRecordPresenter] for a record, or returns `null` if no host UI is available. */

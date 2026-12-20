@@ -643,6 +643,9 @@ internal class FakeNuxRecordEdge(
     var closed: Boolean = false
         private set
 
+    override val isClosed: Boolean
+        get() = closed
+
     override suspend fun <T> server(
         nowMillis: Long,
         admitted: () -> Boolean,

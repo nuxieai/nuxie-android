@@ -171,6 +171,7 @@ internal class NuxHost(
 
         var opened: Opened? = null
         var unfetched: Boolean = false
+        @Volatile
         var closing: Boolean = false
         var running: Int = 0
         val fetching: MutableList<Job> = mutableListOf()
@@ -183,8 +184,15 @@ internal class NuxHost(
         data object Started : RecordPhase()
     }
 
+    private enum class StartAttemptResult {
+        STARTED,
+        DEFER_UNTIL_FOREGROUND,
+        DROP,
+    }
+
     private class NuxRecord(
-        val experience: Listed,
+        @Volatile
+        var experience: Listed,
         val person: Long,
         var phase: RecordPhase,
         val offeredCopyIdentity: NuxDevice.CopyIdentity? = null,
@@ -194,7 +202,10 @@ internal class NuxHost(
         var device: NuxDevice? = null
         var startJob: Job? = null
         var startReturned: Boolean = false
+        var requeuedAfterRevocation: Boolean = false
+        var waitingForForegroundPresenter: Boolean = false
         var downloads: Int = 0
+        @Volatile
         var closing: Boolean = false
         var recordedBlockingSyncWait: Boolean = false
         var waitingForWebSurface: Boolean = false
@@ -245,11 +256,31 @@ internal class NuxHost(
     private val actorScope = CoroutineScope(SupervisorJob() + actorDispatcher)
     private val keptFiles = NuxKeptFiles()
 
+    private data class ActiveIdentity(
+        val person: Long? = null,
+        val distinctId: String? = null,
+        val allowedDistinctIds: Set<String> = emptySet(),
+    )
+
     private var services: NuxExperienceServices? = null
     private var wanted: Wanted = Wanted.Unheard
-    private var here: Long? = null
-    private var hereDistinctId: String? = null
-    private var hereAllowedDistinctIds: Set<String> = emptySet()
+    @Volatile
+    private var activeIdentity: ActiveIdentity = ActiveIdentity()
+    private var here: Long?
+        get() = activeIdentity.person
+        set(value) {
+            activeIdentity = activeIdentity.copy(person = value)
+        }
+    private var hereDistinctId: String?
+        get() = activeIdentity.distinctId
+        set(value) {
+            activeIdentity = activeIdentity.copy(distinctId = value)
+        }
+    private var hereAllowedDistinctIds: Set<String>
+        get() = activeIdentity.allowedDistinctIds
+        set(value) {
+            activeIdentity = activeIdentity.copy(allowedDistinctIds = value)
+        }
     private var deviceSyncProviderOwner: UUID? = null
     private var activeDeviceInstallId: UUID? = null
     private data class VerifiedCatalogCacheKey(
@@ -376,13 +407,18 @@ internal class NuxHost(
             return
         }
         if (distinctId != null) {
-            hereDistinctId = distinctId
-            hereAllowedDistinctIds = setOf(distinctId)
+            activeIdentity = ActiveIdentity(
+                person = person,
+                distinctId = distinctId,
+                allowedDistinctIds = setOf(distinctId),
+            )
         } else {
-            hereDistinctId = null
-            hereAllowedDistinctIds = emptySet()
+            activeIdentity = ActiveIdentity(
+                person = person,
+                distinctId = null,
+                allowedDistinctIds = emptySet(),
+            )
         }
-        here = person
         services?.store?.clearOwnershipCache()
         when (val current = wanted) {
             Wanted.Unheard, Wanted.Withdrawn -> Unit
@@ -472,6 +508,18 @@ internal class NuxHost(
         appHere = here
         for (device in devices.values.toList()) {
             device.presence(here)
+        }
+        if (here) {
+            var resumedAny = false
+            for (record in records) {
+                if (!record.closing && record.waitingForForegroundPresenter) {
+                    record.waitingForForegroundPresenter = false
+                    resumedAny = true
+                }
+            }
+            if (resumedAny) {
+                settle()
+            }
         }
     }
 
@@ -580,9 +628,7 @@ internal class NuxHost(
         // device disk fences so already-accepted async checkpoint writes & tracks drain durably.
         endingAll = false
         wanted = Wanted.Unheard
-        here = null
-        hereDistinctId = null
-        hereAllowedDistinctIds = emptySet()
+        activeIdentity = ActiveIdentity()
         activeDeviceInstallId = null
         lastAppliedStateSequence = 0uL
         verifiedCatalogCache = null
@@ -820,12 +866,18 @@ internal class NuxHost(
                 activeServices.startupMetrics?.recordBlockingSyncWait()
             }
             if (next != null) {
-                if (!start(next, activeServices)) {
-                    if (next.fromCopy) {
-                        devices[next.kept]?.clearLastOfferedCopy()
+                when (start(next, activeServices)) {
+                    StartAttemptResult.STARTED -> Unit
+                    StartAttemptResult.DEFER_UNTIL_FOREGROUND -> {
+                        settleAgain = true
                     }
-                    close(next)
-                    settleAgain = true
+                    StartAttemptResult.DROP -> {
+                        if (next.fromCopy) {
+                            devices[next.kept]?.clearLastOfferedCopy()
+                        }
+                        close(next)
+                        settleAgain = true
+                    }
                 }
             }
         }
@@ -835,6 +887,7 @@ internal class NuxHost(
     }
 
     private fun canStartQueuedRecord(record: NuxRecord): Boolean {
+        if (record.waitingForForegroundPresenter) return false
         val device = devices[record.kept] ?: return true
         val opened = record.experience.opened ?: return false
         val queued = record.phase as? RecordPhase.Queued ?: return false
@@ -846,7 +899,7 @@ internal class NuxHost(
         val needsServerReconciliation = (requiresServerGate || device.awaitingPriorStartReconciliation) &&
             device.hasDeviceSync
         if (needsServerReconciliation) {
-            if (!device.liveAnswerAdmitted) {
+            if (!device.revalidateLiveAnswerAdmission()) {
                 device.refreshCurrencyForGatedStart()
                 return false
             }
@@ -1030,10 +1083,11 @@ internal class NuxHost(
         }
     }
 
-    private fun start(record: NuxRecord, activeServices: NuxExperienceServices): Boolean {
-        val queued = record.phase as? RecordPhase.Queued ?: return false
-        val opened = record.experience.opened ?: return false
-        val device = devices[record.kept] ?: return false
+    private fun start(record: NuxRecord, activeServices: NuxExperienceServices): StartAttemptResult {
+        val queued = record.phase as? RecordPhase.Queued ?: return StartAttemptResult.DROP
+        val startingListing = record.experience
+        val opened = startingListing.opened ?: return StartAttemptResult.DROP
+        val device = devices[record.kept] ?: return StartAttemptResult.DROP
         val offered = record.offeredCopyIdentity
         if (offered != null && device.currentQueuedCopyBytes(offered.id, offered.generation) == null) {
             NuxieLog.i(
@@ -1042,8 +1096,48 @@ internal class NuxHost(
                 null,
                 NuxieLog.sensitive("experienceId", record.id),
             )
-            return false
+            return StartAttemptResult.DROP
         }
+        val eventStart = if (offered == null) queued.beginning as? NuxRecordStart.Event else null
+        val requiresServerGate = eventStart?.let { opened.requiresServerGateFor(it.name) }
+            ?: opened.requiresServerGate
+        val needsServerRevalidation = eventStart != null &&
+            device.hasDeviceSync &&
+            (requiresServerGate || device.awaitingPriorStartReconciliation)
+        val admissionRevokedDuringStart = AtomicBoolean(false)
+        val revalidateStartAdmission: (suspend () -> Boolean)? =
+            if (needsServerRevalidation) {
+                {
+                    withContext(actorDispatcher) {
+                        val stillAdmitted = !record.closing &&
+                            !startingListing.closing &&
+                            !device.ended &&
+                            devices[record.kept] === device &&
+                            device.revalidateLiveAnswerAdmission()
+                        if (!stillAdmitted) {
+                            admissionRevokedDuringStart.set(true)
+                        }
+                        stillAdmitted
+                    }
+                }
+            } else {
+                null
+            }
+        val isStartAdmittedAtDelivery: (() -> Boolean)? =
+            if (needsServerRevalidation) {
+                {
+                    val stillAdmitted = !record.closing &&
+                        !startingListing.closing &&
+                        !device.ended &&
+                        device.isLiveAnswerAdmittedNow()
+                    if (!stillAdmitted) {
+                        admissionRevokedDuringStart.set(true)
+                    }
+                    stillAdmitted
+                }
+            } else {
+                null
+            }
         val store = NuxStore(
             service = activeServices.store,
             person = record.person,
@@ -1141,17 +1235,31 @@ internal class NuxHost(
                 },
                 diskPersistLane = disk(activeServices).durableLane,
                 mediaScheduler = mediaScheduler,
+                revalidateStartAdmission = revalidateStartAdmission,
+                isStartAdmittedAtDelivery = isStartAdmittedAtDelivery,
             ),
         )
         if (presenter == null) {
+            if (record.requeuedAfterRevocation && !appHere) {
+                record.waitingForForegroundPresenter = true
+                NuxieLog.i(
+                    LOG_TAG,
+                    "Deferring re-queued Nux record until foreground because app is backgrounded with no presenter",
+                    null,
+                    NuxieLog.sensitive("experienceId", record.id),
+                )
+                return StartAttemptResult.DEFER_UNTIL_FOREGROUND
+            }
             NuxieLog.e(
                 LOG_TAG,
                 "Could not start Nux record because no presenter was available",
                 null,
                 NuxieLog.sensitive("experienceId", record.id),
             )
-            return false
+            return StartAttemptResult.DROP
         }
+        record.requeuedAfterRevocation = false
+        record.waitingForForegroundPresenter = false
         presenter.onStatusChanged = { actorScope.launch { settle() } }
         presenter.onScreenClaimChanged = { actorScope.launch { settle() } }
         presenter.blocked = true
@@ -1179,13 +1287,10 @@ internal class NuxHost(
                 return@launch
             }
             if (!record.closing && !device.ended) {
-                val eventStart = if (offered == null) queued.beginning as? NuxRecordStart.Event else null
-                val requiresServerGate = eventStart?.let { opened.requiresServerGateFor(it.name) }
-                    ?: opened.requiresServerGate
                 if (eventStart != null &&
                     (requiresServerGate || device.awaitingPriorStartReconciliation) &&
                     device.hasDeviceSync &&
-                    !device.liveAnswerAdmitted
+                    !device.revalidateLiveAnswerAdmission()
                 ) {
                     NuxieLog.i(
                         LOG_TAG,
@@ -1193,17 +1298,7 @@ internal class NuxHost(
                         null,
                         NuxieLog.sensitive("experienceId", record.id),
                     )
-                    presenter.onStatusChanged = null
-                    presenter.onScreenClaimChanged = null
-                    presenter.end()
-                    device.recordOver(presenter)
-                    record.presenter = null
-                    record.device = null
-                    record.phase = queued
-                    record.startJob = null
-                    record.startReturned = false
-                    device.refreshCurrencyForGatedStart()
-                    settle()
+                    requeueRevokedStart(record, presenter, device, queued)
                     return@launch
                 }
                 val startBeginning = if (offered != null && refreshedCopyBytes != null) {
@@ -1216,6 +1311,34 @@ internal class NuxHost(
                     boundServerCall.set(device.postServerCall())
                     device.lend(presenter, makeEdge)
                 }
+                if (admissionRevokedDuringStart.get()) {
+                    val activeListing = if (!startingListing.closing) {
+                        startingListing
+                    } else {
+                        matchingOpenListing(record)
+                    }
+                    if (!record.closing &&
+                        activeListing != null &&
+                        !device.ended &&
+                        devices[record.kept] === device
+                    ) {
+                        record.experience = activeListing
+                        NuxieLog.i(
+                            LOG_TAG,
+                            "Re-queuing server-gated record because live answer admission was revoked during pre-start reads",
+                            null,
+                            NuxieLog.sensitive("experienceId", record.id),
+                        )
+                        requeueRevokedStart(record, presenter, device, queued)
+                        return@launch
+                    } else {
+                        recordsStarted = maxOf(0, recordsStarted - 1)
+                        presenter.onStatusChanged = null
+                        presenter.onScreenClaimChanged = null
+                        presenter.end()
+                        device.recordOver(presenter)
+                    }
+                }
             }
         }
         startJob.invokeOnCompletion {
@@ -1227,7 +1350,42 @@ internal class NuxHost(
             }
         }
         record.startJob = startJob
-        return true
+        return StartAttemptResult.STARTED
+    }
+
+    private fun matchingOpenListing(record: NuxRecord): Listed? {
+        val currentWanted = wanted as? Wanted.ListedPublications ?: return null
+        if (currentWanted.person != record.person) return null
+        val planSha = record.experience.publication.plan.sha256
+        return openListings().firstOrNull { listing ->
+            listing.id == record.id && listing.publication.plan.sha256 == planSha
+        }
+    }
+
+    private fun requeueRevokedStart(
+        record: NuxRecord,
+        presenter: NuxRecordPresenter,
+        device: NuxDevice,
+        queued: RecordPhase.Queued,
+    ) {
+        recordsStarted = maxOf(0, recordsStarted - 1)
+        presenter.onStatusChanged = null
+        presenter.onScreenClaimChanged = null
+        presenter.end()
+        device.recordOver(presenter)
+        record.presenter = null
+        record.device = null
+        if (record.experience.closing) {
+            matchingOpenListing(record)?.let { record.experience = it }
+        }
+        record.phase = queued
+        record.startJob = null
+        record.startReturned = false
+        record.requeuedAfterRevocation = true
+        record.waitingForForegroundPresenter = false
+        device.revalidateLiveAnswerAdmission()
+        device.refreshCurrencyForGatedStart()
+        settle()
     }
 
     private fun emitNonFatalIslandUnplaced(
@@ -1359,6 +1517,12 @@ internal class NuxHost(
         listed.clear()
         listed.addAll(next)
         listed.addAll(closingTail)
+        for (record in records) {
+            if (record.closing || !record.experience.closing) continue
+            if (record.phase !is RecordPhase.Queued) continue
+            val replacement = matchingOpenListing(record) ?: continue
+            record.experience = replacement
+        }
         keepStored(activeServices)
     }
 
@@ -1539,8 +1703,9 @@ internal class NuxHost(
     }
 
     private fun allowedDeviceDistinctIds(person: Long): Set<String> {
-        if (here != person || hereDistinctId == null) return emptySet()
-        return hereAllowedDistinctIds
+        val identity = activeIdentity
+        if (identity.person != person || identity.distinctId == null) return emptySet()
+        return identity.allowedDistinctIds
     }
 
     private fun acceptsDeviceIdentity(distinctId: String?, person: Long): Boolean {

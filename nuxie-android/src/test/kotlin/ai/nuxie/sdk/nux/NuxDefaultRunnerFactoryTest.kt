@@ -474,4 +474,95 @@ class NuxDefaultRunnerFactoryTest {
             controller.destroy()
         }
     }
+
+    @Test
+    fun defaultRunnerFactoryThreadsRevalidateStartAdmissionIntoNuxMachineEdge() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val tempDir = Files.createTempDirectory("nux-default-factory-reval-").toFile()
+        try {
+            var startWithCalls = 0
+            val machineApi = RecordingMachineNativeApi().apply {
+                presentedResult = arrayOf(
+                    NativeMachinePresented(
+                        journey = 1L,
+                        instance = 90L,
+                        route = "gated",
+                        presentation = 2,
+                        detents = emptyArray(),
+                        swipePolicyKind = 0,
+                        swipeControl = null,
+                        swipeDownWould = 0,
+                        swipeBackWould = 0,
+                        pageJourney = 1L,
+                        pageInstance = 90L,
+                    ),
+                )
+                onStartWith = {
+                    startWithCalls++
+                    0
+                }
+            }
+            val runtime = NuxieRuntime(RecordingRuntimeNative())
+            val presenterFactory = NuxDefaultRunnerFactory.createPresenterFactory(
+                appContext = activity.applicationContext,
+                currentActivity = { activity },
+                runtime = runtime,
+                frameScheduler = {},
+                mainDispatcher = dispatcher,
+                workDispatcher = dispatcher,
+                ioDispatcher = dispatcher,
+            )
+            val planBytes = byteArrayOf(1)
+            val publication = samplePublication("exp-reval-wiring", planBytes)
+            val inertStoreService = object : NuxStoreService {
+                override suspend fun product(id: String): NuxStoreProduct? = null
+                override suspend fun purchase(id: String, person: Long, publication: NuxPublication): NuxPurchaseStatus =
+                    NuxPurchaseStatus.CANCELLED
+                override suspend fun restore(person: Long): NuxPurchaseStatus = NuxPurchaseStatus.CANCELLED
+            }
+            var revalidationCalls = 0
+            var deliveryGateCalls = 0
+            val request = NuxRecordPresenterRequest(
+                publication = publication,
+                assetBase = TEST_ASSET_BASE,
+                person = 1L,
+                plan = planBytes,
+                store = NuxStore(inertStoreService, person = 1L, publication = publication),
+                files = NuxFiles(File(tempDir, "files"), FakeHttpAssetTransport(), dispatcher),
+                keepDisk = { true },
+                tracked = {},
+                serverCall = { _ -> },
+                onDownloadChanged = {},
+                revalidateStartAdmission = {
+                    revalidationCalls++
+                    true
+                },
+                isStartAdmittedAtDelivery = {
+                    deliveryGateCalls++
+                    false
+                },
+            )
+            val presenter = presenterFactory.create(request) as NuxMachineSheetPresenter
+            val session = NuxMachineNativeSession.open(planBytes, machineApi)
+            presenter.start(
+                beginning = NuxRecordStart.Event("app_open", emptyMap()),
+                lend = { build -> build(session) },
+            )
+            advanceUntilIdle()
+
+            assertEquals(1, revalidationCalls)
+            assertEquals(1, deliveryGateCalls)
+            assertEquals(0, startWithCalls)
+            assertEquals(NuxRecordStatus.DID_NOT_START, presenter.status)
+
+            presenter.end()
+            advanceUntilIdle()
+            session.close()
+        } finally {
+            tempDir.deleteRecursively()
+            controller.destroy()
+        }
+    }
 }

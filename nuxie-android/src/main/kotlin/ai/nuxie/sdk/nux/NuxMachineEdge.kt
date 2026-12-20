@@ -173,6 +173,8 @@ internal class NuxMachineEdge(
     },
     private val preStartReadWaiter: (suspend (IntArray) -> Unit)? = null,
     private val preStartReadTimeoutMillis: Long = DEFAULT_PRE_START_READ_TIMEOUT_MILLIS,
+    private val revalidateStartAdmission: (suspend () -> Boolean)? = null,
+    private val isStartAdmittedAtDelivery: (() -> Boolean)? = null,
     private val trustsNativeShaders: Boolean = false,
     private val scene3dAudio: Scene3dAudioPlayer = Scene3dAudioPlayer(cacheDirectory = videoCacheDirectory),
     private val callHandler: (suspend (NuxMachineCall) -> NuxMachineReply?)? = null,
@@ -418,6 +420,8 @@ internal class NuxMachineEdge(
     private var isAppHere: Boolean = true
     @Volatile
     private var closed = false
+    override val isClosed: Boolean
+        get() = closed
     private var machineEndEpoch: Long = 0L
     @Volatile
     private var faulted: NuxMachineEdgeFault? = null
@@ -443,9 +447,59 @@ internal class NuxMachineEdge(
             if (closed || faulted != null) return
             runCatching { session.startClientReadIdsForEvent(event) }.getOrDefault(IntArray(0))
         }
-        val effectiveNow = if (waitReads.isNotEmpty()) {
-            val waiter = preStartReadWaiter
-            if (waiter == null && store.hasWarmCache()) {
+        val waiter = preStartReadWaiter
+        val launchBackgroundWarm = waitReads.isNotEmpty() && waiter == null && store.hasWarmCache()
+        val effectiveNow = if (waitReads.isNotEmpty() && !launchBackgroundWarm) {
+            val waitStartedAt = clockMillis()
+            withTimeoutOrNull(preStartReadTimeoutMillis) {
+                withContext(workDispatcher) {
+                    try {
+                        if (waiter != null) {
+                            waiter(waitReads)
+                        } else {
+                            store.warmForStart()
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Throwable) {
+                        // Pre-start read warming is best-effort; fallback cache handles offline/errors.
+                    }
+                }
+            }
+            val waitedMillis = (clockMillis() - waitStartedAt).coerceAtLeast(0L)
+            nowMillis + waitedMillis
+        } else {
+            nowMillis
+        }
+        val revalidator = revalidateStartAdmission
+        if (revalidator != null) {
+            val stillOpen = synchronized(sessionLock) { !closed && faulted == null }
+            if (!stillOpen) return
+            val admitted = try {
+                revalidator()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                false
+            }
+            if (!admitted) {
+                withContext(presenterDispatcher) {
+                    if (synchronized(sessionLock) { !closed && faulted == null }) {
+                        onReport(NuxMachineEdgeReport.NotStarted(START_ADMISSION_REVOKED_REASON))
+                    }
+                }
+                return
+            }
+        }
+        inTurn {
+            val deliveryGate = isStartAdmittedAtDelivery
+            if (deliveryGate != null && !deliveryGate()) {
+                emitUiCallback {
+                    onReport(NuxMachineEdgeReport.NotStarted(START_ADMISSION_REVOKED_REASON))
+                }
+                return@inTurn
+            }
+            if (launchBackgroundWarm) {
                 // Warm product/ownership cache already holds values for pre-start reads:
                 // open immediately without blocking 2.5s on Play Billing and refresh in background.
                 workScope.launch {
@@ -459,31 +513,7 @@ internal class NuxMachineEdge(
                         }
                     }
                 }
-                nowMillis
-            } else {
-                val waitStartedAt = clockMillis()
-                withTimeoutOrNull(preStartReadTimeoutMillis) {
-                    withContext(workDispatcher) {
-                        try {
-                            if (waiter != null) {
-                                waiter(waitReads)
-                            } else {
-                                store.warmForStart()
-                            }
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Throwable) {
-                            // Pre-start read warming is best-effort; fallback cache handles offline/errors.
-                        }
-                    }
-                }
-                val waitedMillis = (clockMillis() - waitStartedAt).coerceAtLeast(0L)
-                nowMillis + waitedMillis
             }
-        } else {
-            nowMillis
-        }
-        inTurn {
             try {
                 when (val outcome = session.startWith(event, values, effectiveNow)) {
                     is NuxMachineStartOutcome.Declined -> {
@@ -5132,6 +5162,7 @@ internal class NuxMachineEdge(
         private const val DRAWN_FIELD_HIT_TEST_TIMEOUT_MILLIS = 250L
         private const val MAX_SYNC_TURN_BYTES: Long = 4L * 1024L * 1024L
         internal const val DEFAULT_PRE_START_READ_TIMEOUT_MILLIS = 2_500L
+        internal const val START_ADMISSION_REVOKED_REASON = "admission_revoked"
         internal const val OPEN_LINK_EXTERN_NAME = "open_link"
         internal const val GLFW_KEY_ENTER = 257
 
@@ -5442,6 +5473,8 @@ internal object NuxDefaultRunnerFactory {
                         // pinned trust roots before JSON parsing (`shaderBytes(path)`
                         // additionally enforces kind, media type, byte size, and SHA-256).
                         trustsNativeShaders = request.publication.hasVerifiedEd25519Signature,
+                        revalidateStartAdmission = request.revalidateStartAdmission,
+                        isStartAdmittedAtDelivery = request.isStartAdmittedAtDelivery,
                         onOpenWebSurface = request.onOpenWebSurface,
                         diskPersistLane = request.diskPersistLane,
                         startupMetrics = startupMetrics,

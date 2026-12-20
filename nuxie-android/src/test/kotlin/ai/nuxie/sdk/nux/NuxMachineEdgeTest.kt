@@ -3755,4 +3755,349 @@ class NuxMachineEdgeTest {
 
         edge.close()
     }
+
+    @Test
+    fun startRevalidatesAdmissionAfterAsyncPreStartReadsAndSkipsStartWithWhenRevoked() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var startWithCalls = 0
+        val machineApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryClientReadsByIndex[0] = intArrayOf(7)
+            presentedResult = arrayOf(presented(1L, 91L, "paywall"))
+            onStartWith = {
+                startWithCalls++
+                NUX_MACHINE_OK
+            }
+        }
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), machineApi)
+        val preStartEntered = CompletableDeferred<Unit>()
+        val preStartGate = CompletableDeferred<Unit>()
+        val eventOrder = mutableListOf<String>()
+        var admitted = true
+        var keepDiskCalls = 0
+        val reports = mutableListOf<NuxMachineEdgeReport>()
+
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+            },
+            keepDisk = {
+                keepDiskCalls++
+                true
+            },
+            tracked = {},
+            serverCall = {},
+            onReport = { reports.add(it) },
+            runtime = NuxieRuntime(FakeTypedRuntimeNative()),
+            dispatcher = dispatcher,
+            preStartReadWaiter = {
+                eventOrder.add("pre_start_begin")
+                preStartEntered.complete(Unit)
+                preStartGate.await()
+                eventOrder.add("pre_start_end")
+            },
+            revalidateStartAdmission = {
+                eventOrder.add("revalidate")
+                admitted
+            },
+        )
+
+        val startJob = launch(dispatcher) {
+            edge.start("go", emptyMap(), nowMillis = 1_000L)
+        }
+        runCurrent()
+        assertTrue("Expected async pre-start read waiter to enter", preStartEntered.isCompleted)
+        assertEquals(0, startWithCalls)
+        assertEquals(listOf("pre_start_begin"), eventOrder)
+
+        // Revoke admission while pre-start reads are suspended, then resume.
+        admitted = false
+        preStartGate.complete(Unit)
+        startJob.join()
+        advanceUntilIdle()
+
+        assertEquals(listOf("pre_start_begin", "pre_start_end", "revalidate"), eventOrder)
+        assertEquals("session.startWith() must NOT run when revalidation returns false", 0, startWithCalls)
+        assertEquals(0, edge.openPageCount)
+        assertEquals("Revoked start must not persist disk bytes", 0, keepDiskCalls)
+        assertEquals(
+            listOf<NuxMachineEdgeReport>(
+                NuxMachineEdgeReport.NotStarted(NuxMachineEdge.START_ADMISSION_REVOKED_REASON),
+            ),
+            reports,
+        )
+
+        edge.close()
+    }
+
+    @Test
+    fun startProceedsInOneAttemptWhenAdmissionRemainsValidAcrossAsyncPreStartReads() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var startWithCalls = 0
+        val machineApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("go", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryClientReadsByIndex[0] = intArrayOf(7)
+            presentedResult = arrayOf(presented(1L, 92L, "paywall"))
+            onStartWith = {
+                startWithCalls++
+                NUX_MACHINE_OK
+            }
+        }
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), machineApi)
+        val preStartGate = CompletableDeferred<Unit>()
+        val eventOrder = mutableListOf<String>()
+        val reports = mutableListOf<NuxMachineEdgeReport>()
+
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = {},
+            onReport = { reports.add(it) },
+            runtime = NuxieRuntime(FakeTypedRuntimeNative()),
+            dispatcher = dispatcher,
+            preStartReadWaiter = {
+                eventOrder.add("pre_start_begin")
+                preStartGate.await()
+                eventOrder.add("pre_start_end")
+            },
+            revalidateStartAdmission = {
+                eventOrder.add("revalidate")
+                true
+            },
+        )
+
+        val startJob = launch(dispatcher) {
+            edge.start("go", emptyMap(), nowMillis = 1_000L)
+        }
+        runCurrent()
+        assertEquals(0, startWithCalls)
+
+        preStartGate.complete(Unit)
+        startJob.join()
+        advanceUntilIdle()
+
+        assertEquals(listOf("pre_start_begin", "pre_start_end", "revalidate"), eventOrder)
+        assertEquals(1, startWithCalls)
+        assertEquals(1, edge.openPageCount)
+        assertTrue(reports.single() is NuxMachineEdgeReport.Delivered)
+
+        edge.close()
+    }
+
+    @Test
+    fun startWithoutRevalidatorRemainsUnaffectedAcrossAsyncPreStartReadsAndSkipsBackgroundWarmWhenRevoked() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        // Part 1: Client-ready start (revalidateStartAdmission == null) with async pre-start reads.
+        var clientStartCalls = 0
+        val clientApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("quick", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryClientReadsByIndex[0] = intArrayOf(3)
+            presentedResult = arrayOf(presented(1L, 93L, "quick_page"))
+            onStartWith = {
+                clientStartCalls++
+                NUX_MACHINE_OK
+            }
+        }
+        val clientSession = NuxMachineNativeSession.open(byteArrayOf(1), clientApi)
+        val preStartGate = CompletableDeferred<Unit>()
+        val clientReports = mutableListOf<NuxMachineEdgeReport>()
+        val clientEdge = NuxMachineEdge(
+            session = clientSession,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = {},
+            onReport = { clientReports.add(it) },
+            runtime = NuxieRuntime(FakeTypedRuntimeNative()),
+            dispatcher = dispatcher,
+            preStartReadWaiter = { preStartGate.await() },
+        )
+
+        val clientJob = launch(dispatcher) {
+            clientEdge.start("quick", emptyMap(), nowMillis = 1_000L)
+        }
+        runCurrent()
+        preStartGate.complete(Unit)
+        clientJob.join()
+        advanceUntilIdle()
+
+        assertEquals(1, clientStartCalls)
+        assertEquals(1, clientEdge.openPageCount)
+        assertTrue(clientReports.single() is NuxMachineEdgeReport.Delivered)
+        clientEdge.close()
+
+        // Part 2: Warm-cache server-gated start whose admission is revoked skips both background warm and startWith().
+        var warmCalls = 0
+        var gatedStartCalls = 0
+        val gatedApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("assigned", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryClientReadsByIndex[0] = intArrayOf(3)
+            presentedResult = arrayOf(presented(1L, 94L, "gated_page"))
+            onStartWith = {
+                gatedStartCalls++
+                NUX_MACHINE_OK
+            }
+        }
+        val gatedSession = NuxMachineNativeSession.open(byteArrayOf(1), gatedApi)
+        val gatedReports = mutableListOf<NuxMachineEdgeReport>()
+        val gatedEdge = NuxMachineEdge(
+            session = gatedSession,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+                override fun hasWarmCache(): Boolean = true
+                override suspend fun warmForStart() {
+                    warmCalls++
+                }
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = {},
+            onReport = { gatedReports.add(it) },
+            runtime = NuxieRuntime(FakeTypedRuntimeNative()),
+            dispatcher = dispatcher,
+            revalidateStartAdmission = { false },
+        )
+
+        gatedEdge.start("assigned", emptyMap(), nowMillis = 2_000L)
+        advanceUntilIdle()
+
+        assertEquals(0, gatedStartCalls)
+        assertEquals(0, warmCalls)
+        assertEquals(0, gatedEdge.openPageCount)
+        assertEquals(
+            listOf<NuxMachineEdgeReport>(
+                NuxMachineEdgeReport.NotStarted(NuxMachineEdge.START_ADMISSION_REVOKED_REASON),
+            ),
+            gatedReports,
+        )
+        gatedEdge.close()
+    }
+
+    @Test
+    fun startRevalidatesAtNativeDeliveryPointWhenRevokedWhileQueuedOnRuntimeDispatcher() = runTest {
+        val presenterDispatcher = StandardTestDispatcher(testScheduler)
+        val runtimeQueue = ArrayDeque<Runnable>()
+        val heldRuntimeDispatcher = object : kotlinx.coroutines.CoroutineDispatcher() {
+            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                runtimeQueue.addLast(block)
+            }
+        }
+        var startWithCalls = 0
+        var warmCalls = 0
+        val machineApi = RecordingMachineNativeApi().apply {
+            startEventsResult = arrayOf(
+                NativeMachineStartEvent("assigned", NUX_MACHINE_PLACE_CLIENT, NUX_MACHINE_ENTRY_SURFACE_CLIENT),
+            )
+            startEntryClientReadsByIndex[0] = intArrayOf(5)
+            presentedResult = arrayOf(presented(1L, 95L, "late_revoked"))
+            onStartWith = {
+                startWithCalls++
+                NUX_MACHINE_OK
+            }
+        }
+        val session = NuxMachineNativeSession.open(byteArrayOf(1), machineApi)
+        var admittedNow = true
+        var revalidatorCalls = 0
+        var deliveryGateCalls = 0
+        val reports = mutableListOf<NuxMachineEdgeReport>()
+
+        val edge = NuxMachineEdge(
+            session = session,
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+                override fun hasWarmCache(): Boolean = true
+                override suspend fun warmForStart() {
+                    warmCalls++
+                }
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray = ByteArray(0)
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = {},
+            onReport = { reports.add(it) },
+            runtime = NuxieRuntime(FakeTypedRuntimeNative()),
+            dispatcher = presenterDispatcher,
+            presenterDispatcher = presenterDispatcher,
+            runtimeDispatcher = heldRuntimeDispatcher,
+            workDispatcher = presenterDispatcher,
+            revalidateStartAdmission = {
+                revalidatorCalls++
+                admittedNow
+            },
+            isStartAdmittedAtDelivery = {
+                deliveryGateCalls++
+                admittedNow
+            },
+        )
+
+        val startJob = launch(presenterDispatcher) {
+            edge.start("assigned", emptyMap(), nowMillis = 1_000L)
+        }
+        runCurrent()
+
+        // Async revalidator already passed, and inTurn is now queued on heldRuntimeDispatcher.
+        assertEquals(1, revalidatorCalls)
+        assertEquals(0, deliveryGateCalls)
+        assertEquals(1, runtimeQueue.size)
+
+        // Revoke admission BEFORE the queued runtime turn executes!
+        admittedNow = false
+        while (runtimeQueue.isNotEmpty()) {
+            runtimeQueue.removeFirst().run()
+        }
+        startJob.join()
+        advanceUntilIdle()
+
+        assertEquals(1, deliveryGateCalls)
+        assertEquals("Delivery-point gate must prevent session.startWith() when revoked while queued", 0, startWithCalls)
+        assertEquals("Background warm must not launch when delivery-point gate rejects", 0, warmCalls)
+        assertEquals(0, edge.openPageCount)
+        assertEquals(
+            listOf<NuxMachineEdgeReport>(
+                NuxMachineEdgeReport.NotStarted(NuxMachineEdge.START_ADMISSION_REVOKED_REASON),
+            ),
+            reports,
+        )
+
+        val closeJob = launch(presenterDispatcher) { edge.close() }
+        runCurrent()
+        while (runtimeQueue.isNotEmpty()) {
+            runtimeQueue.removeFirst().run()
+        }
+        closeJob.join()
+    }
 }
