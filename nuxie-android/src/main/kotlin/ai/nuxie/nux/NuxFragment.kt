@@ -36,6 +36,7 @@ class NuxFragment : Fragment() {
     private var lastOutcome: NuxOutcome? = null
     private var restoredTerminalFinished: Boolean = false
     private var explicitlyBoundAdapters: Boolean = false
+    private var explicitlyBoundExtendedAdapters: Boolean = false
     private var mountGeneration: Long = 0L
     private var dismissedGeneration: Long? = null
 
@@ -219,6 +220,7 @@ class NuxFragment : Fragment() {
         system: NuxSystemAdapter?,
     ) {
         explicitlyBoundAdapters = true
+        explicitlyBoundExtendedAdapters = true
         pendingConfiguration = pendingConfiguration.copy(
             sendHandlers = sendHandlers,
             sourceHandlers = sourceHandlers,
@@ -325,9 +327,9 @@ class NuxFragment : Fragment() {
         persistenceFile = current.persistenceFile ?: restored.persistenceFile,
         app = if (!explicitlyBoundAdapters && restored.appDisabled) null else current.app,
         store = if (!explicitlyBoundAdapters && restored.storeDisabled) null else current.store,
-        health = if (!explicitlyBoundAdapters && restored.healthDisabled) null else current.health,
-        auth = if (!explicitlyBoundAdapters && restored.authDisabled) null else current.auth,
-        system = if (!explicitlyBoundAdapters && restored.systemDisabled) null else current.system,
+        health = if (!explicitlyBoundExtendedAdapters && restored.healthDisabled) null else current.health,
+        auth = if (!explicitlyBoundExtendedAdapters && restored.authDisabled) null else current.auth,
+        system = if (!explicitlyBoundExtendedAdapters && restored.systemDisabled) null else current.system,
         hapticsEnabled = if (!current.hapticsEnabled) false else restored.hapticsEnabled,
     )
 

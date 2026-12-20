@@ -1,17 +1,28 @@
 package ai.nuxie.nux
 
+import android.Manifest
 import android.app.Activity
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.provider.ContactsContract
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Terminal status returned by `nux/system` `share(...)`. */
 enum class NuxShareStatus(val wireValue: String) {
@@ -140,10 +151,15 @@ class NuxDefaultSystemAdapter internal constructor(
     }
 
     override suspend fun share(text: String?, url: String?, title: String?): NuxShareResult {
-        val body = buildList {
+        val parts = buildList {
             text?.takeIf { it.isNotBlank() }?.let(::add)
             url?.takeIf { it.isNotBlank() }?.let(::add)
-        }.joinToString("\n")
+        }
+        val body = if (parts.isNotEmpty()) {
+            parts.joinToString("\n")
+        } else {
+            title?.takeIf { it.isNotBlank() }.orEmpty()
+        }
         if (body.isEmpty()) {
             return NuxShareResult(NuxShareStatus.UNAVAILABLE)
         }
@@ -156,16 +172,52 @@ class NuxDefaultSystemAdapter internal constructor(
             putExtra(Intent.EXTRA_TEXT, body)
             title?.takeIf { it.isNotBlank() }?.let { putExtra(Intent.EXTRA_SUBJECT, it) }
         }
-        val chooser = Intent.createChooser(sendIntent, title)
-        val launched = if (componentActivity != null) {
-            NuxActivityResultBridge.launchForReturn(componentActivity, chooser)
-        } else {
-            NuxActivityResultBridge.launchActivityAndAwaitResume(plainActivity, chooser)
+        val receiverContext = plainActivity.applicationContext ?: plainActivity
+        val requestId = shareSequence.getAndIncrement()
+        val action = "ai.nuxie.nux.SHARE_TARGET_CHOSEN_$requestId"
+        val chosenDeferred = CompletableDeferred<String?>()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val component: ComponentName? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent?.getParcelableExtra(Intent.EXTRA_CHOSEN_COMPONENT, ComponentName::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent?.getParcelableExtra(Intent.EXTRA_CHOSEN_COMPONENT)
+                }
+                chosenDeferred.complete(component?.flattenToShortString())
+            }
         }
-        return if (launched) {
-            NuxShareResult(NuxShareStatus.SHARED, null)
-        } else {
-            NuxShareResult(NuxShareStatus.CANCELED, null)
+        ContextCompat.registerReceiver(
+            receiverContext,
+            receiver,
+            IntentFilter(action),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        return try {
+            val callbackIntent = Intent(action).setPackage(receiverContext.packageName)
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+            val pendingIntent = PendingIntent.getBroadcast(receiverContext, requestId, callbackIntent, flags)
+            val chooser = Intent.createChooser(sendIntent, title, pendingIntent.intentSender)
+            val returned = if (componentActivity != null) {
+                NuxActivityResultBridge.launchForReturn(componentActivity, chooser)
+            } else {
+                NuxActivityResultBridge.launchActivityAndAwaitResume(plainActivity, chooser)
+            }
+            val chosen = if (chosenDeferred.isCompleted) {
+                chosenDeferred.await()
+            } else if (returned) {
+                withTimeoutOrNull(150L) { chosenDeferred.await() }
+            } else {
+                null
+            }
+            if (chosen != null) {
+                NuxShareResult(NuxShareStatus.SHARED, chosen)
+            } else {
+                NuxShareResult(NuxShareStatus.CANCELED, null)
+            }
+        } finally {
+            runCatching { receiverContext.unregisterReceiver(receiver) }
         }
     }
 
@@ -264,31 +316,68 @@ class NuxDefaultSystemAdapter internal constructor(
         }
         var email: String? = null
         var phone: String? = null
+        // Query the contact's Entity sub-URI first because PickContact grants temporary
+        // URI permission on `contactUri` (and its subpaths) without requiring READ_CONTACTS.
+        runCatching {
+            val entityUri = Uri.withAppendedPath(contactUri, ContactsContract.Contacts.Entity.CONTENT_DIRECTORY)
+            context.contentResolver.query(
+                entityUri,
+                arrayOf(
+                    ContactsContract.Contacts.Entity.MIMETYPE,
+                    ContactsContract.Contacts.Entity.DATA1,
+                ),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                val mimeIdx = cursor.getColumnIndex(ContactsContract.Contacts.Entity.MIMETYPE)
+                val dataIdx = cursor.getColumnIndex(ContactsContract.Contacts.Entity.DATA1)
+                while (cursor.moveToNext()) {
+                    if (mimeIdx < 0 || dataIdx < 0) break
+                    val mime = cursor.getString(mimeIdx)
+                    val value = cursor.getString(dataIdx)
+                    if (email == null && mime == ContactsContract.CommonDataKinds.Email.CONTENT_ITEM_TYPE) {
+                        email = value
+                    } else if (phone == null && mime == ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE) {
+                        phone = value
+                    }
+                    if (email != null && phone != null) break
+                }
+            }
+        }
         val id = contactId
-        if (!id.isNullOrEmpty()) {
-            runCatching {
-                context.contentResolver.query(
-                    ContactsContract.CommonDataKinds.Email.CONTENT_URI,
-                    arrayOf(ContactsContract.CommonDataKinds.Email.ADDRESS),
-                    "${ContactsContract.CommonDataKinds.Email.CONTACT_ID} = ?",
-                    arrayOf(id),
-                    null,
-                )?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        email = cursor.getString(0)
+        val hasReadContacts = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_CONTACTS,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!id.isNullOrEmpty() && hasReadContacts) {
+            if (email == null) {
+                runCatching {
+                    context.contentResolver.query(
+                        ContactsContract.CommonDataKinds.Email.CONTENT_URI,
+                        arrayOf(ContactsContract.CommonDataKinds.Email.ADDRESS),
+                        "${ContactsContract.CommonDataKinds.Email.CONTACT_ID} = ?",
+                        arrayOf(id),
+                        null,
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            email = cursor.getString(0)
+                        }
                     }
                 }
             }
-            runCatching {
-                context.contentResolver.query(
-                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                    arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
-                    "${ContactsContract.CommonDataKinds.Phone.CONTACT_ID} = ?",
-                    arrayOf(id),
-                    null,
-                )?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        phone = cursor.getString(0)
+            if (phone == null) {
+                runCatching {
+                    context.contentResolver.query(
+                        ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                        arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                        "${ContactsContract.CommonDataKinds.Phone.CONTACT_ID} = ?",
+                        arrayOf(id),
+                        null,
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            phone = cursor.getString(0)
+                        }
                     }
                 }
             }
@@ -302,6 +391,8 @@ class NuxDefaultSystemAdapter internal constructor(
     }
 
     private companion object {
+        val shareSequence = AtomicInteger(1)
+
         fun weakContextProvider(context: Context?): () -> Context? {
             val ref = context?.let(::WeakReference)
             val app = context?.applicationContext
