@@ -70,6 +70,7 @@ internal class NuxHost(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clockMillis: () -> Long = { System.currentTimeMillis() },
     private val wallClock: () -> NuxClock = { NuxClock() },
+    private val environmentNow: () -> NuxMachineEnvironment = { NuxMachineEnvironment.default() },
 ) : NuxExperienceRunner {
 
     private class SharedPlanLease(
@@ -1204,6 +1205,7 @@ internal class NuxHost(
                     actorDispatcher = actorDispatcher,
                     clockMillis = clockMillis,
                     wallClock = wallClock,
+                    environmentNow = environmentNow,
                     onEnded = { devicePlanLease?.release() },
                 )
                 createdDevice = device

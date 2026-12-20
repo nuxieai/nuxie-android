@@ -120,6 +120,8 @@ internal class FakeNuxMachineSession(
     val onlineLog = mutableListOf<Boolean>()
     val clearLog = mutableListOf<Boolean>()
     val clockLog = mutableListOf<NuxClock>()
+    val environmentLog = mutableListOf<Pair<NuxMachineEnvironment, Long>>()
+    var lastEnvironment: NuxMachineEnvironment? = null
     val answersReceived = mutableListOf<ByteArray>()
     val takenThroughLog = mutableListOf<ULong>()
     val askedReceived = mutableListOf<Pair<NuxMachineCallID, ByteArray>>()
@@ -131,6 +133,8 @@ internal class FakeNuxMachineSession(
     var onTaken: ((FakeNuxMachineSession, ULong) -> Unit)? = null
     var onAsked: ((FakeNuxMachineSession, NuxMachineCallID, ByteArray) -> NuxMachineAskedResult)? = null
     var onRestore: ((FakeNuxMachineSession, ByteArray) -> Unit)? = null
+    var onSetEnvironment: ((FakeNuxMachineSession, NuxMachineEnvironment, Long) -> Unit)? = null
+    var onStartEventServerReadsReadyMap: ((FakeNuxMachineSession) -> Map<String, Boolean>?)? = null
 
     private var _told = NuxMachineTold()
     override val told: NuxMachineTold
@@ -158,7 +162,8 @@ internal class FakeNuxMachineSession(
         serverReadsReadyByEvent?.get(event)
 
     override fun startEventServerReadsReadyMap(): Map<String, Boolean>? =
-        serverReadsReadyByEvent?.let { LinkedHashMap(it) }
+        onStartEventServerReadsReadyMap?.invoke(this)
+            ?: serverReadsReadyByEvent?.let { LinkedHashMap(it) }
 
     override fun recordOpen(): Boolean {
         checkNotEnded()
@@ -194,6 +199,13 @@ internal class FakeNuxMachineSession(
         checkNotEnded()
         _told = _told.copy(here = here)
         presenceLog.add(here to nowMillis)
+    }
+
+    override fun setEnvironment(environment: NuxMachineEnvironment, nowMillis: Long) {
+        checkNotEnded()
+        lastEnvironment = environment
+        environmentLog.add(environment to nowMillis)
+        onSetEnvironment?.invoke(this, environment, nowMillis)
     }
 
     override fun askIfCurrent(): ByteArray? {

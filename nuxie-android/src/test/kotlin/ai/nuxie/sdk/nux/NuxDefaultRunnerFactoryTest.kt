@@ -1,5 +1,6 @@
 package ai.nuxie.sdk.nux
 
+import ai.nuxie.sdk.NuxieEnvironment
 import ai.nuxie.sdk.network.HttpTransport
 import ai.nuxie.sdk.runtime.NativeCallResult
 import ai.nuxie.sdk.runtime.NativeFocusInput
@@ -20,6 +21,8 @@ import ai.nuxie.sdk.runtime.NUX_MACHINE_OK
 import ai.nuxie.sdk.runtime.NUX_MACHINE_PLACE_CLIENT
 import ai.nuxie.sdk.runtime.NativeMachineStartEvent
 import ai.nuxie.sdk.runtime.RecordingMachineNativeApi
+import ai.nuxie.sdk.sync.SyncHex
+import ai.nuxie.sdk.sync.SyncPlanAnswer
 import android.app.Activity
 import android.graphics.SurfaceTexture
 import android.os.SystemClock
@@ -27,8 +30,12 @@ import android.view.MotionEvent
 import android.view.Surface
 import java.io.File
 import java.net.URI
+import java.net.URL
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -39,6 +46,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -690,6 +698,267 @@ class NuxDefaultRunnerFactoryTest {
         } finally {
             tempDir.deleteRecursively()
             controller.destroy()
+        }
+    }
+
+    @Test
+    fun deliveryTimeServerReadsReadyInstallsEnvironmentBeforeProbing() = runTest {
+        val controller = Robolectric.buildActivity(Activity::class.java).create().start().resume()
+        val activity = controller.get()
+        val tempDir = Files.createTempDirectory("nux-default-runner-env-delivery-").toFile()
+        try {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val planBytes = byteArrayOf(1)
+            val publication = samplePublication("exp-env-delivery-order", planBytes)
+            val inertStoreService = object : NuxStoreService {
+                override suspend fun product(id: String): NuxStoreProduct? = null
+                override suspend fun purchase(id: String, person: Long, publication: NuxPublication): NuxPurchaseStatus =
+                    NuxPurchaseStatus.CANCELLED
+                override suspend fun restore(person: Long): NuxPurchaseStatus = NuxPurchaseStatus.CANCELLED
+            }
+            val files = NuxFiles(File(tempDir, "files"), FakeHttpAssetTransport(), dispatcher)
+
+            // Sub-case A: Through NuxMachineSheetPresenter -> NuxMachineEdge.start().
+            run {
+                val callOrder = mutableListOf<String>()
+                var startWithCalls = 0
+                var notReadyCalls = 0
+                val machineApi = RecordingMachineNativeApi().apply {
+                    recordOpenValue = false
+                    startEventsResult = arrayOf(
+                        NativeMachineStartEvent(
+                            "opened",
+                            NUX_MACHINE_PLACE_CLIENT,
+                            NUX_MACHINE_ENTRY_SURFACE_CLIENT,
+                        ),
+                    )
+                    startEntryServerReadsReadyStatus = NUX_MACHINE_OK
+                    onSetEnvironment = { _, _, _, platform, _ ->
+                        callOrder.add("setEnvironment:$platform")
+                        NUX_MACHINE_OK
+                    }
+                    onStartEntryServerReadsReady = { _ ->
+                        val platform = lastEnvironmentPlatform
+                        callOrder.add("probe:$platform")
+                        (platform == NuxMachineEnvironment.PLATFORM_ANDROID) to NUX_MACHINE_OK
+                    }
+                    onStartWith = {
+                        startWithCalls++
+                        NUX_MACHINE_OK
+                    }
+                }
+                val presenterFactory = NuxDefaultRunnerFactory.createPresenterFactory(
+                    appContext = activity.applicationContext,
+                    currentActivity = { activity },
+                    runtime = NuxieRuntime(NuxMachineEdgeTest.FakeTypedRuntimeNative()),
+                    platformFontBytes = { byteArrayOf(0, 1, 0, 0) },
+                    frameScheduler = {},
+                    mainDispatcher = dispatcher,
+                    workDispatcher = dispatcher,
+                    ioDispatcher = dispatcher,
+                )
+                val request = NuxRecordPresenterRequest(
+                    publication = publication,
+                    assetBase = TEST_ASSET_BASE,
+                    person = 1L,
+                    plan = planBytes,
+                    store = NuxStore(inertStoreService, person = 1L, publication = publication),
+                    files = files,
+                    keepDisk = { true },
+                    tracked = {},
+                    serverCall = { _ -> },
+                    onDownloadChanged = {},
+                    checkServerReadsReadyAtDelivery = true,
+                    onServerReadsNotReadyAtDelivery = { notReadyCalls++ },
+                )
+                val presenter = presenterFactory.create(request) as NuxMachineSheetPresenter
+                val session = NuxMachineNativeSession.open(planBytes, machineApi)
+                presenter.start(
+                    beginning = NuxRecordStart.Event("opened", emptyMap()),
+                    lend = { build -> build(session) },
+                )
+                advanceUntilIdle()
+
+                assertEquals(0, notReadyCalls)
+                assertEquals(1, startWithCalls)
+                assertEquals(listOf("setEnvironment:android", "probe:android"), callOrder)
+
+                presenter.end()
+                advanceUntilIdle()
+                session.close()
+            }
+
+            // Sub-case B: Direct NuxMachineEdge.start() without prior edge.environment().
+            run {
+                val callOrder = mutableListOf<String>()
+                var startWithCalls = 0
+                var notReadyCalls = 0
+                val machineApi = RecordingMachineNativeApi().apply {
+                    recordOpenValue = false
+                    startEventsResult = arrayOf(
+                        NativeMachineStartEvent(
+                            "opened",
+                            NUX_MACHINE_PLACE_CLIENT,
+                            NUX_MACHINE_ENTRY_SURFACE_CLIENT,
+                        ),
+                    )
+                    startEntryServerReadsReadyStatus = NUX_MACHINE_OK
+                    onSetEnvironment = { _, _, _, platform, _ ->
+                        callOrder.add("setEnvironment:$platform")
+                        NUX_MACHINE_OK
+                    }
+                    onStartEntryServerReadsReady = { _ ->
+                        val platform = lastEnvironmentPlatform
+                        callOrder.add("probe:$platform")
+                        (platform == NuxMachineEnvironment.PLATFORM_ANDROID) to NUX_MACHINE_OK
+                    }
+                    onStartWith = {
+                        startWithCalls++
+                        NUX_MACHINE_OK
+                    }
+                }
+                val session = NuxMachineNativeSession.open(planBytes, machineApi)
+                val edge = NuxMachineEdge(
+                    session = session,
+                    store = NuxStore(inertStoreService, person = 1L, publication = publication),
+                    byteSource = NuxByteSource(
+                        publication = publication,
+                        base = TEST_ASSET_BASE,
+                        files = files,
+                        onAskingChanged = {},
+                        ioDispatcher = dispatcher,
+                    ),
+                    keepDisk = { true },
+                    tracked = {},
+                    serverCall = { _ -> },
+                    onReport = {},
+                    runtime = NuxieRuntime(NuxMachineEdgeTest.FakeTypedRuntimeNative()),
+                    platformFontBytes = { byteArrayOf(0, 1, 0, 0) },
+                    dispatcher = dispatcher,
+                    presenterDispatcher = dispatcher,
+                    runtimeDispatcher = dispatcher,
+                    workDispatcher = dispatcher,
+                    checkServerReadsReadyAtDelivery = true,
+                    onServerReadsNotReadyAtDelivery = { notReadyCalls++ },
+                )
+                edge.start("opened", emptyMap(), 1_000L)
+                advanceUntilIdle()
+
+                assertEquals(0, notReadyCalls)
+                assertEquals(1, startWithCalls)
+                assertEquals(listOf("setEnvironment:android", "probe:android"), callOrder)
+
+                edge.close()
+                session.close()
+            }
+        } finally {
+            tempDir.deleteRecursively()
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun defaultRunnerFactoryInstallsContextEnvironmentBeforeFirstLaunchReadinessProbe() {
+        val tempDir = Files.createTempDirectory("nux-default-runner-context-env-").toFile()
+        try {
+            val appContext = RuntimeEnvironment.getApplication()
+            val planBytes = byteArrayOf(1)
+            val pub = samplePublication("exp-default-factory-env", planBytes)
+            val published = syncPublishedOf(listOf(pub), tag = "tag-default-factory-env")
+            val probeDone = CountDownLatch(1)
+
+            val machineApi = RecordingMachineNativeApi().apply {
+                recordOpenValue = false
+                askIfCurrentResult = nuxAskBytes(hasCopy = false)
+                startEventsResult = arrayOf(
+                    NativeMachineStartEvent(
+                        "opened",
+                        NUX_MACHINE_PLACE_CLIENT,
+                        NUX_MACHINE_ENTRY_SURFACE_CLIENT,
+                    ),
+                )
+                startEntryRequiresServerStatus = NUX_MACHINE_OK
+                startEntryRequiresServerByIndex[0] = true
+                startEntryServerReadsReadyStatus = NUX_MACHINE_OK
+                onStartEntryServerReadsReady = { _ ->
+                    val ready = lastEnvironmentPlatform == NuxMachineEnvironment.PLATFORM_ANDROID
+                    probeDone.countDown()
+                    ready to NUX_MACHINE_OK
+                }
+            }
+
+            val syncChannel = FakeNuxSyncChannel(
+                initialDistinctId = "user_default_factory_env",
+                publicationTrustRoots = NuxTrustRoots.keys(NuxieEnvironment.DEVELOPMENT, allowDebugKeys = true),
+                defaultPublicationEnvironment = "test",
+            )
+            syncChannel.syncHandler = { _, _, _ ->
+                syncChannel.emitSnapshot(
+                    published = published,
+                    assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                    answers = mapOf(
+                        pub.experienceId to SyncPlanAnswer(
+                            plan = pub.plan.sha256,
+                            answer = SyncHex.encode(byteArrayOf(0x01)),
+                        ),
+                    ),
+                    answersSyncSequence = 1uL,
+                    answersWereOpen = true,
+                    answersPublishedTag = published.tag,
+                )
+            }
+
+            val services = testServices(
+                directory = File(tempDir, "services"),
+                syncChannel = syncChannel,
+            )
+            assertNotNull(
+                services.files.ingestVerifiedBlob(
+                    pub.plan.sha256,
+                    planBytes,
+                    planBytes.size.toLong(),
+                    durable = true,
+                ),
+            )
+
+            // No Activity exists yet on first launch; NuxDefaultRunnerFactory must still
+            // install Android's context environment before NuxDevice probes readiness.
+            val runner = NuxDefaultRunnerFactory.create(
+                appContext = appContext,
+                currentActivity = { null },
+                sessionFactory = { bytes -> NuxMachineNativeSession.open(bytes, machineApi) },
+                runtime = NuxieRuntime(NuxMachineEdgeTest.FakeTypedRuntimeNative()),
+                platformFontBytes = { byteArrayOf(0, 1, 0, 0) },
+                frameScheduler = {},
+            ) as NuxHost
+
+            runBlocking {
+                runner.begin(services)
+                runner.personIs(1L, "user_default_factory_env")
+                syncChannel.emitSnapshot(
+                    published = published,
+                    assetBaseUrl = URL("https://cdn.nuxie.test/nux/"),
+                )
+                assertTrue(
+                    "Expected readiness probe to execute after sync answer",
+                    probeDone.await(5, TimeUnit.SECONDS),
+                )
+                val deadline = System.currentTimeMillis() + 5_000L
+                while (System.currentTimeMillis() < deadline) {
+                    val device = runner.device(pub.experienceId)
+                    if (device != null && device.liveAnswerAdmitted) break
+                    Thread.sleep(10L)
+                }
+                val device = runner.device(pub.experienceId)
+                assertNotNull(device)
+                assertTrue(device!!.liveAnswerAdmitted)
+                assertTrue(device.isStartEventServerReadsReady("opened"))
+                assertEquals(NuxMachineEnvironment.PLATFORM_ANDROID, machineApi.lastEnvironmentPlatform)
+                assertTrue(machineApi.setEnvironmentCount >= 2)
+                runner.end()
+            }
+        } finally {
+            tempDir.deleteRecursively()
         }
     }
 }
