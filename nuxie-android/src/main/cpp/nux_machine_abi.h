@@ -530,8 +530,16 @@ uint32_t nux_machine_scene_records(const NuxMachineSession *session, const uint8
                                    size_t *out_len);
 uint32_t nux_machine_scene_artboard(const NuxMachineSession *session, uint64_t journey,
                                     uint64_t instance, size_t *out_artboard);
+typedef struct NuxMachineSystemBars {
+  bool status_light_ink;
+  bool status_visible;
+  bool home_light_ink;
+  bool home_auto_hide;
+} NuxMachineSystemBars;
 uint32_t nux_machine_scene_canvas(const NuxMachineSession *session, uint64_t journey,
                                   uint64_t instance, uint32_t *out_argb);
+uint32_t nux_machine_scene_system_bars(const NuxMachineSession *session, uint64_t journey,
+                                       uint64_t instance, NuxMachineSystemBars *out_bars);
 uint32_t nux_machine_scene_asset_count(const NuxMachineSession *session, size_t *out_count);
 uint32_t nux_machine_scene_asset(const NuxMachineSession *session, size_t position,
                                  uint32_t *out_kind, NuxMachineStr *out_path);

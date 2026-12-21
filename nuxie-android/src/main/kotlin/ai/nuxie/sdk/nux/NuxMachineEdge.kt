@@ -1686,7 +1686,10 @@ internal class NuxMachineEdge(
             if (faulted == null) {
                 val latestShown = session.readPresented()
                 val presentedChanged = latestShown.asSequence().filter { it.isPage }.map { it.shown }.toList() != pages.keys.toList()
-                if (mutated || hostRows.isNotEmpty() || presentedChanged) {
+                val latestSystemBars = latestShown.map { it.shown to it.systemBars }
+                val systemBarsChanged = latestSystemBars != lastReportedSystemBars
+                if (mutated || hostRows.isNotEmpty() || presentedChanged || systemBarsChanged) {
+                    lastReportedSystemBars = latestSystemBars
                     reconcilePagesAndAssets(latestShown, hostRows)
                     if (faulted == null) {
                         val isTerminal = hostRows.any { it is NuxMachineHostRow.End }
@@ -2881,11 +2884,14 @@ internal class NuxMachineEdge(
         }
     }
 
+    private var lastReportedSystemBars: List<Pair<NuxMachineShown, NuxMachineSystemBars?>> = emptyList()
+
     private fun finishDelivery(rows: List<NuxieMachineEffectRow>, nowMillis: Long) {
         val hostRows = mutableListOf<NuxMachineHostRow>()
         applyEffectRows(rows, nowMillis, hostRows)
         if (faulted != null) return
         val shown = session.readPresented()
+        lastReportedSystemBars = shown.map { it.shown to it.systemBars }
         reconcilePagesAndAssets(shown, hostRows)
         if (faulted != null) return
         val isTerminal = hostRows.any { it is NuxMachineHostRow.End }

@@ -174,6 +174,8 @@ typedef struct {
                              size_t *out_artboard);
   uint32_t (*scene_canvas)(const NuxMachineSession *session, uint64_t journey, uint64_t instance,
                            uint32_t *out_argb);
+  uint32_t (*scene_system_bars)(const NuxMachineSession *session, uint64_t journey,
+                                uint64_t instance, NuxMachineSystemBars *out_bars);
   uint32_t (*scene_asset_count)(const NuxMachineSession *session, size_t *out_count);
   uint32_t (*scene_asset)(const NuxMachineSession *session, size_t position, uint32_t *out_kind,
                           NuxMachineStr *out_path);
@@ -378,6 +380,7 @@ static bool populate_machine_api_locked(void *handle) {
   RESOLVE_REQ(handle, api.scene_records, "nux_machine_scene_records");
   RESOLVE_REQ(handle, api.scene_artboard, "nux_machine_scene_artboard");
   RESOLVE_REQ(handle, api.scene_canvas, "nux_machine_scene_canvas");
+  RESOLVE_OPT(handle, api.scene_system_bars, "nux_machine_scene_system_bars");
   RESOLVE_REQ(handle, api.scene_asset_count, "nux_machine_scene_asset_count");
   RESOLVE_REQ(handle, api.scene_asset, "nux_machine_scene_asset");
   RESOLVE_OPT(handle, api.scene_asset_dimensions, "nux_machine_scene_asset_dimensions");
@@ -3126,6 +3129,34 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSceneCanvas(
                                       (uint64_t)instance, &argb);
   set_status_out(env, status_out, status);
   return (jint)argb;
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSceneSystemBars(
+    JNIEnv *env, jobject self, jlong handle, jlong journey, jlong instance, jintArray status_out) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->scene_system_bars == NULL) {
+    set_status_out(env, status_out, NUX_MACHINE_JNI_UNAVAILABLE);
+    return -1;
+  }
+  if (handle == 0) {
+    set_status_out(env, status_out, NUX_MACHINE_NOT_A_SESSION);
+    return -1;
+  }
+  NuxMachineSystemBars bars = {false, true, false, false};
+  uint32_t status = api->scene_system_bars(from_box_handle(handle)->session, (uint64_t)journey,
+                                           (uint64_t)instance, &bars);
+  set_status_out(env, status_out, status);
+  if (status != NUX_MACHINE_OK) {
+    return -1;
+  }
+  jint mask = 0;
+  if (bars.status_light_ink) mask |= 1;
+  if (bars.status_visible) mask |= 2;
+  if (bars.home_light_ink) mask |= 4;
+  if (bars.home_auto_hide) mask |= 8;
+  return mask;
 }
 
 JNIEXPORT jobjectArray JNICALL

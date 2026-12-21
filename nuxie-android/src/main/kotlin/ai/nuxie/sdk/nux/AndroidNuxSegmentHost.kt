@@ -46,12 +46,87 @@ import android.window.BackEvent
 import android.window.OnBackAnimationCallback
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
+
+/**
+ * Applies resolved Primer `status-bar=` and `home-bar=` appearance to an Android
+ * [Window] via [WindowInsetsControllerCompat], preserving exact polarity inversion
+ * (`isAppearanceLightStatusBars = !bars.statusLightInk`) and supporting snapshot/restore
+ * for inline host [Activity] windows.
+ */
+internal object AndroidSystemBarsController {
+    data class Snapshot(
+        val isAppearanceLightStatusBars: Boolean,
+        val isAppearanceLightNavigationBars: Boolean,
+        val systemBarsBehavior: Int,
+        val statusBarVisible: Boolean,
+        val navigationBarVisible: Boolean,
+    )
+
+    fun capture(window: Window): Snapshot {
+        val decor = window.decorView
+        val controller = WindowInsetsControllerCompat(window, decor)
+        val rootInsets = ViewCompat.getRootWindowInsets(decor)
+        return Snapshot(
+            isAppearanceLightStatusBars = controller.isAppearanceLightStatusBars,
+            isAppearanceLightNavigationBars = controller.isAppearanceLightNavigationBars,
+            systemBarsBehavior = controller.systemBarsBehavior,
+            statusBarVisible = rootInsets?.isVisible(WindowInsetsCompat.Type.statusBars()) ?: true,
+            navigationBarVisible = rootInsets?.isVisible(WindowInsetsCompat.Type.navigationBars()) ?: true,
+        )
+    }
+
+    fun apply(window: Window, bars: NuxMachineSystemBars, isSheet: Boolean) {
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (isSheet) {
+            // Sheets sit below the dimmed host status bar: never hide it, and keep light icons.
+            controller.isAppearanceLightStatusBars = false
+            controller.show(WindowInsetsCompat.Type.statusBars())
+        } else {
+            // Android's `isAppearanceLightStatusBars` means dark icons on a light bar background
+            // (exact inverse of `statusLightInk`, which means white/light icons on a dark surface).
+            controller.isAppearanceLightStatusBars = !bars.statusLightInk
+            if (bars.statusVisible) {
+                controller.show(WindowInsetsCompat.Type.statusBars())
+            } else {
+                controller.hide(WindowInsetsCompat.Type.statusBars())
+            }
+        }
+        controller.isAppearanceLightNavigationBars = !bars.homeLightInk
+        if (bars.homeAutoHide) {
+            controller.hide(WindowInsetsCompat.Type.navigationBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.navigationBars())
+        }
+    }
+
+    fun restore(window: Window, snapshot: Snapshot) {
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.systemBarsBehavior = snapshot.systemBarsBehavior
+        controller.isAppearanceLightStatusBars = snapshot.isAppearanceLightStatusBars
+        controller.isAppearanceLightNavigationBars = snapshot.isAppearanceLightNavigationBars
+        if (snapshot.statusBarVisible) {
+            controller.show(WindowInsetsCompat.Type.statusBars())
+        } else {
+            controller.hide(WindowInsetsCompat.Type.statusBars())
+        }
+        if (snapshot.navigationBarVisible) {
+            controller.show(WindowInsetsCompat.Type.navigationBars())
+        } else {
+            controller.hide(WindowInsetsCompat.Type.navigationBars())
+        }
+    }
+}
 
 /** Controls how [AndroidNuxSegmentHost] mounts root and child presentation segments. */
 internal enum class NuxMachinePresentationMode {
@@ -150,6 +225,14 @@ internal class AndroidNuxPageView(
 
     var presented: NuxMachinePresented = presented
         private set
+
+    /** Resolved system bars for the topmost active row rendered on this native page. */
+    var effectiveSystemBars: NuxMachineSystemBars? = presented.systemBars
+        private set
+
+    /** Effective bars exposed to the host window; suppressed while loading/recovery covers the page. */
+    val activeWindowSystemBars: NuxMachineSystemBars?
+        get() = if (isLoadingVisible || isRecoveryVisible) null else effectiveSystemBars
 
     val shown: NuxMachineShown
         get() = presented.shown
@@ -677,6 +760,10 @@ internal class AndroidNuxPageView(
     fun follow(next: NuxMachinePresented) {
         if (next.shown != presented.shown) return
         presented = next
+    }
+
+    fun applySystemBars(bars: NuxMachineSystemBars?) {
+        effectiveSystemBars = bars
     }
 
     fun applyAssets(next: NuxMachineAssets) {
@@ -1411,6 +1498,7 @@ internal class AndroidNuxSegmentDialog(
     override fun onStart() {
         super.onStart()
         applyWindowLayout()
+        syncSystemBars()
         registerBackInvokedCallback()
     }
 
@@ -1517,6 +1605,7 @@ internal class AndroidNuxSegmentDialog(
         bottom = presented
         recomputeModalReasons()
         applyWindowLayout()
+        syncSystemBars()
     }
 
     fun setPages(nextPages: List<AndroidNuxPageView>) {
@@ -1527,6 +1616,7 @@ internal class AndroidNuxSegmentDialog(
         syncPageContainer()
         recomputeModalReasons()
         applyWindowLayout()
+        syncSystemBars()
     }
 
     fun updateAssets(assets: NuxMachineAssets) {
@@ -1534,6 +1624,14 @@ internal class AndroidNuxSegmentDialog(
             page.applyAssets(assets)
         }
         recomputeModalReasons()
+        syncSystemBars()
+    }
+
+    /** Applies the top page's active system bars to this dialog's [Window], if attached. */
+    fun syncSystemBars() {
+        val win = window ?: return
+        val bars = _pages.lastOrNull()?.activeWindowSystemBars ?: return
+        AndroidSystemBarsController.apply(win, bars, isSheet = isSheet)
     }
 
     /** Handles a user attempting to swipe/dismiss a sheet (scrim tap, drag, or Back on bottom sheet page). */
@@ -1565,6 +1663,7 @@ internal class AndroidNuxSegmentDialog(
                     _pages.removeAt(_pages.lastIndex)
                     syncPageContainer()
                     recomputeModalReasons()
+                    syncSystemBars()
                     onUserPopped()
                     callbacks.onEdgeSwipeEnded(popped, completed = true)
                 }
@@ -1758,6 +1857,7 @@ internal class AndroidNuxSegmentHost(
         fun follow(presented: NuxMachinePresented)
         fun setPages(nextPages: List<AndroidNuxPageView>)
         fun updateAssets(assets: NuxMachineAssets)
+        fun syncSystemBars() {}
         fun updateMeasuredContentHeightPx(heightPx: Int?) {}
         fun updateContainerHeightPx(containerHeightPx: Int) {}
         fun handleBackPress(): Boolean
@@ -1776,6 +1876,7 @@ internal class AndroidNuxSegmentHost(
         override fun follow(presented: NuxMachinePresented) = dialog.follow(presented)
         override fun setPages(nextPages: List<AndroidNuxPageView>) = dialog.setPages(nextPages)
         override fun updateAssets(assets: NuxMachineAssets) = dialog.updateAssets(assets)
+        override fun syncSystemBars() = dialog.syncSystemBars()
         override fun updateMeasuredContentHeightPx(heightPx: Int?) = dialog.updateMeasuredContentHeightPx(heightPx)
         override fun handleBackPress(): Boolean {
             dialog.handleBackPress()
@@ -2054,6 +2155,7 @@ internal class AndroidNuxSegmentHost(
     }
 
     private var observersRegistered = false
+    private var hostWindowSystemBarsSnapshot: AndroidSystemBarsController.Snapshot? = null
 
     internal val hasRegisteredObservers: Boolean
         get() = observersRegistered
@@ -2238,6 +2340,7 @@ internal class AndroidNuxSegmentHost(
             )
             segments[segmentId] = slot
             syncInlineAccessibility()
+            syncSystemBars()
             onResult(NuxMachineSegmentPresentResult.Presented)
             return
         }
@@ -2301,6 +2404,7 @@ internal class AndroidNuxSegmentHost(
         val nextViews = pages.map { obtainPage(targetContext, it, isInline = slot.isInline) }
         slot.setPages(nextViews)
         pruneUnreferencedPages()
+        syncSystemBars()
         onComplete()
     }
 
@@ -2323,14 +2427,55 @@ internal class AndroidNuxSegmentHost(
             }
             syncInlineAccessibility()
             pruneUnreferencedPages()
+            syncSystemBars()
         }
     }
 
     override fun updatePresented(presented: List<NuxMachinePresented>) {
+        // Topmost row per native page (including in-page fade/move/none overlays) owns its bars.
+        val topSystemBarsByPage = LinkedHashMap<NuxMachineShown, NuxMachineSystemBars?>()
         for (entry in presented) {
             pages[entry.shown]?.follow(entry)
+            topSystemBarsByPage[entry.page] = entry.systemBars
             segments[entry.shown]?.follow(entry)
         }
+        for ((page, bars) in topSystemBarsByPage) {
+            pages[page]?.applySystemBars(bars)
+        }
+        syncSystemBars()
+    }
+
+    private fun syncSystemBars() {
+        for (slot in segments.values) {
+            if (!slot.isInline) {
+                slot.syncSystemBars()
+            }
+        }
+        val win = activityRef?.window
+        val hasInlineSegments = segments.values.any { it.isInline }
+        val hasDialogSegments = segments.values.any { !it.isInline }
+        if (!hasInlineSegments) {
+            restoreHostWindowSystemBars()
+            return
+        }
+        if (win == null || hasDialogSegments) return
+        val topInline = segments.values.lastOrNull { it.isInline } ?: return
+        val bars = topInline.pages.lastOrNull()?.activeWindowSystemBars
+        if (bars == null) {
+            restoreHostWindowSystemBars()
+            return
+        }
+        if (hostWindowSystemBarsSnapshot == null) {
+            hostWindowSystemBarsSnapshot = AndroidSystemBarsController.capture(win)
+        }
+        AndroidSystemBarsController.apply(win, bars, isSheet = false)
+    }
+
+    private fun restoreHostWindowSystemBars() {
+        val snapshot = hostWindowSystemBarsSnapshot ?: return
+        hostWindowSystemBarsSnapshot = null
+        val win = activityRef?.window ?: return
+        AndroidSystemBarsController.restore(win, snapshot)
     }
 
     override fun updateReachable(reachable: NuxMachineShown?) {
@@ -2344,6 +2489,7 @@ internal class AndroidNuxSegmentHost(
         for (slot in segments.values) {
             slot.updateAssets(assets)
         }
+        syncSystemBars()
     }
 
     override fun currentPlaces(
@@ -2403,6 +2549,7 @@ internal class AndroidNuxSegmentHost(
         inlineContainerRef = null
         unregisterObservers()
         dismissAllSegments()
+        restoreHostWindowSystemBars()
         for (page in pages.values) {
             page.dispose()
         }
