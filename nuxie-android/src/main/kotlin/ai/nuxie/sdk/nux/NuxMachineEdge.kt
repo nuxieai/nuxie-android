@@ -878,7 +878,8 @@ internal class NuxMachineEdge(
                 retryMissingPlaceholderPictures()
                 markAllPagesDirty()
                 flushPendingAssetDispatches()
-                emitUiCallback { onReport(NuxMachineEdgeReport.Delivered(shown = shown, rows = hostRows)) }
+                val report = recordDelivered(shown = shown, rows = hostRows)
+                emitUiCallback { onReport(report) }
                 if (pages.isNotEmpty()) emitUiCallback { onNeedsFrame() }
             }
         } catch (cancelled: CancellationException) {
@@ -1420,11 +1421,11 @@ internal class NuxMachineEdge(
                     nowMillis = nowMillis,
                 )
             }
-            if (faulted == null && hostRows.isNotEmpty()) {
+            if (faulted == null && (hostRows.isNotEmpty() || systemBarsChanged(latestShown))) {
                 val isTerminal = hostRows.any { it is NuxMachineHostRow.End }
                 val persistResult = persistAndReportTracks(isTerminal = isTerminal)
                 flushPendingAssetDispatches()
-                val report = NuxMachineEdgeReport.Delivered(shown = latestShown, rows = hostRows)
+                val report = recordDelivered(shown = latestShown, rows = hostRows)
                 if (isTerminal && persistResult != null) {
                     pendingTerminalDelivery = PendingTerminalDelivery(
                         persistResult = persistResult,
@@ -1686,16 +1687,13 @@ internal class NuxMachineEdge(
             if (faulted == null) {
                 val latestShown = session.readPresented()
                 val presentedChanged = latestShown.asSequence().filter { it.isPage }.map { it.shown }.toList() != pages.keys.toList()
-                val latestSystemBars = latestShown.map { it.shown to it.systemBars }
-                val systemBarsChanged = latestSystemBars != lastReportedSystemBars
-                if (mutated || hostRows.isNotEmpty() || presentedChanged || systemBarsChanged) {
-                    lastReportedSystemBars = latestSystemBars
+                if (mutated || hostRows.isNotEmpty() || presentedChanged || systemBarsChanged(latestShown)) {
                     reconcilePagesAndAssets(latestShown, hostRows)
                     if (faulted == null) {
                         val isTerminal = hostRows.any { it is NuxMachineHostRow.End }
                         val persistResult = persistAndReportTracks(isTerminal = isTerminal)
                         flushPendingAssetDispatches()
-                        val report = NuxMachineEdgeReport.Delivered(shown = latestShown, rows = hostRows)
+                        val report = recordDelivered(shown = latestShown, rows = hostRows)
                         if (isTerminal && persistResult != null) {
                             pendingTerminalDelivery = PendingTerminalDelivery(
                                 persistResult = persistResult,
@@ -1989,7 +1987,7 @@ internal class NuxMachineEdge(
                     val isTerminal = hostRows.any { it is NuxMachineHostRow.End }
                     val persistResult = persistAndReportTracks(isTerminal = isTerminal)
                     flushPendingAssetDispatches()
-                    val report = NuxMachineEdgeReport.Delivered(shown = updatedShown, rows = hostRows)
+                    val report = recordDelivered(shown = updatedShown, rows = hostRows)
                     val wantsFrame = outcome.keepGoing || settled.keepGoing || videoActive
                     if (isTerminal && persistResult != null) {
                         pendingTerminalDelivery = PendingTerminalDelivery(
@@ -2042,7 +2040,7 @@ internal class NuxMachineEdge(
                     val persistResult = persistAndReportTracks(isTerminal = isTerminal)
                     markAllPagesDirty()
                     flushPendingAssetDispatches()
-                    val report = NuxMachineEdgeReport.Delivered(shown = updatedShown, rows = hostRows)
+                    val report = recordDelivered(shown = updatedShown, rows = hostRows)
                     val wantsFrame = settled.keepGoing || pages.isNotEmpty()
                     if (isTerminal && persistResult != null) {
                         pendingTerminalDelivery = PendingTerminalDelivery(
@@ -2100,7 +2098,7 @@ internal class NuxMachineEdge(
                     val persistResult = persistAndReportTracks(isTerminal = isTerminal)
                     markAllPagesDirty()
                     flushPendingAssetDispatches()
-                    val report = NuxMachineEdgeReport.Delivered(shown = updatedShown, rows = hostRows)
+                    val report = recordDelivered(shown = updatedShown, rows = hostRows)
                     val wantsFrame = settled.keepGoing || pages.isNotEmpty()
                     if (isTerminal && persistResult != null) {
                         pendingTerminalDelivery = PendingTerminalDelivery(
@@ -2886,12 +2884,22 @@ internal class NuxMachineEdge(
 
     private var lastReportedSystemBars: List<Pair<NuxMachineShown, NuxMachineSystemBars?>> = emptyList()
 
+    private fun systemBarsChanged(shown: List<NuxMachinePresented>): Boolean =
+        shown.map { it.shown to it.systemBars } != lastReportedSystemBars
+
+    private fun recordDelivered(
+        shown: List<NuxMachinePresented>,
+        rows: List<NuxMachineHostRow>,
+    ): NuxMachineEdgeReport.Delivered {
+        lastReportedSystemBars = shown.map { it.shown to it.systemBars }
+        return NuxMachineEdgeReport.Delivered(shown = shown, rows = rows)
+    }
+
     private fun finishDelivery(rows: List<NuxieMachineEffectRow>, nowMillis: Long) {
         val hostRows = mutableListOf<NuxMachineHostRow>()
         applyEffectRows(rows, nowMillis, hostRows)
         if (faulted != null) return
         val shown = session.readPresented()
-        lastReportedSystemBars = shown.map { it.shown to it.systemBars }
         reconcilePagesAndAssets(shown, hostRows)
         if (faulted != null) return
         val isTerminal = hostRows.any { it is NuxMachineHostRow.End }
@@ -2899,7 +2907,7 @@ internal class NuxMachineEdge(
         pruneRetiredServerCallsLocked()
         markAllPagesDirty()
         flushPendingAssetDispatches()
-        val report = NuxMachineEdgeReport.Delivered(shown = shown, rows = hostRows)
+        val report = recordDelivered(shown = shown, rows = hostRows)
         if (isTerminal && persistResult != null) {
             pendingTerminalDelivery = PendingTerminalDelivery(
                 persistResult = persistResult,
@@ -4048,8 +4056,9 @@ internal class NuxMachineEdge(
             if (faulted == null) {
                 markAllPagesDirty()
                 flushPendingAssetDispatches()
-                if (hostRows.isNotEmpty() || pages.size != previousOpenCount) {
-                    emitUiCallback { onReport(NuxMachineEdgeReport.Delivered(shown = shown, rows = hostRows)) }
+                if (hostRows.isNotEmpty() || pages.size != previousOpenCount || systemBarsChanged(shown)) {
+                    val report = recordDelivered(shown = shown, rows = hostRows)
+                    emitUiCallback { onReport(report) }
                 }
                 if (pages.isNotEmpty()) {
                     emitUiCallback { onNeedsFrame() }
