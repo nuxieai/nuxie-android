@@ -1,6 +1,11 @@
 package ai.nuxie.sdk.nux
 
 import android.app.Activity
+import android.graphics.Color
+import android.os.Build
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.core.view.WindowInsetsControllerCompat
 import org.junit.Assert.assertEquals
@@ -11,6 +16,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 class AndroidSystemBarsControllerTest {
@@ -244,5 +250,195 @@ class AndroidSystemBarsControllerTest {
         assertTrue(controller.isAppearanceLightStatusBars)
         assertTrue(controller.isAppearanceLightNavigationBars)
         host.onReleased()
+    }
+
+    @Test
+    @Suppress("DEPRECATION")
+    fun modalDialogAppliesEdgeToEdgeFlagsForCoverAndSheet() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val host = AndroidNuxSegmentHost(
+            activity = activity,
+            presentationMode = NuxMachinePresentationMode.NATIVE_MODALS,
+        )
+
+        val cover = presented(
+            instance = 20L,
+            route = "cover",
+            presentation = NuxMachinePresentation.COVER,
+            systemBars = NuxMachineSystemBars(
+                statusLightInk = true,
+                statusVisible = true,
+                homeLightInk = true,
+                homeAutoHide = false,
+            ),
+        )
+        host.present(listOf(cover), over = null) {}
+        val coverWindow = host.segmentDialog(cover.shown)!!.window!!
+        assertTrue(
+            "Cover dialog must draw system bar backgrounds",
+            (coverWindow.attributes.flags and WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS) != 0,
+        )
+        assertEquals(Color.TRANSPARENT, coverWindow.statusBarColor)
+        assertEquals(Color.TRANSPARENT, coverWindow.navigationBarColor)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            assertEquals(0, coverWindow.attributes.fitInsetsTypes)
+        }
+
+        val sheet = presented(
+            instance = 21L,
+            route = "sheet",
+            presentation = NuxMachinePresentation.SHEET,
+            systemBars = NuxMachineSystemBars(
+                statusLightInk = false,
+                statusVisible = true,
+                homeLightInk = false,
+                homeAutoHide = false,
+            ),
+        )
+        host.present(listOf(sheet), over = cover.shown) {}
+        val sheetWindow = host.segmentDialog(sheet.shown)!!.window!!
+        assertTrue(
+            "Sheet dialog must draw system bar backgrounds",
+            (sheetWindow.attributes.flags and WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS) != 0,
+        )
+        assertEquals(Color.TRANSPARENT, sheetWindow.navigationBarColor)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            assertEquals(WindowInsets.Type.statusBars(), sheetWindow.attributes.fitInsetsTypes)
+        }
+        host.onReleased()
+    }
+
+    @Test
+    fun modalDialogRestoresBaselineWhenLoadingShellCoversPage() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val host = AndroidNuxSegmentHost(
+            activity = activity,
+            presentationMode = NuxMachinePresentationMode.NATIVE_MODALS,
+        )
+
+        val cover = presented(
+            instance = 30L,
+            route = "paywall",
+            presentation = NuxMachinePresentation.COVER,
+            systemBars = NuxMachineSystemBars(
+                statusLightInk = false,
+                statusVisible = true,
+                homeLightInk = false,
+                homeAutoHide = false,
+            ),
+        )
+        host.present(listOf(cover), over = null) {}
+        val dialogWindow = host.segmentDialog(cover.shown)!!.window!!
+        val controller = WindowInsetsControllerCompat(dialogWindow, dialogWindow.decorView)
+        assertTrue(controller.isAppearanceLightStatusBars)
+        assertTrue(controller.isAppearanceLightNavigationBars)
+
+        // Loading shell takes over the modal dialog -> baseline restored (default false on fresh dialog).
+        host.updateAssets(NuxMachineAssets.Waiting(listOf("hero.png")))
+        assertFalse(controller.isAppearanceLightStatusBars)
+        assertFalse(controller.isAppearanceLightNavigationBars)
+
+        // Ready re-applies the page's bars.
+        host.updateAssets(NuxMachineAssets.Ready)
+        assertTrue(controller.isAppearanceLightStatusBars)
+        assertTrue(controller.isAppearanceLightNavigationBars)
+        host.onReleased()
+    }
+
+    @Test
+    fun multipleInlineHostsCoordinateActivityWindowOwnership() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val window = activity.window
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.isAppearanceLightStatusBars = true
+        controller.isAppearanceLightNavigationBars = true
+
+        val rootContainer = FrameLayout(activity)
+        val containerA = FrameLayout(activity)
+        val containerB = FrameLayout(activity)
+        rootContainer.addView(containerA)
+        rootContainer.addView(containerB)
+        activity.setContentView(rootContainer)
+
+        val hostA = AndroidNuxSegmentHost(
+            activity = activity,
+            inlineContainer = containerA,
+            presentationMode = NuxMachinePresentationMode.INLINE_ONLY,
+        )
+        val hostB = AndroidNuxSegmentHost(
+            activity = activity,
+            inlineContainer = containerB,
+            presentationMode = NuxMachinePresentationMode.INLINE_ONLY,
+        )
+
+        val pageA = presented(
+            instance = 40L,
+            route = "a",
+            presentation = NuxMachinePresentation.COVER,
+            systemBars = NuxMachineSystemBars(
+                statusLightInk = true,
+                statusVisible = true,
+                homeLightInk = false,
+                homeAutoHide = false,
+            ),
+        )
+        val pageB = presented(
+            instance = 41L,
+            route = "b",
+            presentation = NuxMachinePresentation.COVER,
+            systemBars = NuxMachineSystemBars(
+                statusLightInk = false,
+                statusVisible = true,
+                homeLightInk = true,
+                homeAutoHide = false,
+            ),
+        )
+
+        hostA.present(listOf(pageA), over = null) {}
+        assertFalse(controller.isAppearanceLightStatusBars)
+        assertTrue(controller.isAppearanceLightNavigationBars)
+
+        // Second inline host on the same Activity window takes precedence.
+        hostB.present(listOf(pageB), over = null) {}
+        assertTrue(controller.isAppearanceLightStatusBars)
+        assertFalse(controller.isAppearanceLightNavigationBars)
+
+        // Dismissing hostB restores hostA's bars rather than clobbering back to Activity baseline.
+        hostB.dismiss(pageB.shown, animated = false) {}
+        assertFalse(controller.isAppearanceLightStatusBars)
+        assertTrue(controller.isAppearanceLightNavigationBars)
+
+        // Dismissing hostA restores the original Activity baseline.
+        hostA.dismiss(pageA.shown, animated = false) {}
+        assertTrue(controller.isAppearanceLightStatusBars)
+        assertTrue(controller.isAppearanceLightNavigationBars)
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.Q])
+    @Suppress("DEPRECATION")
+    fun inlineRestorePreservesLegacyWindowFlags() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val window = activity.window
+        window.addFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS)
+        val expectedVis = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+        window.decorView.systemUiVisibility = expectedVis
+
+        val snapshot = AndroidSystemBarsController.capture(window)
+        window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS)
+        window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        window.decorView.systemUiVisibility = 0
+
+        AndroidSystemBarsController.restore(window, snapshot)
+        assertTrue(
+            "FLAG_TRANSLUCENT_STATUS must be restored",
+            (window.attributes.flags and WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS) != 0,
+        )
+        assertEquals(
+            "FLAG_FULLSCREEN must be cleared back to baseline",
+            0,
+            window.attributes.flags and WindowManager.LayoutParams.FLAG_FULLSCREEN,
+        )
+        assertEquals(expectedVis, window.decorView.systemUiVisibility)
     }
 }
