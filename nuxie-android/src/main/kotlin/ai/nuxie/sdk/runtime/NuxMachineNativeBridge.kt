@@ -306,6 +306,7 @@ internal object NuxMachineNativeBridge {
     external fun nativeSceneRecordsEmpty(handle: Long, statusOut: IntArray): Boolean
     external fun nativeSceneArtboard(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Int
     external fun nativeSceneCanvas(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Int
+    external fun nativeSceneSystemBars(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Int
     external fun nativeSceneAssets(handle: Long, statusOut: IntArray): Array<NativeMachineSceneAsset>?
     external fun nativeSceneScreenAssets(
         handle: Long,

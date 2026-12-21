@@ -24,6 +24,7 @@ import ai.nuxie.sdk.nux.NuxMachineSessionFactory
 import ai.nuxie.sdk.nux.NuxMachineShown
 import ai.nuxie.sdk.nux.NuxMachineSwipeGesture
 import ai.nuxie.sdk.nux.NuxMachineSwipeWould
+import ai.nuxie.sdk.nux.NuxMachineSystemBars
 import ai.nuxie.sdk.nux.NuxMachineTold
 import ai.nuxie.sdk.nux.NuxMachineTrack
 import ai.nuxie.sdk.nux.NuxMachineValue
@@ -289,6 +290,10 @@ internal interface NuxMachineNativeApi {
     }
     fun sceneArtboard(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Int
     fun sceneCanvas(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Int
+    fun sceneSystemBars(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Int {
+        statusOut[0] = NUX_MACHINE_JNI_UNAVAILABLE
+        return -1
+    }
     fun sceneAssets(handle: Long, statusOut: IntArray): Array<NativeMachineSceneAsset>?
     fun sceneScreenAssets(
         handle: Long,
@@ -764,6 +769,9 @@ internal object JniNuxMachineNativeApi : NuxMachineNativeApi {
 
     override fun sceneCanvas(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Int =
         NuxMachineNativeBridge.nativeSceneCanvas(handle, journey, instance, statusOut)
+
+    override fun sceneSystemBars(handle: Long, journey: Long, instance: Long, statusOut: IntArray): Int =
+        NuxMachineNativeBridge.nativeSceneSystemBars(handle, journey, instance, statusOut)
 
     override fun sceneAssets(handle: Long, statusOut: IntArray): Array<NativeMachineSceneAsset>? =
         NuxMachineNativeBridge.nativeSceneAssets(handle, statusOut)
@@ -1940,7 +1948,10 @@ internal class NuxMachineNativeSession internal constructor(
         val status = intArrayOf(NUX_MACHINE_OK)
         val raw = api.readPresented(requireHandle(), status)
         checkStatus(status[0], "readPresented")
-        return raw.orEmpty().map { it.toPresented() }
+        return raw.orEmpty().map { item ->
+            val presented = item.toPresented()
+            presented.copy(systemBars = sceneSystemBars(presented.shown))
+        }
     }
 
     fun sceneRecords(): ByteArray {
@@ -1970,6 +1981,24 @@ internal class NuxMachineNativeSession internal constructor(
         if (status[0] == NUX_MACHINE_UNKNOWN_INSTANCE) return 0
         checkStatus(status[0], "sceneCanvas")
         return argb
+    }
+
+    fun sceneSystemBars(shown: NuxMachineShown): NuxMachineSystemBars? {
+        val status = intArrayOf(NUX_MACHINE_OK)
+        val mask = api.sceneSystemBars(requireHandle(), shown.journey, shown.instance, status)
+        if (status[0] == NUX_MACHINE_JNI_UNAVAILABLE ||
+            status[0] == NUX_MACHINE_UNKNOWN_INSTANCE ||
+            status[0] != NUX_MACHINE_OK ||
+            mask < 0
+        ) {
+            return null
+        }
+        return NuxMachineSystemBars(
+            statusLightInk = (mask and 1) != 0,
+            statusVisible = (mask and 2) != 0,
+            homeLightInk = (mask and 4) != 0,
+            homeAutoHide = (mask and 8) != 0,
+        )
     }
 
     fun sceneAssets(): List<NuxieMachineSceneAsset> {

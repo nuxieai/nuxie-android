@@ -70,6 +70,18 @@ internal sealed class NuxMachineAssets {
     data class Failed(val failures: List<NuxMachineAssetFailure>) : NuxMachineAssets()
 }
 
+/** Resolved status bar and home/navigation bar appearance for a presented screen. */
+internal data class NuxMachineSystemBars(
+    /** `true` => white/light status-bar icons (`isAppearanceLightStatusBars = false`). */
+    val statusLightInk: Boolean,
+    /** `true` => status bar visible; `false` => status bar hidden. */
+    val statusVisible: Boolean = true,
+    /** `true` => white/light navigation-bar icons (`isAppearanceLightNavigationBars = false`). */
+    val homeLightInk: Boolean = false,
+    /** `true` => navigation bar hidden with transient swipe reveal. */
+    val homeAutoHide: Boolean = false,
+)
+
 /** One presentation entry in the stack reported by the edge, bottom first. */
 internal data class NuxMachinePresented(
     val shown: NuxMachineShown,
@@ -79,6 +91,7 @@ internal data class NuxMachinePresented(
     val swipeDown: NuxMachineSwipeWould? = null,
     val swipeBack: NuxMachineSwipeWould? = null,
     val page: NuxMachineShown = shown,
+    val systemBars: NuxMachineSystemBars? = null,
 ) {
     /** Whether this presentation is a native page's own bottom entry (not an in-page row). */
     val isPage: Boolean
