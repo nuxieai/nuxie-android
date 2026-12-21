@@ -86,7 +86,8 @@ internal object AndroidSystemBarsController {
         val layoutInDisplayCutoutMode: Int,
     )
 
-    private class InlineWindowOwnership(val baseline: Snapshot) {
+    private class InlineWindowOwnership {
+        var baseline: Snapshot? = null
         val owners = ArrayList<Pair<Any, NuxMachineSystemBars?>>()
     }
 
@@ -256,39 +257,34 @@ internal object AndroidSystemBarsController {
     }
 
     /**
-     * Claims or updates inline bar ownership for [owner] on [window]. Passing `null`
-     * suspends [owner]'s bars (e.g., while a loading shell is visible) without
-     * changing its stack position among sibling inline hosts.
+     * Claims, reserves, or updates inline bar ownership for [owner] on [window].
+     * Passing `null` registers or suspends [owner]'s bars (e.g., during initial or
+     * subsequent loading) without touching [window] until an active owner exists,
+     * preserving stack order across sibling inline hosts.
      */
     fun updateInline(window: Window, owner: Any, bars: NuxMachineSystemBars?) {
-        val existingState = inlineOwnership[window]
-        if (existingState == null) {
-            if (bars == null) return
-            val state = InlineWindowOwnership(capture(window))
-            state.owners.add(owner to bars)
-            inlineOwnership[window] = state
-            apply(window, bars, isSheet = false)
-            return
-        }
-        val existingIdx = existingState.owners.indexOfFirst { it.first === owner }
+        val state = inlineOwnership.getOrPut(window) { InlineWindowOwnership() }
+        val existingIdx = state.owners.indexOfFirst { it.first === owner }
         if (existingIdx >= 0) {
-            existingState.owners[existingIdx] = owner to bars
+            state.owners[existingIdx] = owner to bars
         } else {
-            if (bars == null) return
-            existingState.owners.add(owner to bars)
+            state.owners.add(owner to bars)
         }
-        val topActive = existingState.owners.lastOrNull { it.second != null }?.second
+        val topActive = state.owners.lastOrNull { it.second != null }?.second
         if (topActive != null) {
+            if (state.baseline == null) {
+                state.baseline = capture(window)
+            }
             apply(window, topActive, isSheet = false)
         } else {
-            restore(window, existingState.baseline)
+            state.baseline?.let { restore(window, it) }
         }
     }
 
     /**
      * Releases inline bar ownership for [owner] on [window]. Releasing a non-top
      * owner leaves the active top owner untouched; releasing the last owner
-     * restores the Activity's original pre-experience baseline.
+     * restores the Activity's original pre-experience baseline if it was modified.
      */
     fun releaseInline(window: Window, owner: Any) {
         val state = inlineOwnership[window] ?: return
@@ -297,13 +293,13 @@ internal object AndroidSystemBarsController {
         state.owners.removeAt(idx)
         if (state.owners.isEmpty()) {
             inlineOwnership.remove(window)
-            restore(window, state.baseline)
+            state.baseline?.let { restore(window, it) }
         } else {
             val topActive = state.owners.lastOrNull { it.second != null }?.second
             if (topActive != null) {
                 apply(window, topActive, isSheet = false)
             } else {
-                restore(window, state.baseline)
+                state.baseline?.let { restore(window, it) }
             }
         }
     }
@@ -2718,25 +2714,28 @@ internal class AndroidNuxSegmentHost(
         val topInline = segments.values.lastOrNull { it.isInline } ?: return
         val rawBars = topInline.pages.lastOrNull()?.activeWindowSystemBars
         if (hasDialogSegments) {
-            // Coordinate bar visibility with a sheet presented over an inline host.
-            if (activeSheetOverride != null && rawBars != null && inlineWindowClaimed === win) {
-                AndroidSystemBarsController.updateInline(
-                    win,
-                    this,
-                    rawBars.copy(
-                        statusVisible = true,
-                        homeAutoHide = activeSheetOverride.homeAutoHide,
-                    ),
-                )
+            // Coordinate bar visibility with a sheet presented over an inline host,
+            // and suspend inline ownership if the underlying page enters loading.
+            if (inlineWindowClaimed === win) {
+                if (rawBars == null) {
+                    AndroidSystemBarsController.updateInline(win, this, null)
+                } else if (activeSheetOverride != null) {
+                    AndroidSystemBarsController.updateInline(
+                        win,
+                        this,
+                        rawBars.copy(
+                            statusVisible = true,
+                            homeAutoHide = activeSheetOverride.homeAutoHide,
+                        ),
+                    )
+                }
             }
             return
         }
         if (inlineWindowClaimed != null && inlineWindowClaimed !== win) {
             restoreHostWindowSystemBars()
         }
-        if (rawBars != null) {
-            inlineWindowClaimed = win
-        }
+        inlineWindowClaimed = win
         AndroidSystemBarsController.updateInline(win, this, rawBars)
     }
 
