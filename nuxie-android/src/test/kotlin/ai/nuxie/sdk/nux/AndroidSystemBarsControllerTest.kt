@@ -441,4 +441,133 @@ class AndroidSystemBarsControllerTest {
         )
         assertEquals(expectedVis, window.decorView.systemUiVisibility)
     }
+
+    @Test
+    @Suppress("DEPRECATION")
+    fun modalDialogPreservesDefaultLayoutWhenSystemBarsAreAbsent() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val host = AndroidNuxSegmentHost(
+            activity = activity,
+            presentationMode = NuxMachinePresentationMode.NATIVE_MODALS,
+        )
+
+        val cover = presented(
+            instance = 50L,
+            route = "legacy-runtime",
+            presentation = NuxMachinePresentation.COVER,
+            systemBars = null,
+        )
+        host.present(listOf(cover), over = null) {}
+        val coverWindow = host.segmentDialog(cover.shown)!!.window!!
+        assertEquals(
+            "Modal without authored systemBars must not force FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS",
+            0,
+            coverWindow.attributes.flags and WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS,
+        )
+        host.onReleased()
+    }
+
+    @Test
+    fun backgroundInlineHostLoadingCycleDoesNotStealWindowOwnership() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val window = activity.window
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.isAppearanceLightStatusBars = true
+        controller.isAppearanceLightNavigationBars = true
+
+        val rootContainer = FrameLayout(activity)
+        val containerA = FrameLayout(activity)
+        val containerB = FrameLayout(activity)
+        rootContainer.addView(containerA)
+        rootContainer.addView(containerB)
+        activity.setContentView(rootContainer)
+
+        val hostA = AndroidNuxSegmentHost(
+            activity = activity,
+            inlineContainer = containerA,
+            presentationMode = NuxMachinePresentationMode.INLINE_ONLY,
+        )
+        val hostB = AndroidNuxSegmentHost(
+            activity = activity,
+            inlineContainer = containerB,
+            presentationMode = NuxMachinePresentationMode.INLINE_ONLY,
+        )
+
+        val pageA = presented(
+            instance = 60L,
+            route = "a",
+            presentation = NuxMachinePresentation.COVER,
+            systemBars = NuxMachineSystemBars(
+                statusLightInk = true,
+                statusVisible = true,
+                homeLightInk = false,
+                homeAutoHide = false,
+            ),
+        )
+        val pageB = presented(
+            instance = 61L,
+            route = "b",
+            presentation = NuxMachinePresentation.COVER,
+            systemBars = NuxMachineSystemBars(
+                statusLightInk = false,
+                statusVisible = true,
+                homeLightInk = true,
+                homeAutoHide = false,
+            ),
+        )
+
+        hostA.present(listOf(pageA), over = null) {}
+        hostB.present(listOf(pageB), over = null) {}
+        assertTrue(controller.isAppearanceLightStatusBars)
+        assertFalse(controller.isAppearanceLightNavigationBars)
+
+        // Background hostA cycles through Waiting -> Ready: hostB must remain active owner.
+        hostA.updateAssets(NuxMachineAssets.Waiting(listOf("bg.png")))
+        assertTrue(controller.isAppearanceLightStatusBars)
+        assertFalse(controller.isAppearanceLightNavigationBars)
+        hostA.updateAssets(NuxMachineAssets.Ready)
+        assertTrue(controller.isAppearanceLightStatusBars)
+        assertFalse(controller.isAppearanceLightNavigationBars)
+
+        // Dismissing hostB now cleanly exposes hostA's bars.
+        hostB.dismiss(pageB.shown, animated = false) {}
+        assertFalse(controller.isAppearanceLightStatusBars)
+        assertTrue(controller.isAppearanceLightNavigationBars)
+        hostA.onReleased()
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.R])
+    @Suppress("DEPRECATION")
+    fun inlineRestorePreservesLegacyImmersiveBitsOnApi30() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val window = activity.window
+        val expectedVis = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN
+        window.decorView.systemUiVisibility = expectedVis
+
+        val snapshot = AndroidSystemBarsController.capture(window)
+        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_IMMERSIVE
+
+        AndroidSystemBarsController.restore(window, snapshot)
+        assertEquals(expectedVis, window.decorView.systemUiVisibility)
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.M])
+    @Suppress("DEPRECATION")
+    fun modalUsesDarkNavigationScrimFallbackBeforeApi26WhenDarkIconsRequested() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val window = activity.window
+        AndroidSystemBarsController.applyModalEdgeToEdge(
+            window = window,
+            bars = NuxMachineSystemBars(
+                statusLightInk = false,
+                statusVisible = true,
+                homeLightInk = false,
+                homeAutoHide = false,
+            ),
+            isSheet = false,
+        )
+        assertEquals(Color.argb(0x99, 0x00, 0x00, 0x00), window.navigationBarColor)
+    }
 }
