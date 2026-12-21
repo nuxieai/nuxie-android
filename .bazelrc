@@ -4,11 +4,11 @@ common --enable_bzlmod
 startup --host_jvm_args=-Xmx1536m
 startup --host_jvm_args=-XX:+UseParallelGC
 build --downloader_config=scripts/bazel/downloader.cfg
-build --host_jvmopt=-Xmx1024m
+build --host_jvmopt=-Xmx2048m
 build --host_jvmopt=-XX:MaxMetaspaceSize=512m
 build --host_jvmopt=-XX:+UseParallelGC
 build --worker_max_instances==1
-build --experimental_total_worker_memory_limit_mb=1536
+build --experimental_total_worker_memory_limit_mb=2560
 build --experimental_worker_metrics_poll_interval=2s
 build --java_language_version=17
 build --tool_java_language_version=21
