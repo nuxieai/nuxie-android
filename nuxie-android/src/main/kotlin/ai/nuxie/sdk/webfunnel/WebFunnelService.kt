@@ -40,7 +40,8 @@ import kotlin.coroutines.coroutineContext
 internal class WebFunnelService(
     private val coreInstanceId: UUID = UUID.randomUUID(),
     private val api: WebFunnelApiClient,
-    private val syncCoordinator: SyncCoordinator,
+    @Volatile
+    private var syncCoordinator: SyncCoordinator,
     private val features: FeatureService,
     private val identity: IdentityService,
     private val scope: CoroutineScope,
@@ -55,6 +56,9 @@ internal class WebFunnelService(
         { _, _, _, _, _ -> },
     private val onWebSurfaceReturn: suspend (NuxWebSurfaceReturn) -> Unit = {},
 ) {
+    fun rebindSyncCoordinator(newCoordinator: SyncCoordinator) {
+        syncCoordinator = newCoordinator
+    }
     private data class PendingWebSession(
         val sessionId: String,
         val authoredExperienceId: String?,

@@ -4,6 +4,7 @@ import ai.nuxie.sdk.logging.NuxieLog
 import ai.nuxie.sdk.nux.NuxPinnedPublicKey
 import ai.nuxie.sdk.nux.NuxPublication
 import ai.nuxie.sdk.nux.NuxSignatureEnvelope
+import ai.nuxie.sdk.preview.SyncPreviewCommandMetadata
 import java.net.URI
 import java.net.URL
 import java.security.SecureRandom
@@ -1332,6 +1333,7 @@ internal data class SyncResponse(
     val home: String? = null,
     val assetBaseUrl: String? = null,
     val blobs: Map<String, SyncInlineBlob>? = null,
+    val previewMetadata: SyncPreviewCommandMetadata? = null,
 ) {
     val homeUrl: URL?
         get() = home?.let(SyncEndpoints::validatedOrigin)
@@ -1388,6 +1390,7 @@ internal data class SyncResponse(
                 home = SyncJsonCodec.optionalString(obj, "home"),
                 assetBaseUrl = SyncJsonCodec.optionalString(obj, "asset_base_url"),
                 blobs = blobs,
+                previewMetadata = SyncPreviewCommandMetadata.fromJsonOrNull(obj),
             )
         }
     }
@@ -1600,11 +1603,15 @@ internal data class SyncCallResponse(
 
 internal data class SyncWaitResponse(
     val changed: Boolean,
+    val previewMetadata: SyncPreviewCommandMetadata? = null,
 ) {
     companion object {
         fun fromJson(element: JsonElement): SyncWaitResponse {
             val obj = SyncJsonCodec.requireObject(element, "waitResponse")
-            return SyncWaitResponse(changed = SyncJsonCodec.requireBoolean(obj, "changed"))
+            return SyncWaitResponse(
+                changed = SyncJsonCodec.requireBoolean(obj, "changed"),
+                previewMetadata = SyncPreviewCommandMetadata.fromJsonOrNull(obj),
+            )
         }
     }
 }

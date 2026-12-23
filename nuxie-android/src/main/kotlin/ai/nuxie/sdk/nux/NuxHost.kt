@@ -198,6 +198,7 @@ internal class NuxHost(
         val person: Long,
         var phase: RecordPhase,
         val offeredCopyIdentity: NuxDevice.CopyIdentity? = null,
+        val isPreviewShow: Boolean = false,
     ) {
         val fromCopy: Boolean = (phase as? RecordPhase.Queued)?.beginning is NuxRecordStart.Copy
         var presenter: NuxRecordPresenter? = null
@@ -353,6 +354,7 @@ internal class NuxHost(
     private var tracks: NuxTracks? = null
     private var activeDisk: NuxDisk? = null
     private var mediaScheduler: NuxMediaScheduler? = null
+    private var pendingPreviewShowExperienceId: String? = null
 
     @Volatile
     var recordsStarted: Int = 0
@@ -524,6 +526,7 @@ internal class NuxHost(
                 catalogIncomplete = false
                 catalogProvisional = false
                 retainedOmittedFiles.clear()
+                pendingPreviewShowExperienceId = null
                 wanted = Wanted.Withdrawn
                 endingAll = true
             }
@@ -603,6 +606,26 @@ internal class NuxHost(
         }
     }
 
+    override suspend fun showPreviewExperience(experienceId: String): Boolean = withContext(actorDispatcher) {
+        val trimmed = experienceId.trim()
+        if (trimmed.isEmpty() || services == null) return@withContext false
+
+        // Dismiss any currently presented Experience so the pushed preview Experience can take the screen.
+        val presented = records.filter { !it.closing && it.presenter?.screenClaim?.showing == true }
+        for (record in presented) {
+            close(record)
+        }
+        // Close any existing record for the same Experience so a fresh push_seq re-presents cleanly.
+        val existingSame = records.filter { !it.closing && it.id == trimmed }
+        for (record in existingSame) {
+            close(record)
+        }
+
+        pendingPreviewShowExperienceId = trimmed
+        settle()
+        true
+    }
+
     override suspend fun handleWebSurfaceReturn(webReturn: NuxWebSurfaceReturn) = withContext(actorDispatcher) {
         val candidates = records.filter { record ->
             !record.closing &&
@@ -677,6 +700,7 @@ internal class NuxHost(
         admission = 0L
         offers.clear()
         readinessDeferredOffers.clear()
+        pendingPreviewShowExperienceId = null
         refusals.clear()
         connectionHandle?.stop()
         connectionHandle = null
@@ -836,6 +860,7 @@ internal class NuxHost(
         if (endingAll) {
             endingAll = false
             readinessDeferredOffers.clear()
+            pendingPreviewShowExperienceId = null
             for (record in records) {
                 if (!record.closing) close(record)
             }
@@ -941,6 +966,7 @@ internal class NuxHost(
         offers.addAll(waiting)
 
         openDevices(activeServices)
+        tryEnqueuePendingPreviewShow()
         reconcileReadinessDeferredOffers(activeServices)
 
         for (record in records) {
@@ -1026,9 +1052,34 @@ internal class NuxHost(
         }
     }
 
+    private fun tryEnqueuePendingPreviewShow() {
+        val targetId = pendingPreviewShowExperienceId ?: return
+        val currentWanted = wanted
+        if (currentWanted !is Wanted.ListedPublications || currentWanted.person != here) return
+        val listedPerson = currentWanted.person
+        val listing = openListings().firstOrNull { it.id == targetId } ?: return
+        val opened = listing.opened ?: return
+        val runningSame = records.firstOrNull { !it.closing && it.id == targetId }
+        if (runningSame != null) {
+            close(runningSame)
+            settleAgain = true
+            return
+        }
+        val startEventName = opened.starts.firstOrNull() ?: PREVIEW_SHOW_EVENT_NAME
+        pendingPreviewShowExperienceId = null
+        records.add(
+            NuxRecord(
+                experience = listing,
+                person = listedPerson,
+                phase = RecordPhase.Queued(NuxRecordStart.Event(startEventName, emptyMap())),
+                isPreviewShow = true,
+            ),
+        )
+    }
+
     private fun parkReadinessDeferredRecords(activeServices: NuxExperienceServices) {
         val toPark = records.filter { record ->
-            if (record.closing) return@filter false
+            if (record.closing || record.isPreviewShow) return@filter false
             val event = (record.phase as? RecordPhase.Queued)?.beginning as? NuxRecordStart.Event
                 ?: return@filter false
             isReadinessDeferredEvent(record.experience, record.person, event.name)
@@ -1120,6 +1171,9 @@ internal class NuxHost(
 
     private fun canStartQueuedRecord(record: NuxRecord): Boolean {
         if (record.waitingForForegroundPresenter) return false
+        if (record.isPreviewShow) {
+            return record.experience.opened != null
+        }
         val device = devices[record.kept] ?: return true
         val opened = record.experience.opened ?: return false
         val queued = record.phase as? RecordPhase.Queued ?: return false
@@ -1337,7 +1391,8 @@ internal class NuxHost(
         val eventStart = if (offered == null) queued.beginning as? NuxRecordStart.Event else null
         val requiresServerGate = eventStart?.let { opened.requiresServerGateFor(it.name) }
             ?: opened.requiresServerGate
-        val needsServerRevalidation = eventStart != null &&
+        val needsServerRevalidation = !record.isPreviewShow &&
+            eventStart != null &&
             device.hasDeviceSync &&
             (requiresServerGate || device.awaitingPriorStartReconciliation)
         val admissionRevokedDuringStart = AtomicBoolean(false)
@@ -2424,6 +2479,7 @@ internal class NuxHost(
 
     companion object {
         private const val LOG_TAG = "NuxHost"
+        private const val PREVIEW_SHOW_EVENT_NAME = "\$preview_show"
         const val DEFAULT_LAUNCH_ASK_WAIT_MILLIS: Long = 1_000L
     }
 }

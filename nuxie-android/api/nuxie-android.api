@@ -2370,15 +2370,21 @@ public final class ai/nuxie/sdk/LogLevel : java/lang/Enum {
 
 public final class ai/nuxie/sdk/Nuxie {
 	public static final field INSTANCE Lai/nuxie/sdk/Nuxie;
+	public final fun canHandlePreviewUri (Landroid/net/Uri;)Z
+	public final fun canHandlePreviewUrl (Ljava/lang/String;)Z
 	public final fun canHandleWebClaimUri (Landroid/net/Uri;Ljava/lang/String;)Z
 	public static synthetic fun canHandleWebClaimUri$default (Lai/nuxie/sdk/Nuxie;Landroid/net/Uri;Ljava/lang/String;ILjava/lang/Object;)Z
 	public final fun canHandleWebClaimUrl (Ljava/lang/String;Ljava/lang/String;)Z
 	public static synthetic fun canHandleWebClaimUrl$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Z
 	public final fun dismiss (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun exitPreviewSession (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun getActivePreviewSession ()Lai/nuxie/sdk/preview/PreviewSession;
 	public final fun getAnonymousId ()Ljava/lang/String;
 	public final fun getDistinctId ()Ljava/lang/String;
 	public final fun getFeatures ()Lai/nuxie/sdk/features/FeatureInfo;
 	public final fun getListener ()Lai/nuxie/sdk/NuxieListener;
+	public final fun getPreviewSessionState ()Lkotlinx/coroutines/flow/StateFlow;
+	public final fun getRuntimeMode ()Lai/nuxie/sdk/NuxieRuntimeMode;
 	public final fun getVersion ()Ljava/lang/String;
 	public final fun getWebSessionStatus (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun handleDeepLink (Landroid/net/Uri;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
@@ -2387,6 +2393,12 @@ public final class ai/nuxie/sdk/Nuxie {
 	public static synthetic fun handleDeepLink$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 	public final fun handleIntent (Landroid/content/Intent;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static synthetic fun handleIntent$default (Lai/nuxie/sdk/Nuxie;Landroid/content/Intent;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun handlePreviewIntent (Landroid/content/Intent;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun handlePreviewIntent$default (Lai/nuxie/sdk/Nuxie;Landroid/content/Intent;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun handlePreviewUri (Landroid/net/Uri;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun handlePreviewUri$default (Lai/nuxie/sdk/Nuxie;Landroid/net/Uri;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun handlePreviewUrl (Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun handlePreviewUrl$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 	public final fun hasFeature (Ljava/lang/String;IZLkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static synthetic fun hasFeature$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;IZLkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 	public final fun identify (Ljava/lang/String;Ljava/util/Map;Ljava/util/Map;)V
@@ -2405,7 +2417,10 @@ public final class ai/nuxie/sdk/Nuxie {
 	public final fun redeemWebClaim (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static synthetic fun redeemWebClaim$default (Lai/nuxie/sdk/Nuxie;Landroid/net/Uri;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 	public final fun refreshFeatures (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun refreshPreviewSession (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun reset (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun resetPreviewSession (ZLkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun resetPreviewSession$default (Lai/nuxie/sdk/Nuxie;ZLkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 	public final fun restorePurchases (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun setListener (Lai/nuxie/sdk/NuxieListener;)V
 	public final fun setPurchaseDelegate (Lai/nuxie/sdk/billing/NuxiePurchaseDelegate;)V
@@ -2415,6 +2430,8 @@ public final class ai/nuxie/sdk/Nuxie {
 	public final fun shutdownAndAwait (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun spendFeature (Ljava/lang/String;ILjava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static synthetic fun spendFeature$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;ILjava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun startPreviewSession (Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun startPreviewSession$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 	public final fun trigger (Ljava/lang/String;Ljava/util/Map;)V
 	public static synthetic fun trigger$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;Ljava/util/Map;ILjava/lang/Object;)V
 }
@@ -2427,6 +2444,7 @@ public final class ai/nuxie/sdk/NuxieConfiguration {
 	public final fun getHapticAdapter ()Lai/nuxie/nux/NuxHapticAdapter;
 	public final fun getHapticsEnabled ()Z
 	public final fun getLogLevel ()Lai/nuxie/sdk/LogLevel;
+	public final fun getPreviewOverlayEnabled ()Z
 	public final fun getPurchaseDelegate ()Lai/nuxie/sdk/billing/NuxiePurchaseDelegate;
 	public final fun getPurchaseHandlingMode ()Lai/nuxie/sdk/billing/PurchaseHandlingMode;
 	public final fun getRedactSensitiveData ()Z
@@ -2437,6 +2455,7 @@ public final class ai/nuxie/sdk/NuxieConfiguration {
 	public final fun setHapticAdapter (Lai/nuxie/nux/NuxHapticAdapter;)V
 	public final fun setHapticsEnabled (Z)V
 	public final fun setLogLevel (Lai/nuxie/sdk/LogLevel;)V
+	public final fun setPreviewOverlayEnabled (Z)V
 	public final fun setPurchaseDelegate (Lai/nuxie/sdk/billing/NuxiePurchaseDelegate;)V
 	public final fun setPurchaseHandlingMode (Lai/nuxie/sdk/billing/PurchaseHandlingMode;)V
 	public final fun setRedactSensitiveData (Z)V
@@ -2454,8 +2473,19 @@ public final class ai/nuxie/sdk/NuxieEnvironment : java/lang/Enum {
 public abstract interface class ai/nuxie/sdk/NuxieListener {
 	public fun featureAccessDidChange (Ljava/lang/String;Lai/nuxie/sdk/features/FeatureAccess;Lai/nuxie/sdk/features/FeatureAccess;)V
 	public abstract fun onAppActionRequested (Lai/nuxie/sdk/Nuxie;Lai/nuxie/sdk/AppAction;)V
+	public fun onPreviewExperienceRequested (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;I)V
+	public fun onPreviewSessionStateChanged (Lai/nuxie/sdk/Nuxie;Lai/nuxie/sdk/preview/PreviewSessionState;)V
 	public fun onWebClaimFailed (Lai/nuxie/sdk/Nuxie;Lai/nuxie/sdk/webfunnel/WebFunnelException;)V
 	public fun onWebClaimRedeemed (Lai/nuxie/sdk/Nuxie;Lai/nuxie/sdk/webfunnel/WebClaimRedemptionResult;)V
+}
+
+public final class ai/nuxie/sdk/NuxieRuntimeMode : java/lang/Enum {
+	public static final field PREVIEW_SESSION Lai/nuxie/sdk/NuxieRuntimeMode;
+	public static final field PRODUCTION Lai/nuxie/sdk/NuxieRuntimeMode;
+	public static final field STAGING Lai/nuxie/sdk/NuxieRuntimeMode;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/sdk/NuxieRuntimeMode;
+	public static fun values ()[Lai/nuxie/sdk/NuxieRuntimeMode;
 }
 
 public final class ai/nuxie/sdk/NuxieTestingOverrides {
@@ -2691,6 +2721,155 @@ public final class ai/nuxie/sdk/features/SpendResult {
 	public final fun getReason ()Ljava/lang/String;
 	public final fun getSpent ()Z
 	public final fun getUnlimited ()Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/preview/PreviewPinMode : java/lang/Enum {
+	public static final field Companion Lai/nuxie/sdk/preview/PreviewPinMode$Companion;
+	public static final field FOLLOW_HEAD Lai/nuxie/sdk/preview/PreviewPinMode;
+	public static final field PINNED Lai/nuxie/sdk/preview/PreviewPinMode;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getWireValue ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/sdk/preview/PreviewPinMode;
+	public static fun values ()[Lai/nuxie/sdk/preview/PreviewPinMode;
+}
+
+public final class ai/nuxie/sdk/preview/PreviewPinMode$Companion {
+	public final fun fromWire (Ljava/lang/String;)Lai/nuxie/sdk/preview/PreviewPinMode;
+}
+
+public final class ai/nuxie/sdk/preview/PreviewSession {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lai/nuxie/sdk/preview/PreviewPinMode;Ljava/lang/String;IJJLjava/lang/String;Ljava/lang/String;ILjava/lang/String;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component10 ()J
+	public final fun component11 ()Ljava/lang/String;
+	public final fun component12 ()Ljava/lang/String;
+	public final fun component13 ()I
+	public final fun component14 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()Ljava/lang/String;
+	public final fun component6 ()Lai/nuxie/sdk/preview/PreviewPinMode;
+	public final fun component7 ()Ljava/lang/String;
+	public final fun component8 ()I
+	public final fun component9 ()J
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lai/nuxie/sdk/preview/PreviewPinMode;Ljava/lang/String;IJJLjava/lang/String;Ljava/lang/String;ILjava/lang/String;)Lai/nuxie/sdk/preview/PreviewSession;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/preview/PreviewSession;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lai/nuxie/sdk/preview/PreviewPinMode;Ljava/lang/String;IJJLjava/lang/String;Ljava/lang/String;ILjava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/preview/PreviewSession;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBuildId ()Ljava/lang/String;
+	public final fun getClockOffsetSecs ()J
+	public final fun getDeviceName ()Ljava/lang/String;
+	public final fun getDisplayLabel ()Ljava/lang/String;
+	public final fun getDraftId ()Ljava/lang/String;
+	public final fun getDraftName ()Ljava/lang/String;
+	public final fun getDraftSlug ()Ljava/lang/String;
+	public final fun getExpiresAtMillis ()J
+	public final fun getInitialExperienceId ()Ljava/lang/String;
+	public final fun getLastPushedExperienceId ()Ljava/lang/String;
+	public final fun getNamespace ()Ljava/lang/String;
+	public final fun getPinMode ()Lai/nuxie/sdk/preview/PreviewPinMode;
+	public final fun getPushSeq ()I
+	public final fun getSessionId ()Ljava/lang/String;
+	public final fun getStateGeneration ()I
+	public final fun getTargetReleaseId ()Ljava/lang/String;
+	public fun hashCode ()I
+	public final fun isDraftPreview ()Z
+	public final fun isProductionPreview ()Z
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/preview/PreviewSessionEndedReason : java/lang/Enum {
+	public static final field Companion Lai/nuxie/sdk/preview/PreviewSessionEndedReason$Companion;
+	public static final field DRAFT_DISCARDED Lai/nuxie/sdk/preview/PreviewSessionEndedReason;
+	public static final field DRAFT_PUBLISHED Lai/nuxie/sdk/preview/PreviewSessionEndedReason;
+	public static final field EXPIRED Lai/nuxie/sdk/preview/PreviewSessionEndedReason;
+	public static final field PLATFORM_MISMATCH Lai/nuxie/sdk/preview/PreviewSessionEndedReason;
+	public static final field RELEASE_SUPERSEDED Lai/nuxie/sdk/preview/PreviewSessionEndedReason;
+	public static final field REVOKED Lai/nuxie/sdk/preview/PreviewSessionEndedReason;
+	public static final field UNKNOWN Lai/nuxie/sdk/preview/PreviewSessionEndedReason;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getHumanSummary ()Ljava/lang/String;
+	public final fun getWireValue ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/sdk/preview/PreviewSessionEndedReason;
+	public static fun values ()[Lai/nuxie/sdk/preview/PreviewSessionEndedReason;
+}
+
+public final class ai/nuxie/sdk/preview/PreviewSessionEndedReason$Companion {
+	public final fun fromWire (Ljava/lang/String;)Lai/nuxie/sdk/preview/PreviewSessionEndedReason;
+}
+
+public abstract class ai/nuxie/sdk/preview/PreviewSessionException : java/lang/Exception {
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/Throwable;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/Throwable;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun getMessage ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/preview/PreviewSessionException$DraftBuildRequired : ai/nuxie/sdk/preview/PreviewSessionException {
+	public fun <init> (Ljava/lang/String;)V
+}
+
+public final class ai/nuxie/sdk/preview/PreviewSessionException$Ended : ai/nuxie/sdk/preview/PreviewSessionException {
+	public fun <init> (Lai/nuxie/sdk/preview/PreviewSessionEndedReason;Ljava/lang/String;Ljava/lang/String;)V
+	public synthetic fun <init> (Lai/nuxie/sdk/preview/PreviewSessionEndedReason;Ljava/lang/String;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun getRawReason ()Ljava/lang/String;
+	public final fun getReason ()Lai/nuxie/sdk/preview/PreviewSessionEndedReason;
+}
+
+public final class ai/nuxie/sdk/preview/PreviewSessionException$InvalidBootstrapToken : ai/nuxie/sdk/preview/PreviewSessionException {
+	public fun <init> (Ljava/lang/String;)V
+}
+
+public final class ai/nuxie/sdk/preview/PreviewSessionException$NetworkError : ai/nuxie/sdk/preview/PreviewSessionException {
+	public fun <init> (Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Throwable;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Throwable;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun getStatusCode ()Ljava/lang/Integer;
+}
+
+public final class ai/nuxie/sdk/preview/PreviewSessionException$NotActive : ai/nuxie/sdk/preview/PreviewSessionException {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class ai/nuxie/sdk/preview/PreviewSessionException$OverrideDisabled : ai/nuxie/sdk/preview/PreviewSessionException {
+	public fun <init> (Ljava/lang/String;)V
+}
+
+public abstract class ai/nuxie/sdk/preview/PreviewSessionState {
+}
+
+public final class ai/nuxie/sdk/preview/PreviewSessionState$Active : ai/nuxie/sdk/preview/PreviewSessionState {
+	public fun <init> (Lai/nuxie/sdk/preview/PreviewSession;)V
+	public final fun component1 ()Lai/nuxie/sdk/preview/PreviewSession;
+	public final fun copy (Lai/nuxie/sdk/preview/PreviewSession;)Lai/nuxie/sdk/preview/PreviewSessionState$Active;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/preview/PreviewSessionState$Active;Lai/nuxie/sdk/preview/PreviewSession;ILjava/lang/Object;)Lai/nuxie/sdk/preview/PreviewSessionState$Active;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getSession ()Lai/nuxie/sdk/preview/PreviewSession;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/preview/PreviewSessionState$Ended : ai/nuxie/sdk/preview/PreviewSessionState {
+	public fun <init> (Lai/nuxie/sdk/preview/PreviewSession;Lai/nuxie/sdk/preview/PreviewSessionEndedReason;Ljava/lang/String;)V
+	public synthetic fun <init> (Lai/nuxie/sdk/preview/PreviewSession;Lai/nuxie/sdk/preview/PreviewSessionEndedReason;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Lai/nuxie/sdk/preview/PreviewSession;
+	public final fun component2 ()Lai/nuxie/sdk/preview/PreviewSessionEndedReason;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun copy (Lai/nuxie/sdk/preview/PreviewSession;Lai/nuxie/sdk/preview/PreviewSessionEndedReason;Ljava/lang/String;)Lai/nuxie/sdk/preview/PreviewSessionState$Ended;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/preview/PreviewSessionState$Ended;Lai/nuxie/sdk/preview/PreviewSession;Lai/nuxie/sdk/preview/PreviewSessionEndedReason;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/preview/PreviewSessionState$Ended;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getRawReason ()Ljava/lang/String;
+	public final fun getReason ()Lai/nuxie/sdk/preview/PreviewSessionEndedReason;
+	public final fun getSession ()Lai/nuxie/sdk/preview/PreviewSession;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/preview/PreviewSessionState$Inactive : ai/nuxie/sdk/preview/PreviewSessionState {
+	public static final field INSTANCE Lai/nuxie/sdk/preview/PreviewSessionState$Inactive;
+	public fun equals (Ljava/lang/Object;)Z
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
 }

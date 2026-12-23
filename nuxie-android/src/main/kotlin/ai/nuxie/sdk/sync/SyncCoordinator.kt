@@ -2,6 +2,10 @@ package ai.nuxie.sdk.sync
 
 import ai.nuxie.sdk.logging.NuxieLog
 import ai.nuxie.sdk.nux.NuxStartupMetrics
+import ai.nuxie.sdk.preview.PreviewSessionEndedReason
+import ai.nuxie.sdk.preview.PreviewSimulatePurchaseRequest
+import ai.nuxie.sdk.preview.PreviewSimulatePurchaseResponse
+import ai.nuxie.sdk.preview.SyncPreviewCommandMetadata
 import java.net.URL
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -92,6 +96,9 @@ internal class SyncCoordinator(
     backgroundDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val nowMillis: () -> Long = System::currentTimeMillis,
     private val startupMetrics: NuxStartupMetrics? = null,
+    private val previewPushSeqProvider: (() -> Int?)? = null,
+    private val onPreviewCommandMetadata: ((SyncPreviewCommandMetadata) -> Unit)? = null,
+    private val onPreviewSessionEnded: ((PreviewSessionEndedReason, String?) -> Unit)? = null,
 ) {
     /** Default environment for `NuxPublication` manifests that omit `environment`. */
     val defaultPublicationEnvironment: String
@@ -1073,6 +1080,7 @@ internal class SyncCoordinator(
                 }
             }
             loop.totalAcknowledgedEvents += applied.acknowledgedEventCount
+            response.previewMetadata?.let { onPreviewCommandMetadata?.invoke(it) }
             currentCoroutineContext().ensureActive()
 
             if (isEmptyBootstrapOnly) {
@@ -1154,6 +1162,10 @@ internal class SyncCoordinator(
                     handleGoneLocked(installId = batch.install.installId, generation = generation)
                     throw error
                 }
+                is NuxieSyncApiError.PreviewSessionEnded -> {
+                    handlePreviewSessionEnded(error)
+                    throw error
+                }
                 else -> throw error
             }
         }
@@ -1182,7 +1194,8 @@ internal class SyncCoordinator(
                     val isFatal = error is CancellationException ||
                         error == SyncCoordinatorError.Tombstoned ||
                         error == SyncCoordinatorError.InstallResetInFlight ||
-                        error is NuxieSyncApiError.Gone
+                        error is NuxieSyncApiError.Gone ||
+                        error is NuxieSyncApiError.PreviewSessionEnded
                     if (outcome.accepted > 0 && !isFatal) {
                         NuxieLog.d(
                             "NuxieSync",
@@ -1249,6 +1262,9 @@ internal class SyncCoordinator(
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (ended: NuxieSyncApiError.PreviewSessionEnded) {
+                handlePreviewSessionEnded(ended)
+                throw ended
             } catch (_: Throwable) {
                 // `GET /v1/published` is not install-scoped; never tombstone on its errors.
                 // Fall through to the install-scoped empty bootstrap `/v1/sync`.
@@ -1338,6 +1354,10 @@ internal class SyncCoordinator(
                     }
                     is NuxieSyncApiError.Gone -> {
                         handleGoneLocked(installId = install.installId, generation = generation)
+                        throw error
+                    }
+                    is NuxieSyncApiError.PreviewSessionEnded -> {
+                        handlePreviewSessionEnded(error)
                         throw error
                     }
                     else -> throw error
@@ -1444,6 +1464,55 @@ internal class SyncCoordinator(
                     facts = state.requestFactsRevision,
                 )
                 val response = api.testStorePurchase(request, baseUrl = state.home)
+                checkGeneration(generation)
+                withContext(NonCancellable) {
+                    checkGeneration(generation)
+                    val applied = store.applyFacts(
+                        facts = response.facts,
+                        serverNowMillis = response.nowMillis,
+                        installId = install.installId,
+                    )
+                    if (applied.didUpdate) {
+                        publish(applied.snapshot)
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                response
+            }
+        }
+    }
+
+    suspend fun submitPreviewSimulatedPurchase(
+        productId: String,
+        transactionId: String,
+        expectedInstallId: UUID? = null,
+        expectedDistinctId: String? = null,
+    ): PreviewSimulatePurchaseResponse {
+        ensureOperationAllowed()
+        val generation = currentInstallGeneration()
+        val currentInstall = store.installState()
+        if (expectedInstallId != null && currentInstall.installId != expectedInstallId) {
+            throw SyncCoordinatorError.InstallResetInFlight
+        }
+        if (expectedDistinctId != null && currentInstall.currentDistinctId != expectedDistinctId) {
+            throw SyncCoordinatorError.IdentityChangedInFlight
+        }
+        val pinnedDistinctId = expectedDistinctId ?: currentInstall.currentDistinctId
+        return runSerialized(entryGeneration = generation) {
+            ensureOperationAllowed()
+            runStatefulActionLocked(
+                generation = generation,
+                pinnedDistinctId = pinnedDistinctId,
+                expectedInstallId = expectedInstallId,
+                expectedDistinctIds = expectedDistinctId?.let(::listOf),
+            ) { install, state ->
+                val request = PreviewSimulatePurchaseRequest(
+                    install = install.installId,
+                    productId = productId,
+                    transactionId = transactionId,
+                    facts = state.requestFactsRevision,
+                )
+                val response = api.simulatePreviewPurchase(request, baseUrl = state.home)
                 checkGeneration(generation)
                 withContext(NonCancellable) {
                     checkGeneration(generation)
@@ -1651,6 +1720,10 @@ internal class SyncCoordinator(
                         handleGoneLocked(installId = install.installId, generation = generation)
                         throw error
                     }
+                    error is NuxieSyncApiError.PreviewSessionEnded -> {
+                        handlePreviewSessionEnded(error)
+                        throw error
+                    }
                     else -> throw error
                 }
             }
@@ -1671,7 +1744,12 @@ internal class SyncCoordinator(
             }
             val state = store.snapshot()
             val ifNoneMatch = state.publishedETag ?: state.publishedTag
-            val result = api.fetchPublished(ifNoneMatch = ifNoneMatch)
+            val result = try {
+                api.fetchPublished(ifNoneMatch = ifNoneMatch)
+            } catch (ended: NuxieSyncApiError.PreviewSessionEnded) {
+                handlePreviewSessionEnded(ended)
+                throw ended
+            }
             checkGeneration(generation)
             when (result) {
                 is SyncPublishedFetchResult.Modified -> {
@@ -1708,7 +1786,12 @@ internal class SyncCoordinator(
         // `SyncStore.applyPublishedIfEmpty` fences admission atomically against
         // `installId` and `hasUsableCatalog`, while `storeCommitVersion` prevents
         // out-of-order `publish` rollbacks.
-        val result = api.fetchPublished(ifNoneMatch = ifNoneMatch)
+        val result = try {
+            api.fetchPublished(ifNoneMatch = ifNoneMatch)
+        } catch (ended: NuxieSyncApiError.PreviewSessionEnded) {
+            handlePreviewSessionEnded(ended)
+            throw ended
+        }
         checkGeneration(generation)
         return when (result) {
             is SyncPublishedFetchResult.Modified -> {
@@ -1847,6 +1930,10 @@ internal class SyncCoordinator(
                 }
                 false to null
             }
+            is NuxieSyncApiError.PreviewSessionEnded -> {
+                handlePreviewSessionEnded(error)
+                false to null
+            }
             is NuxieSyncApiError.Moved -> {
                 runCatching {
                     runSerialized(entryGeneration = generation) {
@@ -1921,7 +2008,7 @@ internal class SyncCoordinator(
                             return
                         }
                     } catch (error: NuxieSyncApiError) {
-                        if (error is NuxieSyncApiError.Gone) return
+                        if (error is NuxieSyncApiError.Gone || error is NuxieSyncApiError.PreviewSessionEnded) return
                         val retryDelay = maxOf(backoffMillis, error.retryAfterMillis ?: 0L)
                         backoffMillis = minOf(maxBackoffMillis, backoffMillis * 2L)
                         if (!sleepCancellable(retryDelay)) return
@@ -1933,12 +2020,23 @@ internal class SyncCoordinator(
                 }
                 is WaitDirective.Poll -> {
                     try {
-                        val result = api.wait(
-                            install = directive.install,
-                            revision = directive.revision,
-                            baseUrl = directive.baseUrl,
-                        )
+                        val previewPushSeq = previewPushSeqProvider?.invoke()
+                        val result = if (previewPushSeq != null) {
+                            api.wait(
+                                install = directive.install,
+                                revision = directive.revision,
+                                baseUrl = directive.baseUrl,
+                                pushSeq = previewPushSeq,
+                            )
+                        } else {
+                            api.wait(
+                                install = directive.install,
+                                revision = directive.revision,
+                                baseUrl = directive.baseUrl,
+                            )
+                        }
                         backoffMillis = initialBackoffMillis
+                        result.previewMetadata?.let { onPreviewCommandMetadata?.invoke(it) }
                         if (result.changed) {
                             needsOpenSync = true
                         }
@@ -1952,7 +2050,7 @@ internal class SyncCoordinator(
                             pollDistinctId = directive.distinctId,
                             pollHome = directive.baseUrl,
                         )
-                        if (error is NuxieSyncApiError.Gone) return
+                        if (error is NuxieSyncApiError.Gone || error is NuxieSyncApiError.PreviewSessionEnded) return
                         if (needsSync) {
                             needsOpenSync = true
                             backoffMillis = initialBackoffMillis
@@ -2003,7 +2101,7 @@ internal class SyncCoordinator(
                 }
                 nextDelayMillis = intervalMillis
             } catch (error: NuxieSyncApiError) {
-                if (error is NuxieSyncApiError.Gone) return
+                if (error is NuxieSyncApiError.Gone || error is NuxieSyncApiError.PreviewSessionEnded) return
                 nextDelayMillis = maxOf(intervalMillis, error.retryAfterMillis ?: 0L)
             } catch (_: Throwable) {
                 nextDelayMillis = intervalMillis
@@ -2022,7 +2120,12 @@ internal class SyncCoordinator(
         return !store.isTombstoned()
     }
 
-    // MARK: - 410 Gone & Install Reset
+    // MARK: - 410 Gone, PreviewSession Ended & Install Reset
+
+    private fun handlePreviewSessionEnded(error: NuxieSyncApiError.PreviewSessionEnded) {
+        stopForeground()
+        onPreviewSessionEnded?.invoke(error.reason, error.rawReason)
+    }
 
     private suspend fun handleGoneLocked(installId: UUID, generation: ULong) {
         val jobsToCancel: Pair<Job?, Job?>
@@ -2319,7 +2422,7 @@ internal class SyncCoordinator(
         drainEdgeEventsLocked(generation = generation)
         true
     } catch (error: NuxieSyncApiError) {
-        if (error is NuxieSyncApiError.Gone) throw error
+        if (error is NuxieSyncApiError.Gone || error is NuxieSyncApiError.PreviewSessionEnded) throw error
         if (eventsEndpointUnsupported || store.isSingleLaneFallbackActive()) throw error
         NuxieLog.d("NuxieSync", "Pre-sync Edge drain failed transiently; proceeding with /v1/sync", error)
         false

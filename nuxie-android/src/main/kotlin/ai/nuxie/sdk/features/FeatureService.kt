@@ -25,7 +25,7 @@ import kotlinx.coroutines.sync.withLock
  *   `POST /v1/spend` on [SyncCoordinator]'s serialized lane with install+identity pinning and commits returned `facts`.
  */
 internal class FeatureService(
-    private val syncCoordinator: SyncCoordinator,
+    private var syncCoordinator: SyncCoordinator,
     private val featureInfo: FeatureInfo,
     initialDistinctId: String,
     initialIdentityGeneration: Long = 1L,
@@ -33,7 +33,7 @@ internal class FeatureService(
     private val nowMillis: () -> Long = System::currentTimeMillis,
     private val flushPendingPurchases: suspend () -> Unit = {},
     private val sleepMillis: suspend (Long) -> Unit = ::delay,
-    private val readCachedSnapshotSync: (() -> SyncStateSnapshot)? = null,
+    private var readCachedSnapshotSync: (() -> SyncStateSnapshot)? = null,
 ) {
     private val mutex = Mutex()
     private var latestSnapshot: SyncStateSnapshot? = null
@@ -72,6 +72,49 @@ internal class FeatureService(
         }
         jobs.first?.cancel()
         jobs.second?.cancel()
+    }
+
+    /**
+     * Rebinds observation and queries to a new [SyncCoordinator] plane (used when entering,
+     * resetting, or exiting an isolated `PreviewSession`).
+     */
+    suspend fun rebind(
+        newCoordinator: SyncCoordinator,
+        newReadCachedSnapshotSync: (() -> SyncStateSnapshot)?,
+        distinctId: String,
+        identityGeneration: Long,
+        initialSnapshot: SyncStateSnapshot? = null,
+    ) {
+        val previousObs: Job?
+        val previousTimer: Job?
+        mutex.withLock {
+            previousObs = observationJob
+            previousTimer = deadlineTimerJob
+            observationJob = null
+            deadlineTimerJob = null
+        }
+        previousObs?.cancel()
+        previousTimer?.cancel()
+
+        val stream = newCoordinator.stateUpdates(replayCurrent = true)
+        val seed = initialSnapshot ?: newCoordinator.currentState()
+        mutex.withLock {
+            syncCoordinator = newCoordinator
+            readCachedSnapshotSync = newReadCachedSnapshotSync
+            activeDistinctId = distinctId
+            this.identityGeneration = identityGeneration
+            isReconcilingPurchases = false
+            latestSnapshot = null
+            featureInfo.reset(identityGeneration = identityGeneration, notifyListener = true)
+            applySnapshotLocked(seed, notifyListener = true)
+            observationJob = scope.launch {
+                stream.collect { snapshot ->
+                    mutex.withLock {
+                        applySnapshotLocked(snapshot, notifyListener = true)
+                    }
+                }
+            }
+        }
     }
 
     /** Marks whether the current customer has unsynced local Play purchases waiting on `POST /v1/purchase`. */

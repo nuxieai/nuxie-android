@@ -4,6 +4,10 @@ import ai.nuxie.sdk.events.SystemEventNames
 import ai.nuxie.sdk.identity.CustomerKind
 import ai.nuxie.sdk.identity.IdentityProvider
 import ai.nuxie.sdk.logging.NuxieLog as Log
+import ai.nuxie.sdk.preview.PreviewPurchaseHandler
+import ai.nuxie.sdk.preview.PreviewSessionException
+import ai.nuxie.sdk.preview.PreviewSessionState
+import ai.nuxie.sdk.preview.PreviewSimulatedPurchaseOutcome
 import ai.nuxie.sdk.sync.NuxieSyncApiError
 import ai.nuxie.sdk.sync.SyncCoordinator
 import ai.nuxie.sdk.sync.SyncCoordinatorError
@@ -68,13 +72,15 @@ internal fun interface PurchaseSynchronizer {
  * through [SyncCoordinator], which commits returned `facts` atomically into `sync-*.db`.
  */
 internal class SyncPurchaseSynchronizer(
-    private val syncCoordinator: SyncCoordinator,
+    private val syncCoordinatorProvider: () -> SyncCoordinator,
 ) : PurchaseSynchronizer {
+    constructor(syncCoordinator: SyncCoordinator) : this({ syncCoordinator })
+
     override suspend fun sync(
         evidence: PurchaseEvidence,
         request: PurchaseSyncRequest,
     ): PurchaseSyncOutcome = try {
-        val response = syncCoordinator.submitPlayStorePurchase(
+        val response = syncCoordinatorProvider().submitPlayStorePurchase(
             purchaseToken = evidence.purchaseToken,
             productId = evidence.storeProductIds.firstOrNull()?.takeIf(String::isNotBlank),
             packageName = evidence.packageName.takeIf(String::isNotBlank),
@@ -102,7 +108,9 @@ internal class SyncPurchaseSynchronizer(
             is NuxieSyncApiError.BadRequest,
             is NuxieSyncApiError.Conflict,
             -> PurchaseSyncOutcome.Rejected(refused = true)
-            is NuxieSyncApiError.Gone -> PurchaseSyncOutcome.AbortedForScopeChange
+            is NuxieSyncApiError.Gone,
+            is NuxieSyncApiError.PreviewSessionEnded,
+            -> PurchaseSyncOutcome.AbortedForScopeChange
             else -> {
                 Log.w("NuxieBilling", "Play purchase sync failed", apiError)
                 PurchaseSyncOutcome.Rejected(refused = false)
@@ -174,6 +182,7 @@ internal class PurchaseService(
     private val identity: IdentityProvider? = null,
     private val onReconcilingChanged: suspend (Boolean) -> Unit = {},
     private val onFactsCommitted: suspend () -> Unit = {},
+    private val previewPurchaseHandler: PreviewPurchaseHandler? = null,
 ) {
     private data class InFlightPurchase(
         val result: CompletableDeferred<PurchaseResult>,
@@ -245,7 +254,7 @@ internal class PurchaseService(
 
     suspend fun handleIdentityChanged() {
         updateReconcilingState()
-        if (!checkoutIntakeClosed && testStore == null) {
+        if (!checkoutIntakeClosed && testStore == null && previewPurchaseHandler?.isInPreviewMode() != true) {
             recover()
         }
     }
@@ -266,6 +275,35 @@ internal class PurchaseService(
             return PurchaseResult.Failed(IllegalStateException("Customer changed before checkout could start."))
         }
         val installId = installIdProvider()
+
+        // 0. Isolated PreviewSession simulated purchase (`side_effects == "simulated"`).
+        //    Active sessions route to `POST /v1/preview/simulate-purchase`; ended sessions fail
+        //    closed without ever touching Google Play Billing, Test Store, or NuxiePurchaseDelegate.
+        val activePreviewHandler = previewPurchaseHandler
+        when (val previewState = activePreviewHandler?.currentState()) {
+            is PreviewSessionState.Active -> {
+                val outcome = activePreviewHandler.purchase(
+                    activity = activity,
+                    product = product,
+                    distinctId = owner,
+                    installId = installId,
+                )
+                if (outcome.result is PurchaseResult.Purchased) {
+                    runCatching { onFactsCommitted() }
+                }
+                emitPreviewSimulatedPurchaseResult(product, owner, outcome)
+                return outcome.result
+            }
+            is PreviewSessionState.Ended -> {
+                val blocked = PreviewSessionException.Ended(
+                    reason = previewState.reason,
+                    rawReason = previewState.rawReason,
+                )
+                emitPreviewPurchaseFailed(product, owner, blocked)
+                return PurchaseResult.Failed(blocked)
+            }
+            PreviewSessionState.Inactive, null -> Unit
+        }
 
         // 1. Nuxie Test Store (debug + pk_test_* only; never touches Play Billing or delegate).
         val activeTestStore = testStore
@@ -434,6 +472,45 @@ internal class PurchaseService(
         val ownerKind = customerKind(owner)
         val installId = installIdProvider()
 
+        // 0. Isolated PreviewSession restore (never queries Google Play Billing or delegate).
+        val activePreviewHandler = previewPurchaseHandler
+        when (val previewState = activePreviewHandler?.currentState()) {
+            is PreviewSessionState.Active -> {
+                val result = activePreviewHandler.restorePurchases(owner)
+                when (result) {
+                    RestoreResult.Restored -> emit(
+                        SystemEventNames.RESTORE_COMPLETED,
+                        mapOf("simulated" to true),
+                        owner,
+                    )
+                    RestoreResult.NoPurchases -> emit(
+                        SystemEventNames.RESTORE_NO_PURCHASES,
+                        mapOf("simulated" to true),
+                        owner,
+                    )
+                    is RestoreResult.Failed -> emit(
+                        SystemEventNames.RESTORE_FAILED,
+                        mapOf("simulated" to true, "error" to (result.cause.message ?: "restore_failed")),
+                        owner,
+                    )
+                }
+                return result
+            }
+            is PreviewSessionState.Ended -> {
+                val blocked = PreviewSessionException.Ended(
+                    reason = previewState.reason,
+                    rawReason = previewState.rawReason,
+                )
+                emit(
+                    SystemEventNames.RESTORE_FAILED,
+                    mapOf("simulated" to true, "error" to blocked.message),
+                    owner,
+                )
+                return RestoreResult.Failed(blocked)
+            }
+            PreviewSessionState.Inactive, null -> Unit
+        }
+
         // 1. Test Store
         val activeTestStore = testStore
         if (activeTestStore != null) {
@@ -562,7 +639,7 @@ internal class PurchaseService(
     // MARK: - Play PurchasesUpdated Stream & Recovery
 
     suspend fun onPurchasesUpdated(update: PurchaseUpdate) {
-        if (testStore != null) return
+        if (testStore != null || previewPurchaseHandler?.isInPreviewMode() == true) return
         val result = update.billingResult
         when (result.responseCode) {
             BillingClient.BillingResponseCode.OK -> {
@@ -620,7 +697,7 @@ internal class PurchaseService(
      * retries, and pending `NUXIE_MANAGED` acknowledgements/consumptions.
      */
     suspend fun recover() {
-        if (testStore != null || checkoutIntakeClosed) return
+        if (testStore != null || checkoutIntakeClosed || previewPurchaseHandler?.isInPreviewMode() == true) return
         val query = queryAllActivePurchases()
         if (!query.bothFailed) {
             for (active in query.purchases) {
@@ -643,7 +720,7 @@ internal class PurchaseService(
      * (used by [ai.nuxie.sdk.features.FeatureService.spendFeature] before `POST /v1/spend`).
      */
     suspend fun flushPendingPurchases() {
-        if (testStore != null || checkoutIntakeClosed) return
+        if (testStore != null || checkoutIntakeClosed || previewPurchaseHandler?.isInPreviewMode() == true) return
         flushPendingPurchasesForCurrentScope(includeDeferredRetries = true)
     }
 
@@ -1448,6 +1525,62 @@ internal class PurchaseService(
     }
 
     // MARK: - Telemetry Helpers
+
+    private fun emitPreviewSimulatedPurchaseResult(
+        product: StoreProduct,
+        owner: String,
+        outcome: PreviewSimulatedPurchaseOutcome,
+    ) {
+        when (val result = outcome.result) {
+            PurchaseResult.Purchased -> emit(
+                SystemEventNames.PURCHASE_COMPLETED,
+                buildMap {
+                    put("source", PurchaseOutcomeSource.CHECKOUT.wireValue)
+                    put("product_id", product.productId)
+                    put("store_product_id", product.storeProductId)
+                    outcome.transactionId?.let { put("transaction_id", it) }
+                    put("simulated", true)
+                },
+                owner,
+            )
+            PurchaseResult.Pending -> emit(
+                SystemEventNames.PURCHASE_PENDING,
+                mapOf(
+                    "product_id" to product.productId,
+                    "store_product_id" to product.storeProductId,
+                    "simulated" to true,
+                ),
+                owner,
+            )
+            PurchaseResult.Cancelled -> emit(
+                SystemEventNames.PURCHASE_CANCELLED,
+                mapOf(
+                    "product_id" to product.productId,
+                    "store_product_id" to product.storeProductId,
+                    "simulated" to true,
+                ),
+                owner,
+            )
+            is PurchaseResult.Failed -> emitPreviewPurchaseFailed(product, owner, result.cause)
+        }
+    }
+
+    private fun emitPreviewPurchaseFailed(
+        product: StoreProduct,
+        owner: String,
+        cause: Throwable,
+    ) {
+        emit(
+            SystemEventNames.PURCHASE_FAILED,
+            mapOf(
+                "product_id" to product.productId,
+                "store_product_id" to product.storeProductId,
+                "error" to (cause.message ?: cause.javaClass.simpleName),
+                "simulated" to true,
+            ),
+            owner,
+        )
+    }
 
     private fun emitTestStorePurchaseResult(
         product: StoreProduct,

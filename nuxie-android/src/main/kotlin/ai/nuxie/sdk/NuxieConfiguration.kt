@@ -42,6 +42,12 @@ class NuxieConfiguration(val apiKey: String) {
     /** Optional custom haptic adapter overriding the default Android vibration engine. */
     var hapticAdapter: NuxHapticAdapter? = null
 
+    /**
+     * Enables the in-app Preview pill (`Previewing · Reset · Exit`) and blocking `410`
+     * Reconnect/Exit dialog when a `PreviewSession` is active or ended (default: `true`).
+     */
+    var previewOverlayEnabled: Boolean = true
+
     /** Explicit test-host overrides. Production integrations should leave these unset. */
     val testingOverrides: NuxieTestingOverrides = NuxieTestingOverrides()
 }
@@ -82,6 +88,22 @@ enum class NuxieEnvironment {
             PRODUCTION -> WebFunnelEndpoints.PRODUCTION
             DEVELOPMENT -> WebFunnelEndpoints.STAGING
         }
+}
+
+/** Active runtime channel mode of the Nuxie SDK. */
+enum class NuxieRuntimeMode {
+    /** Production channel (`pk_live_...` or `pk_test_...`). */
+    PRODUCTION,
+    /** Staging channel (`pk_draft_...`). */
+    STAGING,
+    /** Ephemeral isolated `PreviewSession` (`ps:*`) overriding the configured channel. */
+    PREVIEW_SESSION,
+    ;
+
+    internal companion object {
+        fun forChannelKey(apiKey: String): NuxieRuntimeMode =
+            if (apiKey.startsWith("pk_draft_")) STAGING else PRODUCTION
+    }
 }
 
 enum class LogLevel {

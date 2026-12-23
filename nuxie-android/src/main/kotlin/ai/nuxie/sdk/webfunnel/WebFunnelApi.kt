@@ -8,6 +8,9 @@ import ai.nuxie.sdk.logging.NuxieLog as Log
 import ai.nuxie.sdk.network.HttpCancellation
 import ai.nuxie.sdk.network.HttpTransport
 import ai.nuxie.sdk.network.HttpUrlConnectionTransport
+import ai.nuxie.sdk.preview.PreviewHeaderState
+import ai.nuxie.sdk.preview.PreviewHeaders
+import ai.nuxie.sdk.preview.PreviewSessionEndedReason
 import ai.nuxie.sdk.sync.SyncUuid
 import ai.nuxie.sdk.util.IsoDates
 import java.io.IOException
@@ -87,6 +90,8 @@ internal class WebFunnelApi(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val requestTimeoutMillis: Int = DEFAULT_REQUEST_TIMEOUT_MILLIS,
     private val nowMillis: () -> Long = System::currentTimeMillis,
+    private val previewHeaderProvider: () -> PreviewHeaderState = { PreviewHeaderState.None },
+    private val onPreviewSessionEnded: ((PreviewSessionEndedReason, String?) -> Unit)? = null,
 ) : WebFunnelApiClient {
 
     override suspend fun redeemClaim(
@@ -196,6 +201,16 @@ internal class WebFunnelApi(
             put("Accept", "application/json")
             put("Accept-Encoding", "gzip")
             put("User-Agent", "Nuxie-Android-SDK/${SdkVersion.VALUE}")
+            when (val previewState = previewHeaderProvider()) {
+                PreviewHeaderState.None -> Unit
+                is PreviewHeaderState.Active -> put(PreviewHeaders.SESSION, previewState.sessionToken)
+                is PreviewHeaderState.BlockedEnded -> throw WebFunnelException(
+                    code = "preview_session_ended",
+                    message = previewState.reason.humanSummary,
+                    statusCode = 410,
+                    isRetryable = false,
+                )
+            }
         }
         val cancellation = HttpCancellation()
         val request = HttpTransport.Request(
@@ -273,6 +288,27 @@ internal class WebFunnelApi(
             json.parseToJsonElement(response.body.toString(Charsets.UTF_8)) as? JsonObject
         }.getOrNull()
         val errorObj = rootObj?.get("error") as? JsonObject
+        val topLevelError = (rootObj?.get("error") as? JsonPrimitive)
+            ?.takeIf { it.isString }
+            ?.content
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+
+        if (status == 410 && topLevelError == "preview_session_ended") {
+            val rawReason = (rootObj?.get("reason") as? JsonPrimitive)
+                ?.takeIf { it.isString }
+                ?.content
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            val parsedReason = PreviewSessionEndedReason.fromWire(rawReason)
+            onPreviewSessionEnded?.invoke(parsedReason, rawReason)
+            return WebFunnelException(
+                code = "preview_session_ended",
+                message = parsedReason.humanSummary,
+                statusCode = status,
+                isRetryable = false,
+            )
+        }
 
         val code = (errorObj?.get("code") as? JsonPrimitive)
             ?.takeIf { it.isString }

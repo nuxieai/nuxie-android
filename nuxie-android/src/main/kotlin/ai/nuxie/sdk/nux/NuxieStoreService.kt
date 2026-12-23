@@ -52,6 +52,8 @@ internal class NuxieStoreService(
     private val localeProvider: () -> Locale = Locale::getDefault,
     private val testStore: NuxieTestStore? = null,
     private val productCache: NuxProductDiskCache? = null,
+    private val previewSessionActive: () -> Boolean = { false },
+    private val previewOwnershipCheck: (suspend (String, String) -> Boolean)? = null,
 ) : NuxStoreService {
 
     internal data class ParsedProductId(
@@ -66,6 +68,18 @@ internal class NuxieStoreService(
 
     override suspend fun product(id: String): NuxStoreProduct? {
         val parsed = parseProductId(id) ?: return null
+        if (previewSessionActive()) {
+            val owned = previewOwnershipCheck?.invoke(identity.distinctId(), id) ?: false
+            return NuxStoreProduct(
+                id = id,
+                title = parsed.storeProductId,
+                price = "",
+                period = "",
+                perMonth = null,
+                owned = owned,
+                offer = null,
+            )
+        }
         val activeTestStore = testStore
         if (activeTestStore != null) {
             val owned = activeTestStore.isOwned(identity.distinctId(), id)
@@ -127,15 +141,18 @@ internal class NuxieStoreService(
         return projected
     }
 
-    override fun cachedProduct(id: String): NuxStoreProduct? = productCache?.getProduct(id)
+    override fun cachedProduct(id: String): NuxStoreProduct? {
+        if (previewSessionActive()) return null
+        return productCache?.getProduct(id)
+    }
 
     override fun warmCachedProduct(id: String): NuxStoreProduct? {
-        if (testStore != null) return null
+        if (testStore != null || previewSessionActive()) return null
         return productCache?.getWarmProduct(id)
     }
 
     override fun hasWarmCache(): Boolean {
-        if (testStore != null) return true
+        if (testStore != null || previewSessionActive()) return true
         return productCache?.hasWarmOwnershipSnapshot() == true
     }
 
@@ -151,7 +168,7 @@ internal class NuxieStoreService(
         expectedWriteSeq: Long? = null,
     ) {
         val activeTestStore = testStore
-        if (activeTestStore != null) return
+        if (activeTestStore != null || previewSessionActive()) return
         val collected = LinkedHashSet<String>()
         var succeededCount = 0
         for (type in listOf(BillingClient.ProductType.SUBS, BillingClient.ProductType.INAPP)) {
@@ -214,7 +231,8 @@ internal class NuxieStoreService(
             return NuxPurchaseStatus.FAILED
         }
         val parsed = parseProductId(id) ?: return NuxPurchaseStatus.FAILED
-        val storeProduct = if (testStore != null) {
+        val inPreview = previewSessionActive()
+        val storeProduct = if (testStore != null || inPreview) {
             buildTestStoreProduct(id, parsed, publication)
         } else {
             val matched = try {
@@ -261,8 +279,10 @@ internal class NuxieStoreService(
         }
         return when (result) {
             is PurchaseResult.Purchased -> {
-                productCache?.recordOwned(id, true, expectedEpoch = ownershipEpoch)
-                productCache?.recordOwned(parsed.storeProductId, true, expectedEpoch = ownershipEpoch)
+                if (!inPreview) {
+                    productCache?.recordOwned(id, true, expectedEpoch = ownershipEpoch)
+                    productCache?.recordOwned(parsed.storeProductId, true, expectedEpoch = ownershipEpoch)
+                }
                 NuxPurchaseStatus.COMPLETED
             }
             is PurchaseResult.Cancelled -> NuxPurchaseStatus.CANCELLED

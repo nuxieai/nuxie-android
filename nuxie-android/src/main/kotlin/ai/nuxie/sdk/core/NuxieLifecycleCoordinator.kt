@@ -36,6 +36,10 @@ internal class NuxieLifecycleCoordinator(
     private val onForeground: (suspend () -> Unit)? = null,
     /** Synchronous hook when an Activity resumes after being paused (e.g. multi-window browser return). */
     private val onActivityResumedAfterPause: (() -> Unit)? = null,
+    /** Synchronous hook when any Activity resumes (used to attach the PreviewSession overlay pill/dialog). */
+    private val onActivityResumedCallback: ((Activity) -> Unit)? = null,
+    /** Synchronous hook when any Activity pauses (used to detach the PreviewSession overlay pill/dialog). */
+    private val onActivityPausedCallback: ((Activity) -> Unit)? = null,
 ) : Application.ActivityLifecycleCallbacks {
     private enum class Transition { INITIAL_FOREGROUND, FOREGROUND, BACKGROUND }
 
@@ -120,6 +124,7 @@ internal class NuxieLifecycleCoordinator(
             if (resumedAfterPause && startedActivities.isNotEmpty()) {
                 onActivityResumedAfterPause?.invoke()
             }
+            onActivityResumedCallback?.invoke(activity)
         }
     }
 
@@ -146,6 +151,7 @@ internal class NuxieLifecycleCoordinator(
         resumedActivities.remove(activity)
         if (!closed.get()) {
             pausedActivities.add(activity)
+            onActivityPausedCallback?.invoke(activity)
         }
     }
 

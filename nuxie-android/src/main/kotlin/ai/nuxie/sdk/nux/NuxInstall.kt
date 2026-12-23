@@ -34,6 +34,72 @@ internal object NuxInstall {
         return File(dir, "sync-${scopeHash(apiKey, endpoint)}.db")
     }
 
+    /**
+     * Deterministic logical storage namespace identifier separating Production (`pk_live_*`),
+     * Staging (`pk_draft_*`), and ephemeral `PreviewSession` (`ps:<sessionId>_g<gen>`) planes.
+     */
+    fun storageNamespace(
+        apiKey: String,
+        previewSessionId: String? = null,
+        stateGeneration: Int? = null,
+    ): String {
+        if (!previewSessionId.isNullOrEmpty()) {
+            return "ps:${previewSessionId}_g${maxOf(1, stateGeneration ?: 1)}"
+        }
+        val keyHash = sha256HexPrefix(apiKey, bytes = 8)
+        val prefix = when {
+            apiKey.startsWith("pk_draft_") -> "staging"
+            apiKey.startsWith("pk_test_") -> "test"
+            else -> "prod"
+        }
+        return "$prefix:$keyHash"
+    }
+
+    /** Isolated metadata file persisting the active or fail-closed-ended `PreviewSession`. */
+    fun previewSessionFile(baseDirectory: File, apiKey: String, endpoint: URL): File {
+        val dir = File(baseDirectory, "nuxie")
+        dir.mkdirs()
+        return File(dir, "preview-session-${scopeHash(apiKey, endpoint)}.json")
+    }
+
+    /** Parent directory containing all isolated `PreviewSession` working directories for this channel. */
+    fun previewSessionsBaseDirectory(baseDirectory: File, apiKey: String, endpoint: URL): File =
+        File(File(baseDirectory, "nuxie"), "preview-${scopeHash(apiKey, endpoint)}")
+
+    /** Isolated working root for one `(sessionId, stateGeneration)` `PreviewSession` generation. */
+    fun previewRootDirectory(
+        baseDirectory: File,
+        apiKey: String,
+        endpoint: URL,
+        sessionId: String,
+        stateGeneration: Int,
+    ): File = File(
+        previewSessionsBaseDirectory(baseDirectory, apiKey, endpoint),
+        sha256HexPrefix("ps:$sessionId\u0000g${maxOf(1, stateGeneration)}", bytes = 16),
+    )
+
+    /** Isolated SQLite database for one active `PreviewSession` generation. */
+    fun previewSyncDatabaseFile(
+        baseDirectory: File,
+        apiKey: String,
+        endpoint: URL,
+        sessionId: String,
+        stateGeneration: Int,
+    ): File {
+        val root = previewRootDirectory(baseDirectory, apiKey, endpoint, sessionId, stateGeneration)
+        root.mkdirs()
+        return File(root, "sync-preview.db")
+    }
+
+    /** Isolated Nux Experience cache/disk directory for one active `PreviewSession` generation. */
+    fun previewNuxDirectory(
+        baseDirectory: File,
+        apiKey: String,
+        endpoint: URL,
+        sessionId: String,
+        stateGeneration: Int,
+    ): File = File(previewRootDirectory(baseDirectory, apiKey, endpoint, sessionId, stateGeneration), "nux")
+
     private fun scopeHash(apiKey: String, endpoint: URL): String {
         val origin = buildString {
             append(endpoint.protocol.lowercase(Locale.ROOT))
@@ -44,11 +110,14 @@ internal object NuxInstall {
                 append(endpoint.port)
             }
         }
-        return MessageDigest.getInstance("SHA-256")
-            .digest("$apiKey\u0000$origin".toByteArray(Charsets.UTF_8))
-            .take(16)
-            .joinToString("") { "%02x".format(it) }
+        return sha256HexPrefix("$apiKey\u0000$origin", bytes = 16)
     }
+
+    private fun sha256HexPrefix(input: String, bytes: Int): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(input.toByteArray(Charsets.UTF_8))
+            .take(bytes)
+            .joinToString("") { "%02x".format(it) }
 
     /** Canonical wire encoding of [id]. */
     fun wire(id: UUID): String = id.toString().lowercase(Locale.ROOT)
