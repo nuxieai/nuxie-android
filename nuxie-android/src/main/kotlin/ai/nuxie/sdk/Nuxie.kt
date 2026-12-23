@@ -20,6 +20,9 @@ import ai.nuxie.sdk.nux.ExperienceAddresses
 import ai.nuxie.sdk.nux.NuxEvent
 import ai.nuxie.sdk.nux.NuxStartupMetrics
 import ai.nuxie.sdk.nux.NuxWithdrawal
+import ai.nuxie.sdk.preview.PreviewSession
+import ai.nuxie.sdk.preview.PreviewSessionState
+import ai.nuxie.sdk.preview.PreviewUrlParser
 import ai.nuxie.sdk.sync.SyncUuid
 import ai.nuxie.sdk.webfunnel.WebClaimRedemptionResult
 import ai.nuxie.sdk.webfunnel.WebClaimUrlParser
@@ -36,6 +39,9 @@ import android.os.Looper
 import java.lang.ref.WeakReference
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
@@ -46,6 +52,7 @@ object Nuxie {
     private const val LOG_TAG = "Nuxie"
 
     private val featureInfoInstance = FeatureInfo()
+    private val previewSessionStateFlow = MutableStateFlow<PreviewSessionState>(PreviewSessionState.Inactive)
     private val identityAdmissionLock = Any()
     private val lifecycle = SdkLifecycle<NuxieCore>(
         prepareStop = { listener = null; it.prepareForShutdown() },
@@ -53,6 +60,7 @@ object Nuxie {
             try {
                 state.stopAndAwait()
             } finally {
+                previewSessionStateFlow.value = PreviewSessionState.Inactive
                 featureInfoInstance.reset(
                     identityGeneration = 0L,
                     notifyListener = false,
@@ -95,6 +103,17 @@ object Nuxie {
     val features: FeatureInfo
         get() = core?.featureInfo ?: featureInfoInstance
 
+    /** Active runtime channel mode (`PRODUCTION`, `STAGING` for `pk_draft_...`, or `PREVIEW_SESSION`). */
+    val runtimeMode: NuxieRuntimeMode
+        get() = core?.runtimeMode ?: NuxieRuntimeMode.PRODUCTION
+
+    /** Reactive lifecycle state of the SDK's W25 / W28 `PreviewSession`. */
+    val previewSessionState: StateFlow<PreviewSessionState> = previewSessionStateFlow.asStateFlow()
+
+    /** The currently active [PreviewSession], or `null` when inactive or ended. */
+    val activePreviewSession: PreviewSession?
+        get() = (previewSessionStateFlow.value as? PreviewSessionState.Active)?.session
+
     /**
      * Initializes the Nuxie SDK with [configuration].
      *
@@ -114,6 +133,7 @@ object Nuxie {
             }
             CoreConstruction().build(beforeRollback = { listener = null }) { construction ->
                 construction.onFailure {
+                    previewSessionStateFlow.value = PreviewSessionState.Inactive
                     featureInfoInstance.reset(
                         identityGeneration = 0L,
                         notifyListener = false,
@@ -133,6 +153,7 @@ object Nuxie {
                     experiencesEnabled = configuration.experiencesEnabled,
                     hapticsEnabled = configuration.hapticsEnabled,
                     hapticAdapter = configuration.hapticAdapter,
+                    previewOverlayEnabled = configuration.previewOverlayEnabled,
                     apiEndpointOverride = configuration.testingOverrides.apiEndpoint,
                     webApiEndpointOverride = configuration.testingOverrides.webApiEndpoint,
                     customStoragePath = configuration.testingOverrides.customStoragePath,
@@ -157,6 +178,17 @@ object Nuxie {
                             expectedDistinctId = expectedDistinctId,
                             expectedInstallId = expectedInstallId,
                             isStillCurrent = isStillCurrent,
+                            ownerCoreId = coreInstanceId,
+                        )
+                    },
+                    onPreviewSessionStateChanged = { nextState ->
+                        previewSessionStateFlow.value = nextState
+                        postPreviewSessionStateChanged(nextState, ownerCoreId = coreInstanceId)
+                    },
+                    onPreviewExperienceRequested = { experienceId, pushSeq ->
+                        postPreviewExperienceRequested(
+                            experienceId = experienceId,
+                            pushSeq = pushSeq,
                             ownerCoreId = coreInstanceId,
                         )
                     },
@@ -475,6 +507,102 @@ object Nuxie {
         }
     }
 
+    // MARK: - Preview Sessions (`W25` / `W28`)
+
+    /**
+     * Returns `true` when [uri] carries a Nuxie `PreviewSession` bootstrap token
+     * (`<scheme>://nuxie-preview?token=...` or `https://<host>/preview?token=...`).
+     */
+    fun canHandlePreviewUri(uri: Uri): Boolean = canHandlePreviewUrl(uri.toString())
+
+    /**
+     * Returns `true` when [url] carries a Nuxie `PreviewSession` bootstrap token.
+     */
+    fun canHandlePreviewUrl(url: String): Boolean = PreviewUrlParser.parse(url) != null
+
+    /**
+     * Inspects an Android App Link or custom-scheme [uri] and redeems any embedded `PreviewSession`
+     * bootstrap token via `POST /v1/preview/redeem`.
+     *
+     * Returns `null` when [uri] is not a Nuxie preview URL so callers can fall through to other
+     * deep-link handlers.
+     */
+    suspend fun handlePreviewUri(
+        uri: Uri,
+        deviceName: String? = null,
+    ): PreviewSession? = handlePreviewUrl(uri.toString(), deviceName)
+
+    /**
+     * Inspects a preview link [url] and redeems any embedded `PreviewSession` bootstrap token.
+     */
+    suspend fun handlePreviewUrl(
+        url: String,
+        deviceName: String? = null,
+    ): PreviewSession? {
+        val parsed = PreviewUrlParser.parse(url) ?: return null
+        return lifecycle.withOperation { core ->
+            core.startPreviewSession(
+                bootstrapTokenOrUrl = parsed.bootstrapToken,
+                deviceName = deviceName,
+                requestedExperienceId = parsed.experienceId,
+            )
+        }
+    }
+
+    /**
+     * Inspects an Activity [intent]'s `data` URI and redeems any embedded `PreviewSession`
+     * bootstrap token, returning `null` if [intent] does not carry a preview URI.
+     */
+    suspend fun handlePreviewIntent(
+        intent: Intent?,
+        deviceName: String? = null,
+    ): PreviewSession? {
+        val data = intent?.data ?: return null
+        return handlePreviewUri(data, deviceName)
+    }
+
+    /**
+     * Redeems a `PreviewSession` bootstrap token (or preview URL) entered manually in a developer
+     * menu or Reconnect dialog via `POST /v1/preview/redeem`.
+     */
+    suspend fun startPreviewSession(
+        bootstrapToken: String,
+        deviceName: String? = null,
+    ): PreviewSession = lifecycle.withOperation { core ->
+        core.startPreviewSession(
+            bootstrapTokenOrUrl = bootstrapToken,
+            deviceName = deviceName,
+        )
+    }
+
+    /**
+     * Polls `GET /v1/preview/heartbeat` immediately to check session liveness (`410` fail-closed)
+     * and deliver any pending W25 `show_experience` push command.
+     */
+    suspend fun refreshPreviewSession(): PreviewSession = lifecycle.withOperation { core ->
+        core.refreshPreviewSession()
+    }
+
+    /**
+     * Resets isolated preview state (`POST /v1/preview/reset`), bumping `state_generation`,
+     * clearing local preview caches and simulated purchases, and re-syncing cleanly.
+     */
+    suspend fun resetPreviewSession(resetClock: Boolean = false): PreviewSession =
+        lifecycle.withOperation { core ->
+            core.resetPreviewSession(resetClock = resetClock)
+        }
+
+    /**
+     * Explicitly exits the active or fail-closed-ended `PreviewSession`, wiping all isolated
+     * preview storage and restoring the untouched Production or Staging channel.
+     */
+    suspend fun exitPreviewSession() {
+        val operation = lifecycle.admit() ?: return
+        lifecycle.execute(operation) { core ->
+            core.exitPreviewSession()
+        }
+    }
+
     // MARK: - Web Funnels & Web Surface Sessions
 
     /**
@@ -685,6 +813,58 @@ object Nuxie {
             },
         ) {
             it.onWebClaimFailed(this, error)
+        }
+    }
+
+    private fun postPreviewSessionStateChanged(
+        state: PreviewSessionState,
+        ownerCoreId: UUID,
+    ) {
+        postToListenerOnMain(
+            isCurrent = { core?.instanceId == ownerCoreId },
+        ) { resolved ->
+            resolved.onPreviewSessionStateChanged(this, state)
+        }
+    }
+
+    private fun postPreviewExperienceRequested(
+        experienceId: String,
+        pushSeq: Int,
+        ownerCoreId: UUID,
+    ) {
+        postToListenerOnMain(
+            isCurrent = { core?.instanceId == ownerCoreId },
+        ) { resolved ->
+            resolved.onPreviewExperienceRequested(this, experienceId, pushSeq)
+        }
+    }
+
+    private fun postToListenerOnMain(
+        isCurrent: () -> Boolean,
+        callback: (NuxieListener) -> Unit,
+    ) {
+        if (!isCurrent() || listener == null) return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            listener?.let { resolved ->
+                if (isCurrent()) inCallback { callback(resolved) }
+            }
+            return
+        }
+        lateinit var task: Runnable
+        task = Runnable {
+            val claimed = synchronized(callbackLock) { pendingCallbacks.remove(task) != null }
+            if (!claimed) return@Runnable
+            listener?.let { resolved ->
+                if (isCurrent()) inCallback { callback(resolved) }
+            }
+        }
+        synchronized(callbackLock) {
+            if (listener != null && isCurrent()) {
+                pendingCallbacks[task] = {}
+                if (!mainHandler.post(task)) {
+                    pendingCallbacks.remove(task)
+                }
+            }
         }
     }
 

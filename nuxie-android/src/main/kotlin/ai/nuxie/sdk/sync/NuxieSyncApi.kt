@@ -6,6 +6,17 @@ import ai.nuxie.sdk.network.HttpCancellation
 import ai.nuxie.sdk.network.HttpTransport
 import ai.nuxie.sdk.network.HttpUrlConnectionTransport
 import ai.nuxie.sdk.network.StrictJsonValidator
+import ai.nuxie.sdk.preview.PreviewHeaderState
+import ai.nuxie.sdk.preview.PreviewHeaders
+import ai.nuxie.sdk.preview.PreviewHeartbeatResponse
+import ai.nuxie.sdk.preview.PreviewRedeemRequest
+import ai.nuxie.sdk.preview.PreviewRedeemResponse
+import ai.nuxie.sdk.preview.PreviewResetRequest
+import ai.nuxie.sdk.preview.PreviewResetResponse
+import ai.nuxie.sdk.preview.PreviewSessionEndedReason
+import ai.nuxie.sdk.preview.PreviewSimulatePurchaseRequest
+import ai.nuxie.sdk.preview.PreviewSimulatePurchaseResponse
+import ai.nuxie.sdk.preview.SyncPreviewCommandMetadata
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.SocketTimeoutException
@@ -45,7 +56,11 @@ internal sealed class NuxieSyncApiError(
 
     data class BadRequest(val detail: String) : NuxieSyncApiError("Bad request (400): $detail")
     data class Unauthorized(val detail: String) : NuxieSyncApiError("Unauthorized (401): $detail")
+    data class PreviewOverrideDisabled(val detail: String) :
+        NuxieSyncApiError("Preview override disabled (403): $detail")
     data class NotFound(val detail: String) : NuxieSyncApiError("Not found (404): $detail")
+    data class DraftBuildRequired(val detail: String) :
+        NuxieSyncApiError("Draft build required (409): $detail")
     data class SyncGap(val taken: Long, val detail: String) :
         NuxieSyncApiError("Sync gap at taken=$taken (409): $detail")
     data class SyncFirstRequired(val detail: String) :
@@ -55,6 +70,11 @@ internal sealed class NuxieSyncApiError(
         val region: Int? = null,
         val home: URL? = null,
     ) : NuxieSyncApiError("Conflict (409): $detail")
+    data class PreviewSessionEnded(
+        val reason: PreviewSessionEndedReason,
+        val rawReason: String?,
+        val detail: String,
+    ) : NuxieSyncApiError("Preview session ended (410 ${rawReason ?: reason.wireValue}): $detail")
     data class Gone(val detail: String) : NuxieSyncApiError("Install gone (410): $detail")
     data class PayloadTooLarge(val detail: String) : NuxieSyncApiError("Payload too large (413): $detail")
     data class Moved(
@@ -98,8 +118,29 @@ internal interface NuxieSyncApiClient {
     suspend fun spend(request: SyncSpendRequest, baseUrl: URL? = null): SyncSpendResponse
     suspend fun call(request: SyncCallRequest, baseUrl: URL? = null): SyncCallResponse
     suspend fun wait(install: UUID, revision: Long, baseUrl: URL? = null): SyncWaitResponse
+    suspend fun wait(install: UUID, revision: Long, baseUrl: URL?, pushSeq: Int?): SyncWaitResponse =
+        wait(install = install, revision = revision, baseUrl = baseUrl)
     suspend fun sendEvents(request: SyncEventsBatchRequest): SyncEventsBatchResponse
     suspend fun fetchPublished(ifNoneMatch: String? = null): SyncPublishedFetchResult
+
+    suspend fun redeemPreviewSession(request: PreviewRedeemRequest): PreviewRedeemResponse {
+        throw NuxieSyncApiError.NotFound("Preview redeem endpoint not implemented")
+    }
+
+    suspend fun previewHeartbeat(): PreviewHeartbeatResponse {
+        throw NuxieSyncApiError.NotFound("Preview heartbeat endpoint not implemented")
+    }
+
+    suspend fun resetPreviewSession(request: PreviewResetRequest = PreviewResetRequest()): PreviewResetResponse {
+        throw NuxieSyncApiError.NotFound("Preview reset endpoint not implemented")
+    }
+
+    suspend fun simulatePreviewPurchase(
+        request: PreviewSimulatePurchaseRequest,
+        baseUrl: URL? = null,
+    ): PreviewSimulatePurchaseResponse {
+        throw NuxieSyncApiError.NotFound("Preview simulate-purchase endpoint not implemented")
+    }
 }
 
 // MARK: - NuxieSyncApi Implementation
@@ -126,6 +167,7 @@ internal class NuxieSyncApi(
     private val waitTimeoutMillis: Int = DEFAULT_WAIT_TIMEOUT_MILLIS,
     private val nowMillis: () -> Long = System::currentTimeMillis,
     private val compressSyncRequests: Boolean = false,
+    private val previewHeaderProvider: () -> PreviewHeaderState = { PreviewHeaderState.None },
 ) : NuxieSyncApiClient {
 
     // MARK: - Stateful Routes
@@ -140,7 +182,10 @@ internal class NuxieSyncApi(
             exactWireResponse = true,
         )
         validateStatus(response, RouteKind.SYNC)
-        return decodeStrictCatalogJson(response.body, insidePublishedObject = true, SyncResponse::fromJson)
+        val decoded = decodeStrictCatalogJson(response.body, insidePublishedObject = true, SyncResponse::fromJson)
+        val headerMetadata = SyncPreviewCommandMetadata.fromHeadersOrNull(response::header)
+        val merged = SyncPreviewCommandMetadata.merge(decoded.previewMetadata, headerMetadata)
+        return if (merged != decoded.previewMetadata) decoded.copy(previewMetadata = merged) else decoded
     }
 
     override suspend fun playStorePurchase(
@@ -216,15 +261,27 @@ internal class NuxieSyncApi(
         )
     }
 
-    override suspend fun wait(install: UUID, revision: Long, baseUrl: URL?): SyncWaitResponse {
+    override suspend fun wait(install: UUID, revision: Long, baseUrl: URL?): SyncWaitResponse =
+        wait(install = install, revision = revision, baseUrl = baseUrl, pushSeq = null)
+
+    override suspend fun wait(
+        install: UUID,
+        revision: Long,
+        baseUrl: URL?,
+        pushSeq: Int?,
+    ): SyncWaitResponse {
+        val queryParams = buildList {
+            add("key" to apiKey)
+            add("install" to SyncUuid.wire(install))
+            add("revision" to revision.toString())
+            if (pushSeq != null && pushSeq >= 0) {
+                add("push_seq" to pushSeq.toString())
+            }
+        }
         val url = buildUrl(
             base = baseUrl ?: this.baseUrl,
             path = "/v1/wait",
-            queryParams = listOf(
-                "key" to apiKey,
-                "install" to SyncUuid.wire(install),
-                "revision" to revision.toString(),
-            ),
+            queryParams = queryParams,
         )
         val headers = baseHeaders().apply {
             put("Accept", "application/json")
@@ -242,7 +299,10 @@ internal class NuxieSyncApi(
             ),
         )
         validateStatus(response, RouteKind.WAIT)
-        return decodeJson(response.body, SyncWaitResponse::fromJson)
+        val decoded = decodeJson(response.body, SyncWaitResponse::fromJson)
+        val headerMetadata = SyncPreviewCommandMetadata.fromHeadersOrNull(response::header)
+        val merged = SyncPreviewCommandMetadata.merge(decoded.previewMetadata, headerMetadata)
+        return if (merged != decoded.previewMetadata) decoded.copy(previewMetadata = merged) else decoded
     }
 
     // MARK: - Edge Routes
@@ -293,10 +353,89 @@ internal class NuxieSyncApi(
         return SyncPublishedFetchResult.Modified(published = published, etag = etag)
     }
 
+    // MARK: - Preview Session Routes (`W25` / `W28`)
+
+    override suspend fun redeemPreviewSession(request: PreviewRedeemRequest): PreviewRedeemResponse {
+        // Redemption authenticates with the channel publishable key (`Authorization: Bearer <apiKey>`
+        // + `"key"` in JSON body) and must NOT attach `X-Nuxie-Preview-Session` or block on an ended
+        // session so explicit Reconnect always works.
+        val response = performPost(
+            path = "/v1/preview/redeem",
+            body = request.toJsonObject(),
+            targetBaseUrl = baseUrl,
+            compressGzip = false,
+            timeoutMillis = requestTimeoutMillis,
+            exactWireResponse = true,
+            attachPreviewSession = false,
+        )
+        validateStatus(response, RouteKind.PREVIEW_REDEEM)
+        return decodeJson(response.body, PreviewRedeemResponse::fromJson)
+    }
+
+    override suspend fun previewHeartbeat(): PreviewHeartbeatResponse {
+        val url = buildUrl(base = baseUrl, path = "/v1/preview/heartbeat", queryParams = emptyList())
+        val headers = baseHeaders().apply {
+            put("Accept", "application/json")
+        }
+        val response = executeRequest(
+            HttpTransport.Request(
+                url = url,
+                headers = headers,
+                body = ByteArray(0),
+                method = "GET",
+                followRedirects = false,
+                exactWireResponse = true,
+                connectTimeoutMillis = requestTimeoutMillis,
+                readTimeoutMillis = requestTimeoutMillis,
+            ),
+        )
+        validateStatus(response, RouteKind.PREVIEW_HEARTBEAT)
+        return decodeJson(response.body, PreviewHeartbeatResponse::fromJson)
+    }
+
+    override suspend fun resetPreviewSession(request: PreviewResetRequest): PreviewResetResponse {
+        val response = performPost(
+            path = "/v1/preview/reset",
+            body = request.toJsonObject(),
+            targetBaseUrl = baseUrl,
+            compressGzip = false,
+            timeoutMillis = requestTimeoutMillis,
+            exactWireResponse = true,
+        )
+        validateStatus(response, RouteKind.PREVIEW_RESET)
+        return decodeJson(response.body, PreviewResetResponse::fromJson)
+    }
+
+    override suspend fun simulatePreviewPurchase(
+        request: PreviewSimulatePurchaseRequest,
+        baseUrl: URL?,
+    ): PreviewSimulatePurchaseResponse {
+        val response = performPost(
+            path = "/v1/preview/simulate-purchase",
+            body = request.toJsonObject(),
+            targetBaseUrl = baseUrl ?: this.baseUrl,
+            compressGzip = false,
+            timeoutMillis = requestTimeoutMillis,
+            exactWireResponse = true,
+        )
+        validateStatus(response, RouteKind.PREVIEW_SIMULATE_PURCHASE)
+        return decodeJson(response.body, PreviewSimulatePurchaseResponse::fromJson)
+    }
+
     // MARK: - Request Mechanics
 
     private enum class RouteKind {
-        SYNC, PURCHASE, SPEND, CALL, WAIT, EVENTS, PUBLISHED
+        SYNC,
+        PURCHASE,
+        SPEND,
+        CALL,
+        WAIT,
+        EVENTS,
+        PUBLISHED,
+        PREVIEW_REDEEM,
+        PREVIEW_HEARTBEAT,
+        PREVIEW_RESET,
+        PREVIEW_SIMULATE_PURCHASE,
     }
 
     private data class SyncCallWireBody(
@@ -307,6 +446,7 @@ internal class NuxieSyncApi(
     private data class SyncWireErrorBody(
         val error: String?,
         val message: String?,
+        val reason: String?,
         val taken: Long?,
         val region: Int?,
         val home: String?,
@@ -322,10 +462,11 @@ internal class NuxieSyncApi(
         compressGzip: Boolean,
         timeoutMillis: Int,
         exactWireResponse: Boolean = false,
+        attachPreviewSession: Boolean = true,
     ): HttpTransport.Response {
         val url = buildUrl(base = targetBaseUrl, path = path, queryParams = emptyList())
         val jsonBytes = SyncJsonCodec.encodeToBytes(body)
-        val headers = baseHeaders().apply {
+        val headers = baseHeaders(attachPreviewSession = attachPreviewSession).apply {
             put("Content-Type", "application/json")
             put("Accept", "application/json")
         }
@@ -354,11 +495,25 @@ internal class NuxieSyncApi(
         )
     }
 
-    private fun baseHeaders(): MutableMap<String, String> = linkedMapOf(
-        "Authorization" to "Bearer $apiKey",
-        "Accept-Encoding" to "gzip",
-        "User-Agent" to "Nuxie-Android-SDK/${SdkVersion.VALUE}",
-    )
+    private fun baseHeaders(attachPreviewSession: Boolean = true): MutableMap<String, String> {
+        val headers = linkedMapOf(
+            "Authorization" to "Bearer $apiKey",
+            "Accept-Encoding" to "gzip",
+            "User-Agent" to "Nuxie-Android-SDK/${SdkVersion.VALUE}",
+        )
+        if (attachPreviewSession) {
+            when (val previewState = previewHeaderProvider()) {
+                PreviewHeaderState.None -> Unit
+                is PreviewHeaderState.Active -> headers[PreviewHeaders.SESSION] = previewState.sessionToken
+                is PreviewHeaderState.BlockedEnded -> throw NuxieSyncApiError.PreviewSessionEnded(
+                    reason = previewState.reason,
+                    rawReason = previewState.rawReason,
+                    detail = previewState.reason.humanSummary,
+                )
+            }
+        }
+        return headers
+    }
 
     private fun buildUrl(
         base: URL,
@@ -464,9 +619,24 @@ internal class NuxieSyncApi(
         return when (status) {
             400 -> NuxieSyncApiError.BadRequest(message)
             401 -> NuxieSyncApiError.Unauthorized(message)
+            403 -> {
+                if (wire?.error == "preview_override_disabled") {
+                    val detail = wire.message?.takeIf { it.isNotEmpty() } ?: message
+                    NuxieSyncApiError.PreviewOverrideDisabled(detail)
+                } else {
+                    NuxieSyncApiError.HttpError(
+                        statusCode = status,
+                        detail = message,
+                        retryAfterMillis = retryAfterMillis,
+                    )
+                }
+            }
             404 -> NuxieSyncApiError.NotFound(message)
             409 -> {
-                if (route == RouteKind.SYNC && wire?.taken != null) {
+                if (wire?.error == "draft_build_required") {
+                    val detail = wire.message?.takeIf { it.isNotEmpty() } ?: message
+                    NuxieSyncApiError.DraftBuildRequired(detail)
+                } else if (route == RouteKind.SYNC && wire?.taken != null) {
                     NuxieSyncApiError.SyncGap(taken = wire.taken, detail = message)
                 } else if (message.contains("sync first", ignoreCase = true)) {
                     NuxieSyncApiError.SyncFirstRequired(message)
@@ -475,7 +645,20 @@ internal class NuxieSyncApi(
                     NuxieSyncApiError.Conflict(detail = message, region = wire?.region, home = homeUrl)
                 }
             }
-            410 -> NuxieSyncApiError.Gone(message)
+            410 -> {
+                if (wire?.error == "preview_session_ended") {
+                    val rawReason = wire.reason?.trim()?.takeIf { it.isNotEmpty() }
+                    val parsedReason = PreviewSessionEndedReason.fromWire(rawReason)
+                    val detail = wire.message?.takeIf { it.isNotEmpty() } ?: parsedReason.humanSummary
+                    NuxieSyncApiError.PreviewSessionEnded(
+                        reason = parsedReason,
+                        rawReason = rawReason,
+                        detail = detail,
+                    )
+                } else {
+                    NuxieSyncApiError.Gone(message)
+                }
+            }
             413 -> NuxieSyncApiError.PayloadTooLarge(message)
             421 -> {
                 val homeUrl = wire?.home?.let(SyncEndpoints::validatedOrigin)
@@ -521,6 +704,7 @@ internal class NuxieSyncApi(
             SyncWireErrorBody(
                 error = SyncJsonCodec.optionalString(obj, "error"),
                 message = SyncJsonCodec.optionalString(obj, "message"),
+                reason = SyncJsonCodec.optionalString(obj, "reason"),
                 taken = SyncJsonCodec.optionalLong(obj, "taken"),
                 region = SyncJsonCodec.optionalInt(obj, "region"),
                 home = SyncJsonCodec.optionalString(obj, "home"),

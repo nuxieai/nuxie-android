@@ -1,6 +1,7 @@
 package ai.nuxie.sdk
 
 import ai.nuxie.sdk.features.FeatureAccess
+import ai.nuxie.sdk.preview.PreviewSessionState
 import ai.nuxie.sdk.webfunnel.WebClaimRedemptionResult
 import ai.nuxie.sdk.webfunnel.WebFunnelException
 
@@ -26,5 +27,21 @@ fun interface NuxieListener {
     fun onWebClaimFailed(
         sdk: Nuxie,
         error: WebFunnelException,
+    ) = Unit
+
+    /** Called on the main thread whenever the `PreviewSession` lifecycle state transitions. */
+    fun onPreviewSessionStateChanged(
+        sdk: Nuxie,
+        state: PreviewSessionState,
+    ) = Unit
+
+    /**
+     * Called on the main thread when a W25 `show_experience` command arrives for a monotonic
+     * [pushSeq] during an active `PreviewSession`.
+     */
+    fun onPreviewExperienceRequested(
+        sdk: Nuxie,
+        experienceId: String,
+        pushSeq: Int,
     ) = Unit
 }

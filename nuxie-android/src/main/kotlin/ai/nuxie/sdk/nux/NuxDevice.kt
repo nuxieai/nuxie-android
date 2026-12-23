@@ -3555,6 +3555,7 @@ internal class NuxDevice(
         when (error) {
             is NuxieSyncApiError.Unauthorized -> refusal.refuse("unauthorized")
             is NuxieSyncApiError.Gone -> refusal.refuse("gone")
+            is NuxieSyncApiError.PreviewSessionEnded -> refusal.refuse("preview_session_ended")
             SyncCoordinatorError.Tombstoned -> refusal.refuse("gone")
         }
     }
@@ -3568,6 +3569,14 @@ internal class NuxDevice(
             refusal.refuse("gone")
             NuxServerCallReply.Refused("gone")
         }
+        is NuxieSyncApiError.PreviewSessionEnded -> {
+            refusal.refuse("preview_session_ended")
+            NuxServerCallReply.Refused("preview_session_ended")
+        }
+        is NuxieSyncApiError.PreviewOverrideDisabled ->
+            NuxServerCallReply.Faulted("preview_override_disabled: ${error.detail}")
+        is NuxieSyncApiError.DraftBuildRequired ->
+            NuxServerCallReply.Later("draft_build_required: ${error.detail}")
         is NuxieSyncApiError.BadRequest -> NuxServerCallReply.Faulted("bad_request: ${error.detail}")
         is NuxieSyncApiError.PayloadTooLarge -> NuxServerCallReply.Faulted("payload_too_large: ${error.detail}")
         is NuxieSyncApiError.Conflict -> NuxServerCallReply.Later("conflict: ${error.detail}")

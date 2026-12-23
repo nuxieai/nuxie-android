@@ -130,6 +130,28 @@ internal class IdentityService(
         )
     }
 
+    /**
+     * Switches the active in-memory identity plane (entering/resetting/exiting an isolated
+     * `PreviewSession`), monotonically advancing `personGeneration` and `revision` so in-flight
+     * feature reads, purchases, and Experience deliveries never cross plane boundaries.
+     */
+    fun applyPlaneSwitch(
+        initialDistinctId: String,
+        currentDistinctId: String,
+    ): IdentitySnapshot = synchronized(lock) {
+        anonymousIdValue = initialDistinctId
+        distinctIdValue = currentDistinctId
+        identifiedValue = (currentDistinctId != initialDistinctId) && !isAnonymousFormat(currentDistinctId)
+        personValue += 1L
+        revisionValue += 1L
+        IdentitySnapshot(
+            distinctId = distinctIdValue,
+            anonymousId = anonymousIdValue,
+            isIdentified = identifiedValue,
+            personGeneration = personValue,
+        )
+    }
+
     companion object {
         private const val ANONYMOUS_PREFIX = "\$anon_"
 

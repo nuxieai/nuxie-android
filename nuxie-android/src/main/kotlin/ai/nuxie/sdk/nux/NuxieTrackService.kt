@@ -20,11 +20,15 @@ import kotlinx.serialization.json.JsonObject
  * on this device.
  */
 internal class NuxieTrackService(
-    private val syncCoordinator: SyncCoordinator,
+    @Volatile
+    private var syncCoordinator: SyncCoordinator,
     private val identity: IdentityProvider,
     private val contextBuilder: NuxieContextBuilder? = null,
     private val onCaptured: (suspend (NuxEvent) -> Unit)? = null,
 ) : NuxTrackService {
+    fun rebindSyncCoordinator(newCoordinator: SyncCoordinator) {
+        syncCoordinator = newCoordinator
+    }
 
     override suspend fun capture(track: NuxTrack): Boolean {
         val scope = identity.captureScope()

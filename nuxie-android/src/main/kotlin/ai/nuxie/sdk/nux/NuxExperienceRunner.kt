@@ -173,5 +173,6 @@ internal interface NuxExperienceRunner {
     suspend fun offer(event: NuxEvent)
     suspend fun end()
     suspend fun dismiss() {}
+    suspend fun showPreviewExperience(experienceId: String): Boolean = false
     suspend fun handleWebSurfaceReturn(webReturn: NuxWebSurfaceReturn) {}
 }
