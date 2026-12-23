@@ -72,7 +72,7 @@ class NuxLoaderAndTrustTest {
     }
 
     private fun samplePlanBytes(seed: Byte = 1): ByteArray =
-        byteArrayOf(0x50, 0x52, 0x4D, 0x50, 35, 0, seed, 0x11, 0x22, 0x33)
+        byteArrayOf(0x50, 0x52, 0x4D, 0x50, 36, 0, seed, 0x11, 0x22, 0x33)
 
     private fun sampleManifest(
         planBytes: ByteArray,
@@ -110,7 +110,7 @@ class NuxLoaderAndTrustTest {
               "bundleId": "$bundleId",
               "version": $version,
               "mode": "standalone"$expiresField,
-              "minRuntime": {"planFormat": 35, "engineApi": 4},
+              "minRuntime": {"planFormat": 36, "engineApi": 4},
               "program": {"key": "plan.bin", "sha256": "$planSha", "sizeBytes": ${planBytes.size}},
               "assets": [${assetsJson.joinToString(",")}],
               "capabilities": {"hasNativeShaders": $includeShader, "hasScripts": $includeScript}
@@ -554,7 +554,7 @@ class NuxLoaderAndTrustTest {
         assertEquals("com.nuxie.test.signed", loaded.manifest.bundleId)
         assertEquals(3L, loaded.manifest.version)
         assertEquals("test-k1", loaded.verifiedSignature?.keyId)
-        assertEquals(35, loaded.manifest.minRuntime?.planFormat)
+        assertEquals(36, loaded.manifest.minRuntime?.planFormat)
         assertTrue(loaded.planBytes().size > 100)
         assertTrue(loaded.trustsNativeShaders)
 

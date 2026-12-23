@@ -76,7 +76,7 @@ class NuxManifestAndValueTest {
 
     @Test
     fun manifestParsesStrictV2SchemaValidatesPolicyExpiryShaderSpecAndPlanHeader() {
-        val planBytes = byteArrayOf(0x50, 0x52, 0x4D, 0x50, 35, 0, 1, 2, 3, 4)
+        val planBytes = byteArrayOf(0x50, 0x52, 0x4D, 0x50, 36, 0, 1, 2, 3, 4)
         val planSha = NuxBundleSignatureVerifier.sha256Hex(planBytes)
         val shaderBytes = "fn main() {}".encodeToByteArray()
         val shaderSha = NuxBundleSignatureVerifier.sha256Hex(shaderBytes)
@@ -88,7 +88,7 @@ class NuxManifestAndValueTest {
               "mode": "standalone",
               "createdAt": "2026-12-01T00:00:00Z",
               "expiresAt": "2026-12-31T23:59:59Z",
-              "minRuntime": {"planFormat": 35, "engineApi": 4},
+              "minRuntime": {"planFormat": 36, "engineApi": 4},
               "program": {"key": "plan.bin", "sha256": "$planSha", "sizeBytes": ${planBytes.size}},
               "assets": [
                 {
@@ -141,10 +141,10 @@ class NuxManifestAndValueTest {
             }.exceptionOrNull() is NuxError.ManifestExpired,
         )
 
-        assertEquals(35, NuxBundleManifest.MIN_SUPPORTED_PLAN_FORMAT)
-        assertEquals(35, NuxBundleManifest.SUPPORTED_PLAN_FORMAT)
+        assertEquals(36, NuxBundleManifest.MIN_SUPPORTED_PLAN_FORMAT)
+        assertEquals(36, NuxBundleManifest.SUPPORTED_PLAN_FORMAT)
         NuxBundleManifest.validatePlanHeader(planBytes)
-        for (unsupportedVersion in listOf(32, 33, 34, 36)) {
+        for (unsupportedVersion in listOf(32, 33, 34, 35, 37)) {
             val badFormat = byteArrayOf(0x50, 0x52, 0x4D, 0x50, unsupportedVersion.toByte(), 0)
             assertTrue(
                 "Expected PRMP v$unsupportedVersion header to be rejected",
@@ -156,7 +156,7 @@ class NuxManifestAndValueTest {
                 runCatching { badManifest.validatePolicy(nowMillis = dec15) }.exceptionOrNull() is NuxError.UnsupportedPlanFormat,
             )
         }
-        val badMagic = byteArrayOf(0x00, 0x00, 0x00, 0x00, 35, 0)
+        val badMagic = byteArrayOf(0x00, 0x00, 0x00, 0x00, 36, 0)
         assertTrue(runCatching { NuxBundleManifest.validatePlanHeader(badMagic) }.exceptionOrNull() is NuxError.InvalidManifest)
 
         // Reject duplicate keys, non-integer version token, non-canonical expiresAt, and missing shaderSpec.
@@ -171,6 +171,12 @@ class NuxManifestAndValueTest {
 
         val missingShaderSpec = """{"schema":"nux.bundle.v2","program":{"key":"plan.bin","sha256":"$planSha","sizeBytes":${planBytes.size}},"assets":[{"path":"s.wgsl","kind":"shader","key":"sha256/$shaderSha","sha256":"$shaderSha","sizeBytes":${shaderBytes.size},"contentType":"application/octet-stream"}]}"""
         assertTrue(runCatching { NuxBundleManifest.parse(missingShaderSpec.encodeToByteArray()) }.exceptionOrNull() is NuxError.InvalidManifest)
+
+        val withPackageLock = """{"schema":"nux.bundle.v2","host":"app/ios","packageLock":[{"dependencies":[],"name":"acme","sha256":"$planSha","version":"1.0.0"}],"program":{"key":"plan.bin","sha256":"$planSha","sizeBytes":${planBytes.size}},"assets":[]}"""
+        assertEquals("nux.bundle.v2", NuxBundleManifest.parse(withPackageLock.encodeToByteArray()).schema)
+
+        val unknownTopLevel = """{"schema":"nux.bundle.v2","unknownKey":1,"program":{"key":"plan.bin","sha256":"$planSha","sizeBytes":${planBytes.size}},"assets":[]}"""
+        assertTrue(runCatching { NuxBundleManifest.parse(unknownTopLevel.encodeToByteArray()) }.exceptionOrNull() is NuxError.InvalidManifest)
 
         // Calendar validation: 2026-02-29 is NOT a leap year; 2028-02-29 IS.
         assertNull(NuxBundleManifest.parseCanonicalUtcIso8601Millis("2026-02-29T00:00:00Z"))
