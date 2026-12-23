@@ -207,7 +207,7 @@ class NuxStartupMetricsTest {
                 focusInputs: List<NativeFocusInput>,
             ): NativeCallResult<NativePlayerStepOutcome> = NativeCallResult(
                 0,
-                NativePlayerStepOutcome(false, IntArray(0), emptyArray(), emptyArray(), emptyArray()),
+                NativePlayerStepOutcome(false, IntArray(0), emptyArray(), emptyArray()),
             )
         }
         val runtime = NuxieRuntime(runtimeNative)

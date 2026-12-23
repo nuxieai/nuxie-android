@@ -163,47 +163,11 @@ internal data class NuxieHostCommand(
     val value: NuxieHostValue,
 )
 
-internal sealed interface NuxieViewModelValue {
-    data object Unsupported : NuxieViewModelValue
-
-    class Bytes(val value: ByteArray) : NuxieViewModelValue
-
-    data class Number(val value: Float) : NuxieViewModelValue
-
-    data class Bool(val value: Boolean) : NuxieViewModelValue
-
-    data class Integer(val value: ULong) : NuxieViewModelValue
-
-    data class ReferencedInstance(val id: ULong) : NuxieViewModelValue
-
-    data class List(val values: kotlin.collections.List<ULong>) : NuxieViewModelValue
-}
-
-internal enum class NuxieViewModelChangeOrigin(val nativeValue: Int) {
-    CALLER(0),
-    RUNTIME(1),
-    ;
-
-    companion object {
-        fun fromNativeValue(value: Int): NuxieViewModelChangeOrigin? =
-            entries.firstOrNull { it.nativeValue == value }
-    }
-}
-
-internal data class NuxieViewModelChange(
-    val origin: NuxieViewModelChangeOrigin,
-    val correlationId: ULong,
-    val ownerInstanceId: ULong,
-    val propertyIndex: Int,
-    val value: NuxieViewModelValue,
-)
-
 internal data class NuxiePlayerStepOutcome(
     val keepGoing: Boolean,
     val pointerHits: List<NuxiePlayerPointerHit>,
     val events: List<NuxieRuntimeEvent>,
     val hostCommands: List<NuxieHostCommand>,
-    val viewModelChanges: List<NuxieViewModelChange>,
     val textGeometry: NuxieTextGeometryCapture = NuxieTextGeometryCapture.NotRequested,
     val focusResults: List<Boolean> = emptyList(),
     val focusState: NuxieFocusState? = null,
@@ -254,7 +218,6 @@ internal data class NativePlayerStepOutcome(
     val pointerHits: IntArray,
     val events: Array<NativeRuntimeEvent>,
     val hostCommands: Array<NativeHostCommand>,
-    val viewModelChanges: Array<NativeViewModelChange>,
     val textGeometry: NativeTextGeometryCapture? = null,
     val focusResults: BooleanArray = booleanArrayOf(),
     val presses: Array<NativePlayerPress> = emptyArray(),
@@ -303,20 +266,6 @@ internal data class NativeRuntimeEventProperty(
     val integerValue: Long,
 )
 
-internal data class NativeViewModelChange(
-    val origin: Int,
-    val correlationId: Long,
-    val ownerInstanceId: Long,
-    val propertyIndex: Long,
-    val kind: Int,
-    val bytesValue: ByteArray,
-    val numberValue: Float,
-    val integerValue: Long,
-    val boolValue: Boolean,
-    val referencedInstanceId: Long,
-    val listItems: LongArray,
-)
-
 internal fun NativePlayerStepOutcome.toPlayerStepOutcome(): NuxiePlayerStepOutcome =
     NuxiePlayerStepOutcome(
         keepGoing = keepGoing,
@@ -346,19 +295,6 @@ internal fun NativePlayerStepOutcome.toPlayerStepOutcome(): NuxiePlayerStepOutco
             NuxieHostCommand(
                 name = command.name,
                 value = command.value.toHostValue(),
-            )
-        },
-        viewModelChanges = viewModelChanges.map { change ->
-            NuxieViewModelChange(
-                origin = checkNotNull(NuxieViewModelChangeOrigin.fromNativeValue(change.origin)) {
-                    "Unknown native view-model change origin ${change.origin}"
-                },
-                correlationId = change.correlationId.toULong(),
-                ownerInstanceId = change.ownerInstanceId.toULong(),
-                propertyIndex = change.propertyIndex.checkedNativeIndex(
-                    "view-model property index",
-                ),
-                value = change.toViewModelValue(),
             )
         },
         textGeometry = textGeometry.toTextGeometryCapture(),
@@ -400,17 +336,6 @@ private fun NativeRuntimeEventProperty.toEventPropertyValue(): NuxieRuntimeEvent
         5 -> NuxieRuntimeEventPropertyValue.Trigger
         else -> error("Unknown native runtime event property kind $kind")
     }
-
-private fun NativeViewModelChange.toViewModelValue(): NuxieViewModelValue = when (kind) {
-    0 -> NuxieViewModelValue.Unsupported
-    1, 12 -> NuxieViewModelValue.Bytes(bytesValue.copyOf())
-    2 -> NuxieViewModelValue.Number(numberValue)
-    3 -> NuxieViewModelValue.Bool(boolValue)
-    9 -> NuxieViewModelValue.ReferencedInstance(referencedInstanceId.toULong())
-    8 -> NuxieViewModelValue.List(listItems.map(Long::toULong))
-    4, 5, 6, 7, 10, 11, 13 -> NuxieViewModelValue.Integer(integerValue.toULong())
-    else -> error("Unknown native view-model value kind $kind")
-}
 
 private fun Long.checkedNativeIndex(label: String): Int {
     check(this in 0..Int.MAX_VALUE.toLong()) { "$label is out of Kotlin range: $this" }

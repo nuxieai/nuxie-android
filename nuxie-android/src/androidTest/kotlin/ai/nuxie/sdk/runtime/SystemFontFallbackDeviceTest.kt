@@ -165,54 +165,62 @@ class SystemFontFallbackDeviceTest {
         val baseline = InstrumentationRegistry.getArguments().getString("fontFallbackBaseline") == "true"
         fun asset(name: String) = instrumentation.context.assets.open("authored-font-fallback/$name").use { it.readBytes() }
         val runtime = NuxieRuntime.shared
-        val bytes = asset("inline_text_data_binding.riv")
-        val catalog = checkNotNull(runtime.inspectFileAssets(bytes))
+        assertTrue(runtime.isAvailable)
+        val schemaDigest = runtime.sceneCommandSchemaDigest()
+        val latinFont = asset("ordinary-latin.ttf")
         val renderer = checkNotNull(runtime.newAndroidVulkanRenderer(320, 160))
         val selections = java.util.concurrent.ConcurrentHashMap<Int, SystemFontFallbackChain.Face>()
         SystemFontFallback.selectionObserver = { character, face -> selections[character] = face }
         try {
-            val file = checkNotNull(runtime.importFile(renderer, bytes, catalog,
-                mapOf(catalog.single { it.kind == FileAssetKind.FONT }.ordinal to asset("ordinary-latin.ttf"))))
-            try {
-                val artboard = checkNotNull(file.newArtboard("Inline text"))
+            fun render(text: String): ByteArray {
+                val commands = NxcbTestBuilder.buildTextScene(
+                    schemaDigest = schemaDigest,
+                    width = 320f,
+                    height = 160f,
+                    text = text,
+                    fontSize = 48f,
+                    colorArgb = 0xFFFFFFFF.toInt(),
+                    fontAssetName = "Latin",
+                )
+                val file = checkNotNull(runtime.newEmptyFile(renderer, 320f, 160f))
                 try {
-                    artboard.bindDefaultViewModel("Runtime")
-                    val player = checkNotNull(artboard.newPlayer())
+                    file.registerFont("Latin", latinFont)
+                    val artboard = checkNotNull(file.newArtboard())
                     try {
-                        fun render(text: String): ByteArray {
-                            assertTrue(artboard.setDefaultViewModelValue("paywall/selectedProductId", NuxieViewModelScalarValue.StringValue(text)))
+                        val player = checkNotNull(artboard.newPlayer())
+                        try {
+                            player.installOneShotSceneCommands(commands)
+                            player.setLayoutSize(320f, 160f)
                             player.step(0.0)
                             return renderer.renderToCpuFrame(player, 0xff000000.toInt(), 1f).rgba
-                        }
-                        val empty = render("")
-                        for ((name, text) in listOf("japanese" to "日本語", "arabic" to "مرحبا", "hebrew" to "שלום",
-                            "hindi" to "नमस्ते", "symbols" to "▷ ✶ ●", "emoji" to "😀")) {
-                            render("")
-                            SystemFontFallback.suppressForTesting(true)
-                            val missing = try { render(text) } finally { SystemFontFallback.suppressForTesting(false) }
-                            render("")
-                            selections.clear()
-                            val drawn = render(text)
-                            val changed = (drawn.indices step 4).count { at -> (0..2).any { drawn[at + it] != empty[at + it] } }
-                            android.util.Log.i("FontFallbackProof", "ordinary bound $name changed=$changed baseline=$baseline")
-                            if (!baseline) {
-                                assertTrue("Ordinary $name adds native ink", changed > 10)
-                                val differs = (drawn.indices step 4).count { at -> (0..2).any { drawn[at + it] != missing[at + it] } }
-                                assertTrue("Ordinary $name must differ from primary-font missing glyphs", differs > 10)
-                                assertTrue("Actual C hook must choose a face for ordinary $name",
-                                    selections.containsKey(text.codePointAt(0)))
-                            }
-                            val bitmap = Bitmap.createBitmap(320, 160, Bitmap.Config.ARGB_8888)
-                            try {
-                                bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(drawn))
-                                File(instrumentation.targetContext.cacheDir,
-                                    "fallback-api${Build.VERSION.SDK_INT}-${if (baseline) "before" else "after"}-ordinary-$name.png")
-                                    .outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
-                            } finally { bitmap.recycle() }
-                        }
-                    } finally { player.close() }
-                } finally { artboard.close() }
-            } finally { file.close() }
+                        } finally { player.close() }
+                    } finally { artboard.close() }
+                } finally { file.close() }
+            }
+            val empty = render("")
+            for ((name, text) in listOf("japanese" to "日本語", "arabic" to "مرحبا", "hebrew" to "שלום",
+                "hindi" to "नमस्ते", "symbols" to "▷ ✶ ●", "emoji" to "😀")) {
+                SystemFontFallback.suppressForTesting(true)
+                val missing = try { render(text) } finally { SystemFontFallback.suppressForTesting(false) }
+                selections.clear()
+                val drawn = render(text)
+                val changed = (drawn.indices step 4).count { at -> (0..2).any { drawn[at + it] != empty[at + it] } }
+                android.util.Log.i("FontFallbackProof", "ordinary bound $name changed=$changed baseline=$baseline")
+                if (!baseline) {
+                    assertTrue("Ordinary $name adds native ink", changed > 10)
+                    val differs = (drawn.indices step 4).count { at -> (0..2).any { drawn[at + it] != missing[at + it] } }
+                    assertTrue("Ordinary $name must differ from primary-font missing glyphs", differs > 10)
+                    assertTrue("Actual C hook must choose a face for ordinary $name",
+                        selections.containsKey(text.codePointAt(0)))
+                }
+                val bitmap = Bitmap.createBitmap(320, 160, Bitmap.Config.ARGB_8888)
+                try {
+                    bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(drawn))
+                    File(instrumentation.targetContext.cacheDir,
+                        "fallback-api${Build.VERSION.SDK_INT}-${if (baseline) "before" else "after"}-ordinary-$name.png")
+                        .outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+                } finally { bitmap.recycle() }
+            }
         } finally {
             SystemFontFallback.suppressForTesting(false)
             SystemFontFallback.selectionObserver = null
@@ -228,71 +236,94 @@ class SystemFontFallbackDeviceTest {
         fun asset(name: String) = instrumentation.context.assets.open("runtime/authored-font-fallback/$name").use { it.readBytes() }
         val runtime = NuxieRuntime.shared
         assertTrue(runtime.isAvailable)
-        val bytes = asset("ordinary-roboto.nux")
-        val catalog = checkNotNull(runtime.inspectFileAssets(bytes))
+        val latinFont = asset("ordinary-latin.ttf")
+        val rows = listOf(
+            "japanese" to "日本語",
+            "arabic" to "مرحبا",
+            "hebrew" to "שלום",
+            "hindi" to "नमस्ते",
+            "emoji" to "😀",
+            "latin" to "Hello",
+        )
+        val builder = NxcbTestBuilder(runtime.sceneCommandSchemaDigest())
+            .addSizedLayoutBox(1L, 2L, 390f, 844f)
+            .setUnsigned(2L, NxcbTestBuilder.PROP_CSS_FLEX_DIRECTION, NxcbTestBuilder.CSS_FLEX_DIRECTION_COLUMN)
+        var prevBoxId: Long? = null
+        rows.forEachIndexed { index, (_, sample) ->
+            val base = (index + 1) * 10L
+            builder.addSizedLayoutBox(base, base + 1, 390f, 108f, parentId = 1L, afterId = prevBoxId)
+                .createChild(base + 2, NxcbTestBuilder.TYPE_TEXT, base)
+                .createChild(base + 3, NxcbTestBuilder.TYPE_TEXT_STYLE, base + 2)
+                .setNumber(base + 3, NxcbTestBuilder.PROP_TEXT_STYLE_FONT_SIZE, 52f)
+                .setAsset(base + 3, NxcbTestBuilder.PROP_TEXT_STYLE_FONT_ASSET_ID, "Latin")
+                .createChild(base + 4, NxcbTestBuilder.TYPE_FILL, base + 3)
+                .createChild(base + 5, NxcbTestBuilder.TYPE_SOLID_COLOR, base + 4)
+                .setColor(base + 5, NxcbTestBuilder.PROP_SOLID_COLOR_VALUE, 0xFFFFFFFF.toInt())
+                .createChild(base + 6, NxcbTestBuilder.TYPE_TEXT_RUN, base + 2)
+                .setId(base + 6, NxcbTestBuilder.PROP_TEXT_RUN_STYLE_ID, base + 3)
+                .setText(base + 6, NxcbTestBuilder.PROP_TEXT_RUN_TEXT, sample)
+            prevBoxId = base
+        }
+        val commands = builder.finish()
         val renderer = checkNotNull(runtime.newAndroidVulkanRenderer(390, 844))
-        val missing: ByteArray
-        SystemFontFallback.suppressForTesting(true)
-        try {
-            val file = checkNotNull(runtime.importFile(renderer, bytes, catalog,
-                mapOf(catalog.single { it.kind == FileAssetKind.FONT }.ordinal to asset("ordinary-latin.ttf"))))
+        fun renderScene(): NuxieCpuFrame {
+            val file = checkNotNull(runtime.newEmptyFile(renderer, 390f, 844f))
             try {
-                val artboard = checkNotNull(file.newArtboard("One"))
+                file.registerFont("Latin", latinFont)
+                val artboard = checkNotNull(file.newArtboard())
                 try {
                     val player = checkNotNull(artboard.newPlayer())
                     try {
+                        player.installOneShotSceneCommands(commands)
+                        player.setLayoutSize(390f, 844f)
                         player.step(0.0)
-                        missing = renderer.renderToCpuFrame(player, 0xff000000.toInt(), 1f).rgba
+                        return renderer.renderToCpuFrame(player, 0xff000000.toInt(), 1f)
                     } finally { player.close() }
                 } finally { artboard.close() }
             } finally { file.close() }
-        } finally { SystemFontFallback.suppressForTesting(false) }
+        }
         try {
-            val file = checkNotNull(runtime.importFile(renderer, bytes, catalog,
-                mapOf(catalog.single { it.kind == FileAssetKind.FONT }.ordinal to asset("ordinary-latin.ttf"))))
+            val missing: ByteArray
+            SystemFontFallback.suppressForTesting(true)
             try {
-                val artboard = checkNotNull(file.newArtboard("One"))
-                try {
-                    val player = checkNotNull(artboard.newPlayer())
-                    try {
-                        player.step(0.0)
-                        val frame = renderer.renderToCpuFrame(player, 0xff000000.toInt(), 1f)
-                        val bitmap = Bitmap.createBitmap(390, 844, Bitmap.Config.ARGB_8888)
-                        try {
-                            bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(frame.rgba))
-                            File(instrumentation.targetContext.cacheDir,
-                                "fallback-api${Build.VERSION.SDK_INT}-${if (baseline) "before" else "after"}-ordinary.png")
-                                .outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
-                        } finally { bitmap.recycle() }
-                        fun ink(top: Int): Int = (top until top + 104).sumOf { y ->
-                            (0 until 390).count { x ->
-                                val at = (y * 390 + x) * 4
-                                (0..2).any { (frame.rgba[at + it].toInt() and 255) > 100 }
-                            }
-                        }
-                        for ((name, top) in listOf("japanese" to 32, "arabic" to 140, "hebrew" to 248,
-                            "hindi" to 356, "emoji" to 464, "latin" to 680)) {
-                            android.util.Log.i("FontFallbackProof", "$name ink=${ink(top)} baseline=$baseline")
-                            if (!baseline) {
-                                assertTrue("$name must draw native ink", ink(top) > 100)
-                                if (name != "latin") assertTrue("$name must differ from primary-font missing glyphs",
-                                    (top until top + 104).sumOf { y -> (0 until 390).count { x ->
-                                        val at = (y * 390 + x) * 4
-                                        (0..2).any { frame.rgba[at + it] != missing[at + it] }
-                                    } } > 10)
-                            }
-                        }
-                        if (!baseline) {
-                            val color = (464 until 568).sumOf { y -> (0 until 390).count { x ->
-                                val at = (y * 390 + x) * 4
-                                val channels = (0..2).map { frame.rgba[at + it].toInt() and 255 }
-                                channels.max() > 100 && channels.max() - channels.min() > 40
-                            } }
-                            assertTrue("Ordinary emoji must contain color pixels", color > 100)
-                        }
-                    } finally { player.close() }
-                } finally { artboard.close() }
-            } finally { file.close() }
+                missing = renderScene().rgba
+            } finally { SystemFontFallback.suppressForTesting(false) }
+
+            val frame = renderScene()
+            val bitmap = Bitmap.createBitmap(390, 844, Bitmap.Config.ARGB_8888)
+            try {
+                bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(frame.rgba))
+                File(instrumentation.targetContext.cacheDir,
+                    "fallback-api${Build.VERSION.SDK_INT}-${if (baseline) "before" else "after"}-ordinary.png")
+                    .outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+            } finally { bitmap.recycle() }
+            fun ink(top: Int): Int = (top until top + 108).sumOf { y ->
+                (0 until 390).count { x ->
+                    val at = (y * 390 + x) * 4
+                    (0..2).any { (frame.rgba[at + it].toInt() and 255) > 100 }
+                }
+            }
+            rows.forEachIndexed { index, (name, _) ->
+                val top = index * 108
+                android.util.Log.i("FontFallbackProof", "$name ink=${ink(top)} baseline=$baseline")
+                if (!baseline) {
+                    assertTrue("$name must draw native ink", ink(top) > 100)
+                    if (name != "latin") assertTrue("$name must differ from primary-font missing glyphs",
+                        (top until top + 108).sumOf { y -> (0 until 390).count { x ->
+                            val at = (y * 390 + x) * 4
+                            (0..2).any { frame.rgba[at + it] != missing[at + it] }
+                        } } > 10)
+                }
+            }
+            if (!baseline) {
+                val emojiTop = 4 * 108
+                val color = (emojiTop until emojiTop + 108).sumOf { y -> (0 until 390).count { x ->
+                    val at = (y * 390 + x) * 4
+                    val channels = (0..2).map { frame.rgba[at + it].toInt() and 255 }
+                    channels.max() > 100 && channels.max() - channels.min() > 40
+                } }
+                assertTrue("Ordinary emoji must contain color pixels", color > 100)
+            }
         } finally { renderer.close() }
     }
 }

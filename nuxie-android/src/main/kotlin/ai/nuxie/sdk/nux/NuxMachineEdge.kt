@@ -3459,6 +3459,12 @@ internal class NuxMachineEdge(
         val missingPages = shown.filter { it.isPage && it.shown !in pages }
         if (missingPages.isNotEmpty()) {
             val catalog = sceneAssetCatalogCached()
+            if (!catalog.recordsEmpty) {
+                throw NuxMachineEdgeFault(
+                    "engine.open",
+                    "Legacy .riv scene records are no longer supported for ${missingPages.first().route}",
+                )
+            }
             val resolvedPages = ArrayList<Pair<NuxMachinePresented, ScreenAssetScope>>(missingPages.size)
             for (presented in missingPages) {
                 if (faulted != null) return
@@ -4193,7 +4199,12 @@ internal class NuxMachineEdge(
         scope: ScreenAssetScope,
     ) {
         val records = sceneRecordsCached()
-        val openedEmpty = catalog.recordsEmpty
+        if (records.isNotEmpty() || !catalog.recordsEmpty) {
+            throw NuxMachineEdgeFault(
+                "engine.open",
+                "Legacy .riv scene records are no longer supported for ${presented.route}",
+            )
+        }
         val artboardIndex = session.sceneArtboard(presented.shown)
         val canvasArgb = session.sceneCanvas(presented.shown)
         val knownPlace = knownPlaces[presented.shown]
@@ -4224,7 +4235,7 @@ internal class NuxMachineEdge(
                         val bytes = suppliedBytes[asset.path]
                         if (bytes != null) {
                             external[asset.ordinal] = bytes
-                        } else if (!openedEmpty || asset.width <= 0 || asset.height <= 0) {
+                        } else if (asset.width <= 0 || asset.height <= 0) {
                             throw NuxMachineEdgeFault("edge.unsupplied-asset", "Missing picture ${asset.path}")
                         }
                     }
@@ -4284,46 +4295,25 @@ internal class NuxMachineEdge(
             }
         }
 
-        val file: NuxieRuntimeFile = if (openedEmpty) {
-            val emptyFile = runtime.newEmptyFile(renderer, initialWidth, initialHeight)
-                ?: throw NuxMachineEdgeFault("engine.open", "Failed to create empty surface for ${presented.route}")
-            try {
-                // Register included assets in exact original global ordinal order, reserving
-                // lightweight 1x1 empty image placeholders for preceding off-screen/audio slots
-                // so every engine asset ID matches its original machine ordinal.
-                registerEmptySurfaceAssets(emptyFile, catalog.assets, scope, external)
-                emptyFile
-            } catch (error: Throwable) {
-                runCatching { emptyFile.close() }
-                for (temp in tempFiles) runCatching { temp.delete() }
-                throw error
-            }
-        } else {
-            val activeRenderer = renderer
-                ?: throw NuxMachineEdgeFault("engine.open", "No renderer available to import ${presented.route}")
-            val expected = runtime.inspectFileAssets(records)
-                ?: throw NuxMachineEdgeFault("engine.open", "Failed to inspect assets for ${presented.route}")
-            val unnamed = expected.firstOrNull { it.ordinal >= catalog.assets.size }
-            if (unnamed != null) {
-                throw NuxMachineEdgeFault(
-                    "edge.unsupplied-asset",
-                    "Records hold asset ${unnamed.ordinal} (${unnamed.name}) not listed by the session",
-                )
-            }
-            runtime.importFile(
-                renderer = activeRenderer,
-                bytes = records,
-                expectedAssets = expected,
-                externalAssets = external,
-                videoEnabled = videoSources.isNotEmpty(),
-            ) ?: throw NuxMachineEdgeFault("engine.open", "Failed to import records for ${presented.route}")
+        val emptyFile = runtime.newEmptyFile(renderer, initialWidth, initialHeight)
+            ?: throw NuxMachineEdgeFault("engine.open", "Failed to create empty surface for ${presented.route}")
+        val file: NuxieRuntimeFile = try {
+            // Register included assets in exact original global ordinal order, reserving
+            // lightweight 1x1 empty image placeholders for preceding off-screen/audio slots
+            // so every engine asset ID matches its original machine ordinal.
+            registerEmptySurfaceAssets(emptyFile, catalog.assets, scope, external)
+            emptyFile
+        } catch (error: Throwable) {
+            runCatching { emptyFile.close() }
+            for (temp in tempFiles) runCatching { temp.delete() }
+            throw error
         }
 
         var artboard: NuxieRuntimeArtboard? = null
         var player: NuxieRuntimePlayer? = null
         var videoPlayback: NuxieMachineVideoPlayback? = null
         try {
-            artboard = if (openedEmpty && artboardIndex == 0) {
+            artboard = if (artboardIndex == 0) {
                 file.newArtboard()
             } else {
                 file.newArtboardAt(artboardIndex)
@@ -4380,7 +4370,7 @@ internal class NuxMachineEdge(
                 assetsByOrdinal = scope.assets.associateBy { it.ordinal },
                 tempFiles = tempFiles,
             ).apply {
-                openedFromEmptySurface = openedEmpty
+                openedFromEmptySurface = true
             }
             pages[presented.shown] = pageRuntime
             synchronized(pointerLock) {

@@ -4,11 +4,6 @@
     public static void nativeFontException(java.lang.Throwable);
 }
 
-# Asset inspection constructs these records through JNI, outside R8's call graph.
--keep class ai.nuxie.sdk.runtime.NativeExpectedFileAsset {
-    public <init>(int, int, boolean, long, java.lang.String, java.lang.String, boolean, boolean, int);
-}
-
 # Native CPU frame readback also constructs this value through JNI.
 -keep class ai.nuxie.sdk.runtime.NuxieCpuFrame {
     public <init>(int, int, byte[]);
@@ -39,12 +34,6 @@
 # Focus inputs are read by field name for the synchronous JNI step.
 -keep class ai.nuxie.sdk.runtime.NativeFocusInput { *; }
 
-# Native table operands are read by field name during synchronous JNI installation.
--keep class ai.nuxie.sdk.runtime.NativeValueMarker { *; }
--keep class ai.nuxie.sdk.runtime.NativeValueRule { *; }
--keep class ai.nuxie.sdk.runtime.NativeRuleGroupMember { *; }
--keep class ai.nuxie.sdk.runtime.NativeRuleGroup { *; }
-
 # The process font hook resolves this static callback before native shaping threads start.
 -keep class ai.nuxie.sdk.runtime.SystemFontFallback {
     public static long request(int, int, int);
@@ -72,7 +61,7 @@
 }
 -keep class ai.nuxie.sdk.runtime.DecodedImage { *; }
 
-# Runtime step outcomes, events, commands, presses, swipes, and view-model records
+# Runtime step outcomes, events, commands, presses, and swipes
 # are constructed by class name and constructor descriptor through JNI.
 -keep class ai.nuxie.sdk.runtime.NativePlayerStepOutcome { *; }
 -keep class ai.nuxie.sdk.runtime.NativePlayerPress { *; }
@@ -89,14 +78,6 @@
 -keep class ai.nuxie.sdk.runtime.NativeHostCommand { *; }
 -keep class ai.nuxie.sdk.runtime.NativeHostField { *; }
 -keep class ai.nuxie.sdk.runtime.NativeHostValue { *; }
--keep class ai.nuxie.sdk.runtime.NativeViewModelSchema { *; }
--keep class ai.nuxie.sdk.runtime.NativeViewModelProperty { *; }
--keep class ai.nuxie.sdk.runtime.NativeViewModelAuthoredInstance { *; }
--keep class ai.nuxie.sdk.runtime.NativeViewModelCatalog { *; }
--keep class ai.nuxie.sdk.runtime.NativeViewModelChange { *; }
--keep class ai.nuxie.sdk.runtime.NativeViewModelSnapshot { *; }
--keep class ai.nuxie.sdk.runtime.NativeViewModelSnapshotInstance { *; }
--keep class ai.nuxie.sdk.runtime.NativeViewModelSnapshotValue { *; }
 
 # Nux machine JNI bridge, JNI-constructed records, and clock callback (UNIV-8360).
 -keep class ai.nuxie.sdk.runtime.NuxMachineNativeBridge {

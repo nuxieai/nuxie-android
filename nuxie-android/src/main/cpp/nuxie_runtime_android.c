@@ -25,7 +25,6 @@
 
 #include "nux_capi.generated.h"
 #include "nuxie_logging_policy.h"
-#include "nuxie_host_installs.h"
 #include "nuxie_jni_attachment.h"
 #include "nux_machine_abi.h"
 
@@ -451,32 +450,71 @@ static void log_cleanup_failure(const char *operation, NuxStatus status) {
   }
 }
 
-static void configure_host_commands(struct NuxHostCommandImportConfig *host) {
-  static const char module_name[] = "nuxie";
-  memset(host, 0, sizeof(*host));
-  host->struct_size = (uint32_t)sizeof(*host);
-  host->module_name.data = module_name;
-  host->module_name.len = sizeof(module_name) - 1;
-  host->max_script_memory_bytes = 64u * 1024u * 1024u;
-  host->max_script_interrupts_per_callback = 50000u;
-  host->max_commands_per_step = 256u;
-  host->max_value_depth = 32u;
-  host->max_value_nodes = 4096u;
-  host->max_identifier_bytes = 4096u;
-  host->max_string_bytes = 1024u * 1024u;
-  host->max_value_bytes = 4u * 1024u * 1024u;
-  host->max_command_bytes_per_step = 4u * 1024u * 1024u;
-}
-
 #if !defined(__ANDROID__)
-// A valid, minimal Rive file. Importing it through the trusted host-command
-// surface distinguishes a scripting-enabled nux_capi from one that exports
-// the compatibility symbol but was compiled without the scripting feature.
-static const uint8_t host_scripting_probe_file[] = {
-    0x52, 0x49, 0x56, 0x45, 0x07, 0x02, 0x98, 0xcf, 0x01,
-    0x00, 0x17, 0x00, 0x69, 0xcc, 0x01, 0x07, 0x00, 0x01,
-    0x07, 0x00, 0x00, 0x80, 0x42, 0x08, 0x00, 0x00, 0x80,
-    0x42, 0x00, 0x64, 0x05, 0x00, 0xce, 0x01, 0x00, 0x00,
+// Minimal compiled Luau bytecode (with leading 0x00 envelope byte) matching
+// Scene3dVulkanAudioDeviceTest. Registering it on an empty file distinguishes a
+// scripting-enabled nux_capi from one built without scripting (which returns
+// NUX_STATUS_IMPORT_ERROR from nux_file_register_script).
+static const uint8_t host_scripting_probe_bytecode[] = {
+    0x00, 0x07, 0x03, 0x12, 0x08, 0x73, 0x65, 0x74, 0x45, 0x75, 0x6c, 0x65,
+    0x72, 0x06, 0x76, 0x6f, 0x6c, 0x75, 0x6d, 0x65, 0x05, 0x70, 0x69, 0x74,
+    0x63, 0x68, 0x04, 0x70, 0x6c, 0x61, 0x79, 0x07, 0x61, 0x64, 0x76, 0x61,
+    0x6e, 0x63, 0x65, 0x06, 0x63, 0x61, 0x6d, 0x65, 0x72, 0x61, 0x0b, 0x73,
+    0x65, 0x74, 0x50, 0x6f, 0x73, 0x69, 0x74, 0x69, 0x6f, 0x6e, 0x06, 0x6c,
+    0x6f, 0x6f, 0x6b, 0x41, 0x74, 0x06, 0x73, 0x74, 0x75, 0x64, 0x69, 0x6f,
+    0x0e, 0x73, 0x65, 0x74, 0x45, 0x6e, 0x76, 0x69, 0x72, 0x6f, 0x6e, 0x6d,
+    0x65, 0x6e, 0x74, 0x0f, 0x61, 0x75, 0x64, 0x69, 0x6f, 0x2f, 0x63, 0x68,
+    0x69, 0x6d, 0x65, 0x2e, 0x77, 0x61, 0x76, 0x05, 0x61, 0x75, 0x64, 0x69,
+    0x6f, 0x06, 0x4d, 0x65, 0x73, 0x68, 0x33, 0x44, 0x03, 0x62, 0x6f, 0x78,
+    0x05, 0x63, 0x6f, 0x6c, 0x6f, 0x72, 0x05, 0x43, 0x6f, 0x6c, 0x6f, 0x72,
+    0x03, 0x72, 0x67, 0x62, 0x05, 0x73, 0x70, 0x61, 0x77, 0x6e, 0x00, 0x03,
+    0x07, 0x02, 0x03, 0x00, 0x00, 0x00, 0x12, 0x09, 0x02, 0x00, 0x00, 0x05,
+    0x04, 0x00, 0x00, 0x05, 0x05, 0x01, 0x00, 0x04, 0x06, 0x00, 0x00, 0x14,
+    0x02, 0x02, 0x47, 0x02, 0x00, 0x00, 0x00, 0x15, 0x02, 0x05, 0x01, 0x09,
+    0x02, 0x01, 0x00, 0x19, 0x02, 0x07, 0x00, 0x03, 0x02, 0x01, 0x00, 0x0a,
+    0x02, 0x01, 0x00, 0x09, 0x02, 0x02, 0x00, 0x36, 0x04, 0x07, 0x00, 0x14,
+    0x02, 0x02, 0x8e, 0x08, 0x00, 0x00, 0x00, 0x15, 0x02, 0x03, 0x01, 0x03,
+    0x02, 0x00, 0x00, 0x16, 0x02, 0x02, 0x00, 0x09, 0x02, 0x33, 0x33, 0x33,
+    0x33, 0x33, 0x33, 0xd3, 0x3f, 0x02, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+    0xe3, 0x3f, 0x03, 0x01, 0x03, 0x02, 0x02, 0x9a, 0x99, 0x99, 0x99, 0x99,
+    0x99, 0xe9, 0x3f, 0x03, 0x03, 0x02, 0x9a, 0x99, 0x99, 0x99, 0x99, 0x99,
+    0xf1, 0x3f, 0x08, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x05, 0x06, 0x00,
+    0x00, 0x00, 0x03, 0x04, 0x00, 0x0c, 0x05, 0x01, 0x18, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x02, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x01, 0x00, 0x00,
+    0x00, 0x00, 0x35, 0x0f, 0x01, 0x00, 0x79, 0x00, 0x00, 0x00, 0x00, 0x04,
+    0x03, 0x00, 0x00, 0x05, 0x04, 0x01, 0x00, 0x05, 0x05, 0x02, 0x00, 0x14,
+    0x01, 0x01, 0xc8, 0x03, 0x00, 0x00, 0x00, 0x15, 0x01, 0x05, 0x01, 0x0f,
+    0x01, 0x00, 0x79, 0x00, 0x00, 0x00, 0x00, 0x04, 0x03, 0x00, 0x00, 0x04,
+    0x04, 0x00, 0x00, 0x04, 0x05, 0x00, 0x00, 0x14, 0x01, 0x01, 0x2d, 0x04,
+    0x00, 0x00, 0x00, 0x15, 0x01, 0x05, 0x01, 0x05, 0x03, 0x05, 0x00, 0x14,
+    0x01, 0x00, 0x0b, 0x06, 0x00, 0x00, 0x00, 0x15, 0x01, 0x03, 0x01, 0x05,
+    0x03, 0x07, 0x00, 0x14, 0x01, 0x00, 0xf2, 0x08, 0x00, 0x00, 0x00, 0x15,
+    0x01, 0x03, 0x02, 0x0c, 0x02, 0x0b, 0x00, 0x00, 0x28, 0x90, 0x80, 0x05,
+    0x03, 0x0c, 0x00, 0x05, 0x04, 0x0c, 0x00, 0x05, 0x05, 0x0c, 0x00, 0x15,
+    0x02, 0x04, 0x02, 0x06, 0x05, 0x02, 0x00, 0x36, 0x06, 0x0e, 0x00, 0x0c,
+    0x07, 0x11, 0x00, 0x00, 0x40, 0xf0, 0x80, 0x04, 0x08, 0xf0, 0x00, 0x04,
+    0x09, 0x6e, 0x00, 0x04, 0x0a, 0x28, 0x00, 0x15, 0x07, 0x04, 0x02, 0x10,
+    0x07, 0x06, 0x44, 0x0d, 0x00, 0x00, 0x00, 0x14, 0x03, 0x00, 0x3f, 0x12,
+    0x00, 0x00, 0x00, 0x15, 0x03, 0x04, 0x02, 0x03, 0x04, 0x00, 0x00, 0x36,
+    0x05, 0x14, 0x00, 0x13, 0x06, 0x00, 0x00, 0x46, 0x00, 0x03, 0x00, 0x46,
+    0x01, 0x04, 0x00, 0x46, 0x00, 0x01, 0x00, 0x10, 0x06, 0x05, 0xd2, 0x13,
+    0x00, 0x00, 0x00, 0x0b, 0x04, 0x00, 0x00, 0x16, 0x05, 0x02, 0x00, 0x15,
+    0x03, 0x06, 0x02, 0x9a, 0x99, 0x99, 0x99, 0x99, 0x99, 0xe9, 0x3f, 0x02,
+    0x9a, 0x99, 0x99, 0x99, 0x99, 0x99, 0x09, 0x40, 0x03, 0x07, 0x03, 0x08,
+    0x03, 0x09, 0x03, 0x0a, 0x03, 0x0b, 0x03, 0x0c, 0x03, 0x0d, 0x03, 0x0e,
+    0x04, 0x00, 0x28, 0x90, 0x80, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xf8, 0x3f, 0x03, 0x0f, 0x05, 0x01, 0x0d, 0x03, 0x10, 0x03, 0x11, 0x04,
+    0x00, 0x40, 0xf0, 0x80, 0x03, 0x12, 0x03, 0x05, 0x05, 0x01, 0x13, 0x01,
+    0x00, 0x03, 0x00, 0x01, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+    0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x02, 0x00, 0x03, 0x41, 0x00,
+    0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x16, 0x00, 0x02, 0x00, 0x01, 0x06,
+    0x01, 0x01, 0x01, 0x01, 0x00, 0x01, 0x18, 0x00, 0x02, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0x00, 0x02,
 };
 
 JNIEXPORT jint JNICALL
@@ -484,40 +522,24 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeHostScriptingProbe(
     JNIEnv *env, jobject self) {
   (void)env;
   (void)self;
-  struct NuxHostCommandImportConfig host;
-  configure_host_commands(&host);
   struct NuxFile *file = NULL;
-  struct NuxCapiResult *result = NULL;
   struct NuxRenderCallbacks callbacks;
   memset(&callbacks, 0, sizeof(callbacks));
   callbacks.struct_size = (uint32_t)sizeof(callbacks);
-  NuxStatus status = nux_file_import_trusted_with_host_commands(
-      host_scripting_probe_file, sizeof(host_scripting_probe_file), &callbacks,
-      &host, &file, &result);
-  log_and_free_result("host_scripting_probe", status, result);
+  NuxStatus status = nux_file_new_empty(16.0f, 16.0f, &callbacks, &file);
+  if (status == NUX_STATUS_OK && file != NULL) {
+    struct NuxStringView probe_name = {"probe.luau", 10};
+    status = nux_file_register_script(
+        file, probe_name, host_scripting_probe_bytecode,
+        sizeof(host_scripting_probe_bytecode));
+  }
+  log_cleanup_failure("host_scripting_probe", status);
   if (file != NULL) {
     log_cleanup_failure("host_scripting_probe_file_free", nux_file_free(file));
   }
   return (jint)status;
 }
 #endif
-
-struct asset_payload {
-  uint8_t *data;
-  size_t len;
-  int present;
-};
-
-struct asset_import_context {
-  JNIEnv *env;
-  jobject decoder;
-  struct asset_payload *payloads;
-  size_t payload_count;
-};
-
-static void retain_malloc_bytes(void *owner) { (void)owner; }
-
-static void release_malloc_bytes(void *owner) { free(owner); }
 
 static int clear_jni_exception(JNIEnv *env) {
   if (!(*env)->ExceptionCheck(env)) return 0;
@@ -532,151 +554,6 @@ static int set_status_out(JNIEnv *env, jintArray out_status, NuxStatus status) {
   jint value = (jint)status;
   (*env)->SetIntArrayRegion(env, out_status, 0, 1, &value);
   return !clear_jni_exception(env);
-}
-
-static NuxAssetCallbackStatus lookup_external_asset(
-    void *raw_context, const struct NuxExternalAssetRequest *request,
-    struct NuxRetainedBytes *out_bytes) {
-  if (raw_context == NULL || request == NULL || out_bytes == NULL) {
-    return NUX_ASSET_CALLBACK_STATUS_FAILED;
-  }
-  struct asset_import_context *context = raw_context;
-  if (request->asset_index >= context->payload_count ||
-      !context->payloads[request->asset_index].present) {
-    return NUX_ASSET_CALLBACK_STATUS_NOT_FOUND;
-  }
-  const struct asset_payload *payload = &context->payloads[request->asset_index];
-  uint8_t *owned = malloc(payload->len == 0 ? 1 : payload->len);
-  if (owned == NULL) return NUX_ASSET_CALLBACK_STATUS_FAILED;
-  if (payload->len != 0) memcpy(owned, payload->data, payload->len);
-  memset(out_bytes, 0, sizeof(*out_bytes));
-  out_bytes->struct_size = (uint32_t)sizeof(*out_bytes);
-  out_bytes->data = owned;
-  out_bytes->len = payload->len;
-  out_bytes->owner = owned;
-  out_bytes->retain = retain_malloc_bytes;
-  out_bytes->release = release_malloc_bytes;
-  return NUX_ASSET_CALLBACK_STATUS_OK;
-}
-
-static NuxAssetCallbackStatus decode_image(
-    void *raw_context, const struct NuxImageDecodeRequest *request,
-    struct NuxDecodedImage *out_image) {
-  if (raw_context == NULL || request == NULL || out_image == NULL ||
-      (request->encoded.data == NULL && request->encoded.len != 0) ||
-      request->encoded.len > INT32_MAX) {
-    return NUX_ASSET_CALLBACK_STATUS_FAILED;
-  }
-  struct asset_import_context *context = raw_context;
-  JNIEnv *env = context->env;
-  jclass decoder_class = NULL;
-  jobject decoded = NULL;
-  jclass decoded_class = NULL;
-  jbyteArray pixels = NULL;
-  uint8_t *owned = NULL;
-  jbyteArray encoded = (*env)->NewByteArray(env, (jsize)request->encoded.len);
-  if (clear_jni_exception(env) || encoded == NULL) {
-    goto decode_image_failed;
-  }
-  if (request->encoded.len != 0) {
-    (*env)->SetByteArrayRegion(env, encoded, 0, (jsize)request->encoded.len,
-                              (const jbyte *)request->encoded.data);
-    if (clear_jni_exception(env)) goto decode_image_failed;
-  }
-  decoder_class = (*env)->GetObjectClass(env, context->decoder);
-  if (clear_jni_exception(env) || decoder_class == NULL) {
-    goto decode_image_failed;
-  }
-  jmethodID decode = (*env)->GetMethodID(
-      env, decoder_class, "decode",
-      "([BIJ)Lai/nuxie/sdk/runtime/DecodedImage;");
-  if (clear_jni_exception(env) || decode == NULL) goto decode_image_failed;
-  decoded = (*env)->CallObjectMethod(
-      env, context->decoder, decode, encoded,
-      (jint)request->maximum_dimension,
-      (jlong)request->maximum_decoded_bytes);
-  if (clear_jni_exception(env) || decoded == NULL) goto decode_image_failed;
-  (*env)->DeleteLocalRef(env, encoded);
-  encoded = NULL;
-  (*env)->DeleteLocalRef(env, decoder_class);
-  decoder_class = NULL;
-
-  decoded_class = (*env)->GetObjectClass(env, decoded);
-  if (clear_jni_exception(env) || decoded_class == NULL) {
-    goto decode_image_failed;
-  }
-  jmethodID get_width =
-      (*env)->GetMethodID(env, decoded_class, "getWidth", "()I");
-  if (clear_jni_exception(env) || get_width == NULL) goto decode_image_failed;
-  jmethodID get_height =
-      (*env)->GetMethodID(env, decoded_class, "getHeight", "()I");
-  if (clear_jni_exception(env) || get_height == NULL) goto decode_image_failed;
-  jmethodID get_row_bytes =
-      (*env)->GetMethodID(env, decoded_class, "getRowBytes", "()I");
-  if (clear_jni_exception(env) || get_row_bytes == NULL) {
-    goto decode_image_failed;
-  }
-  jmethodID get_pixels =
-      (*env)->GetMethodID(env, decoded_class, "getPixels", "()[B");
-  if (clear_jni_exception(env) || get_pixels == NULL) goto decode_image_failed;
-  jint width = (*env)->CallIntMethod(env, decoded, get_width);
-  if (clear_jni_exception(env)) goto decode_image_failed;
-  jint height = (*env)->CallIntMethod(env, decoded, get_height);
-  if (clear_jni_exception(env)) goto decode_image_failed;
-  jint row_bytes = (*env)->CallIntMethod(env, decoded, get_row_bytes);
-  if (clear_jni_exception(env)) goto decode_image_failed;
-  pixels =
-      (jbyteArray)(*env)->CallObjectMethod(env, decoded, get_pixels);
-  if (clear_jni_exception(env) || pixels == NULL || width <= 0 || height <= 0 ||
-      row_bytes <= 0) {
-    goto decode_image_failed;
-  }
-  jsize pixel_len = (*env)->GetArrayLength(env, pixels);
-  if (clear_jni_exception(env)) goto decode_image_failed;
-  uint64_t tight_row_bytes = (uint64_t)(uint32_t)width * 4u;
-  uint64_t tight_byte_count = tight_row_bytes * (uint64_t)(uint32_t)height;
-  if ((uint32_t)width > request->maximum_dimension ||
-      (uint32_t)height > request->maximum_dimension ||
-      tight_row_bytes > UINT32_MAX || (uint64_t)(uint32_t)row_bytes != tight_row_bytes ||
-      tight_byte_count != (uint64_t)(uint32_t)pixel_len ||
-      tight_byte_count > request->maximum_decoded_bytes) {
-    goto decode_image_failed;
-  }
-  owned = malloc(pixel_len == 0 ? 1 : (size_t)pixel_len);
-  if (owned != NULL && pixel_len != 0) {
-    (*env)->GetByteArrayRegion(env, pixels, 0, pixel_len, (jbyte *)owned);
-    if (clear_jni_exception(env)) goto decode_image_failed;
-  }
-  if (owned == NULL) goto decode_image_failed;
-  (*env)->DeleteLocalRef(env, pixels);
-  pixels = NULL;
-  (*env)->DeleteLocalRef(env, decoded_class);
-  decoded_class = NULL;
-  (*env)->DeleteLocalRef(env, decoded);
-  decoded = NULL;
-
-  memset(out_image, 0, sizeof(*out_image));
-  out_image->struct_size = (uint32_t)sizeof(*out_image);
-  out_image->width = (uint32_t)width;
-  out_image->height = (uint32_t)height;
-  out_image->row_bytes = (uint32_t)row_bytes;
-  out_image->pixel_format = NUX_PIXEL_FORMAT_RGBA8_PREMULTIPLIED_SRGB;
-  out_image->pixels.struct_size = (uint32_t)sizeof(out_image->pixels);
-  out_image->pixels.data = owned;
-  out_image->pixels.len = (size_t)pixel_len;
-  out_image->pixels.owner = owned;
-  out_image->pixels.retain = retain_malloc_bytes;
-  out_image->pixels.release = release_malloc_bytes;
-  return NUX_ASSET_CALLBACK_STATUS_OK;
-
-decode_image_failed:
-  free(owned);
-  if (pixels != NULL) (*env)->DeleteLocalRef(env, pixels);
-  if (decoded_class != NULL) (*env)->DeleteLocalRef(env, decoded_class);
-  if (decoded != NULL) (*env)->DeleteLocalRef(env, decoded);
-  if (decoder_class != NULL) (*env)->DeleteLocalRef(env, decoder_class);
-  if (encoded != NULL) (*env)->DeleteLocalRef(env, encoded);
-  return NUX_ASSET_CALLBACK_STATUS_FAILED;
 }
 
 static int is_valid_utf8(const char *data, size_t len) {
@@ -935,431 +812,6 @@ static jobject copy_host_value(
   return value;
 }
 
-JNIEXPORT jobjectArray JNICALL
-Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileInspectAssets(
-    JNIEnv *env, jobject self, jbyteArray bytes) {
-  (void)self;
-  if (bytes == NULL) return NULL;
-  jsize length = (*env)->GetArrayLength(env, bytes);
-  if (clear_jni_exception(env)) return NULL;
-  jbyte *data = (*env)->GetByteArrayElements(env, bytes, NULL);
-  if (clear_jni_exception(env)) {
-    if (data != NULL) {
-      (*env)->ReleaseByteArrayElements(env, bytes, data, JNI_ABORT);
-    }
-    return NULL;
-  }
-  if (data == NULL) return NULL;
-  struct NuxFile *file = NULL;
-  struct NuxRenderCallbacks callbacks;
-  memset(&callbacks, 0, sizeof(callbacks));
-  callbacks.struct_size = (uint32_t)sizeof(callbacks);
-  /* Inspection is script-inert and never opens a decoder. Admit external
-   * video definitions so the signed inventory can be checked before playback. */
-  struct NuxVideoPlaybackCapabilities video;
-  memset(&video, 0, sizeof(video));
-  video.struct_size = (uint32_t)sizeof(video);
-  video.playback_available = 1;
-  struct NuxCapiResult *import_result = NULL;
-  NuxStatus status = nux_file_import_with_video_capabilities(
-      (const uint8_t *)data, (size_t)length, &callbacks, &video, &file, &import_result);
-  log_and_free_result("inspect_file_assets", status, import_result);
-  (*env)->ReleaseByteArrayElements(env, bytes, data, JNI_ABORT);
-  if (status != NUX_STATUS_OK || file == NULL) return NULL;
-
-  size_t count = 0;
-  if (nux_file_asset_count(file, &count) != NUX_STATUS_OK || count > INT32_MAX) {
-    nux_file_free(file);
-    return NULL;
-  }
-  jclass item_class = (*env)->FindClass(
-      env, "ai/nuxie/sdk/runtime/NativeExpectedFileAsset");
-  if (clear_jni_exception(env)) {
-    if (item_class != NULL) (*env)->DeleteLocalRef(env, item_class);
-    nux_file_free(file);
-    return NULL;
-  }
-  if (item_class == NULL) {
-    nux_file_free(file);
-    return NULL;
-  }
-  jmethodID constructor = (*env)->GetMethodID(
-      env, item_class, "<init>",
-      "(IIZJLjava/lang/String;Ljava/lang/String;ZZI)V");
-  if (clear_jni_exception(env) || constructor == NULL) {
-    (*env)->DeleteLocalRef(env, item_class);
-    nux_file_free(file);
-    return NULL;
-  }
-  jobjectArray result =
-      (*env)->NewObjectArray(env, (jsize)count, item_class, NULL);
-  if (clear_jni_exception(env)) {
-    if (result != NULL) (*env)->DeleteLocalRef(env, result);
-    (*env)->DeleteLocalRef(env, item_class);
-    nux_file_free(file);
-    return NULL;
-  }
-  if (result == NULL) {
-    (*env)->DeleteLocalRef(env, item_class);
-    nux_file_free(file);
-    return NULL;
-  }
-  int failed = 0;
-  for (size_t index = 0; index < count; index++) {
-    struct NuxFileAssetDescriptorView view;
-    memset(&view, 0, sizeof(view));
-    view.struct_size = (uint32_t)sizeof(view);
-    if (nux_file_asset_descriptor(file, index, &view) != NUX_STATUS_OK) {
-      failed = 1;
-      break;
-    }
-    jstring name = new_string_view(env, view.name);
-    if (name == NULL) {
-      failed = 1;
-      break;
-    }
-    jstring extension = new_string_view(env, view.file_extension);
-    if (extension == NULL) {
-      (*env)->DeleteLocalRef(env, name);
-      failed = 1;
-      break;
-    }
-    jobject item = (*env)->NewObject(
-        env, item_class, constructor, (jint)view.ordinal, (jint)view.kind,
-        (jboolean)(view.has_authored_id != 0), (jlong)view.authored_id,
-        name, extension, (jboolean)(view.is_embedded != 0),
-        (jboolean)(view.has_contents_record != 0),
-        (jint)view.required_provider_flags);
-    if (clear_jni_exception(env) || item == NULL) {
-      failed = 1;
-    } else {
-      (*env)->SetObjectArrayElement(env, result, (jsize)index, item);
-      if (clear_jni_exception(env)) failed = 1;
-    }
-    if (item != NULL) (*env)->DeleteLocalRef(env, item);
-    (*env)->DeleteLocalRef(env, name);
-    (*env)->DeleteLocalRef(env, extension);
-    if (failed) break;
-  }
-  nux_file_free(file);
-  (*env)->DeleteLocalRef(env, item_class);
-  if (failed) {
-    (*env)->DeleteLocalRef(env, result);
-    return NULL;
-  }
-  return result;
-}
-
-JNIEXPORT jlong JNICALL
-Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileNewConfigured(
-    JNIEnv *env, jobject self, jlong renderer, jbyteArray bytes, jintArray ordinal_array,
-    jintArray kind_array, jbooleanArray has_id_array, jlongArray id_array,
-    jobjectArray name_array, jobjectArray extension_array,
-    jbooleanArray embedded_array, jbooleanArray contents_array,
-    jintArray flags_array, jintArray external_ordinal_array,
-    jobjectArray external_payload_array, jobject decoder, jboolean video_enabled) {
-  (void)self;
-  if (renderer == 0 || bytes == NULL || ordinal_array == NULL || kind_array == NULL ||
-      has_id_array == NULL || id_array == NULL || name_array == NULL ||
-      extension_array == NULL || embedded_array == NULL ||
-      contents_array == NULL || flags_array == NULL ||
-      external_ordinal_array == NULL || external_payload_array == NULL ||
-      decoder == NULL) {
-    return 0;
-  }
-  jsize count = (*env)->GetArrayLength(env, ordinal_array);
-  if (clear_jni_exception(env)) return 0;
-  jsize external_count = (*env)->GetArrayLength(env, external_ordinal_array);
-  if (clear_jni_exception(env)) return 0;
-  jsize kind_count = (*env)->GetArrayLength(env, kind_array);
-  if (clear_jni_exception(env)) return 0;
-  jsize has_id_count = (*env)->GetArrayLength(env, has_id_array);
-  if (clear_jni_exception(env)) return 0;
-  jsize id_count = (*env)->GetArrayLength(env, id_array);
-  if (clear_jni_exception(env)) return 0;
-  jsize name_count = (*env)->GetArrayLength(env, name_array);
-  if (clear_jni_exception(env)) return 0;
-  jsize extension_count = (*env)->GetArrayLength(env, extension_array);
-  if (clear_jni_exception(env)) return 0;
-  jsize embedded_count = (*env)->GetArrayLength(env, embedded_array);
-  if (clear_jni_exception(env)) return 0;
-  jsize contents_count = (*env)->GetArrayLength(env, contents_array);
-  if (clear_jni_exception(env)) return 0;
-  jsize flags_count = (*env)->GetArrayLength(env, flags_array);
-  if (clear_jni_exception(env)) return 0;
-  jsize external_payload_count =
-      (*env)->GetArrayLength(env, external_payload_array);
-  if (clear_jni_exception(env)) return 0;
-  if (count <= 0 || count > NUX_FILE_ASSET_CATALOG_HARD_MAX ||
-      kind_count != count || has_id_count != count || id_count != count ||
-      name_count != count || extension_count != count ||
-      embedded_count != count || contents_count != count ||
-      flags_count != count || external_payload_count != external_count) {
-    return 0;
-  }
-
-  jint *ordinals = calloc((size_t)count, sizeof(*ordinals));
-  jint *kinds = calloc((size_t)count, sizeof(*kinds));
-  jboolean *has_ids = calloc((size_t)count, sizeof(*has_ids));
-  jlong *ids = calloc((size_t)count, sizeof(*ids));
-  jboolean *embedded = calloc((size_t)count, sizeof(*embedded));
-  jboolean *contents = calloc((size_t)count, sizeof(*contents));
-  jint *flags = calloc((size_t)count, sizeof(*flags));
-  jint *external_ordinals = calloc((size_t)(external_count == 0 ? 1 : external_count),
-                                   sizeof(*external_ordinals));
-  struct NuxExpectedFileAssetDescriptor *expected =
-      calloc((size_t)count, sizeof(*expected));
-  char **names = calloc((size_t)count, sizeof(*names));
-  char **extensions = calloc((size_t)count, sizeof(*extensions));
-  struct asset_payload *payloads = calloc((size_t)count, sizeof(*payloads));
-  jbyte *file_bytes = NULL;
-  struct NuxFile *file = NULL;
-  struct NuxCapiResult *result = NULL;
-  NuxStatus status = NUX_STATUS_INVALID_ARGUMENT;
-  if (ordinals == NULL || kinds == NULL || has_ids == NULL || ids == NULL ||
-      embedded == NULL || contents == NULL || flags == NULL ||
-      external_ordinals == NULL || expected == NULL || names == NULL ||
-      extensions == NULL || payloads == NULL) {
-    goto cleanup_configured_import;
-  }
-  (*env)->GetIntArrayRegion(env, ordinal_array, 0, count, ordinals);
-  if (clear_jni_exception(env)) goto cleanup_configured_import;
-  (*env)->GetIntArrayRegion(env, kind_array, 0, count, kinds);
-  if (clear_jni_exception(env)) goto cleanup_configured_import;
-  (*env)->GetBooleanArrayRegion(env, has_id_array, 0, count, has_ids);
-  if (clear_jni_exception(env)) goto cleanup_configured_import;
-  (*env)->GetLongArrayRegion(env, id_array, 0, count, ids);
-  if (clear_jni_exception(env)) goto cleanup_configured_import;
-  (*env)->GetBooleanArrayRegion(env, embedded_array, 0, count, embedded);
-  if (clear_jni_exception(env)) goto cleanup_configured_import;
-  (*env)->GetBooleanArrayRegion(env, contents_array, 0, count, contents);
-  if (clear_jni_exception(env)) goto cleanup_configured_import;
-  (*env)->GetIntArrayRegion(env, flags_array, 0, count, flags);
-  if (clear_jni_exception(env)) goto cleanup_configured_import;
-  if (external_count != 0) {
-    (*env)->GetIntArrayRegion(env, external_ordinal_array, 0, external_count,
-                             external_ordinals);
-    if (clear_jni_exception(env)) goto cleanup_configured_import;
-  }
-
-  for (jsize index = 0; index < count; index++) {
-    if (ordinals[index] != index || ids[index] < 0 || ids[index] > UINT32_MAX) {
-      goto cleanup_configured_import;
-    }
-    jbyteArray name_bytes = (jbyteArray)(*env)->GetObjectArrayElement(
-        env, name_array, index);
-    if (clear_jni_exception(env)) {
-      if (name_bytes != NULL) (*env)->DeleteLocalRef(env, name_bytes);
-      goto cleanup_configured_import;
-    }
-    jbyteArray extension_bytes = (jbyteArray)(*env)->GetObjectArrayElement(
-        env, extension_array, index);
-    if (clear_jni_exception(env)) {
-      if (name_bytes != NULL) (*env)->DeleteLocalRef(env, name_bytes);
-      if (extension_bytes != NULL) (*env)->DeleteLocalRef(env, extension_bytes);
-      goto cleanup_configured_import;
-    }
-    if (name_bytes == NULL || extension_bytes == NULL) {
-      if (name_bytes != NULL) (*env)->DeleteLocalRef(env, name_bytes);
-      if (extension_bytes != NULL) (*env)->DeleteLocalRef(env, extension_bytes);
-      goto cleanup_configured_import;
-    }
-    jsize name_len = (*env)->GetArrayLength(env, name_bytes);
-    if (clear_jni_exception(env)) {
-      (*env)->DeleteLocalRef(env, name_bytes);
-      (*env)->DeleteLocalRef(env, extension_bytes);
-      goto cleanup_configured_import;
-    }
-    jsize extension_len = (*env)->GetArrayLength(env, extension_bytes);
-    if (clear_jni_exception(env)) {
-      (*env)->DeleteLocalRef(env, name_bytes);
-      (*env)->DeleteLocalRef(env, extension_bytes);
-      goto cleanup_configured_import;
-    }
-    names[index] = malloc(name_len == 0 ? 1 : (size_t)name_len);
-    extensions[index] = malloc(extension_len == 0 ? 1 : (size_t)extension_len);
-    if (names[index] == NULL || extensions[index] == NULL) {
-      (*env)->DeleteLocalRef(env, name_bytes);
-      (*env)->DeleteLocalRef(env, extension_bytes);
-      goto cleanup_configured_import;
-    }
-    if (name_len != 0) {
-      (*env)->GetByteArrayRegion(env, name_bytes, 0, name_len,
-                                 (jbyte *)names[index]);
-      if (clear_jni_exception(env)) {
-        (*env)->DeleteLocalRef(env, name_bytes);
-        (*env)->DeleteLocalRef(env, extension_bytes);
-        goto cleanup_configured_import;
-      }
-    }
-    if (extension_len != 0) {
-      (*env)->GetByteArrayRegion(env, extension_bytes, 0, extension_len,
-                                 (jbyte *)extensions[index]);
-      if (clear_jni_exception(env)) {
-        (*env)->DeleteLocalRef(env, name_bytes);
-        (*env)->DeleteLocalRef(env, extension_bytes);
-        goto cleanup_configured_import;
-      }
-    }
-    (*env)->DeleteLocalRef(env, name_bytes);
-    (*env)->DeleteLocalRef(env, extension_bytes);
-    expected[index].struct_size = (uint32_t)sizeof(expected[index]);
-    expected[index].ordinal = (size_t)ordinals[index];
-    expected[index].kind = (uint32_t)kinds[index];
-    expected[index].has_authored_id = has_ids[index] ? 1u : 0u;
-    expected[index].authored_id = (uint32_t)ids[index];
-    expected[index].name.data = names[index];
-    expected[index].name.len = (size_t)name_len;
-    expected[index].file_extension.data = extensions[index];
-    expected[index].file_extension.len = (size_t)extension_len;
-    expected[index].is_embedded = embedded[index] ? 1u : 0u;
-    expected[index].has_contents_record = contents[index] ? 1u : 0u;
-    expected[index].required_provider_flags = (uint32_t)flags[index];
-  }
-  for (jsize index = 0; index < external_count; index++) {
-    jint ordinal = external_ordinals[index];
-    if (ordinal < 0 || ordinal >= count || payloads[ordinal].present) {
-      goto cleanup_configured_import;
-    }
-    jbyteArray bytes_value = (jbyteArray)(*env)->GetObjectArrayElement(
-        env, external_payload_array, index);
-    if (clear_jni_exception(env)) {
-      if (bytes_value != NULL) (*env)->DeleteLocalRef(env, bytes_value);
-      goto cleanup_configured_import;
-    }
-    if (bytes_value == NULL) goto cleanup_configured_import;
-    jsize payload_len = (*env)->GetArrayLength(env, bytes_value);
-    if (clear_jni_exception(env)) {
-      (*env)->DeleteLocalRef(env, bytes_value);
-      goto cleanup_configured_import;
-    }
-    payloads[ordinal].data = malloc(payload_len == 0 ? 1 : (size_t)payload_len);
-    if (payloads[ordinal].data == NULL) {
-      (*env)->DeleteLocalRef(env, bytes_value);
-      goto cleanup_configured_import;
-    }
-    if (payload_len != 0) {
-      (*env)->GetByteArrayRegion(env, bytes_value, 0, payload_len,
-                                 (jbyte *)payloads[ordinal].data);
-      if (clear_jni_exception(env)) {
-        (*env)->DeleteLocalRef(env, bytes_value);
-        goto cleanup_configured_import;
-      }
-    }
-    (*env)->DeleteLocalRef(env, bytes_value);
-    payloads[ordinal].len = (size_t)payload_len;
-    payloads[ordinal].present = 1;
-  }
-
-  struct asset_import_context context = {
-      .env = env,
-      .decoder = decoder,
-      .payloads = payloads,
-      .payload_count = (size_t)count,
-  };
-  struct NuxAssetHooks hooks;
-  memset(&hooks, 0, sizeof(hooks));
-  hooks.struct_size = (uint32_t)sizeof(hooks);
-  hooks.context = &context;
-  hooks.lookup_external_asset = lookup_external_asset;
-  hooks.decode_image = decode_image;
-  hooks.maximum_external_asset_bytes = 32u * 1024u * 1024u;
-  hooks.maximum_total_external_asset_bytes = 128u * 1024u * 1024u;
-  hooks.maximum_image_dimension = 8192u;
-  hooks.maximum_decoded_image_bytes = 256u * 1024u * 1024u;
-  hooks.maximum_total_decoded_image_bytes = 512u * 1024u * 1024u;
-
-  struct NuxHostCommandImportConfig host;
-  configure_host_commands(&host);
-
-  struct NuxFileImportConfig config;
-  memset(&config, 0, sizeof(config));
-  config.struct_size = (uint32_t)sizeof(config);
-  config.host_commands = &host;
-  config.asset_hooks = &hooks;
-  config.expected_assets = expected;
-  config.expected_asset_count = (size_t)count;
-  struct NuxVideoPlaybackCapabilities video;
-  memset(&video, 0, sizeof(video));
-  video.struct_size = (uint32_t)sizeof(video);
-  video.playback_available = 1;
-  if (video_enabled) config.video_playback = &video;
-
-  jsize file_len = (*env)->GetArrayLength(env, bytes);
-  if (clear_jni_exception(env)) goto cleanup_configured_import;
-  file_bytes = (*env)->GetByteArrayElements(env, bytes, NULL);
-  if (clear_jni_exception(env) || file_bytes == NULL) {
-    goto cleanup_configured_import;
-  }
-  status = nux_file_import_android_vulkan_with_trusted_wgsl(
-      (struct NuxAndroidVulkanRenderer *)from_handle(renderer),
-      (const uint8_t *)file_bytes, (size_t)file_len, &config, &file, &result);
-  log_and_free_result("file_import_android_vulkan_with_trusted_wgsl", status,
-                      result);
-  result = NULL;
-
-cleanup_configured_import:
-  if (file_bytes != NULL) {
-    (*env)->ReleaseByteArrayElements(env, bytes, file_bytes, JNI_ABORT);
-  }
-  if (result != NULL) {
-    log_and_free_result("file_import_android_vulkan_with_trusted_wgsl", status,
-                        result);
-  }
-  if (status != NUX_STATUS_OK && file != NULL) {
-    nux_file_free(file);
-    file = NULL;
-  }
-  clear_jni_exception(env);
-  if (payloads != NULL) {
-    for (jsize index = 0; index < count; index++) free(payloads[index].data);
-  }
-  if (names != NULL) {
-    for (jsize index = 0; index < count; index++) {
-      free(names[index]);
-    }
-  }
-  if (extensions != NULL) {
-    for (jsize index = 0; index < count; index++) {
-      free(extensions[index]);
-    }
-  }
-  free(ordinals);
-  free(kinds);
-  free(has_ids);
-  free(ids);
-  free(embedded);
-  free(contents);
-  free(flags);
-  free(external_ordinals);
-  free(expected);
-  free(names);
-  free(extensions);
-  free(payloads);
-  return status == NUX_STATUS_OK ? as_handle(file) : 0;
-}
-
-JNIEXPORT jlong JNICALL
-Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileNew(
-    JNIEnv *env, jobject self, jlong renderer, jbyteArray bytes) {
-  (void)self;
-  if (renderer == 0 || bytes == NULL) return 0;
-  jsize length = (*env)->GetArrayLength(env, bytes);
-  jbyte *data = (*env)->GetByteArrayElements(env, bytes, NULL);
-  if (data == NULL) return 0;
-  struct NuxFile *file = NULL;
-  struct NuxCapiResult *result = NULL;
-  struct NuxFileImportConfig config;
-  memset(&config, 0, sizeof(config));
-  config.struct_size = (uint32_t)sizeof(config);
-  NuxStatus status = nux_file_import_android_vulkan(
-      (struct NuxAndroidVulkanRenderer *)from_handle(renderer),
-      (const uint8_t *)data, (size_t)length, &config, &file, &result);
-  (*env)->ReleaseByteArrayElements(env, bytes, data, JNI_ABORT);
-  log_and_free_result("file_import_android_vulkan", status, result);
-  return status == NUX_STATUS_OK ? as_handle(file) : 0;
-}
-
 JNIEXPORT jlong JNICALL
 Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileNewEmpty(
     JNIEnv *env, jobject self, jlong renderer, jfloat width, jfloat height) {
@@ -1385,7 +837,10 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileNewEmpty(
   void *sym = resolve_nux_capi_ext_symbol("nux_file_new_empty");
   if (sym == NULL) return 0;
   memcpy(&fn, &sym, sizeof(sym));
-  NuxStatus status = fn((float)width, (float)height, NULL, &file);
+  struct NuxRenderCallbacks callbacks;
+  memset(&callbacks, 0, sizeof(callbacks));
+  callbacks.struct_size = (uint32_t)sizeof(callbacks);
+  NuxStatus status = fn((float)width, (float)height, &callbacks, &file);
   return status == NUX_STATUS_OK ? as_handle(file) : 0;
 }
 
@@ -1602,310 +1057,6 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileFree(
   if (file != 0) nux_file_free((struct NuxFile *)from_handle(file));
 }
 
-JNIEXPORT jobject JNICALL
-Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileViewModelCatalog(
-    JNIEnv *env, jobject self, jlong file, jintArray status_out) {
-  (void)self;
-  if (status_out == NULL) return NULL;
-  if (file == 0) {
-    set_status_out(env, status_out, NUX_STATUS_NULL_ARGUMENT);
-    return NULL;
-  }
-  struct NuxViewModelCatalog *catalog = NULL;
-  jclass schema_class = NULL;
-  jclass property_class = NULL;
-  jclass authored_class = NULL;
-  jclass catalog_class = NULL;
-  jclass string_class = NULL;
-  jobjectArray schemas = NULL;
-  jobjectArray properties = NULL;
-  jobjectArray authored = NULL;
-  jobject result = NULL;
-  int failed = 0;
-
-  NuxStatus status = nux_file_view_model_catalog(
-      (const struct NuxFile *)from_handle(file), &catalog);
-  if (status != NUX_STATUS_OK || catalog == NULL) {
-    if (status == NUX_STATUS_OK) status = NUX_STATUS_RUNTIME_ERROR;
-    set_status_out(env, status_out, status);
-    return NULL;
-  }
-
-  struct NuxViewModelCatalogInfo info;
-  memset(&info, 0, sizeof(info));
-  info.struct_size = (uint32_t)sizeof(info);
-  status = nux_view_model_catalog_info(catalog, &info);
-  if (status != NUX_STATUS_OK || info.schema_count > INT32_MAX ||
-      info.property_count > INT32_MAX || info.authored_instance_count > INT32_MAX ||
-      info.enum_label_count > INT32_MAX) {
-    failed = 1;
-    goto view_model_catalog_cleanup;
-  }
-
-  schema_class = (*env)->FindClass(
-      env, "ai/nuxie/sdk/runtime/NativeViewModelSchema");
-  if (clear_jni_exception(env) || schema_class == NULL) {
-    failed = 1;
-    goto view_model_catalog_cleanup;
-  }
-  property_class = (*env)->FindClass(
-      env, "ai/nuxie/sdk/runtime/NativeViewModelProperty");
-  if (clear_jni_exception(env) || property_class == NULL) {
-    failed = 1;
-    goto view_model_catalog_cleanup;
-  }
-  authored_class = (*env)->FindClass(
-      env, "ai/nuxie/sdk/runtime/NativeViewModelAuthoredInstance");
-  if (clear_jni_exception(env) || authored_class == NULL) {
-    failed = 1;
-    goto view_model_catalog_cleanup;
-  }
-  catalog_class = (*env)->FindClass(
-      env, "ai/nuxie/sdk/runtime/NativeViewModelCatalog");
-  if (clear_jni_exception(env) || catalog_class == NULL) {
-    failed = 1;
-    goto view_model_catalog_cleanup;
-  }
-  string_class = (*env)->FindClass(env, "java/lang/String");
-  if (clear_jni_exception(env) || string_class == NULL) {
-    failed = 1;
-    goto view_model_catalog_cleanup;
-  }
-
-  jmethodID schema_constructor = (*env)->GetMethodID(
-      env, schema_class, "<init>", "(JLjava/lang/String;JJJJJZ)V");
-  if (clear_jni_exception(env) || schema_constructor == NULL) {
-    failed = 1;
-    goto view_model_catalog_cleanup;
-  }
-  jmethodID property_constructor = (*env)->GetMethodID(
-      env, property_class, "<init>",
-      "(JJLjava/lang/String;IJ[Ljava/lang/String;)V");
-  if (clear_jni_exception(env) || property_constructor == NULL) {
-    failed = 1;
-    goto view_model_catalog_cleanup;
-  }
-  jmethodID authored_constructor = (*env)->GetMethodID(
-      env, authored_class, "<init>", "(JJLjava/lang/String;)V");
-  if (clear_jni_exception(env) || authored_constructor == NULL) {
-    failed = 1;
-    goto view_model_catalog_cleanup;
-  }
-  jmethodID catalog_constructor = (*env)->GetMethodID(
-      env, catalog_class, "<init>",
-      "([Lai/nuxie/sdk/runtime/NativeViewModelSchema;"
-      "[Lai/nuxie/sdk/runtime/NativeViewModelProperty;"
-      "[Lai/nuxie/sdk/runtime/NativeViewModelAuthoredInstance;)V");
-  if (clear_jni_exception(env) || catalog_constructor == NULL) {
-    failed = 1;
-    goto view_model_catalog_cleanup;
-  }
-
-  schemas = (*env)->NewObjectArray(env, (jsize)info.schema_count,
-                                   schema_class, NULL);
-  if (clear_jni_exception(env) || schemas == NULL) {
-    failed = 1;
-    goto view_model_catalog_cleanup;
-  }
-  properties = (*env)->NewObjectArray(env, (jsize)info.property_count,
-                                      property_class, NULL);
-  if (clear_jni_exception(env) || properties == NULL) {
-    failed = 1;
-    goto view_model_catalog_cleanup;
-  }
-  authored = (*env)->NewObjectArray(env, (jsize)info.authored_instance_count,
-                                    authored_class, NULL);
-  if (clear_jni_exception(env) || authored == NULL) {
-    failed = 1;
-    goto view_model_catalog_cleanup;
-  }
-
-  for (size_t index = 0; index < info.schema_count; index++) {
-    struct NuxViewModelSchemaView view;
-    memset(&view, 0, sizeof(view));
-    view.struct_size = (uint32_t)sizeof(view);
-    NuxStatus accessor_status =
-        nux_view_model_catalog_schema(catalog, index, &view);
-    if (accessor_status != NUX_STATUS_OK) {
-      status = accessor_status;
-      failed = 1;
-      break;
-    }
-    if (view.schema_index > INT64_MAX || view.first_property > INT64_MAX ||
-        view.property_count > INT64_MAX ||
-        view.first_authored_instance > INT64_MAX ||
-        view.authored_instance_count > INT64_MAX ||
-        (view.default_authored_instance != SIZE_MAX &&
-         view.default_authored_instance > INT64_MAX)) {
-      failed = 1;
-      break;
-    }
-    jstring name = new_string_view(env, view.name);
-    if (name == NULL) {
-      failed = 1;
-      break;
-    }
-    jlong default_instance = view.default_authored_instance == SIZE_MAX
-                                 ? (jlong)-1
-                                 : (jlong)view.default_authored_instance;
-    jobject item = (*env)->NewObject(
-        env, schema_class, schema_constructor, (jlong)view.schema_index, name,
-        (jlong)view.first_property, (jlong)view.property_count,
-        (jlong)view.first_authored_instance, (jlong)view.authored_instance_count,
-        default_instance, (jboolean)(view.is_global != 0));
-    if (clear_jni_exception(env) || item == NULL) {
-      failed = 1;
-    } else {
-      (*env)->SetObjectArrayElement(env, schemas, (jsize)index, item);
-      if (clear_jni_exception(env)) failed = 1;
-    }
-    if (item != NULL) (*env)->DeleteLocalRef(env, item);
-    (*env)->DeleteLocalRef(env, name);
-    if (failed) break;
-  }
-
-  for (size_t index = 0; !failed && index < info.property_count; index++) {
-    struct NuxViewModelPropertyView view;
-    memset(&view, 0, sizeof(view));
-    view.struct_size = (uint32_t)sizeof(view);
-    NuxStatus accessor_status =
-        nux_view_model_catalog_property(catalog, index, &view);
-    if (accessor_status != NUX_STATUS_OK) {
-      status = accessor_status;
-      failed = 1;
-      break;
-    }
-    if (view.schema_index > INT64_MAX || view.property_index > INT64_MAX ||
-        (view.referenced_schema_index != SIZE_MAX &&
-         view.referenced_schema_index > INT64_MAX) ||
-        view.enum_label_count > INT32_MAX ||
-        view.first_enum_label > SIZE_MAX - view.enum_label_count) {
-      failed = 1;
-      break;
-    }
-    jstring name = new_string_view(env, view.name);
-    if (name == NULL) {
-      failed = 1;
-      break;
-    }
-    jobjectArray labels = (*env)->NewObjectArray(
-        env, (jsize)view.enum_label_count, string_class, NULL);
-    if (clear_jni_exception(env) || labels == NULL) {
-      if (labels != NULL) (*env)->DeleteLocalRef(env, labels);
-      (*env)->DeleteLocalRef(env, name);
-      failed = 1;
-      break;
-    }
-    for (size_t offset = 0; offset < view.enum_label_count; offset++) {
-      struct NuxStringView label_view;
-      memset(&label_view, 0, sizeof(label_view));
-      accessor_status = nux_view_model_catalog_enum_label(
-          catalog, view.first_enum_label + offset, &label_view);
-      if (accessor_status != NUX_STATUS_OK) {
-        status = accessor_status;
-        failed = 1;
-        break;
-      }
-      jstring label = new_string_view(env, label_view);
-      if (label == NULL) {
-        failed = 1;
-        break;
-      }
-      (*env)->SetObjectArrayElement(env, labels, (jsize)offset, label);
-      if (clear_jni_exception(env)) failed = 1;
-      (*env)->DeleteLocalRef(env, label);
-      if (failed) break;
-    }
-    jobject item = NULL;
-    if (!failed) {
-      jlong referenced = view.referenced_schema_index == SIZE_MAX
-                             ? (jlong)-1
-                             : (jlong)view.referenced_schema_index;
-      item = (*env)->NewObject(
-          env, property_class, property_constructor, (jlong)view.schema_index,
-          (jlong)view.property_index, name, (jint)view.kind, referenced, labels);
-      if (clear_jni_exception(env) || item == NULL) {
-        failed = 1;
-      } else {
-        (*env)->SetObjectArrayElement(env, properties, (jsize)index, item);
-        if (clear_jni_exception(env)) failed = 1;
-      }
-    }
-    if (item != NULL) (*env)->DeleteLocalRef(env, item);
-    (*env)->DeleteLocalRef(env, labels);
-    (*env)->DeleteLocalRef(env, name);
-  }
-
-  for (size_t index = 0; !failed && index < info.authored_instance_count;
-       index++) {
-    struct NuxViewModelAuthoredInstanceView view;
-    memset(&view, 0, sizeof(view));
-    view.struct_size = (uint32_t)sizeof(view);
-    NuxStatus accessor_status =
-        nux_view_model_catalog_authored_instance(catalog, index, &view);
-    if (accessor_status != NUX_STATUS_OK) {
-      status = accessor_status;
-      failed = 1;
-      break;
-    }
-    if (view.schema_index > INT64_MAX || view.instance_index > INT64_MAX ||
-        (view.name.data == NULL && view.name.len != 0)) {
-      failed = 1;
-      break;
-    }
-    jstring name = NULL;
-    if (view.name.data != NULL || view.name.len != 0) {
-      name = new_string_view(env, view.name);
-      if (name == NULL) {
-        failed = 1;
-        break;
-      }
-    }
-    jobject item = (*env)->NewObject(
-        env, authored_class, authored_constructor, (jlong)view.schema_index,
-        (jlong)view.instance_index, name);
-    if (clear_jni_exception(env) || item == NULL) {
-      failed = 1;
-    } else {
-      (*env)->SetObjectArrayElement(env, authored, (jsize)index, item);
-      if (clear_jni_exception(env)) failed = 1;
-    }
-    if (item != NULL) (*env)->DeleteLocalRef(env, item);
-    if (name != NULL) (*env)->DeleteLocalRef(env, name);
-  }
-
-  if (!failed) {
-    result = (*env)->NewObject(env, catalog_class, catalog_constructor,
-                               schemas, properties, authored);
-    if (clear_jni_exception(env) || result == NULL) failed = 1;
-  }
-
-view_model_catalog_cleanup:
-  if (catalog != NULL) {
-    NuxStatus free_status = nux_view_model_catalog_free(catalog);
-    log_cleanup_failure("view_model_catalog_free", free_status);
-  }
-  if (authored != NULL) (*env)->DeleteLocalRef(env, authored);
-  if (properties != NULL) (*env)->DeleteLocalRef(env, properties);
-  if (schemas != NULL) (*env)->DeleteLocalRef(env, schemas);
-  if (string_class != NULL) (*env)->DeleteLocalRef(env, string_class);
-  if (catalog_class != NULL) (*env)->DeleteLocalRef(env, catalog_class);
-  if (authored_class != NULL) (*env)->DeleteLocalRef(env, authored_class);
-  if (property_class != NULL) (*env)->DeleteLocalRef(env, property_class);
-  if (schema_class != NULL) (*env)->DeleteLocalRef(env, schema_class);
-  if (failed && result != NULL) {
-    (*env)->DeleteLocalRef(env, result);
-    result = NULL;
-  }
-  clear_jni_exception(env);
-  if (failed && status == NUX_STATUS_OK) status = NUX_STATUS_RUNTIME_ERROR;
-  if (!set_status_out(env, status_out, status)) {
-    if (result != NULL) (*env)->DeleteLocalRef(env, result);
-    return NULL;
-  }
-  return result;
-}
-
 JNIEXPORT jlong JNICALL
 Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeArtboardInstanceNewNamed(
     JNIEnv *env, jobject self, jlong file, jstring artboard_name) {
@@ -1953,469 +1104,6 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeArtboardInstanceFree(
   if (artboard != 0) {
     nux_artboard_instance_free((struct NuxArtboardInstance *)from_handle(artboard));
   }
-}
-
-JNIEXPORT jlong JNICALL
-Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeViewModelInstanceNew(
-    JNIEnv *env, jobject self, jlong file, jint schema_index,
-    jint authored_instance_index, jintArray status_out) {
-  (void)self;
-  if (status_out == NULL) return 0;
-  if (file == 0) {
-    set_status_out(env, status_out, NUX_STATUS_NULL_ARGUMENT);
-    return 0;
-  }
-  if (schema_index < 0 || authored_instance_index < -1) {
-    set_status_out(env, status_out, NUX_STATUS_INVALID_ARGUMENT);
-    return 0;
-  }
-  struct NuxViewModelInstance *instance = NULL;
-  NuxStatus status = authored_instance_index < 0
-      ? nux_view_model_instance_new_schema_default(
-            (const struct NuxFile *)from_handle(file), (size_t)schema_index,
-            &instance)
-      : nux_view_model_instance_new_authored(
-            (const struct NuxFile *)from_handle(file), (size_t)schema_index,
-            (size_t)authored_instance_index, &instance);
-  if (status == NUX_STATUS_OK && instance == NULL) status = NUX_STATUS_RUNTIME_ERROR;
-  if (!set_status_out(env, status_out, status)) {
-    if (instance != NULL) nux_view_model_instance_free(instance);
-    return 0;
-  }
-  return status == NUX_STATUS_OK ? as_handle(instance) : 0;
-}
-
-JNIEXPORT jlong JNICALL
-Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeViewModelListItemAcquire(
-    JNIEnv *env, jobject self, jlong owner, jbyteArray path, jint index,
-    jlong expected_identity, jintArray status_out) {
-  (void)self;
-  if (status_out == NULL) return 0;
-  NuxStatus status = NUX_STATUS_NULL_ARGUMENT;
-  struct NuxViewModelInstance *child = NULL;
-  if (index < 0) {
-    status = NUX_STATUS_INVALID_ARGUMENT;
-  } else if (owner != 0 && path != NULL) {
-    jsize length = (*env)->GetArrayLength(env, path);
-    if (clear_jni_exception(env)) {
-      status = NUX_STATUS_RUNTIME_ERROR;
-    } else if (length > 4096) {
-      status = NUX_STATUS_LIMIT_EXCEEDED;
-    } else {
-      jbyte *bytes = (*env)->GetByteArrayElements(env, path, NULL);
-      if (clear_jni_exception(env) || bytes == NULL) {
-        if (bytes != NULL) (*env)->ReleaseByteArrayElements(env, path, bytes, JNI_ABORT);
-        status = NUX_STATUS_RUNTIME_ERROR;
-      } else {
-        struct NuxStringView key = {(const char *)bytes, (size_t)length};
-        status = nux_view_model_instance_list_item_acquire(
-            (const struct NuxViewModelInstance *)from_handle(owner), key, (size_t)index, &child);
-        (*env)->ReleaseByteArrayElements(env, path, bytes, JNI_ABORT);
-        if (status == NUX_STATUS_OK && child == NULL) status = NUX_STATUS_RUNTIME_ERROR;
-        if (status == NUX_STATUS_OK) {
-          uint64_t identity = 0;
-          status = nux_view_model_instance_identity(child, &identity);
-          if (status == NUX_STATUS_OK && identity != (uint64_t)expected_identity) {
-            status = NUX_STATUS_INVALID_ARGUMENT;
-          }
-        }
-      }
-    }
-  }
-  int returned_status = set_status_out(env, status_out, status);
-  if (status != NUX_STATUS_OK || !returned_status) {
-    if (child != NULL) nux_view_model_instance_free(child);
-    return 0;
-  }
-  return as_handle(child);
-}
-
-JNIEXPORT jlong JNICALL
-Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeViewModelInstanceNewDefault(
-    JNIEnv *env, jobject self, jlong artboard, jintArray status_out) {
-  (void)self;
-  if (status_out == NULL) return 0;
-  if (artboard == 0) {
-    set_status_out(env, status_out, NUX_STATUS_NULL_ARGUMENT);
-    return 0;
-  }
-  struct NuxViewModelInstance *instance = NULL;
-  NuxStatus status = nux_view_model_instance_new_default(
-      (const struct NuxArtboardInstance *)from_handle(artboard), &instance);
-  if (status == NUX_STATUS_OK && instance == NULL) status = NUX_STATUS_RUNTIME_ERROR;
-  if (!set_status_out(env, status_out, status)) {
-    if (instance != NULL) nux_view_model_instance_free(instance);
-    return 0;
-  }
-  return status == NUX_STATUS_OK ? as_handle(instance) : 0;
-}
-
-JNIEXPORT jlong JNICALL
-Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeViewModelRootSchemaIndex(
-    JNIEnv *env, jobject self, jlong view_model, jintArray status_out) {
-  (void)self;
-  if (status_out == NULL) return 0;
-  if (view_model == 0) {
-    set_status_out(env, status_out, NUX_STATUS_NULL_ARGUMENT);
-    return 0;
-  }
-  struct NuxViewModelSnapshot *snapshot = NULL;
-  NuxStatus status = nux_view_model_instance_snapshot(
-      (const struct NuxViewModelInstance *)from_handle(view_model), &snapshot);
-  jlong schema_index = 0;
-  if (status == NUX_STATUS_OK && snapshot == NULL) status = NUX_STATUS_RUNTIME_ERROR;
-  if (status == NUX_STATUS_OK) {
-    struct NuxViewModelSnapshotInfo info;
-    memset(&info, 0, sizeof(info));
-    info.struct_size = (uint32_t)sizeof(info);
-    status = nux_view_model_snapshot_info(snapshot, &info);
-    int found_root = 0;
-    for (size_t index = 0; status == NUX_STATUS_OK && index < info.instance_count; ++index) {
-      struct NuxViewModelSnapshotInstanceView instance;
-      memset(&instance, 0, sizeof(instance));
-      instance.struct_size = (uint32_t)sizeof(instance);
-      status = nux_view_model_snapshot_instance(snapshot, index, &instance);
-      if (status == NUX_STATUS_OK && instance.instance_id == info.root_instance_id) {
-        if (instance.schema_index > INT64_MAX || found_root) {
-          status = NUX_STATUS_RUNTIME_ERROR;
-        } else {
-          schema_index = (jlong)instance.schema_index;
-          found_root = 1;
-        }
-      }
-    }
-    if (status == NUX_STATUS_OK && !found_root) status = NUX_STATUS_RUNTIME_ERROR;
-  }
-  if (snapshot != NULL) {
-    NuxStatus free_status = nux_view_model_snapshot_free(snapshot);
-    if (status == NUX_STATUS_OK) status = free_status;
-  }
-  if (!set_status_out(env, status_out, status)) return 0;
-  return status == NUX_STATUS_OK ? schema_index : 0;
-}
-
-JNIEXPORT jobject JNICALL
-Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeViewModelInstanceSnapshot(
-    JNIEnv *env, jobject self, jlong view_model, jintArray status_out) {
-  (void)self;
-  if (status_out == NULL) return NULL;
-  if (view_model == 0) {
-    set_status_out(env, status_out, NUX_STATUS_NULL_ARGUMENT);
-    return NULL;
-  }
-
-  struct NuxViewModelSnapshot *snapshot = NULL;
-  jclass instance_class = NULL;
-  jclass value_class = NULL;
-  jclass snapshot_class = NULL;
-  jobjectArray instances = NULL;
-  jobjectArray values = NULL;
-  jobject result = NULL;
-  NuxStatus status = nux_view_model_instance_snapshot(
-      (const struct NuxViewModelInstance *)from_handle(view_model), &snapshot);
-  if (status == NUX_STATUS_OK && snapshot == NULL) status = NUX_STATUS_RUNTIME_ERROR;
-  if (status != NUX_STATUS_OK) goto view_model_snapshot_cleanup;
-
-  struct NuxViewModelSnapshotInfo info;
-  memset(&info, 0, sizeof(info));
-  info.struct_size = (uint32_t)sizeof(info);
-  status = nux_view_model_snapshot_info(snapshot, &info);
-  if (status != NUX_STATUS_OK || info.instance_count > INT32_MAX ||
-      info.value_count > INT32_MAX || info.list_item_count > INT32_MAX) {
-    if (status == NUX_STATUS_OK) status = NUX_STATUS_RUNTIME_ERROR;
-    goto view_model_snapshot_cleanup;
-  }
-
-  instance_class = (*env)->FindClass(
-      env, "ai/nuxie/sdk/runtime/NativeViewModelSnapshotInstance");
-  if (clear_jni_exception(env) || instance_class == NULL) {
-    status = NUX_STATUS_RUNTIME_ERROR;
-    goto view_model_snapshot_cleanup;
-  }
-  value_class = (*env)->FindClass(
-      env, "ai/nuxie/sdk/runtime/NativeViewModelSnapshotValue");
-  if (clear_jni_exception(env) || value_class == NULL) {
-    status = NUX_STATUS_RUNTIME_ERROR;
-    goto view_model_snapshot_cleanup;
-  }
-  snapshot_class = (*env)->FindClass(
-      env, "ai/nuxie/sdk/runtime/NativeViewModelSnapshot");
-  if (clear_jni_exception(env) || snapshot_class == NULL) {
-    status = NUX_STATUS_RUNTIME_ERROR;
-    goto view_model_snapshot_cleanup;
-  }
-
-  jmethodID instance_constructor = (*env)->GetMethodID(
-      env, instance_class, "<init>", "(JJ)V");
-  if (clear_jni_exception(env) || instance_constructor == NULL) {
-    status = NUX_STATUS_RUNTIME_ERROR;
-    goto view_model_snapshot_cleanup;
-  }
-  jmethodID value_constructor = (*env)->GetMethodID(
-      env, value_class, "<init>", "(JJLjava/lang/String;I[BJFZJ[J)V");
-  if (clear_jni_exception(env) || value_constructor == NULL) {
-    status = NUX_STATUS_RUNTIME_ERROR;
-    goto view_model_snapshot_cleanup;
-  }
-  jmethodID snapshot_constructor = (*env)->GetMethodID(
-      env, snapshot_class, "<init>",
-      "(J[Lai/nuxie/sdk/runtime/NativeViewModelSnapshotInstance;"
-      "[Lai/nuxie/sdk/runtime/NativeViewModelSnapshotValue;)V");
-  if (clear_jni_exception(env) || snapshot_constructor == NULL) {
-    status = NUX_STATUS_RUNTIME_ERROR;
-    goto view_model_snapshot_cleanup;
-  }
-
-  instances = (*env)->NewObjectArray(
-      env, (jsize)info.instance_count, instance_class, NULL);
-  if (clear_jni_exception(env) || instances == NULL) {
-    status = NUX_STATUS_RUNTIME_ERROR;
-    goto view_model_snapshot_cleanup;
-  }
-  values = (*env)->NewObjectArray(
-      env, (jsize)info.value_count, value_class, NULL);
-  if (clear_jni_exception(env) || values == NULL) {
-    status = NUX_STATUS_RUNTIME_ERROR;
-    goto view_model_snapshot_cleanup;
-  }
-
-  for (size_t index = 0; index < info.instance_count; ++index) {
-    struct NuxViewModelSnapshotInstanceView view;
-    memset(&view, 0, sizeof(view));
-    view.struct_size = (uint32_t)sizeof(view);
-    status = nux_view_model_snapshot_instance(snapshot, index, &view);
-    if (status != NUX_STATUS_OK || view.schema_index > INT64_MAX) {
-      if (status == NUX_STATUS_OK) status = NUX_STATUS_RUNTIME_ERROR;
-      goto view_model_snapshot_cleanup;
-    }
-    jobject instance = (*env)->NewObject(
-        env, instance_class, instance_constructor, (jlong)view.instance_id,
-        (jlong)view.schema_index);
-    if (clear_jni_exception(env) || instance == NULL) {
-      if (instance != NULL) (*env)->DeleteLocalRef(env, instance);
-      status = NUX_STATUS_RUNTIME_ERROR;
-      goto view_model_snapshot_cleanup;
-    }
-    (*env)->SetObjectArrayElement(env, instances, (jsize)index, instance);
-    (*env)->DeleteLocalRef(env, instance);
-    if (clear_jni_exception(env)) {
-      status = NUX_STATUS_RUNTIME_ERROR;
-      goto view_model_snapshot_cleanup;
-    }
-  }
-
-  for (size_t index = 0; index < info.value_count; ++index) {
-    struct NuxViewModelSnapshotValueView view;
-    memset(&view, 0, sizeof(view));
-    view.struct_size = (uint32_t)sizeof(view);
-    status = nux_view_model_snapshot_value(snapshot, index, &view);
-    if (status != NUX_STATUS_OK || view.property_index > INT64_MAX ||
-        (view.kind == NUX_VIEW_MODEL_VALUE_KIND_BOOL && view.bool_value > 1u)) {
-      if (status == NUX_STATUS_OK) status = NUX_STATUS_RUNTIME_ERROR;
-      goto view_model_snapshot_cleanup;
-    }
-    jstring name = new_string_view(env, view.name);
-    if (name == NULL) {
-      status = NUX_STATUS_RUNTIME_ERROR;
-      goto view_model_snapshot_cleanup;
-    }
-    jbyteArray bytes = new_byte_view(env, view.bytes_value);
-    if (bytes == NULL) {
-      (*env)->DeleteLocalRef(env, name);
-      status = NUX_STATUS_RUNTIME_ERROR;
-      goto view_model_snapshot_cleanup;
-    }
-    if (view.first_list_item > info.list_item_count ||
-        view.list_item_count > info.list_item_count - view.first_list_item) {
-      (*env)->DeleteLocalRef(env, bytes);
-      (*env)->DeleteLocalRef(env, name);
-      status = NUX_STATUS_RUNTIME_ERROR;
-      goto view_model_snapshot_cleanup;
-    }
-    jlongArray list_items = (*env)->NewLongArray(env, (jsize)view.list_item_count);
-    if (clear_jni_exception(env) || list_items == NULL) {
-      (*env)->DeleteLocalRef(env, bytes);
-      (*env)->DeleteLocalRef(env, name);
-      status = NUX_STATUS_RUNTIME_ERROR;
-      goto view_model_snapshot_cleanup;
-    }
-    for (size_t item = 0; item < view.list_item_count; ++item) {
-      uint64_t identity = 0;
-      status = nux_view_model_snapshot_list_item(snapshot, view.first_list_item + item, &identity);
-      if (status != NUX_STATUS_OK) break;
-      jlong copied = (jlong)identity;
-      (*env)->SetLongArrayRegion(env, list_items, (jsize)item, 1, &copied);
-      if (clear_jni_exception(env)) { status = NUX_STATUS_RUNTIME_ERROR; break; }
-    }
-    if (status != NUX_STATUS_OK) {
-      (*env)->DeleteLocalRef(env, list_items);
-      (*env)->DeleteLocalRef(env, bytes);
-      (*env)->DeleteLocalRef(env, name);
-      goto view_model_snapshot_cleanup;
-    }
-    jobject value = (*env)->NewObject(
-        env, value_class, value_constructor, (jlong)view.owner_instance_id,
-        (jlong)view.property_index, name, (jint)view.kind, bytes,
-        (jlong)view.referenced_instance_id, (jfloat)view.number_value,
-        (jboolean)(view.bool_value == 1u ? JNI_TRUE : JNI_FALSE),
-        (jlong)view.integer_value, list_items);
-    (*env)->DeleteLocalRef(env, list_items);
-    if (clear_jni_exception(env) || value == NULL) {
-      if (value != NULL) (*env)->DeleteLocalRef(env, value);
-      (*env)->DeleteLocalRef(env, bytes);
-      (*env)->DeleteLocalRef(env, name);
-      status = NUX_STATUS_RUNTIME_ERROR;
-      goto view_model_snapshot_cleanup;
-    }
-    (*env)->SetObjectArrayElement(env, values, (jsize)index, value);
-    (*env)->DeleteLocalRef(env, value);
-    (*env)->DeleteLocalRef(env, bytes);
-    (*env)->DeleteLocalRef(env, name);
-    if (clear_jni_exception(env)) {
-      status = NUX_STATUS_RUNTIME_ERROR;
-      goto view_model_snapshot_cleanup;
-    }
-  }
-
-  result = (*env)->NewObject(
-      env, snapshot_class, snapshot_constructor, (jlong)info.root_instance_id,
-      instances, values);
-  if (clear_jni_exception(env) || result == NULL) {
-    if (result != NULL) (*env)->DeleteLocalRef(env, result);
-    result = NULL;
-    status = NUX_STATUS_RUNTIME_ERROR;
-  }
-
-view_model_snapshot_cleanup:
-  if (values != NULL) (*env)->DeleteLocalRef(env, values);
-  if (instances != NULL) (*env)->DeleteLocalRef(env, instances);
-  if (snapshot_class != NULL) (*env)->DeleteLocalRef(env, snapshot_class);
-  if (value_class != NULL) (*env)->DeleteLocalRef(env, value_class);
-  if (instance_class != NULL) (*env)->DeleteLocalRef(env, instance_class);
-  if (snapshot != NULL) {
-    NuxStatus free_status = nux_view_model_snapshot_free(snapshot);
-    if (status == NUX_STATUS_OK) status = free_status;
-  }
-  if (status != NUX_STATUS_OK && result != NULL) {
-    (*env)->DeleteLocalRef(env, result);
-    result = NULL;
-  }
-  if (!set_status_out(env, status_out, status)) {
-    if (result != NULL) (*env)->DeleteLocalRef(env, result);
-    return NULL;
-  }
-  return status == NUX_STATUS_OK ? result : NULL;
-}
-
-JNIEXPORT jint JNICALL
-Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeArtboardInstanceBindViewModel(
-    JNIEnv *env, jobject self, jlong artboard, jlong view_model) {
-  (void)env;
-  (void)self;
-  if (artboard == 0 || view_model == 0) return (jint)NUX_STATUS_NULL_ARGUMENT;
-  return (jint)nux_artboard_instance_bind_view_model(
-      (struct NuxArtboardInstance *)from_handle(artboard),
-      (const struct NuxViewModelInstance *)from_handle(view_model));
-}
-
-JNIEXPORT jint JNICALL
-Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeViewModelMutate(
-    JNIEnv *env, jobject self, jlong view_model, jint kind, jbyteArray path,
-    jbyteArray bytes_value, jfloat number_value, jlong integer_value,
-    jboolean bool_value, jlong related_view_model, jlong index, jlong second_index) {
-  (void)self;
-  if (view_model == 0 || path == NULL || bytes_value == NULL) {
-    return (jint)NUX_STATUS_NULL_ARGUMENT;
-  }
-  if (!((kind >= NUX_VIEW_MODEL_MUTATION_KIND_SET_STRING &&
-         kind <= NUX_VIEW_MODEL_MUTATION_KIND_SET_IMAGE) ||
-        kind == NUX_VIEW_MODEL_MUTATION_KIND_SET_VIEW_MODEL ||
-        kind == NUX_VIEW_MODEL_MUTATION_KIND_LIST_INSERT ||
-        kind == NUX_VIEW_MODEL_MUTATION_KIND_LIST_REMOVE ||
-        kind == NUX_VIEW_MODEL_MUTATION_KIND_LIST_MOVE ||
-        kind == NUX_VIEW_MODEL_MUTATION_KIND_LIST_CLEAR ||
-        kind == NUX_VIEW_MODEL_MUTATION_KIND_LIST_SET)) {
-    return (jint)NUX_STATUS_INVALID_ARGUMENT;
-  }
-  if ((kind == NUX_VIEW_MODEL_MUTATION_KIND_SET_VIEW_MODEL ||
-       kind == NUX_VIEW_MODEL_MUTATION_KIND_LIST_INSERT ||
-       kind == NUX_VIEW_MODEL_MUTATION_KIND_LIST_SET) &&
-      related_view_model == 0) {
-    return (jint)NUX_STATUS_NULL_ARGUMENT;
-  }
-  if (index < 0 || second_index < 0) return (jint)NUX_STATUS_INVALID_ARGUMENT;
-  jsize path_len = (*env)->GetArrayLength(env, path);
-  if (clear_jni_exception(env)) return (jint)NUX_STATUS_RUNTIME_ERROR;
-  jsize bytes_len = (*env)->GetArrayLength(env, bytes_value);
-  if (clear_jni_exception(env)) return (jint)NUX_STATUS_RUNTIME_ERROR;
-  jbyte *path_data = (*env)->GetByteArrayElements(env, path, NULL);
-  if (clear_jni_exception(env) || path_data == NULL) {
-    if (path_data != NULL) {
-      (*env)->ReleaseByteArrayElements(env, path, path_data, JNI_ABORT);
-    }
-    return (jint)NUX_STATUS_RUNTIME_ERROR;
-  }
-  jbyte *bytes_data = (*env)->GetByteArrayElements(env, bytes_value, NULL);
-  if (clear_jni_exception(env) || bytes_data == NULL) {
-    if (bytes_data != NULL) {
-      (*env)->ReleaseByteArrayElements(env, bytes_value, bytes_data, JNI_ABORT);
-    }
-    (*env)->ReleaseByteArrayElements(env, path, path_data, JNI_ABORT);
-    return (jint)NUX_STATUS_RUNTIME_ERROR;
-  }
-
-  struct NuxViewModelMutation mutation;
-  memset(&mutation, 0, sizeof(mutation));
-  mutation.kind = (uint32_t)kind;
-  mutation.instance = (struct NuxViewModelInstance *)from_handle(view_model);
-  mutation.path.data = (const char *)path_data;
-  mutation.path.len = (size_t)path_len;
-  mutation.bytes_value.data = (const uint8_t *)bytes_data;
-  mutation.bytes_value.len = (size_t)bytes_len;
-  mutation.number_value = number_value;
-  mutation.integer_value = (uint64_t)integer_value;
-  mutation.bool_value = bool_value == JNI_TRUE ? 1u : 0u;
-  mutation.related_instance =
-      (struct NuxViewModelInstance *)from_handle(related_view_model);
-  mutation.index = (size_t)index;
-  mutation.second_index = (size_t)second_index;
-  struct NuxViewModelMutationBatch batch;
-  memset(&batch, 0, sizeof(batch));
-  batch.struct_size = (uint32_t)sizeof(batch);
-  batch.mutations = &mutation;
-  batch.mutation_count = 1;
-  struct NuxViewModelMutationResult *result = NULL;
-  NuxStatus status = nux_view_model_mutate(&batch, &result);
-  (*env)->ReleaseByteArrayElements(env, bytes_value, bytes_data, JNI_ABORT);
-  (*env)->ReleaseByteArrayElements(env, path, path_data, JNI_ABORT);
-
-  if (result != NULL) {
-    struct NuxViewModelMutationResultInfo info;
-    memset(&info, 0, sizeof(info));
-    info.struct_size = (uint32_t)sizeof(info);
-    NuxStatus info_status = nux_view_model_mutation_result_info(result, &info);
-    if (info_status != NUX_STATUS_OK || info.status != status) {
-      status = info_status == NUX_STATUS_OK ? NUX_STATUS_RUNTIME_ERROR : info_status;
-    } else if (status != NUX_STATUS_OK) {
-      log_native_warning("view_model_mutate", (int)status, info.code.data, info.code.len,
-                         info.message.data, info.message.len);
-    }
-    NuxStatus free_status = nux_view_model_mutation_result_free(result);
-    log_cleanup_failure("view_model_mutation_result_free", free_status);
-  } else if (status == NUX_STATUS_OK) {
-    status = NUX_STATUS_RUNTIME_ERROR;
-  }
-  return (jint)status;
-}
-
-JNIEXPORT jint JNICALL
-Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeViewModelInstanceFree(
-    JNIEnv *env, jobject self, jlong view_model) {
-  (void)env;
-  (void)self;
-  if (view_model == 0) return (jint)NUX_STATUS_NULL_ARGUMENT;
-  return (jint)nux_view_model_instance_free(
-      (struct NuxViewModelInstance *)from_handle(view_model));
 }
 
 JNIEXPORT jlong JNICALL
@@ -2640,40 +1328,6 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerFieldStringCopy(
   }
   if (!set_status_out(env, status_out, status) || status != NUX_STATUS_OK) return NULL;
   return result;
-}
-
-JNIEXPORT jlong JNICALL
-Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerFieldViewModel(
-    JNIEnv *env, jobject self, jlong player, jlong snapshot, jlong node_id,
-    jbyteArray name, jintArray status_out) {
-  (void)self;
-  struct NuxViewModelInstance *owner = NULL;
-  NuxStatus status = NUX_STATUS_INVALID_ARGUMENT;
-  if (node_id < 0 || (uint64_t)node_id > UINT32_MAX || name == NULL) {
-    set_status_out(env, status_out, status);
-    return 0;
-  }
-  jsize length = (*env)->GetArrayLength(env, name);
-  if (length > 4096) {
-    set_status_out(env, status_out, NUX_STATUS_LIMIT_EXCEEDED);
-    return 0;
-  }
-  jbyte *bytes = (*env)->GetByteArrayElements(env, name, NULL);
-  if (bytes == NULL) {
-    clear_jni_exception(env);
-    set_status_out(env, status_out, NUX_STATUS_RUNTIME_ERROR);
-    return 0;
-  }
-  struct NuxStringView key = {(const char *)bytes, (size_t)length};
-  status = nux_player_field_view_model_instance(
-      (const struct NuxPlayer *)from_handle(player),
-      (const struct NuxSemanticSnapshot *)from_handle(snapshot), (uint32_t)node_id, key, &owner);
-  (*env)->ReleaseByteArrayElements(env, name, bytes, JNI_ABORT);
-  if (!set_status_out(env, status_out, status)) {
-    if (owner != NULL) nux_view_model_instance_free(owner);
-    return 0;
-  }
-  return (jlong)(intptr_t)owner;
 }
 
 JNIEXPORT jint JNICALL
@@ -2956,23 +1610,6 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerSetReduceTransparency(
   memcpy(&fn, &sym, sizeof(sym));
   return (jint)fn((struct NuxPlayer *)from_handle(player),
                   reduce_transparency == JNI_TRUE ? 1 : 0);
-}
-
-JNIEXPORT jint JNICALL
-Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerGlobalViewModelSet(
-    JNIEnv *env, jobject self, jlong player, jbyteArray name, jlong view_model) {
-  (void)self;
-  if (name == NULL) return NUX_STATUS_NULL_ARGUMENT;
-  jsize length = (*env)->GetArrayLength(env, name);
-  if (length > 4096) return NUX_STATUS_LIMIT_EXCEEDED;
-  jbyte *bytes = (*env)->GetByteArrayElements(env, name, NULL);
-  if (bytes == NULL) return NUX_STATUS_RUNTIME_ERROR;
-  struct NuxStringView key = {(const char *)bytes, (size_t)length};
-  NuxStatus status = nux_player_set_global_view_model(
-      (struct NuxPlayer *)from_handle(player), key,
-      (struct NuxViewModelInstance *)from_handle(view_model));
-  (*env)->ReleaseByteArrayElements(env, name, bytes, JNI_ABORT);
-  return (jint)status;
 }
 
 JNIEXPORT jint JNICALL
@@ -3573,7 +2210,6 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
   jclass host_command_class = NULL;
   jclass host_value_class = NULL;
   jclass host_field_class = NULL;
-  jclass change_class = NULL;
   jclass press_class = NULL;
   jclass swipe_class = NULL;
   jclass presentation_drag_class = NULL;
@@ -3584,7 +2220,6 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
   jobjectArray events = NULL;
   jobjectArray host_commands = NULL;
   jobject text_geometry = NULL;
-  jobjectArray changes = NULL;
   jobjectArray presses = NULL;
   jobjectArray swipes = NULL;
   jobjectArray presentation_drags = NULL;
@@ -3818,7 +2453,6 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
   if (info.focus_input_result_count > INT32_MAX ||
       info.pointer_result_count > INT32_MAX ||
       info.event_count > INT32_MAX || info.host_command_count > INT32_MAX ||
-      info.view_model_change_count > INT32_MAX ||
       NUX_STEP_INFO_TAKEN_POINTER_COUNT(info_ext) > INT32_MAX ||
       NUX_STEP_INFO_PRESS_COUNT(info_ext) > INT32_MAX ||
       NUX_STEP_INFO_SWIPE_COUNT(info_ext) > INT32_MAX ||
@@ -3854,12 +2488,6 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
   host_field_class = (*env)->FindClass(
       env, "ai/nuxie/sdk/runtime/NativeHostField");
   if (clear_jni_exception(env) || host_field_class == NULL) {
-    failed = 1;
-    goto typed_step_cleanup;
-  }
-  change_class = (*env)->FindClass(
-      env, "ai/nuxie/sdk/runtime/NativeViewModelChange");
-  if (clear_jni_exception(env) || change_class == NULL) {
     failed = 1;
     goto typed_step_cleanup;
   }
@@ -3930,12 +2558,6 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
     failed = 1;
     goto typed_step_cleanup;
   }
-  jmethodID change_constructor = (*env)->GetMethodID(
-      env, change_class, "<init>", "(IJJJI[BFJZJ[J)V");
-  if (clear_jni_exception(env) || change_constructor == NULL) {
-    failed = 1;
-    goto typed_step_cleanup;
-  }
   jmethodID press_constructor = (*env)->GetMethodID(
       env, press_class, "<init>",
       "(ILai/nuxie/sdk/runtime/NativeMachineSceneObject;ZLjava/lang/String;F)V");
@@ -3956,7 +2578,6 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
       env, outcome_class, "<init>",
       "(Z[I[Lai/nuxie/sdk/runtime/NativeRuntimeEvent;"
       "[Lai/nuxie/sdk/runtime/NativeHostCommand;"
-      "[Lai/nuxie/sdk/runtime/NativeViewModelChange;"
       "Lai/nuxie/sdk/runtime/NativeTextGeometryCapture;[Z"
       "[Lai/nuxie/sdk/runtime/NativePlayerPress;"
       "[Lai/nuxie/sdk/runtime/NativePlayerSwipe;[I"
@@ -4198,87 +2819,6 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
     if (command != NULL) (*env)->DeleteLocalRef(env, command);
     if (value != NULL) (*env)->DeleteLocalRef(env, value);
     if (name != NULL) (*env)->DeleteLocalRef(env, name);
-  }
-
-  if (!failed) {
-    changes = (*env)->NewObjectArray(env, (jsize)info.view_model_change_count,
-                                     change_class, NULL);
-    if (clear_jni_exception(env) || changes == NULL) failed = 1;
-  }
-  for (size_t change_index = 0;
-       !failed && change_index < info.view_model_change_count; change_index++) {
-    struct NuxViewModelChangeView view;
-    memset(&view, 0, sizeof(view));
-    view.struct_size = (uint32_t)sizeof(view);
-    accessor_status = nux_player_step_result_view_model_change(
-        step_result, change_index, &view);
-    if (accessor_status != NUX_STATUS_OK) {
-      reported_status = accessor_status;
-      failed = 1;
-      break;
-    }
-    if (view.origin > NUX_VIEW_MODEL_CHANGE_ORIGIN_RUNTIME ||
-        view.property_index > INT64_MAX || view.list_item_count > INT32_MAX ||
-        (view.kind == NUX_VIEW_MODEL_VALUE_KIND_BOOL && view.bool_value > 1u)) {
-      failed = 1;
-      break;
-    }
-    jbyteArray bytes = new_byte_view(env, view.bytes_value);
-    jlongArray list_items = (*env)->NewLongArray(
-        env, (jsize)view.list_item_count);
-    if (clear_jni_exception(env) || bytes == NULL || list_items == NULL) {
-      if (list_items != NULL) (*env)->DeleteLocalRef(env, list_items);
-      if (bytes != NULL) (*env)->DeleteLocalRef(env, bytes);
-      failed = 1;
-      break;
-    }
-    jlong *list_storage = calloc(
-        view.list_item_count == 0 ? 1u : view.list_item_count,
-        sizeof(*list_storage));
-    if (list_storage == NULL) {
-      (*env)->DeleteLocalRef(env, list_items);
-      (*env)->DeleteLocalRef(env, bytes);
-      failed = 1;
-      break;
-    }
-    for (size_t item_index = 0; item_index < view.list_item_count;
-         item_index++) {
-      uint64_t identity = 0;
-      accessor_status = nux_player_step_result_view_model_change_list_item(
-          step_result, change_index, item_index, &identity);
-      if (accessor_status != NUX_STATUS_OK) {
-        reported_status = accessor_status;
-        failed = 1;
-        break;
-      }
-      list_storage[item_index] = (jlong)identity;
-    }
-    if (!failed && view.list_item_count != 0) {
-      (*env)->SetLongArrayRegion(env, list_items, 0,
-                                 (jsize)view.list_item_count, list_storage);
-      if (clear_jni_exception(env)) failed = 1;
-    }
-    free(list_storage);
-    jobject change_item = NULL;
-    if (!failed) {
-      change_item = (*env)->NewObject(
-          env, change_class, change_constructor, (jint)view.origin,
-          (jlong)view.correlation_id, (jlong)view.owner_instance_id,
-          (jlong)view.property_index, (jint)view.kind, bytes,
-          (jfloat)view.number_value, (jlong)view.integer_value,
-          (jboolean)(view.bool_value == 1u ? JNI_TRUE : JNI_FALSE),
-          (jlong)view.referenced_instance_id, list_items);
-      if (clear_jni_exception(env) || change_item == NULL) {
-        failed = 1;
-      } else {
-        (*env)->SetObjectArrayElement(env, changes, (jsize)change_index,
-                                     change_item);
-        if (clear_jni_exception(env)) failed = 1;
-      }
-    }
-    if (change_item != NULL) (*env)->DeleteLocalRef(env, change_item);
-    (*env)->DeleteLocalRef(env, list_items);
-    (*env)->DeleteLocalRef(env, bytes);
   }
 
   if (!failed) {
@@ -4550,7 +3090,7 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerStepTyped(
     outcome = (*env)->NewObject(
         env, outcome_class, outcome_constructor,
         (jboolean)(info.keep_going ? JNI_TRUE : JNI_FALSE), pointer_hits,
-        events, host_commands, changes, text_geometry, focus_results, presses, swipes,
+        events, host_commands, text_geometry, focus_results, presses, swipes,
         taken_pointers, presentation_drags);
     if (clear_jni_exception(env) || outcome == NULL) failed = 1;
   }
@@ -4572,7 +3112,6 @@ typed_step_cleanup:
     log_cleanup_failure("player_step_result_free", free_status);
   }
   if (text_geometry != NULL) (*env)->DeleteLocalRef(env, text_geometry);
-  if (changes != NULL) (*env)->DeleteLocalRef(env, changes);
   if (host_commands != NULL) (*env)->DeleteLocalRef(env, host_commands);
   if (events != NULL) (*env)->DeleteLocalRef(env, events);
   if (pointer_hits != NULL) (*env)->DeleteLocalRef(env, pointer_hits);
@@ -4582,7 +3121,6 @@ typed_step_cleanup:
   if (presentation_drag_class != NULL) (*env)->DeleteLocalRef(env, presentation_drag_class);
   if (swipe_class != NULL) (*env)->DeleteLocalRef(env, swipe_class);
   if (press_class != NULL) (*env)->DeleteLocalRef(env, press_class);
-  if (change_class != NULL) (*env)->DeleteLocalRef(env, change_class);
   if (host_field_class != NULL) (*env)->DeleteLocalRef(env, host_field_class);
   if (host_value_class != NULL) (*env)->DeleteLocalRef(env, host_value_class);
   if (host_command_class != NULL) (*env)->DeleteLocalRef(env, host_command_class);
@@ -5537,67 +4075,6 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeVideoCaption(
       nux_player_video_caption(from_handle(player), (size_t)component, video_caption_callback, &c);
   if (status == NUX_STATUS_OK && c.count != 2) c.failed = 1;
   return video_collector_finish(&c, status, status_out);
-}
-
-JNIEXPORT jint JNICALL
-Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileSetValueMarkers(
-    JNIEnv *env, jobject self, jlong file, jobjectArray entries) {
-  (void)self;
-  struct InstallStorage storage = {0};
-  size_t count = 0;
-  struct NuxValueMarker *values = install_ValueMarker(env, &storage, entries, &count);
-  NuxStatus status = storage.failed ? NUX_STATUS_INVALID_ARGUMENT :
-      nux_file_set_value_markers(from_handle(file), values, count);
-  install_storage_free(&storage);
-  return (jint)status;
-}
-
-JNIEXPORT jint JNICALL
-Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileSetRuleGroups(
-    JNIEnv *env, jobject self, jlong file, jobjectArray entries) {
-  (void)self;
-  struct InstallStorage storage = {0};
-  size_t count = 0;
-  struct NuxRuleGroup *values = install_RuleGroup(env, &storage, entries, &count);
-  NuxStatus status = storage.failed ? NUX_STATUS_INVALID_ARGUMENT :
-      nux_file_set_rule_groups(from_handle(file), values, count);
-  install_storage_free(&storage);
-  return (jint)status;
-}
-
-JNIEXPORT jint JNICALL
-Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeFileSetValueRules(
-    JNIEnv *env, jobject self, jlong file, jobjectArray entries, jobjectArray diagnostic) {
-  (void)self;
-  struct InstallStorage storage = {0};
-  size_t count = 0;
-  struct NuxValueRule *values = install_ValueRule(env, &storage, entries, &count);
-  struct NuxCapiResult *result = NULL;
-  NuxStatus status = storage.failed ? NUX_STATUS_INVALID_ARGUMENT :
-      nux_file_set_value_rules_with_result(from_handle(file), values, count, &result);
-  if (result != NULL) {
-    struct NuxCapiDiagnosticView view = {0};
-    view.struct_size = sizeof(view);
-    NuxStatus read_status = nux_capi_result_diagnostic(result, &view);
-    if (read_status == NUX_STATUS_OK) {
-      jstring code = new_string_view(env, view.code);
-      jstring message = code == NULL ? NULL : new_string_view(env, view.message);
-      if (code != NULL && message != NULL) {
-        (*env)->SetObjectArrayElement(env, diagnostic, 0, code);
-        if (!(*env)->ExceptionCheck(env)) (*env)->SetObjectArrayElement(env, diagnostic, 1, message);
-      } else {
-        status = NUX_STATUS_RUNTIME_ERROR;
-      }
-      if (code != NULL) (*env)->DeleteLocalRef(env, code);
-      if (message != NULL) (*env)->DeleteLocalRef(env, message);
-    } else {
-      status = read_status;
-    }
-    NuxStatus free_status = nux_capi_result_free(result);
-    if (free_status != NUX_STATUS_OK) status = free_status;
-  }
-  install_storage_free(&storage);
-  return (jint)status;
 }
 
 // ============================================================================

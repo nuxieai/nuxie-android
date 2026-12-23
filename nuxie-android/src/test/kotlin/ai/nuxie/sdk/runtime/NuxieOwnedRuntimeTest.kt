@@ -9,45 +9,23 @@ import kotlinx.serialization.json.jsonPrimitive
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NuxieOwnedRuntimeTest {
     @Test
-    fun `typed entry point exposes availability info catalog and configured import`() {
+    fun `typed entry point exposes availability info and empty surface file creation`() {
         val native = RecordingNative()
         val runtime = NuxieRuntime(native)
-        val decoder = NuxImageDecoder { _, _, _ -> null }
-        val asset = ExpectedFileAsset(
-            ordinal = 0,
-            kind = FileAssetKind.IMAGE,
-            authoredId = 42,
-            name = "hero",
-            fileExtension = "png",
-            isEmbedded = false,
-            hasContentsRecord = true,
-            requiredProviderFlags = 1,
-        )
-        native.inspectedAssets = listOf(asset)
         val renderer = checkNotNull(runtime.newAndroidVulkanRenderer(1, 1))
 
         assertTrue(runtime.isAvailable)
         assertEquals("{\"sourceRevision\":\"abc\"}", runtime.info())
-        assertEquals(listOf(asset), runtime.inspectFileAssets(byteArrayOf(9)))
-        checkNotNull(runtime.importFile(
-            renderer = renderer,
-            bytes = byteArrayOf(1),
-            expectedAssets = listOf(asset),
-            externalAssets = mapOf(0 to byteArrayOf(2)),
-            imageDecoder = decoder,
-        ))
+        checkNotNull(runtime.newEmptyFile(renderer = renderer, width = 320f, height = 640f))
 
-        assertEquals(listOf(asset), native.importedExpectedAssets)
-        assertEquals(50L, native.importedRendererHandle)
-        assertEquals(setOf(0), native.importedExternalAssets.keys)
-        assertSame(decoder, native.importedImageDecoder)
+        assertEquals(50L, native.emptyFileRendererHandle)
+        assertEquals(320f to 640f, native.emptyFileSize)
     }
 
     @Test
@@ -55,12 +33,12 @@ class NuxieOwnedRuntimeTest {
         val native = RecordingNative()
         val runtime = NuxieRuntime(native)
         val renderer = checkNotNull(runtime.newAndroidVulkanRenderer(1, 1))
-        val file = checkNotNull(runtime.importFile(renderer, byteArrayOf(1, 2, 3)))
+        val file = checkNotNull(runtime.newEmptyFile(renderer, 100f, 200f))
 
         file.close()
         file.close()
 
-        assertEquals(listOf(10L), native.freedFiles)
+        assertEquals(listOf(11L), native.freedFiles)
         assertThrows(IllegalStateException::class.java) {
             file.newArtboard()
         }
@@ -68,16 +46,16 @@ class NuxieOwnedRuntimeTest {
     }
 
     @Test
-    fun `file import rejects a closed renderer factory`() {
+    fun `empty file creation rejects a closed renderer factory`() {
         val native = RecordingNative()
         val runtime = NuxieRuntime(native)
         val renderer = checkNotNull(runtime.newAndroidVulkanRenderer(1, 1))
         renderer.close()
 
         assertThrows(IllegalStateException::class.java) {
-            runtime.importFile(renderer, byteArrayOf(1))
+            runtime.newEmptyFile(renderer, 100f, 200f)
         }
-        assertEquals(null, native.importedRendererHandle)
+        assertEquals(null, native.emptyFileRendererHandle)
     }
 
     @Test
@@ -85,7 +63,7 @@ class NuxieOwnedRuntimeTest {
         val native = RecordingNative()
         val runtime = NuxieRuntime(native)
         val renderer = checkNotNull(runtime.newAndroidVulkanRenderer(1, 1))
-        val file = checkNotNull(runtime.importFile(renderer, byteArrayOf(1)))
+        val file = checkNotNull(runtime.newEmptyFile(renderer, 100f, 200f))
         val artboard = checkNotNull(file.newArtboard("Main"))
 
         artboard.close()
@@ -103,7 +81,7 @@ class NuxieOwnedRuntimeTest {
         val native = RecordingNative()
         val runtime = NuxieRuntime(native)
         val renderer = checkNotNull(runtime.newAndroidVulkanRenderer(1, 1))
-        val file = checkNotNull(runtime.importFile(renderer, byteArrayOf(1)))
+        val file = checkNotNull(runtime.newEmptyFile(renderer, 100f, 200f))
         val artboard = checkNotNull(file.newArtboard())
         val player = checkNotNull(artboard.newPlayer("Idle"))
 
@@ -123,7 +101,7 @@ class NuxieOwnedRuntimeTest {
         val native = RecordingNative()
         val runtime = NuxieRuntime(native)
         val renderer = checkNotNull(runtime.newAndroidVulkanRenderer(1, 1))
-        val file = checkNotNull(runtime.importFile(renderer, byteArrayOf(1)))
+        val file = checkNotNull(runtime.newEmptyFile(renderer, 100f, 200f))
         val artboard = checkNotNull(file.newArtboard())
         val player = checkNotNull(artboard.newPlayer())
 
@@ -164,7 +142,7 @@ class NuxieOwnedRuntimeTest {
         val native = RecordingNative()
         val runtime = NuxieRuntime(native)
         val renderer = checkNotNull(runtime.newAndroidVulkanRenderer(100, 200))
-        val file = checkNotNull(runtime.importFile(renderer, byteArrayOf(1)))
+        val file = checkNotNull(runtime.newEmptyFile(renderer, 100f, 200f))
         val artboard = checkNotNull(file.newArtboard())
         val player = checkNotNull(artboard.newPlayer())
         val window = NuxieRuntimeWindow(40L, native)
@@ -224,7 +202,7 @@ class NuxieOwnedRuntimeTest {
         val native = RecordingNative()
         val runtime = NuxieRuntime(native)
         val renderer = checkNotNull(runtime.newAndroidVulkanRenderer(100, 200))
-        val file = checkNotNull(runtime.importFile(renderer, byteArrayOf(1)))
+        val file = checkNotNull(runtime.newEmptyFile(renderer, 100f, 200f))
         val player = checkNotNull(checkNotNull(file.newArtboard()).newPlayer())
         val window = NuxieRuntimeWindow(40L, native)
         native.presentation = 0
@@ -247,7 +225,7 @@ class NuxieOwnedRuntimeTest {
         val native = RecordingNative()
         val runtime = NuxieRuntime(native)
         val renderer = checkNotNull(runtime.newAndroidVulkanRenderer(100, 200))
-        val file = checkNotNull(runtime.importFile(renderer, byteArrayOf(1)))
+        val file = checkNotNull(runtime.newEmptyFile(renderer, 100f, 200f))
         val player = checkNotNull(checkNotNull(file.newArtboard()).newPlayer())
         val window = NuxieRuntimeWindow(40L, native)
         native.presentation = 3
@@ -265,7 +243,7 @@ class NuxieOwnedRuntimeTest {
         val native = RecordingNative()
         val runtime = NuxieRuntime(native)
         val renderer = checkNotNull(runtime.newAndroidVulkanRenderer(100, 200))
-        val file = checkNotNull(runtime.importFile(renderer, byteArrayOf(1)))
+        val file = checkNotNull(runtime.newEmptyFile(renderer, 100f, 200f))
         val player = checkNotNull(checkNotNull(file.newArtboard()).newPlayer())
         val window = NuxieRuntimeWindow(40L, native)
         native.attachStatus = 5
@@ -286,7 +264,7 @@ class NuxieOwnedRuntimeTest {
         val native = RecordingNative()
         val runtime = NuxieRuntime(native)
         val renderer = checkNotNull(runtime.newAndroidVulkanRenderer(100, 200))
-        val file = checkNotNull(runtime.importFile(renderer, byteArrayOf(1)))
+        val file = checkNotNull(runtime.newEmptyFile(renderer, 100f, 200f))
         val player = checkNotNull(checkNotNull(file.newArtboard()).newPlayer())
         val window = NuxieRuntimeWindow(40L, native)
         assertEquals(1, renderer.renderAndPresent(player, window, 0, 1f))
@@ -304,7 +282,7 @@ class NuxieOwnedRuntimeTest {
         val native = RecordingNative()
         val runtime = NuxieRuntime(native)
         val renderer = checkNotNull(runtime.newAndroidVulkanRenderer(2, 1))
-        val file = checkNotNull(runtime.importFile(renderer, byteArrayOf(1)))
+        val file = checkNotNull(runtime.newEmptyFile(renderer, 2f, 1f))
         val artboard = checkNotNull(file.newArtboard())
         val player = checkNotNull(artboard.newPlayer())
 
@@ -332,7 +310,7 @@ class NuxieOwnedRuntimeTest {
         val native = RecordingNative().apply { resizeStatus = 0 }
         val runtime = NuxieRuntime(native)
         val renderer = checkNotNull(runtime.newAndroidVulkanRenderer(100, 200))
-        val file = checkNotNull(runtime.importFile(renderer, byteArrayOf(1)))
+        val file = checkNotNull(runtime.newEmptyFile(renderer, 100f, 200f))
         val player = checkNotNull(checkNotNull(file.newArtboard()).newPlayer())
         val window = NuxieRuntimeWindow(40L, native)
         for (status in contract.getValue("failureStatuses").jsonArray.map { it.jsonPrimitive.int }) {
@@ -382,11 +360,7 @@ class NuxieOwnedRuntimeTest {
     }
 
     @Test
-    fun `model3d file asset kind matches C ABI tag 7 and registers bytes on empty surface file`() {
-        assertEquals(7, FileAssetKind.MODEL3D.nativeValue)
-        assertEquals(FileAssetKind.MODEL3D, FileAssetKind.fromNativeValue(7))
-        assertEquals(null, FileAssetKind.fromNativeValue(8))
-
+    fun `model3d asset registers bytes on empty surface file and propagates errors`() {
         val native = RecordingNative()
         val runtime = NuxieRuntime(native)
         val file = checkNotNull(runtime.newEmptyFile(renderer = null, width = 390f, height = 844f))
@@ -405,11 +379,8 @@ class NuxieOwnedRuntimeTest {
 
     private class RecordingNative : NuxieTypedRuntimeNative {
         override val isAvailable = true
-        var inspectedAssets: List<ExpectedFileAsset>? = emptyList()
-        var importedExpectedAssets = emptyList<ExpectedFileAsset>()
-        var importedExternalAssets = emptyMap<Int, ByteArray>()
-        var importedImageDecoder: NuxImageDecoder? = null
-        var importedRendererHandle: Long? = null
+        var emptyFileRendererHandle: Long? = null
+        var emptyFileSize: Pair<Float, Float>? = null
         val freedFiles = mutableListOf<Long>()
         val freedArtboards = mutableListOf<Long>()
         val freedPlayers = mutableListOf<Long>()
@@ -423,31 +394,18 @@ class NuxieOwnedRuntimeTest {
         val registeredModel3ds = mutableListOf<Pair<String, List<Byte>>>()
         var registerModel3dStatus = 0
 
-        override fun newEmptyFile(rendererHandle: Long, width: Float, height: Float): Long = 11L
+        override fun newEmptyFile(rendererHandle: Long, width: Float, height: Float): Long {
+            emptyFileRendererHandle = rendererHandle
+            emptyFileSize = width to height
+            return 11L
+        }
 
         override fun registerFileModel3d(fileHandle: Long, name: String, bytes: ByteArray): Int {
             registeredModel3ds += name to bytes.toList()
             return registerModel3dStatus
         }
 
-        override fun newFile(
-            rendererHandle: Long,
-            bytes: ByteArray,
-            expectedAssets: List<ExpectedFileAsset>,
-            externalAssets: Map<Int, ByteArray>,
-            imageDecoder: NuxImageDecoder,
-            videoEnabled: Boolean,
-        ): Long {
-            importedRendererHandle = rendererHandle
-            importedExpectedAssets = expectedAssets
-            importedExternalAssets = externalAssets
-            importedImageDecoder = imageDecoder
-            return 10L
-        }
-
         override fun runtimeInfo(): String = "{\"sourceRevision\":\"abc\"}"
-
-        override fun inspectFileAssets(bytes: ByteArray): List<ExpectedFileAsset>? = inspectedAssets
 
         override fun freeFile(handle: Long) {
             freedFiles += handle
@@ -510,7 +468,6 @@ class NuxieOwnedRuntimeTest {
                         ),
                     ),
                     hostCommands = emptyArray(),
-                    viewModelChanges = emptyArray(),
                 ),
             )
         }

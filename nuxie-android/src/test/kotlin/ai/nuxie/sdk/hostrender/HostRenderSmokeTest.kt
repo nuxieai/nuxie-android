@@ -1,22 +1,17 @@
 package ai.nuxie.sdk.hostrender
 
-import ai.nuxie.sdk.runtime.FileAssetKind
+import ai.nuxie.sdk.nux.Scene3dAudioCommand
+import ai.nuxie.sdk.runtime.NxcbTestBuilder
 import ai.nuxie.sdk.runtime.NuxieRuntime
 import java.io.File
 import java.nio.file.Files
 import java.security.MessageDigest
-import java.util.Base64
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -24,81 +19,45 @@ import org.junit.Test
 
 class HostRenderSmokeTest : ai.nuxie.sdk.runtime.RuntimeExecutorContract() {
     @Test
-    fun `a real native placement tap moves the signed purchase target`() {
-        assertTrue("Native proof requires the configured host C API", !System.getenv("NUXIE_HOST_CAPI_LIB").isNullOrBlank())
-        val runtime = NuxieRuntime.shared
-        assertTrue("Pinned runtime and host JNI must load", runtime.isAvailable)
-        val bytes = File(System.getProperty("nuxie.repo.root"), "fixtures/runtime/paywall-placement-selection/screen.riv").readBytes()
-        val renderer = checkNotNull(runtime.newAndroidVulkanRenderer(320, 100))
-        try {
-            val file = checkNotNull(runtime.importFile(renderer, bytes))
-            try {
-                val artboard = checkNotNull(file.newArtboard("Paywall"))
-                try {
-                    val projection = ai.nuxie.sdk.runtime.NuxieViewModelListProjection(
-                        "Runtime", "paywall/products", "paywall/selectedProduct", "PaywallProduct",
-                        listOf("monthly", "annual").mapIndexed { index, plan ->
-                            ai.nuxie.sdk.runtime.NuxieViewModelListProjection.Item(plan.replaceFirstChar { it.uppercase() }, index, index == 0,
-                                mapOf("productId" to ai.nuxie.sdk.runtime.NuxieViewModelScalarValue.StringValue("product-pro"),
-                                      "placementId" to ai.nuxie.sdk.runtime.NuxieViewModelScalarValue.StringValue("placement-$plan")), instanceId = plan)
-                        }, defaultInstanceId = "root-sdk-id")
-                    val state = runtime.bindViewModelList(file, artboard, projection)
-                    try {
-                        val player = file.newExperiencePlayer(artboard, "Paywall")
-                        try {
-                            assertEquals("placement-monthly", state.snapshot().resolveScopedString(
-                                "paywall.selectedProduct.placementId", "Runtime", "root-sdk-id"))
-                            repeat(20) { state.captureSnapshot(player.stepTyped(elapsedSeconds = 0.016).viewModelChanges) }
-                            val changes = mutableListOf<ai.nuxie.sdk.runtime.NuxieViewModelChange>()
-                            fun advance(pointers: List<ai.nuxie.sdk.runtime.NuxiePlayerPointerEvent> = emptyList()): ai.nuxie.sdk.runtime.NuxieViewModelSnapshot {
-                                val step = player.stepTyped(elapsedSeconds = 0.0, pointers = pointers)
-                                changes += step.viewModelChanges
-                                return state.captureSnapshot(step.viewModelChanges).values
-                            }
-                            advance(listOf(ai.nuxie.sdk.runtime.NuxiePlayerPointerEvent(
-                                ai.nuxie.sdk.runtime.NuxiePlayerPointerKind.DOWN, 80f, 40f, 1, 0f)))
-                            advance(listOf(ai.nuxie.sdk.runtime.NuxiePlayerPointerEvent(
-                                ai.nuxie.sdk.runtime.NuxiePlayerPointerKind.UP, 80f, 40f, 1, 0.1f)))
-                            val after = advance()
-                            assertTrue("The real pointer must produce the placement write", changes.any {
-                                it.origin == ai.nuxie.sdk.runtime.NuxieViewModelChangeOrigin.RUNTIME &&
-                                (it.value as? ai.nuxie.sdk.runtime.NuxieViewModelValue.Bytes)?.value?.decodeToString() == "placement-annual" })
-                            assertEquals("placement-annual", after.resolveScopedString(
-                                "paywall.selectedProduct.placementId", "Runtime", "root-sdk-id"))
-                            assertEquals(ai.nuxie.sdk.runtime.NuxieViewModelScalarValue.NumberValue(1.0),
-                                after.resolveScalar(listOf("paywall", "selectedIndex")))
-                            assertEquals(true, after.resolveBoolean("paywall.selectedProduct.isSelected"))
-                        } finally { player.close() }
-                    } finally { state.close() }
-                } finally { artboard.close() }
-            } finally { file.close() }
-        } finally { renderer.close() }
-    }
-
-    @Test
-    fun `plain file import supplies an inert sized config`() {
+    fun `empty surface scene3d script executes and emits host commands on host runtime`() {
         assumeHostRuntime()
         val runtime = NuxieRuntime.shared
         assertTrue("Host nux_capi and JNI adapter must load", runtime.isAvailable)
-        val bytes = File(
-            System.getProperty("nuxie.repo.root"),
-            "nuxie-android/src/androidTest/assets/data_binding_test.riv",
-        ).readBytes()
-        checkNotNull(runtime.inspectFileAssets(bytes)) {
-            "Asset inspection must pass a valid inert render callback table"
-        }
-        val renderer = checkNotNull(runtime.newAndroidVulkanRenderer(64, 64))
+        val schemaDigest = runtime.sceneCommandSchemaDigest()
+        assertTrue("Expected non-zero NXCB schema digest", schemaDigest != 0L)
+
+        val commands = NxcbTestBuilder.buildScene3dScene(
+            schemaDigest = schemaDigest,
+            width = 128f,
+            height = 128f,
+            scriptAssetName = "scripts/audio.luau",
+        )
+        val renderer = checkNotNull(runtime.newAndroidVulkanRenderer(128, 128))
         try {
-            val file = checkNotNull(runtime.importFile(renderer, bytes)) {
-                "Plain JNI import must pass a valid config even without optional capabilities"
-            }
+            val file = checkNotNull(runtime.newEmptyFile(renderer, 128f, 128f))
             try {
+                file.registerScript("scripts/audio.luau", NxcbTestBuilder.scene3dAudioScriptBytecode())
                 val artboard = checkNotNull(file.newArtboard())
-                // The same upstream data-binding fixture used by Android's
-                // instrumentation smoke declares the Test root view model.
-                // Exercise the real snapshot-root schema lookup before binding.
-                artboard.bindDefaultViewModel("Test")
-                artboard.close()
+                try {
+                    val player = checkNotNull(artboard.newPlayer())
+                    try {
+                        player.installOneShotSceneCommands(commands)
+                        player.setLayoutSize(128f, 128f)
+                        val audioCommands = mutableListOf<Scene3dAudioCommand>()
+                        repeat(2) {
+                            val outcome = player.stepTyped(elapsedSeconds = 1.0 / 60.0)
+                            for (raw in outcome.hostCommands) {
+                                Scene3dAudioCommand.parse(raw)?.let(audioCommands::add)
+                            }
+                        }
+                        assertEquals(1, audioCommands.size)
+                        assertEquals("audio/chime.wav", audioCommands.single().path)
+                    } finally {
+                        player.close()
+                    }
+                } finally {
+                    artboard.close()
+                }
             } finally {
                 file.close()
             }
@@ -108,116 +67,110 @@ class HostRenderSmokeTest : ai.nuxie.sdk.runtime.RuntimeExecutorContract() {
     }
 
     @Test
-    fun `script-dependent interpolator changes the rendered frame`() {
+    fun `scripted scene3d changes the rendered host frame across steps`() {
         assumeHostRuntime()
-        val input = prepareScriptedInterpolatorInput()
+        val input = prepareScriptedScene3dInput()
         val output = Files.createTempDirectory("host-render-script-output-").toFile()
-
-        val result = HostRenderHarness().run(
-            HostRenderOptions(
-                input,
-                output,
-                frameCount = 2,
-                size = HostRenderSize(100, 100),
-            ),
-        )
-        // This is fixtures/p2d/scripted_interpolator.riv from nux
-        // 1067ffa0. Its ScriptInputNumber has parent 0, as the exporter writes
-        // a non-Component owner's inputs; upstream 439ffe0c drops inputs with
-        // any other parent, so the script's init would fail. Its transform is
-        // factor² + (calls - 1) * 0.005. Pinned C++
-        // 4ac7b327 keyframe_color.cpp uses the stateful interpolator and
-        // shapes/paint/color.cpp rounds colorLerp to bytes: at 16/32 ms,
-        // round(255 * .016²) = 0; round(255 * (.032² + .005)) = 2.
-        // Sample inside the moving rectangle, not its antialiased edges.
-        for ((index, expected) in listOf(OPAQUE_BLACK_RGBA, byteArrayOf(2, 2, 2, -1)).withIndex()) {
-            val pixels = File(output, "frame-$index.rgba").readBytes().asPixels()
-            for ((x, y) in listOf(5 to 2, 10 to 5, 15 to 8)) {
-                assertArrayEquals("Scripted interior at frame $index ($x,$y)", expected, pixels[y * 100 + x])
-            }
-            for ((x, y) in listOf(50 to 25, 50 to 50, 75 to 75)) {
-                assertArrayEquals("Clear background at frame $index ($x,$y)", MAGENTA_RGBA, pixels[y * 100 + x])
-            }
+        try {
+            val result = HostRenderHarness(trustLocalTestScripts = true).run(
+                HostRenderOptions(
+                    input,
+                    output,
+                    frameCount = 2,
+                    stepMillis = 100,
+                    size = HostRenderSize(128, 128),
+                ),
+            )
+            assertEquals(2, result.frames.size)
+            assertFalse(
+                "The rotating 3D script must change the rendered frame",
+                result.frames[0].sha256 == result.frames[1].sha256,
+            )
+        } finally {
+            input.deleteRecursively()
+            output.deleteRecursively()
         }
-        assertFalse(
-            "The script must change the rendered frame",
-            result.frames[0].sha256 == result.frames[1].sha256,
-        )
     }
 
     @Test
-    fun `real configured Experience renders content into a host CPU frame`() {
+    fun `real empty-surface release renders image content into a deterministic host CPU frame`() {
         assumeHostRuntime()
-        val input = prepareInput(includeExternalAsset = true)
+        val input = prepareImageInput()
         val output = Files.createTempDirectory("host-render-smoke-output-").toFile()
         val repeatedOutput = Files.createTempDirectory("host-render-repeat-output-").toFile()
+        try {
+            val frame = HostRenderHarness().run(
+                HostRenderOptions(input, output, size = HostRenderSize(64, 64)),
+            ).frames.single()
+            val repeatedFrame = HostRenderHarness().run(
+                HostRenderOptions(input, repeatedOutput, size = HostRenderSize(64, 64)),
+            ).frames.single()
+            val rgba = File(output, "frame-0.rgba").readBytes()
 
-        val frame = HostRenderHarness().run(
-            HostRenderOptions(input, output, size = HostRenderSize(64, 64)),
-        ).frames.single()
-        val repeatedFrame = HostRenderHarness().run(
-            HostRenderOptions(input, repeatedOutput, size = HostRenderSize(64, 64)),
-        ).frames.single()
-        val rgba = File(output, "frame-0.rgba").readBytes()
-
-        assertTrue(
-            "The same input and driver must produce the same frame hash",
-            frame.sha256 == repeatedFrame.sha256,
-        )
-        assertTrue("Smoke frame must have RGBA pixels", rgba.size == frame.width * frame.height * 4)
-        assertFalse(
-            "Smoke frame must not be uniformly the magenta clear color",
-            rgba.asPixels().all { it.contentEquals(MAGENTA_RGBA) },
-        )
-        assertFalse(
-            "Smoke frame must not be opaque black",
-            rgba.asPixels().all { it.contentEquals(OPAQUE_BLACK_RGBA) },
-        )
+            assertEquals(
+                "The same input and driver must produce the same frame hash",
+                frame.sha256,
+                repeatedFrame.sha256,
+            )
+            assertEquals(frame.width * frame.height * 4, rgba.size)
+            assertFalse(
+                "Smoke frame must not be uniformly the magenta clear color",
+                rgba.asPixels().all { it.contentEquals(MAGENTA_RGBA) },
+            )
+            assertFalse(
+                "Smoke frame must not be opaque black",
+                rgba.asPixels().all { it.contentEquals(OPAQUE_BLACK_RGBA) },
+            )
+        } finally {
+            input.deleteRecursively()
+            output.deleteRecursively()
+            repeatedOutput.deleteRecursively()
+        }
     }
 
     @Test
     fun `omitting external asset wiring changes the real host smoke frame`() {
         assumeHostRuntime()
-        val input = prepareInput(includeExternalAsset = true)
+        val input = prepareImageInput()
         val expectedOutput = Files.createTempDirectory("host-render-wired-output-").toFile()
         val output = Files.createTempDirectory("host-render-mutant-output-").toFile()
+        try {
+            val expected = HostRenderHarness().run(
+                HostRenderOptions(input, expectedOutput, size = HostRenderSize(64, 64)),
+            ).frames.single()
+            val mutant = HostRenderHarness(wireAssets = { emptyList() }).run(
+                HostRenderOptions(input, output, size = HostRenderSize(64, 64)),
+            ).frames.single()
 
-        val expected = HostRenderHarness().run(
-            HostRenderOptions(input, expectedOutput, size = HostRenderSize(64, 64)),
-        ).frames.single()
-        val mutant = HostRenderHarness(wireExternalAssets = { emptyMap() }).run(
-            HostRenderOptions(input, output, size = HostRenderSize(64, 64)),
-        ).frames.single()
-
-        assertFalse(
-            "Skipping required external-asset wiring must fail the configured-content oracle",
-            expected.sha256 == mutant.sha256,
-        )
+            assertFalse(
+                "Skipping required image registration must change the rendered frame",
+                expected.sha256 == mutant.sha256,
+            )
+        } finally {
+            input.deleteRecursively()
+            expectedOutput.deleteRecursively()
+            output.deleteRecursively()
+        }
     }
 
-    private fun prepareInput(includeExternalAsset: Boolean): File {
+    private fun prepareImageInput(): File {
         val runtime = NuxieRuntime.shared
         assertTrue("Host nux_capi and JNI adapter must load", runtime.isAvailable)
-        val fixtureDirectory = File(
+        val imageBytes = File(
             System.getProperty("nuxie.repo.root"),
-            "example-app/src/debug/assets/asset-smoke",
+            "example-app/src/debug/assets/asset-smoke/external-image.png",
+        ).readBytes()
+        val sceneCommands = NxcbTestBuilder.buildImageScene(
+            schemaDigest = runtime.sceneCommandSchemaDigest(),
+            width = 64f,
+            height = 64f,
+            imageAssetName = "assets/external-image.png",
         )
-        val sceneBytes = namedArtboardFixture(
-            File(fixtureDirectory, "external-image.riv").readBytes(),
-            artboardOffset = 0x11,
-            name = "Image smoke",
-        )
-        val imageBytes = File(fixtureDirectory, "external-image.png").readBytes()
-        val imageAsset = checkNotNull(runtime.inspectFileAssets(sceneBytes))
-            .single { it.kind == FileAssetKind.IMAGE }
-        val authoredId = checkNotNull(imageAsset.authoredId)
         val input = Files.createTempDirectory("host-render-smoke-input-").toFile()
-        File(input, "scene.nux").writeBytes(sceneBytes)
-        if (includeExternalAsset) {
-            File(input, "assets/external-image.png").apply {
-                requireNotNull(parentFile).mkdirs()
-                writeBytes(imageBytes)
-            }
+        File(input, "scene.nxcb").writeBytes(sceneCommands)
+        File(input, "assets/external-image.png").apply {
+            requireNotNull(parentFile).mkdirs()
+            writeBytes(imageBytes)
         }
         val descriptor = buildJsonObject {
             put("presentation", buildJsonObject {
@@ -225,23 +178,24 @@ class HostRenderSmokeTest : ai.nuxie.sdk.runtime.RuntimeExecutorContract() {
             })
             put("render", buildJsonObject {
                 put("renderer", "nux")
-                put("nux", buildJsonObject { put("key", "scene.nux") })
+                put("nux", buildJsonObject { put("key", "scene.nxcb") })
                 put("assets", buildJsonArray {
                     add(buildJsonObject {
                         put("kind", "image")
+                        put("name", "assets/external-image.png")
                         put("key", "assets/external-image.png")
                         put("sha256", sha256(imageBytes))
                         put("sizeBytes", imageBytes.size)
                         put("contentType", "image/png")
-                        put("authoredAssetId", authoredId)
-                        put("assetUniqueName", "${imageAsset.name}-$authoredId")
+                        put("width", 64)
+                        put("height", 64)
                         put("required", true)
                     })
                 })
                 put("screens", buildJsonArray {
                     add(buildJsonObject {
                         put("id", "image-smoke")
-                        put("artboardName", "Image smoke")
+                        put("artboardName", "main")
                         put("width", 64)
                         put("height", 64)
                     })
@@ -259,28 +213,43 @@ class HostRenderSmokeTest : ai.nuxie.sdk.runtime.RuntimeExecutorContract() {
         return input
     }
 
-    private fun prepareScriptedInterpolatorInput(): File {
-        val sceneBytes = namedArtboardFixture(
-            fixtureBytes("scripted-interpolator.riv.base64"),
-            artboardOffset = 0x251,
-            name = "Script smoke",
+    private fun prepareScriptedScene3dInput(): File {
+        val runtime = NuxieRuntime.shared
+        assertTrue("Host nux_capi and JNI adapter must load", runtime.isAvailable)
+        val scriptBytes = NxcbTestBuilder.scene3dAudioScriptBytecode()
+        val sceneCommands = NxcbTestBuilder.buildScene3dScene(
+            schemaDigest = runtime.sceneCommandSchemaDigest(),
+            width = 128f,
+            height = 128f,
+            scriptAssetName = "scripts/audio.luau",
         )
         val input = Files.createTempDirectory("host-render-script-input-").toFile()
-        File(input, "scene.nux").writeBytes(sceneBytes)
+        File(input, "scene.nxcb").writeBytes(sceneCommands)
+        File(input, "assets/audio.luau").apply {
+            requireNotNull(parentFile).mkdirs()
+            writeBytes(scriptBytes)
+        }
         val descriptor = buildJsonObject {
             put("presentation", buildJsonObject {
-                put("backgroundColor", "#FF00FFFF")
+                put("backgroundColor", "#080C10FF")
             })
             put("render", buildJsonObject {
                 put("renderer", "nux")
-                put("nux", buildJsonObject { put("key", "scene.nux") })
-                put("assets", buildJsonArray {})
+                put("nux", buildJsonObject { put("key", "scene.nxcb") })
+                put("assets", buildJsonArray {
+                    add(buildJsonObject {
+                        put("kind", "script")
+                        put("name", "scripts/audio.luau")
+                        put("key", "assets/audio.luau")
+                        put("required", true)
+                    })
+                })
                 put("screens", buildJsonArray {
                     add(buildJsonObject {
                         put("id", "script-smoke")
-                        put("artboardName", "Script smoke")
-                        put("width", 100)
-                        put("height", 100)
+                        put("artboardName", "main")
+                        put("width", 128)
+                        put("height", 128)
                     })
                 })
             })
@@ -294,30 +263,6 @@ class HostRenderSmokeTest : ai.nuxie.sdk.runtime.RuntimeExecutorContract() {
             JSON.encodeToString(JsonElement.serializer(), descriptor),
         )
         return input
-    }
-
-    private fun namedArtboardFixture(bytes: ByteArray, artboardOffset: Int, name: String): ByteArray {
-        // These raw fixtures intentionally have unnamed Artboards. A published
-        // Experience must declare a name, so author only ComponentBase's exact
-        // upstream name property (key 4), leaving every asset/animation byte and
-        // the original on-disk fixture unchanged. Verify the known Artboard(1)
-        // followed by width(7) seam before inserting its length-prefixed string.
-        require(bytes[artboardOffset] == 1.toByte() && bytes[artboardOffset + 1] == 7.toByte())
-        val encodedName = name.encodeToByteArray()
-        require(encodedName.size in 1..127)
-        val insertion = artboardOffset + 1
-        return bytes.copyOfRange(0, insertion) +
-            byteArrayOf(4, encodedName.size.toByte()) + encodedName +
-            bytes.copyOfRange(insertion, bytes.size)
-    }
-
-    private fun fixtureBytes(name: String): ByteArray {
-        val resource = checkNotNull(
-            javaClass.getResourceAsStream("/hostrender/$name"),
-        ) { "Missing host render fixture: $name" }
-        return resource.bufferedReader().use { reader ->
-            Base64.getMimeDecoder().decode(reader.readText())
-        }
     }
 
     private fun assumeHostRuntime() {
@@ -335,8 +280,6 @@ class HostRenderSmokeTest : ai.nuxie.sdk.runtime.RuntimeExecutorContract() {
         .joinToString("") { "%02x".format(it) }
 
     private companion object {
-        // Screens without an authored background use the compiler's default navy backing.
-        val DEFAULT_PUBLISHED_SCREEN_BACKING_RGB = listOf(19, 37, 61)
         val JSON = Json { prettyPrint = true }
         val MAGENTA_RGBA = byteArrayOf(0xff.toByte(), 0, 0xff.toByte(), 0xff.toByte())
         val OPAQUE_BLACK_RGBA = byteArrayOf(0, 0, 0, 0xff.toByte())

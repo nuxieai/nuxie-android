@@ -157,6 +157,7 @@ kt_android_library(
     name = "host_render_smoke_kotlin",
     srcs = HOST_SRCS + [
         "nuxie-android/src/test/kotlin/ai/nuxie/sdk/hostrender/HostRenderSmokeTest.kt",
+        "nuxie-android/src/sharedTest/kotlin/ai/nuxie/sdk/runtime/NxcbTestBuilder.kt",
         "nuxie-android/src/sharedTest/kotlin/ai/nuxie/sdk/runtime/RuntimeExecutorContract.kt",
     ],
     associates = [":sdk"],
@@ -170,13 +171,9 @@ java_test(
     name = "host_render_smoke_java",
     test_class = "ai.nuxie.sdk.hostrender.HostRenderSmokeTest",
     runtime_deps = [":host_render_smoke_kotlin", "@test_maven//:junit_junit"],
-    resources = glob(["nuxie-android/src/test/resources/hostrender/**"]),
-    resource_strip_prefix = "nuxie-android/src/test/resources",
     data = glob([
         "nuxie-android/src/androidTest/assets/**",
         "example-app/src/debug/assets/asset-smoke/**",
-        "fixtures/runtime/paywall-placement-selection/**",
-        "fixtures/runtime/screen-exit-reason/**",
     ]),
     target_compatible_with = HOST_COMPATIBILITY,
     tags = ["manual"],
