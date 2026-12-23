@@ -93,9 +93,6 @@ internal object NuxieRuntimeBridge {
 
     // MARK: portable core (nux_capi)
 
-    /** Factory-first import over verified release bytes -> file handle (0 = failure). */
-    external fun nativeFileNew(renderer: Long, bytes: ByteArray): Long
-
     /** Construct an empty CSS-mode surface file without `.riv` scene bytes (Stage 8). */
     external fun nativeFileNewEmpty(renderer: Long, width: Float, height: Float): Long
 
@@ -141,88 +138,7 @@ internal object NuxieRuntimeBridge {
     /** Register a glTF 2.0 `.glb` 3D model asset on an empty CSS-mode surface file in machine ordinal order. */
     external fun nativeFileRegisterModel3d(file: Long, nameUtf8: ByteArray, bytes: ByteArray): Int
 
-    /** Script-inert import followed by an exact copy of the authored catalog. */
-    private external fun nativeFileInspectAssets(bytes: ByteArray): Array<NativeExpectedFileAsset>?
-
-    /** Configured product import carrying host commands, asset hooks, and exact catalog. */
-    private external fun nativeFileNewConfigured(
-        renderer: Long,
-        bytes: ByteArray,
-        ordinals: IntArray,
-        kinds: IntArray,
-        hasAuthoredIds: BooleanArray,
-        authoredIds: LongArray,
-        names: Array<ByteArray>,
-        fileExtensions: Array<ByteArray>,
-        embedded: BooleanArray,
-        contentsRecords: BooleanArray,
-        providerFlags: IntArray,
-        externalOrdinals: IntArray,
-        externalPayloads: Array<ByteArray>,
-        imageDecoder: NuxImageDecoder,
-        videoEnabled: Boolean,
-    ): Long
-
-    fun inspectFileAssets(bytes: ByteArray): List<ExpectedFileAsset>? =
-        nativeFileInspectAssets(bytes)?.map { native ->
-            ExpectedFileAsset(
-                ordinal = native.ordinal,
-                kind = FileAssetKind.fromNativeValue(native.kind) ?: return null,
-                authoredId = native.authoredId.takeIf { native.hasAuthoredId },
-                name = native.name,
-                fileExtension = native.fileExtension,
-                isEmbedded = native.isEmbedded,
-                hasContentsRecord = native.hasContentsRecord,
-                requiredProviderFlags = native.requiredProviderFlags,
-            )
-        }
-
-    fun fileNew(
-        renderer: Long,
-        bytes: ByteArray,
-        expectedAssets: List<ExpectedFileAsset> = emptyList(),
-        externalAssets: Map<Int, ByteArray> = emptyMap(),
-        imageDecoder: NuxImageDecoder = AndroidImageDecoder,
-        videoEnabled: Boolean = false,
-    ): Long {
-        if (expectedAssets.isEmpty()) {
-            return if (externalAssets.isEmpty() && !videoEnabled) nativeFileNew(renderer, bytes) else 0L
-        }
-        if (!expectedAssets.withIndex().all { (index, asset) -> asset.ordinal == index } ||
-            !externalAssets.keys.all { it in expectedAssets.indices }
-        ) {
-            return 0L
-        }
-        val external = externalAssets.toSortedMap()
-        return nativeFileNewConfigured(
-            renderer = renderer,
-            bytes = bytes,
-            ordinals = expectedAssets.map(ExpectedFileAsset::ordinal).toIntArray(),
-            kinds = expectedAssets.map { it.kind.nativeValue }.toIntArray(),
-            hasAuthoredIds = expectedAssets.map { it.authoredId != null }.toBooleanArray(),
-            authoredIds = expectedAssets.map { it.authoredId ?: 0L }.toLongArray(),
-            names = expectedAssets.map { it.name.encodeToByteArray() }.toTypedArray(),
-            fileExtensions = expectedAssets
-                .map { it.fileExtension.encodeToByteArray() }.toTypedArray(),
-            embedded = expectedAssets.map(ExpectedFileAsset::isEmbedded).toBooleanArray(),
-            contentsRecords = expectedAssets
-                .map(ExpectedFileAsset::hasContentsRecord).toBooleanArray(),
-            providerFlags = expectedAssets
-                .map(ExpectedFileAsset::requiredProviderFlags).toIntArray(),
-            externalOrdinals = external.keys.toIntArray(),
-            externalPayloads = external.values.toTypedArray(),
-            imageDecoder = imageDecoder,
-            videoEnabled = videoEnabled,
-        )
-    }
-
     external fun nativeFileFree(file: Long)
-
-    /** Copies `nux_file_view_model_catalog` into JVM-owned construction shapes. */
-    external fun nativeFileViewModelCatalog(
-        file: Long,
-        statusOut: IntArray,
-    ): NativeViewModelCatalog?
 
     /** nux_artboard_instance_new_named -> artboard handle (0 = failure). */
     external fun nativeArtboardInstanceNewNamed(file: Long, artboardName: String): Long
@@ -234,44 +150,6 @@ internal object NuxieRuntimeBridge {
     external fun nativeArtboardInstanceNewAt(file: Long, index: Int): Long
 
     external fun nativeArtboardInstanceFree(artboard: Long)
-
-    external fun nativeViewModelInstanceNew(
-        file: Long,
-        schemaIndex: Int,
-        authoredInstanceIndex: Int,
-        statusOut: IntArray,
-    ): Long
-
-    external fun nativeViewModelInstanceNewDefault(artboard: Long, statusOut: IntArray): Long
-
-    external fun nativeViewModelListItemAcquire(
-        owner: Long, path: ByteArray, index: Int, expectedIdentity: Long, statusOut: IntArray,
-    ): Long
-
-    external fun nativeViewModelRootSchemaIndex(viewModel: Long, statusOut: IntArray): Long
-
-    /** Copies one retained instance's complete graph into JVM-owned values. */
-    external fun nativeViewModelInstanceSnapshot(
-        viewModel: Long,
-        statusOut: IntArray,
-    ): NativeViewModelSnapshot?
-
-    external fun nativeArtboardInstanceBindViewModel(artboard: Long, viewModel: Long): Int
-
-    external fun nativeViewModelMutate(
-        viewModel: Long,
-        kind: Int,
-        path: ByteArray,
-        bytesValue: ByteArray,
-        numberValue: Float,
-        integerValue: Long,
-        boolValue: Boolean,
-        relatedViewModel: Long,
-        index: Long,
-        secondIndex: Long,
-    ): Int
-
-    external fun nativeViewModelInstanceFree(viewModel: Long): Int
 
     /** nux_player_new_default over an artboard -> player handle (0 = failure). */
     external fun nativePlayerNewDefault(artboard: Long): Long
@@ -367,8 +245,6 @@ internal object NuxieRuntimeBridge {
 
     external fun nativePlayerTextInputGeometry(player: Long, snapshot: Long, nodeId: Long, name: ByteArray, statusOut: IntArray): NativeTextInputGeometry?
 
-    external fun nativePlayerFieldViewModel(player: Long, snapshot: Long, nodeId: Long, name: ByteArray, statusOut: IntArray): Long
-
     external fun nativeSemanticSnapshotFree(snapshot: Long): Int
 
     external fun nativePlayerValidateSemanticSnapshot(player: Long, snapshot: Long): Int
@@ -381,8 +257,6 @@ internal object NuxieRuntimeBridge {
     external fun nativePlayerSetRowCollapsed(player: Long, list: ByteArray, index: Int, collapsed: Boolean): Int
     external fun nativePlayerSetReduceMotion(player: Long, reduceMotion: Boolean): Int
     external fun nativePlayerSetReduceTransparency(player: Long, reduceTransparency: Boolean): Int
-
-    external fun nativePlayerGlobalViewModelSet(player: Long, name: ByteArray, viewModel: Long): Int
 
     external fun nativePlayerLayoutSizeSet(player: Long, width: Float, height: Float): Int
 
@@ -536,8 +410,4 @@ internal object NuxieRuntimeBridge {
     private const val HOST_BUILD_COMMAND =
         "python3 tools/bazel/runtime.py build -p nux-capi --features android-authored-wgsl,android-vulkan,scripting"
     private const val NUX_STATUS_OK = 0
-
-    external fun nativeFileSetValueMarkers(file: Long, entries: Array<NativeValueMarker>): Int
-    external fun nativeFileSetValueRules(file: Long, entries: Array<NativeValueRule>, diagnostic: Array<String?>): Int
-    external fun nativeFileSetRuleGroups(file: Long, entries: Array<NativeRuleGroup>): Int
 }

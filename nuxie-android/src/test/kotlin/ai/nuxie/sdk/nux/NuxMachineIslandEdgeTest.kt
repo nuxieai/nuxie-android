@@ -155,7 +155,6 @@ class NuxMachineIslandEdgeTest {
                     pointerHits = IntArray(pointers.size),
                     events = emptyArray(),
                     hostCommands = emptyArray(),
-                    viewModelChanges = emptyArray(),
                     presses = presses,
                     takenPointers = taken,
                 ),

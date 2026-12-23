@@ -182,23 +182,45 @@ class AndroidVideoResourceDeviceTest {
         assertEquals(5, status[0]) // NUX_STATUS_INVALID_ARGUMENT from the C ABI.
     }
     @Test fun reclamationPreservesPausedPositionAndRejectsOldReadyObservation() {
-        val bytes = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().context.assets
-            .open("video/greeting.nux").use { it.readBytes() }
         val runtime = NuxieRuntime.shared
         assertTrue(runtime.isAvailable)
+        val schemaDigest = runtime.sceneCommandSchemaDigest()
+        val initialCommands = NxcbTestBuilder.buildVideoScene(
+            schemaDigest = schemaDigest,
+            width = 320f,
+            height = 640f,
+            videoAssetName = "greeting.mp4",
+            autoplay = true,
+            paused = false,
+            position = 0f,
+        )
+        val pauseAtOneSecond = NxcbTestBuilder(schemaDigest)
+            .setBool(3L, NxcbTestBuilder.PROP_VIDEO_PAUSED, true)
+            .setNumber(3L, NxcbTestBuilder.PROP_VIDEO_POSITION, 1.0f)
+            .finish()
         val renderer = checkNotNull(runtime.newAndroidVulkanRenderer(320, 640))
         try {
-            val file = checkNotNull(runtime.importFile(renderer, bytes,
-                checkNotNull(runtime.inspectFileAssets(bytes)), videoEnabled = true))
+            val file = checkNotNull(runtime.newEmptyFile(renderer, 320f, 640f))
             try {
-                val artboard = checkNotNull(file.newArtboard("Video Frame")).apply { bindDefaultViewModel("Runtime") }
+                file.registerVideo(
+                    name = "greeting.mp4",
+                    bytes = null,
+                    sourceKey = "video/captions.mp4",
+                    contentType = "video/mp4",
+                    width = 320f,
+                    height = 240f,
+                )
+                val artboard = checkNotNull(file.newArtboard())
                 try {
                     val player = checkNotNull(artboard.newPlayer())
                     try {
+                        player.installOneShotSceneCommands(initialCommands)
+                        player.setLayoutSize(320f, 640f)
+                        player.step(0.0)
                         val video = player.videos().single()
                         player.videoStep(video.componentId, 1, video.generation, 2.022)
-                        setVideoValue(artboard, player, "paused", NuxieViewModelScalarValue.BooleanValue(true))
-                        setVideoValue(artboard, player, "current-time", NuxieViewModelScalarValue.NumberValue(1.0))
+                        player.installOneShotSceneCommands(pauseAtOneSecond)
+                        player.step(0.0)
                         player.videoStep(video.componentId, 0, video.generation)
                         val oldGeneration = player.videos().single().generation
                         val denied = player.videoReclaimDecoder(video.componentId, true)

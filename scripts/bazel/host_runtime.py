@@ -7,8 +7,10 @@ import subprocess
 import sys
 
 SCRIPTING_SYMBOLS = (
-    "nux_file_import_trusted_with_host_commands",
-    "nux_file_import_android_vulkan_with_trusted_wgsl",
+    "nux_file_new_empty",
+    "nux_file_new_empty_android_vulkan",
+    "nux_file_register_script",
+    "nux_file_register_shader_with_trusted_wgsl",
     "nux_player_step_result_host_command",
     "nux_player_step_result_host_value",
     "nux_player_step_result_host_value_child",

@@ -27,7 +27,6 @@ packager = module("package_aar")
 sdk = module("sdk")
 runtime = module("runtime_artifacts")
 suite = module("test_suite")
-semantic = module("semantic_fixture")
 
 
 class BazelSdkPackagingTests(unittest.TestCase):
@@ -512,28 +511,6 @@ class HelperAfter { }
         with self.assertRaisesRegex(ValueError, "five documented"):
             runtime.extract(archive, self.directory / "extracted", 1024)
         self.assertFalse((self.directory / "outside").exists())
-
-    def test_fixture_consumer_uses_only_the_explicit_runtime_public_schema_interface(self):
-        runtime_path = self.directory / "selected runtime"
-        schema = runtime_path / "crates/nux-schema"
-        schema.mkdir(parents=True)
-        (runtime_path / "MODULE.bazel").write_text('module(name="nux")\n')
-        (schema / "BUILD.bazel").write_text('alias(name="nux-schema__host",actual=":schema")\n')
-        sdk_root = self.directory / "sdk"
-        sdk_root.mkdir()
-        (sdk_root / ".bazelversion").write_text("9.3.0\n")
-        (sdk_root / ".bazel-cache.bazelrc").write_bytes((ROOT / ".bazel-cache.bazelrc").read_bytes())
-        with patch.object(semantic, "ROOT", sdk_root):
-            generated = semantic.workspace(runtime_path)
-        module_text = (generated / "MODULE.bazel").read_text()
-        self.assertIn(json.dumps(str(runtime_path)), module_text)
-        self.assertIn('@nux//crates/nux-schema:nux-schema__host', (generated / "BUILD.bazel").read_text())
-        self.assertEqual((generated / "semantic-text.rs").readlink(), sdk_root / "scripts/fixtures/semantic-text.rs")
-        self.assertEqual((generated / ".bazel-cache.bazelrc").read_bytes(), (ROOT / ".bazel-cache.bazelrc").read_bytes())
-        self.assertEqual((generated / ".bazelrc").read_text(), "import %workspace%/.bazel-cache.bazelrc\n")
-        self.assertEqual(hashlib.sha256(semantic.ASSET.read_bytes()).hexdigest(), semantic.EXPECTED_SHA256)
-        with self.assertRaisesRegex(ValueError, "no Bazel schema interface"):
-            semantic.workspace(self.directory / "no runtime metadata")
 
     def test_exact_revision_and_signed_publications_reject_uncommitted_source(self):
         revision = "a" * 40

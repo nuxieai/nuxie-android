@@ -57,6 +57,12 @@ if ! git -C "${SOURCE_CHECKOUT}" archive "${SOURCE_COMMIT}" -- fixtures | tar -x
   exit 1
 fi
 
+# Legacy .riv/.riv.base64 scene fixtures are permanently excluded from the Android SDK.
+# Strip them from the exported tree before rsync so syncing from any iOS commit that
+# still contains them remains reproducible without resurrecting legacy fixtures.
+find "${STAGING}/fixtures" -type f \( -name '*.riv' -o -name '*.riv.base64' \) -delete
+find "${STAGING}/fixtures" -mindepth 1 -type d -empty -delete
+
 mkdir -p -- "${DESTINATION}"
 # Files this repository owns (MANIFEST.json "repositoryOwned") keep their local
 # contents; every other fixture mirrors the iOS export.

@@ -77,6 +77,14 @@ if invalid_checksums:
         print(f"Invalid checksum in manifest: {path}", file=sys.stderr)
     raise SystemExit(1)
 
+forbidden_riv_manifest = sorted(
+    path for path in expected_files if path.endswith((".riv", ".riv.base64"))
+)
+if forbidden_riv_manifest:
+    for path in forbidden_riv_manifest:
+        print(f"Legacy .riv fixture is forbidden in manifest: {path}", file=sys.stderr)
+    raise SystemExit(1)
+
 source_commit_overrides = manifest.get("sourceCommitOverrides", {})
 if not isinstance(source_commit_overrides, dict):
     fail("Fixture manifest sourceCommitOverrides must be an object when present.")

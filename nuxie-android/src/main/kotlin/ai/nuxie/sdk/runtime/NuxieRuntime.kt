@@ -14,42 +14,6 @@ internal class NuxieRuntime(
 
     fun sceneCommandSchemaDigest(): Long = native.sceneCommandSchemaDigest()
 
-    fun inspectFileAssets(bytes: ByteArray): List<ExpectedFileAsset>? =
-        native.inspectFileAssets(bytes)
-
-    fun importFile(
-        renderer: NuxieAndroidVulkanRenderer,
-        bytes: ByteArray,
-        expectedAssets: List<ExpectedFileAsset> = emptyList(),
-        externalAssets: Map<Int, ByteArray> = emptyMap(),
-        imageDecoder: NuxImageDecoder = AndroidImageDecoder,
-        videoEnabled: Boolean = false,
-        valuePolicy: NuxieValuePolicy? = null,
-    ): NuxieRuntimeFile? = native.newFile(
-        renderer.requireHandle(),
-        bytes,
-        expectedAssets,
-        externalAssets,
-        imageDecoder,
-        videoEnabled,
-    )
-        .takeUnless { it == 0L }
-        ?.let { handle ->
-            val file = NuxieRuntimeFile(handle, native)
-            try {
-                if (valuePolicy != null) {
-                    val markers = valuePolicy.markers(file.viewModelCatalog())
-                    file.installValueMarkers(markers)
-                    file.installValueRules(valuePolicy.rules)
-                    file.installRuleGroups(valuePolicy.groupsForInstallation(markers))
-                }
-                file
-            } catch (error: Throwable) {
-                runCatching { file.close() }.exceptionOrNull()?.let(error::addSuppressed)
-                throw error
-            }
-        }
-
     /** Opens an empty CSS-mode surface file (zero-`.riv` scenes). */
     fun newEmptyFile(
         renderer: NuxieAndroidVulkanRenderer?,
@@ -85,182 +49,6 @@ internal class NuxieRuntime(
             .takeUnless { it == 0L }
             ?.let { NuxieRuntimeWindow(it, native) }
 
-    /**
-     * Replace one authored list with freshly projected children and bind the
-     * resulting root before player creation. This is synchronous by design:
-     * presentation invokes it from the already-confined runtime lane.
-     */
-    fun restoreViewModel(file: NuxieRuntimeFile, artboard: NuxieRuntimeArtboard, snapshot: NuxieViewModelSnapshot): NuxieRuntimeViewModelState =
-        snapshot.retainedGraph.restore(native, file, artboard)
-
-    internal fun restoreRowViewModel(file: NuxieRuntimeFile, snapshot: NuxieViewModelSnapshot): NuxieRuntimeViewModelState =
-        snapshot.retainedGraph.restore(native, file, null)
-
-    fun bindViewModelList(
-        file: NuxieRuntimeFile,
-        artboard: NuxieRuntimeArtboard,
-        projection: NuxieViewModelListProjection,
-        instanceBindings: List<NuxieViewModelInstanceBinding> = emptyList(),
-    ): NuxieRuntimeViewModelState = projectViewModelList(file, projection, instanceBindings,
-        createRoot = { requireNativeValue(native.newDefaultViewModel(artboard.requireHandle()), "create default view model") },
-        bindRoot = { root -> requireNativeSuccess(native.bindViewModel(artboard.requireHandle(), root), "bind projected default view model") })
-
-    /** Reuses the Screen binder with a row root, without creating another artboard or player. */
-    fun bindRowViewModel(
-        file: NuxieRuntimeFile,
-        schemaIndex: Int,
-        authoredInstanceIndex: Int?,
-        defaultInstanceId: String?,
-        instanceBindings: List<NuxieViewModelInstanceBinding>,
-        projection: NuxieViewModelListProjection?,
-    ): NuxieRuntimeViewModelState {
-        val catalog = file.viewModelCatalog()
-        fun createRoot() = requireNativeValue(native.newViewModel(file.requireHandle(), schemaIndex,
-            authoredInstanceIndex), "create Screen row")
-        if (projection != null) {
-            require(catalog.schemas.single { it.index == schemaIndex }.name == projection.rootSchemaName) {
-                "Product projection must use the Screen row type"
-            }
-            require(projection.defaultInstanceId == defaultInstanceId) { "Product projection has a different root identity" }
-            return projectViewModelList(file, projection, instanceBindings, ::createRoot) {}
-        }
-        val root = createRoot()
-        try {
-            val ids = NuxieViewModelSnapshot.fromNative(
-                requireNativeValue(native.snapshotViewModel(root), "identify row graph"),
-                schemaNames = catalog.schemas.associate { it.index.toLong() to it.name },
-                defaultInstanceId = defaultInstanceId).captureInstanceIds(instanceBindings)
-            return NuxieRuntimeViewModelState(root, emptyList(), native, catalog, schemaIndex, ids, defaultInstanceId)
-        } catch (error: Throwable) {
-            runCatching { requireNativeSuccess(native.freeViewModel(root), "free row view model") }
-                .exceptionOrNull()?.let(error::addSuppressed)
-            throw error
-        }
-    }
-
-    private fun projectViewModelList(
-        file: NuxieRuntimeFile,
-        projection: NuxieViewModelListProjection,
-        instanceBindings: List<NuxieViewModelInstanceBinding>,
-        createRoot: () -> Long,
-        bindRoot: (Long) -> Unit,
-    ): NuxieRuntimeViewModelState {
-        require(projection.items.map { it.listIndex } == projection.items.indices.toList()) {
-            "Projected view-model list indices must be contiguous and ordered"
-        }
-        require(projection.items.count { it.selected } <= 1) {
-            "Projected view-model list may select at most one item"
-        }
-        val catalog = requireNativeValue(
-            native.viewModelCatalog(file.requireHandle()),
-            "read view-model catalog",
-        ).toViewModelCatalog()
-        val rootSchema = catalog.schemas.singleOrNull {
-            it.name == projection.rootSchemaName
-        } ?: error("Unknown or ambiguous root view-model '${projection.rootSchemaName}'")
-        val itemSchema = catalog.schemas.singleOrNull {
-            it.name == projection.itemSchemaName
-        } ?: error("Unknown or ambiguous item view-model '${projection.itemSchemaName}'")
-        val listProperty = catalog.propertyAtPath(rootSchema.index, projection.listPath)
-        require(listProperty.kind == NuxieViewModelPropertyKind.LIST) {
-            "View-model property '${projection.listPath}' is not a list"
-        }
-        require(
-            listProperty.referencedSchemaIndex == null ||
-                listProperty.referencedSchemaIndex == itemSchema.index,
-        ) {
-            "View-model list '${projection.listPath}' does not contain '${projection.itemSchemaName}'"
-        }
-        projection.selectedItemPath?.let { path ->
-            val selectedProperty = catalog.propertyAtPath(rootSchema.index, path)
-            require(selectedProperty.kind == NuxieViewModelPropertyKind.VIEW_MODEL) {
-                "View-model property '$path' is not a view model"
-            }
-            require(selectedProperty.referencedSchemaIndex == itemSchema.index) {
-                "View-model property '$path' does not reference '${projection.itemSchemaName}'"
-            }
-        }
-
-        val root = createRoot()
-        val children = mutableListOf<Long>()
-        val usedAuthoredInstances = mutableSetOf<Int>()
-        val instanceIds = mutableMapOf<String, Long>()
-        try {
-            projection.items.forEach { item ->
-                val authored = catalog.authoredInstances.firstOrNull {
-                    it.schemaIndex == itemSchema.index &&
-                        it.name == item.authoredInstanceName &&
-                        it.index !in usedAuthoredInstances
-                } ?: error(
-                    "Unknown authored '${projection.itemSchemaName}' instance " +
-                        "'${item.authoredInstanceName}'",
-                )
-                usedAuthoredInstances += authored.index
-                val child = requireNativeValue(
-                    native.newViewModel(file.requireHandle(), itemSchema.index, authored.index),
-                    "create projected item view model",
-                )
-                children += child
-                item.instanceId?.let { id ->
-                    require(id.isNotEmpty() && id != projection.defaultInstanceId && id !in instanceIds) {
-                        "Projected view-model instance identity is empty or duplicated"
-                    }
-                    instanceIds[id] = requireNativeValue(
-                        native.snapshotViewModel(child), "identify projected view model",
-                    ).rootInstanceId
-                }
-                item.values.forEach { (path, value) ->
-                    val property = catalog.propertyAtPath(itemSchema.index, path)
-                    val write = value.toNativeWrite(path, property.kind, property.enumLabels)
-                    requireNativeSuccess(
-                        native.mutateViewModel(child, write),
-                        "project live ProductDetails into '$path'",
-                    )
-                }
-                requireNativeSuccess(
-                    native.mutateViewModel(
-                        root,
-                        NativeViewModelWrite(
-                            kind = NuxieViewModelMutationKind.LIST_SET,
-                            path = projection.listPath,
-                            relatedViewModel = child,
-                            index = item.listIndex.toLong(),
-                        ),
-                    ),
-                    "replace projected view-model list item",
-                )
-                if (item.selected && projection.selectedItemPath != null) {
-                    requireNativeSuccess(
-                        native.mutateViewModel(
-                            root,
-                            NativeViewModelWrite(
-                                kind = NuxieViewModelMutationKind.SET_VIEW_MODEL,
-                                path = projection.selectedItemPath,
-                                relatedViewModel = child,
-                            ),
-                        ),
-                        "replace selected projected view model",
-                    )
-                }
-            }
-            bindRoot(root)
-            val capturedIds = if (instanceBindings.isEmpty()) instanceIds else {
-                NuxieViewModelSnapshot.fromNative(
-                    requireNativeValue(native.snapshotViewModel(root), "identify projected graph"),
-                    schemaNames = catalog.schemas.associate { it.index.toLong() to it.name },
-                    instanceIds = instanceIds,
-                    defaultInstanceId = projection.defaultInstanceId,
-                ).captureInstanceIds(instanceBindings)
-            }
-            return NuxieRuntimeViewModelState(root, children, native, catalog, rootSchema.index,
-                capturedIds, projection.defaultInstanceId,
-                NuxiePaywallSelection.create(projection, children, native, catalog, rootSchema.index))
-        } catch (error: Throwable) {
-            freeViewModelHandles(root, children, native)
-            throw error
-        }
-    }
-
     companion object {
         val shared = NuxieRuntime()
     }
@@ -275,23 +63,6 @@ internal class NuxieRuntimeFile(
     private val native: NuxieTypedRuntimeNative,
 ) {
     private val owned = NuxieOwnedHandle(handle, "file", native::freeFile)
-
-    fun installValueMarkers(entries: List<NuxieValueMarker>) = requireNativeSuccess(
-        native.installValueMarkers(owned.require(), entries.map { it.toNative() }.toTypedArray()),
-        "install value markers",
-    )
-
-    fun installValueRules(entries: List<NuxieValueRule>) {
-        val result = native.installValueRules(owned.require(), entries.map { it.toNative() }.toTypedArray())
-        if (result.status != NUX_STATUS_OK) {
-            throw NuxieRuntimeCallException("install value rules", result.status, result.code, result.message)
-        }
-    }
-
-    fun installRuleGroups(entries: List<NuxieRuleGroup>) = requireNativeSuccess(
-        native.installRuleGroups(owned.require(), entries.map { it.toNative() }.toTypedArray()),
-        "install rule groups",
-    )
 
     fun registerFont(name: String, bytes: ByteArray) = requireNativeSuccess(
         native.registerFileFont(owned.require(), name, bytes),
@@ -359,7 +130,7 @@ internal class NuxieRuntimeFile(
         }
         return handle
             .takeUnless { it == 0L }
-            ?.let { NuxieRuntimeArtboard(it, native, ::viewModelCatalog) }
+            ?.let { NuxieRuntimeArtboard(it, native) }
     }
 
     fun newArtboardAt(index: Int): NuxieRuntimeArtboard? {
@@ -367,7 +138,7 @@ internal class NuxieRuntimeFile(
         val file = owned.require()
         return native.newArtboardAt(file, index)
             .takeUnless { it == 0L }
-            ?.let { NuxieRuntimeArtboard(it, native, ::viewModelCatalog) }
+            ?.let { NuxieRuntimeArtboard(it, native) }
     }
 
     /** Preserve the authored scene while enabling the publisher's interaction machine. */
@@ -389,38 +160,6 @@ internal class NuxieRuntimeFile(
         }
     }
 
-    internal fun viewModelCatalog(): NuxieViewModelCatalog = requireNativeValue(
-        native.viewModelCatalog(owned.require()),
-        "read view-model catalog",
-    ).toViewModelCatalog()
-
-    fun newAuthoredViewModel(name: String, authoredIndex: Int): NuxieRuntimeViewModelState? {
-        val catalog = viewModelCatalog()
-        val schema = catalog.schemas.singleOrNull { it.name == name } ?: return null
-        val root = requireNativeValue(native.newViewModel(owned.require(), schema.index, authoredIndex),
-            "create authored view model")
-        return NuxieRuntimeViewModelState(root, emptyList(), native, catalog, schema.index)
-    }
-
-    fun newSchemaViewModel(schemaIndex: Int): NuxieRuntimeViewModelState {
-        val catalog = viewModelCatalog()
-        require(catalog.schemas.any { it.index == schemaIndex }) { "Unknown row schema" }
-        val root = requireNativeValue(native.newViewModel(owned.require(), schemaIndex, null),
-            "create row view model")
-        return NuxieRuntimeViewModelState(root, emptyList(), native, catalog, schemaIndex)
-    }
-
-    /**
-     * A new instance of a file-authored global, owned by the caller. Each mounted screen
-     * binds its own copy (for example env), so one screen's values never reach another
-     * screen that shares this import.
-     */
-    fun newGlobalViewModel(name: String): NuxieRuntimeViewModelState? {
-        owned.require()
-        val schema = viewModelCatalog().schemas.singleOrNull { it.name == name && it.isGlobal } ?: return null
-        return newSchemaViewModel(schema.index)
-    }
-
     fun close() = owned.close()
 
     internal fun requireHandle(): Long = owned.require()
@@ -433,154 +172,8 @@ internal class NuxieRuntimeFile(
 internal class NuxieRuntimeArtboard internal constructor(
     handle: Long,
     private val native: NuxieTypedRuntimeNative,
-    private val viewModelCatalog: () -> NuxieViewModelCatalog,
 ) {
     private val owned = NuxieOwnedHandle(handle, "artboard", native::freeArtboard)
-    private var defaultViewModel: NuxieOwnedHandle? = null
-    private var boundDefaultSchemaName: String? = null
-    private var boundDefaultInstanceId: String? = null
-    private var boundInstanceIds: Map<String, Long> = emptyMap()
-    private var boundCatalog: NuxieViewModelCatalog? = null
-    private var boundRootSchemaIndex: Int? = null
-
-    /** Mutate the existing signed default; never create a model for undeclared screens. */
-    fun setDefaultViewModelValue(path: String, value: NuxieViewModelScalarValue): Boolean {
-        owned.require()
-        val model = defaultViewModel ?: return false
-        writeBoundScalar(native, model.require(), checkNotNull(boundCatalog),
-            checkNotNull(boundRootSchemaIndex), path, value)
-        return true
-    }
-
-    /** Capability of the actual bound root, including retained and projected graphs. */
-    fun supportsDefaultEnumPath(path: String): Boolean = boundRootSchemaIndex?.let { root ->
-        runCatching { boundCatalog?.propertyAtPath(root, path)?.kind == NuxieViewModelPropertyKind.ENUM }
-            .getOrDefault(false)
-    } ?: false
-
-    /** Writes the existing signed default in order: a confirmed save's kept values, then its trigger. */
-    fun confirmDefaultSave(writes: List<NativeViewModelWrite>) {
-        owned.require()
-        val model = checkNotNull(defaultViewModel).require()
-        for (write in writes) requireNativeSuccess(native.mutateViewModel(model, write), "confirm response save")
-    }
-
-    fun linkDefaultViewModel(property: String, value: NuxieRuntimeViewModelState): Boolean {
-        val root = defaultViewModel ?: return false
-        return value.linkInto(root.require(), property, checkNotNull(boundCatalog), checkNotNull(boundRootSchemaIndex))
-    }
-
-    /** Snapshot only the signed default bound to this artboard, on its owning lane. */
-    internal fun defaultSchemaIndex(): Int {
-        bindDefaultViewModel()
-        return checkNotNull(boundRootSchemaIndex)
-    }
-
-    fun defaultViewModelSnapshot(): NuxieViewModelSnapshot? = captureDefaultSnapshot()?.values
-
-    fun captureDefaultSnapshot(): NuxieCapturedViewModelSnapshot? {
-        owned.require()
-        val model = defaultViewModel ?: return null
-        val snapshot = requireNativeValue(native.snapshotViewModel(model.require()), "snapshot default view model")
-        return NuxieCapturedViewModelSnapshot(snapshot, NuxieViewModelSnapshot.fromNative(snapshot,
-            schemaNames = checkNotNull(boundCatalog).schemas.associate { it.index.toLong() to it.name },
-            defaultInstanceId = boundDefaultInstanceId,
-            instanceIds = boundInstanceIds,
-        ))
-    }
-
-    /**
-     * Bind this artboard's exact authored default before creating its player,
-     * only when the selected signed Journey screen declares [expectedSchemaName].
-     * Validate the instantiated root's schema, not merely catalog membership.
-     * A missing declared default is an error; absence is handled by the caller.
-     * This artboard owns the returned view-model handle.
-     */
-    fun bindDefaultViewModel(
-        expectedSchemaName: String? = null,
-        defaultInstanceId: String? = null,
-        instanceBindings: List<NuxieViewModelInstanceBinding> = emptyList(),
-    ) {
-        val artboard = owned.require()
-        require(expectedSchemaName == null || expectedSchemaName.isNotEmpty()) { "Declared default view-model name is empty" }
-        if (defaultViewModel != null) {
-            check(boundDefaultSchemaName == expectedSchemaName && boundDefaultInstanceId == defaultInstanceId) {
-                "Artboard already has a different declared default view model"
-            }
-            return
-        }
-        val result = native.newDefaultViewModel(artboard)
-        if (result.status != NUX_STATUS_OK) {
-            throw NuxieRuntimeCallException("create default view model", result.status)
-        }
-        val viewModel = NuxieOwnedHandle(
-            checkNotNull(result.value?.takeUnless { it == 0L }) {
-                "Native runtime create default view model returned no handle"
-            },
-            "default view model",
-        ) { value ->
-            val status = native.freeViewModel(value)
-            if (status != NUX_STATUS_OK) {
-                throw NuxieRuntimeCallException("free default view model", status)
-            }
-        }
-        try {
-            val schema = native.viewModelRootSchemaIndex(viewModel.require())
-            if (schema.status != NUX_STATUS_OK) {
-                throw NuxieRuntimeCallException("read default view-model root schema", schema.status)
-            }
-            val schemaIndex = checkNotNull(schema.value)
-            check(schemaIndex in 0..Int.MAX_VALUE.toLong()) { "Default view-model schema index is invalid" }
-            val catalog = viewModelCatalog()
-            val actualName = checkNotNull(catalog.schemas.singleOrNull { it.index == schemaIndex.toInt() }) {
-                "Default view model references an unavailable schema"
-            }.name
-            check(expectedSchemaName == null || actualName == expectedSchemaName) {
-                "Declared default view model $expectedSchemaName does not match artboard default $actualName"
-            }
-            val instanceIds = if (instanceBindings.isEmpty()) emptyMap() else {
-                NuxieViewModelSnapshot.fromNative(
-                    requireNativeValue(native.snapshotViewModel(viewModel.require()), "identify authored view models"),
-                    schemaNames = catalog.schemas.associate { it.index.toLong() to it.name },
-                    defaultInstanceId = defaultInstanceId,
-                ).captureInstanceIds(instanceBindings)
-            }
-            val status = native.bindViewModel(artboard, viewModel.require())
-            if (status != NUX_STATUS_OK) {
-                throw NuxieRuntimeCallException("bind default view model", status)
-            }
-            boundCatalog = catalog
-            boundRootSchemaIndex = schemaIndex.toInt()
-            boundInstanceIds = instanceIds
-        } catch (error: Throwable) {
-            runCatching { viewModel.close() }.exceptionOrNull()?.let(error::addSuppressed)
-            throw error
-        }
-        defaultViewModel = viewModel
-        boundDefaultSchemaName = expectedSchemaName
-        boundDefaultInstanceId = defaultInstanceId
-    }
-
-    /** Mutate the bound host list while the artboard retains its default root. */
-    fun insertDefaultListItem(path: String, index: Int, value: NuxieRuntimeViewModelState) {
-        mutateDefaultViewModel(NativeViewModelWrite(NuxieViewModelMutationKind.LIST_INSERT,
-            path, index = index.toLong(), relatedViewModel = value.requireHandle()))
-    }
-
-    fun moveDefaultListItem(path: String, from: Int, to: Int) {
-        mutateDefaultViewModel(NativeViewModelWrite(NuxieViewModelMutationKind.LIST_MOVE,
-            path, index = from.toLong(), secondIndex = to.toLong()))
-    }
-
-    fun removeDefaultListItem(path: String, index: Int) {
-        mutateDefaultViewModel(NativeViewModelWrite(NuxieViewModelMutationKind.LIST_REMOVE,
-            path, index = index.toLong()))
-    }
-
-    private fun mutateDefaultViewModel(write: NativeViewModelWrite) {
-        requireNativeSuccess(native.mutateViewModel(checkNotNull(defaultViewModel).require(), write),
-            "mutate host list")
-    }
 
     fun newPlayer(stateMachineName: String? = null): NuxieRuntimePlayer? {
         val artboard = owned.require()
@@ -594,193 +187,9 @@ internal class NuxieRuntimeArtboard internal constructor(
             ?.let { NuxieRuntimePlayer(it, native) }
     }
 
-    fun close() {
-        try {
-            defaultViewModel?.close()
-        } catch (error: Throwable) {
-            runCatching { owned.close() }.exceptionOrNull()?.let(error::addSuppressed)
-            throw error
-        }
-        owned.close()
-    }
+    fun close() = owned.close()
 
     internal fun requireHandle(): Long = owned.require()
-}
-
-internal class NuxieRuntimeViewModelState(
-    private var root: Long?,
-    children: List<Long>,
-    private val native: NuxieTypedRuntimeNative,
-    private val catalog: NuxieViewModelCatalog,
-    private val rootSchemaIndex: Int,
-    private val instanceIds: Map<String, Long> = emptyMap(),
-    private val defaultInstanceId: String? = null,
-    private val paywallSelection: NuxiePaywallSelection? = null,
-    private var paywallSelectionValid: Boolean = true,
-) {
-    private val children = children.toMutableList()
-
-    internal fun requireHandle(): Long = checkNotNull(root) { "Runtime view-model state is closed" }
-
-    fun supportsEnumPath(path: String): Boolean =
-        runCatching { catalog.propertyAtPath(rootSchemaIndex, path).kind == NuxieViewModelPropertyKind.ENUM }
-            .getOrDefault(false)
-
-    /** Update the same root that owns projected commerce children, on its runtime lane. */
-    fun setValue(path: String, value: NuxieViewModelScalarValue) {
-        val rootHandle = checkNotNull(root) { "Runtime view-model state is closed" }
-        writeBoundScalar(native, rootHandle, catalog, rootSchemaIndex, path, value)
-    }
-
-    fun fireTrigger(path: String) = restoreWrites(listOf(
-        NativeViewModelWrite(NuxieViewModelMutationKind.FIRE_TRIGGER, path)))
-
-    fun linkViewModel(property: String, value: NuxieRuntimeViewModelState): Boolean =
-        value.linkInto(checkNotNull(root), property, catalog, rootSchemaIndex)
-
-    internal fun linkInto(target: Long, property: String, targetCatalog: NuxieViewModelCatalog, targetSchema: Int): Boolean {
-        val declaration = targetCatalog.properties.singleOrNull {
-            it.schemaIndex == targetSchema && it.name == property
-        } ?: return false
-        if (declaration.kind != NuxieViewModelPropertyKind.VIEW_MODEL ||
-            declaration.referencedSchemaIndex != rootSchemaIndex) return false
-        requireNativeSuccess(native.mutateViewModel(target, NativeViewModelWrite(
-            kind = NuxieViewModelMutationKind.SET_VIEW_MODEL, path = property,
-            relatedViewModel = checkNotNull(root))), "link shared view model")
-        return true
-    }
-
-    /** Must be called on the owning runtime lane before the next player step. */
-    fun snapshot(): NuxieViewModelSnapshot = captureSnapshot().values
-
-    fun captureSnapshot(changes: List<NuxieViewModelChange> = emptyList()): NuxieCapturedViewModelSnapshot {
-        var snapshot = nativeSnapshot()
-        val write = paywallSelection?.selectionWrite(snapshot, changes)
-        if (write != null) {
-            checkNotNull(paywallSelection).apply(requireHandle(), native, snapshot, write)?.let { paywallSelectionValid = it }
-            snapshot = nativeSnapshot()
-        }
-        var values = NuxieViewModelSnapshot.fromNative(snapshot,
-            schemaNames = catalog.schemas.associate { it.index.toLong() to it.name },
-            instanceIds = instanceIds,
-            defaultInstanceId = defaultInstanceId,
-        )
-        if (paywallSelection != null) values = values.withPaywallSelection(
-            paywallSelection.identities(), paywallSelectionValid)
-        return NuxieCapturedViewModelSnapshot(snapshot, values)
-    }
-
-    /** Retains the actual child on the owning lane; the caller closes the returned state. */
-    fun acquireListItem(path: String, index: Int, expectedIdentity: Long): NuxieRuntimeViewModelState {
-        require(index >= 0) { "List index must be nonnegative" }
-        val handle = requireNativeValue(
-            native.acquireListItem(checkNotNull(root), path, index, expectedIdentity), "acquire existing list child",
-        )
-        try {
-            val schema = requireNativeValue(native.viewModelRootSchemaIndex(handle), "read list child schema")
-            check(schema in 0..Int.MAX_VALUE.toLong()) { "Invalid list child schema" }
-            return NuxieRuntimeViewModelState(handle, emptyList(), native, catalog, schema.toInt())
-        } catch (error: Throwable) {
-            val status = native.freeViewModel(handle)
-            if (status != NUX_STATUS_OK) error.addSuppressed(NuxieRuntimeCallException("free acquired child", status))
-            throw error
-        }
-    }
-
-    fun nativeSnapshot(): NativeViewModelSnapshot = requireNativeValue(
-        native.snapshotViewModel(checkNotNull(root)), "snapshot run view model")
-
-    /** A checkpoint reconnects retained rows on the same runtime lane. */
-    fun restoreReference(path: String, value: NuxieRuntimeViewModelState) {
-        restoreWrites(listOf(NativeViewModelWrite(NuxieViewModelMutationKind.SET_VIEW_MODEL,
-            path, relatedViewModel = checkNotNull(value.root))))
-    }
-
-    fun insertListItem(path: String, index: Int, value: NuxieRuntimeViewModelState) {
-        restoreWrites(listOf(NativeViewModelWrite(NuxieViewModelMutationKind.LIST_INSERT,
-            path, index = index.toLong(), relatedViewModel = checkNotNull(value.root))))
-    }
-
-    fun restoreWrites(writes: List<NativeViewModelWrite>) {
-        val handle = checkNotNull(root)
-        for (write in writes) requireNativeSuccess(native.mutateViewModel(handle, write), "restore run value")
-    }
-
-    fun close() {
-        val rootHandle = root ?: return
-        root = null
-        freeViewModelHandles(rootHandle, children, native)
-        children.clear()
-    }
-}
-
-private fun writeBoundScalar(
-    native: NuxieTypedRuntimeNative,
-    root: Long,
-    catalog: NuxieViewModelCatalog,
-    rootSchemaIndex: Int,
-    path: String,
-    value: NuxieViewModelScalarValue,
-) {
-    val property = catalog.propertyAtPath(rootSchemaIndex, path)
-    requireNativeSuccess(
-        native.mutateViewModel(root, value.toNativeWrite(path, property.kind, property.enumLabels)),
-        "write bound view-model property '$path'",
-    )
-}
-
-private fun NuxieViewModelScalarValue.toNativeWrite(
-    path: String,
-    propertyKind: NuxieViewModelPropertyKind,
-    enumLabels: List<String>,
-): NativeViewModelWrite = when (this) {
-    is NuxieViewModelScalarValue.StringValue -> {
-        if (propertyKind == NuxieViewModelPropertyKind.ENUM) {
-            val ordinal = enumLabels.indexOf(value)
-            require(ordinal >= 0) { "Unknown enum label for view-model property '$path'" }
-            NativeViewModelWrite(kind = NuxieViewModelMutationKind.SET_ENUM, path = path,
-                integerValue = ordinal.toLong())
-        } else {
-            require(propertyKind == NuxieViewModelPropertyKind.STRING) {
-                "View-model property '$path' is $propertyKind, not STRING"
-            }
-            NativeViewModelWrite(kind = NuxieViewModelMutationKind.SET_STRING,
-                path = path, bytesValue = value.encodeToByteArray())
-        }
-    }
-    is NuxieViewModelScalarValue.NumberValue -> {
-        require(propertyKind == NuxieViewModelPropertyKind.NUMBER) {
-            "View-model property '$path' is $propertyKind, not NUMBER"
-        }
-        require(value.isFinite()) { "View-model number must be finite" }
-        val nativeValue = value.toFloat()
-        require(nativeValue.isFinite()) { "View-model number is outside the native Float range" }
-        NativeViewModelWrite(
-            kind = NuxieViewModelMutationKind.SET_NUMBER,
-            path = path,
-            numberValue = nativeValue,
-        )
-    }
-    is NuxieViewModelScalarValue.BooleanValue -> {
-        require(propertyKind == NuxieViewModelPropertyKind.BOOLEAN) {
-            "View-model property '$path' is $propertyKind, not BOOLEAN"
-        }
-        NativeViewModelWrite(
-            kind = NuxieViewModelMutationKind.SET_BOOLEAN,
-            path = path,
-            boolValue = value,
-        )
-    }
-}
-
-private fun freeViewModelHandles(
-    root: Long,
-    children: List<Long>,
-    native: NuxieTypedRuntimeNative,
-) {
-    // Drop the graph owner before the handles it references.
-    native.freeViewModel(root)
-    children.asReversed().forEach(native::freeViewModel)
 }
 
 /**
@@ -817,14 +226,6 @@ internal class NuxieRuntimePlayer internal constructor(
         require(index >= 0) { "Negative row index" }
         requireNativeSuccess(native.setPlayerRowCollapsed(requireHandle(), list.toByteArray(Charsets.UTF_8), index, collapsed),
             "set page row collapsed")
-    }
-
-    fun bindGlobalViewModel(name: String, value: NuxieRuntimeViewModelState) {
-        if (stateMachine) requireNativeSuccess(
-            native.setPlayerGlobalViewModel(requireHandle(), name.toByteArray(Charsets.UTF_8), value.requireHandle()),
-            "bind named global")
-        interactionPlayer?.bindGlobalViewModel(name, value)
-        requestInteractionStep()
     }
 
     /** Bound value changes must reach the auxiliary on the next frame, even without input. */
@@ -1032,12 +433,6 @@ internal class NuxieRuntimePlayer internal constructor(
 
     fun captureSemantics(): NuxieSemanticSnapshot = NuxieSemanticSnapshot.capture(requireHandle(), native)
 
-    /** Retains the actual occurrence owner so reads can follow a settled reverse binding. */
-    fun fieldOwner(capture: NuxieSemanticSnapshot, nodeId: Long, name: String): NuxieFieldViewModel? {
-        val handle = capture.acquireFieldViewModel(requireHandle(), nodeId, name) ?: return null
-        return NuxieFieldViewModel(handle, native)
-    }
-
     /** Queue the exact authored action; normal stepping drains its generated listener output. */
     fun queueSemanticAction(snapshot: NuxieSemanticSnapshot, nodeId: Long, action: Int): Int {
         val status = snapshot.queueAction(requireHandle(), nodeId, action)
@@ -1123,7 +518,6 @@ internal class NuxieRuntimePlayer internal constructor(
                 },
                 events = primary.events + interaction.events,
                 hostCommands = primary.hostCommands + interaction.hostCommands,
-                viewModelChanges = primary.viewModelChanges + interaction.viewModelChanges,
                 textGeometry = interaction.textGeometry,
                 focusResults = primary.focusResults + interaction.focusResults,
                 focusState = focusPlayer?.readFocusState(),
@@ -1452,35 +846,6 @@ internal class NuxieRuntimeWindow internal constructor(
 }
 
 /** Small free-once guard shared by all lane-confined owned wrappers. */
-/** Lane-owned reference to a presented field's state; never rebound or cloned. */
-internal class NuxieFieldViewModel(handle: Long, private val native: NuxieTypedRuntimeNative) {
-    private val owned = NuxieOwnedHandle(handle, "field view model") {
-        val status = native.freeViewModel(it)
-        if (status != 0) throw NuxieRuntimeCallException("free field view model", status)
-    }
-
-    fun snapshot(): NuxieViewModelSnapshot {
-        val result = native.snapshotViewModel(owned.require())
-        if (result.status != 0) throw NuxieRuntimeCallException("snapshot field view model", result.status)
-        return NuxieViewModelSnapshot.fromNative(checkNotNull(result.value) { "Field owner returned no snapshot" })
-    }
-
-    /** No new runtime operation: write the generated value, then fire its existing trigger. */
-    fun commitTextInput(catalog: NuxieViewModelCatalog, nodeId: String, value: String): Boolean {
-        val handle = owned.require()
-        val schema = requireNativeValue(native.viewModelRootSchemaIndex(handle), "read field owner schema")
-        check(schema in 0..Int.MAX_VALUE.toLong()) { "Invalid field owner schema" }
-        val (valuePath, commitPath) = catalog.scriptedInputCommitPaths(schema.toInt(), nodeId) ?: return false
-        requireNativeSuccess(native.mutateViewModel(handle, NativeViewModelWrite(
-            NuxieViewModelMutationKind.SET_STRING, valuePath, bytesValue = value.encodeToByteArray())), "set input action value")
-        requireNativeSuccess(native.mutateViewModel(handle, NativeViewModelWrite(
-            NuxieViewModelMutationKind.FIRE_TRIGGER, commitPath)), "fire input action trigger")
-        return true
-    }
-
-    fun close() = owned.close()
-}
-
 private class NuxieOwnedHandle(
     handle: Long,
     private val name: String,
@@ -1502,9 +867,3 @@ private const val NUX_STATUS_RUNTIME_ERROR = 4
 private const val NUX_SURFACE_ATTACHMENT_UNSUPPORTED = -1
 internal const val NUX_ANDROID_COPY_WINDOW_ERROR = -100
 internal const val NUX_ANDROID_ATTACH_RESIZE_ERROR_BASE = -200
-
-/** One native read shared by all consumers of an evaluated frame. */
-internal data class NuxieCapturedViewModelSnapshot(
-    val native: NativeViewModelSnapshot,
-    val values: NuxieViewModelSnapshot,
-)

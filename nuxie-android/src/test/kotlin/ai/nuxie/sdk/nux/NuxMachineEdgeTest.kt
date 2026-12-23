@@ -1,8 +1,6 @@
 package ai.nuxie.sdk.nux
 
-import ai.nuxie.sdk.runtime.ExpectedFileAsset
 import ai.nuxie.sdk.runtime.ExperienceVideoDecoderPool
-import ai.nuxie.sdk.runtime.FileAssetKind
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ASSET_AUDIO
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ASSET_FONT
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ASSET_MODEL3D
@@ -45,7 +43,6 @@ import ai.nuxie.sdk.runtime.NativePlayerPointer
 import ai.nuxie.sdk.runtime.NativePlayerPress
 import ai.nuxie.sdk.runtime.NativePlayerStepOutcome
 import ai.nuxie.sdk.runtime.NativePlayerSwipe
-import ai.nuxie.sdk.runtime.NuxImageDecoder
 import ai.nuxie.sdk.runtime.NuxMachineNativeApi
 import ai.nuxie.sdk.runtime.NuxMachineNativeSession
 import ai.nuxie.sdk.runtime.NuxieFocusState
@@ -100,10 +97,6 @@ class NuxMachineEdgeTest {
     internal open class FakeTypedRuntimeNative : NuxieTypedRuntimeNative {
         override val isAvailable: Boolean = true
         var emptyFileCalls = 0
-        var importFileCalls = 0
-        var lastVideoEnabled = false
-        var lastExternalAssets: Map<Int, ByteArray> = emptyMap()
-        var inspectCalls = 0
         var enabledSemanticsCalls = 0
         var closedFiles = 0
         var closedPlayers = 0
@@ -126,7 +119,6 @@ class NuxMachineEdgeTest {
         val contentHeights = LinkedHashMap<Long, Float>()
         var layoutSizeResult = floatArrayOf(390f, 844f)
         var nextPlayerHandle = 400L
-        var expectedAssets: List<ExpectedFileAsset> = emptyList()
         var videoOccurrencesResult: List<NuxieVideoOccurrence> = emptyList()
 
         override fun newAndroidVulkanRenderer(pixelWidth: Int, pixelHeight: Int): Long = 10L
@@ -145,25 +137,6 @@ class NuxMachineEdgeTest {
         ): Int {
             renderCalls.add(playerHandle)
             return if (renderDispositions.isNotEmpty()) renderDispositions.removeFirst() else 1
-        }
-
-        override fun inspectFileAssets(bytes: ByteArray): List<ExpectedFileAsset> {
-            inspectCalls++
-            return expectedAssets
-        }
-
-        override fun newFile(
-            rendererHandle: Long,
-            bytes: ByteArray,
-            expectedAssets: List<ExpectedFileAsset>,
-            externalAssets: Map<Int, ByteArray>,
-            imageDecoder: NuxImageDecoder,
-            videoEnabled: Boolean,
-        ): Long {
-            importFileCalls++
-            lastVideoEnabled = videoEnabled
-            lastExternalAssets = externalAssets
-            return 100L
         }
 
         override fun newEmptyFile(rendererHandle: Long, width: Float, height: Float): Long {
@@ -322,7 +295,6 @@ class NuxMachineEdgeTest {
                     pointerHits = IntArray(pointers.size),
                     events = emptyArray(),
                     hostCommands = emptyArray(),
-                    viewModelChanges = emptyArray(),
                 )
             }
             return NativeCallResult(0, outcome)
@@ -382,8 +354,6 @@ class NuxMachineEdgeTest {
         edge.start("app_open", emptyMap(), nowMillis = 1000L)
         edge.flushPendingDiskWrites()
         assertEquals(1, runtimeNative.emptyFileCalls)
-        assertEquals(0, runtimeNative.importFileCalls)
-        assertEquals(0, runtimeNative.inspectCalls)
         assertEquals(1, machineApi.attachDriverCount)
         assertEquals(1, runtimeNative.enabledSemanticsCalls)
         assertEquals(1, edge.openPageCount)
@@ -408,7 +378,6 @@ class NuxMachineEdgeTest {
                 pointerHits = intArrayOf(),
                 events = emptyArray(),
                 hostCommands = emptyArray(),
-                viewModelChanges = emptyArray(),
                 presses = arrayOf(
                     NativePlayerPress(NUX_PLAYER_PRESS_TAP, createdObj, hasText = false, text = null),
                     NativePlayerPress(NUX_PLAYER_PRESS_CHANGE, createdObj, hasText = true, text = "abc"),
@@ -460,13 +429,13 @@ class NuxMachineEdgeTest {
     }
 
     @Test
-    fun videoAssetsEnableVideoPlaybackOnImportAndCleanUpOnDismissAndClose() = runTest {
+    fun videoAssetsEnableVideoPlaybackOnEmptySurfaceAndCleanUpOnDismissAndClose() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val tempDir = Files.createTempDirectory("nux-edge-video-").toFile()
         try {
             val videoFile = File(tempDir, "intro.mp4").apply { writeBytes(byteArrayOf(0, 1, 2, 3)) }
             val machineApi = RecordingMachineNativeApi()
-            machineApi.sceneRecordsResult = byteArrayOf(0x52, 0x49, 0x56, 0x45)
+            machineApi.sceneRecordsResult = ByteArray(0)
             machineApi.presentedResult = arrayOf(presented(1L, 20L, "video_page"))
             machineApi.sceneAssetsResult = arrayOf(
                 NativeMachineSceneAsset(NUX_MACHINE_ASSET_PICTURE, "assets/bg.png"),
@@ -474,12 +443,7 @@ class NuxMachineEdgeTest {
             )
             val session = NuxMachineNativeSession.open(byteArrayOf(1), machineApi)
 
-            val runtimeNative = FakeTypedRuntimeNative().apply {
-                expectedAssets = listOf(
-                    ExpectedFileAsset(0, FileAssetKind.IMAGE, null, "bg", "png", false, false, 0),
-                    ExpectedFileAsset(1, FileAssetKind.VIDEO, null, "intro", "mp4", false, false, 0),
-                )
-            }
+            val runtimeNative = FakeTypedRuntimeNative()
             val runtime = NuxieRuntime(runtimeNative)
             val renderer = runtime.newAndroidVulkanRenderer(390, 844)!!
             var capturedSources: List<NuxieMachineVideoSource>? = null
@@ -519,8 +483,8 @@ class NuxMachineEdgeTest {
 
             edge.start("open_video", emptyMap(), nowMillis = 1000L)
             advanceUntilIdle()
-            assertEquals(1, runtimeNative.importFileCalls)
-            assertTrue("videoEnabled must be true when NUX_MACHINE_ASSET_VIDEO is present", runtimeNative.lastVideoEnabled)
+            assertEquals(1, runtimeNative.emptyFileCalls)
+            assertTrue(runtimeNative.emptySurfaceOps.any { it.startsWith("video:assets/intro.mp4") })
             assertNotNull(createdPlayback)
             assertEquals(1, capturedSources!!.size)
             assertEquals(1L, capturedSources!![0].assetId)
@@ -1396,7 +1360,6 @@ class NuxMachineEdgeTest {
                         pointerHits = intArrayOf(),
                         events = emptyArray(),
                         hostCommands = emptyArray(),
-                        viewModelChanges = emptyArray(),
                     ),
                 )
             }
@@ -1812,7 +1775,6 @@ class NuxMachineEdgeTest {
                 pointerHits = intArrayOf(),
                 events = emptyArray(),
                 hostCommands = emptyArray(),
-                viewModelChanges = emptyArray(),
             ),
         )
         runtimeNative.stepOutcomes.addLast(
@@ -1821,7 +1783,6 @@ class NuxMachineEdgeTest {
                 pointerHits = intArrayOf(),
                 events = emptyArray(),
                 hostCommands = emptyArray(),
-                viewModelChanges = emptyArray(),
             ),
         )
         assertTrue(
@@ -2030,7 +1991,6 @@ class NuxMachineEdgeTest {
                             pointerHits = intArrayOf(),
                             events = emptyArray(),
                             hostCommands = emptyArray(),
-                            viewModelChanges = emptyArray(),
                         ),
                     )
                 } else {
@@ -2191,7 +2151,6 @@ class NuxMachineEdgeTest {
                             pointerHits = intArrayOf(),
                             events = emptyArray(),
                             hostCommands = emptyArray(),
-                            viewModelChanges = emptyArray(),
                         ),
                     )
                 } else {
@@ -2474,28 +2433,24 @@ class NuxMachineEdgeTest {
     }
 
     @Test
-    fun model3dAssetPassesGlbBytesToConfiguredImportAndFaultsCleanlyWhenUnsupportedOnEmptySurface() = runTest {
+    fun model3dAssetRegistersGlbBytesOnEmptySurfaceAndFaultsCleanlyWhenUnsupported() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val glbBytes = byteArrayOf(0x67, 0x6C, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00, 0x10)
 
-        // 1) Configured `.riv` import path forwards fetched `.glb` bytes by ordinal.
-        val configuredMachineApi = RecordingMachineNativeApi().apply {
-            sceneRecordsResult = byteArrayOf(0x52, 0x49, 0x56, 0x45)
-            presentedResult = arrayOf(presented(1L, 30L, "model_configured"))
+        // 1) Empty-surface path fetches `.glb` via model3dBytes() and registers it via registerFileModel3d().
+        val machineApi = RecordingMachineNativeApi().apply {
+            sceneRecordsResult = ByteArray(0)
+            presentedResult = arrayOf(presented(1L, 30L, "model_empty"))
             sceneAssetsResult = arrayOf(
                 NativeMachineSceneAsset(NUX_MACHINE_ASSET_MODEL3D, "assets/trophy.glb"),
             )
         }
-        val configuredRuntimeNative = FakeTypedRuntimeNative().apply {
-            expectedAssets = listOf(
-                ExpectedFileAsset(0, FileAssetKind.MODEL3D, null, "trophy", "glb", false, false, 1),
-            )
-        }
-        val configuredRuntime = NuxieRuntime(configuredRuntimeNative)
-        val renderer = checkNotNull(configuredRuntime.newAndroidVulkanRenderer(390, 844))
+        val runtimeNative = FakeTypedRuntimeNative()
+        val runtime = NuxieRuntime(runtimeNative)
+        val renderer = checkNotNull(runtime.newAndroidVulkanRenderer(390, 844))
         val model3dFetchPaths = mutableListOf<String>()
-        val configuredEdge = NuxMachineEdge(
-            session = NuxMachineNativeSession.open(byteArrayOf(1), configuredMachineApi),
+        val edge = NuxMachineEdge(
+            session = NuxMachineNativeSession.open(byteArrayOf(1), machineApi),
             store = object : NuxMachineStore {
                 override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
                     CompletableDeferred(NuxMachineReply.Answer(emptyList()))
@@ -2513,21 +2468,66 @@ class NuxMachineEdgeTest {
             tracked = {},
             serverCall = { _ -> },
             onReport = {},
-            runtime = configuredRuntime,
+            runtime = runtime,
             rendererProvider = { renderer },
             dispatcher = dispatcher,
         )
 
-        configuredEdge.start("open", emptyMap(), nowMillis = 1000L)
+        edge.start("open", emptyMap(), nowMillis = 1000L)
         advanceUntilIdle()
 
         assertEquals(listOf("assets/trophy.glb"), model3dFetchPaths)
-        assertEquals(1, configuredRuntimeNative.importFileCalls)
-        assertArrayEquals(glbBytes, configuredRuntimeNative.lastExternalAssets[0])
-        configuredEdge.close()
+        assertEquals(1, runtimeNative.emptyFileCalls)
+        assertArrayEquals(glbBytes, runtimeNative.registeredModel3dBytes["assets/trophy.glb"])
+        edge.close()
         renderer.close()
 
-        // 2) Empty-surface registration error (e.g. older pre-Model3d libnux_capi.so returning
+        // 2) Legacy non-empty scene records fail cleanly with engine.open BEFORE promoting
+        // or downloading any declared assets and without creating an empty file.
+        val legacyMachineApi = RecordingMachineNativeApi().apply {
+            sceneRecordsResult = byteArrayOf(0x52, 0x49, 0x56, 0x45)
+            presentedResult = arrayOf(presented(1L, 32L, "legacy_records"))
+            sceneAssetsResult = arrayOf(
+                NativeMachineSceneAsset(NUX_MACHINE_ASSET_MODEL3D, "assets/never-fetched.glb"),
+            )
+        }
+        val legacyRuntimeNative = FakeTypedRuntimeNative()
+        val legacyReports = mutableListOf<NuxMachineEdgeReport>()
+        val legacyRequestedPaths = mutableListOf<String>()
+        var legacyPromotions = 0
+        val legacyEdge = NuxMachineEdge(
+            session = NuxMachineNativeSession.open(byteArrayOf(1), legacyMachineApi),
+            store = object : NuxMachineStore {
+                override fun perform(call: NuxMachineCall): Deferred<NuxMachineReply> =
+                    CompletableDeferred(NuxMachineReply.Answer(emptyList()))
+            },
+            byteSource = object : NuxMachineByteSource {
+                override suspend fun bytes(path: String): ByteArray {
+                    legacyRequestedPaths.add(path)
+                    return ByteArray(0)
+                }
+            },
+            keepDisk = { true },
+            tracked = {},
+            serverCall = { _ -> },
+            onReport = { legacyReports.add(it) },
+            onPromotePresentingAssets = { legacyPromotions += 1 },
+            runtime = NuxieRuntime(legacyRuntimeNative),
+            dispatcher = dispatcher,
+        )
+
+        legacyEdge.start("open", emptyMap(), nowMillis = 1000L)
+        advanceUntilIdle()
+
+        assertEquals(emptyList<String>(), legacyRequestedPaths)
+        assertEquals(0, legacyPromotions)
+        assertEquals(0, legacyRuntimeNative.emptyFileCalls)
+        assertEquals(0, legacyEdge.openPageCount)
+        val legacyFault = legacyReports.filterIsInstance<NuxMachineEdgeReport.Fault>().single()
+        assertEquals("engine.open", legacyFault.fault.code)
+        legacyEdge.close()
+
+        // 3) Empty-surface registration error (e.g. older pre-Model3d libnux_capi.so returning
         // NUX_STATUS_RUNTIME_ERROR = 4) closes the empty file and faults cleanly without crashing.
         val unsupportedMachineApi = RecordingMachineNativeApi().apply {
             sceneRecordsResult = ByteArray(0)

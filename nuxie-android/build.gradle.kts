@@ -213,7 +213,6 @@ val compileHostRenderBridge by tasks.registering(Exec::class) {
   inputs.file("src/main/cpp/nux_machine_abi.h")
   inputs.file("src/main/cpp/nuxie_jni_attachment.c")
   inputs.file("src/main/cpp/nuxie_jni_attachment.h")
-  inputs.file("src/main/cpp/nuxie_host_installs.h")
   inputs.file(rootProject.file("runtime/prebuilt/include/nux_capi.generated.h"))
   hostCapiLibrary.orNull?.let { inputs.file(it) }
   outputs.file(hostBridgeLibrary)
@@ -231,8 +230,10 @@ val compileHostRenderBridge by tasks.registering(Exec::class) {
       throw GradleException("NUXIE_HOST_CAPI_LIB is not a file: $capi")
     }
     val requiredScriptingSymbols = listOf(
-      "nux_file_import_trusted_with_host_commands",
-      "nux_file_import_android_vulkan_with_trusted_wgsl",
+      "nux_file_new_empty",
+      "nux_file_new_empty_android_vulkan",
+      "nux_file_register_script",
+      "nux_file_register_shader_with_trusted_wgsl",
       "nux_player_step_result_host_command",
       "nux_player_step_result_host_value",
       "nux_player_step_result_host_value_child",

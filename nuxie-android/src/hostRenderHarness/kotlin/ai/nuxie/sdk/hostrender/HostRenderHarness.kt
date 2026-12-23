@@ -1,13 +1,8 @@
 package ai.nuxie.sdk.hostrender
 
-import ai.nuxie.sdk.runtime.DecodedImage
-import ai.nuxie.sdk.runtime.NuxImageDecoder
 import ai.nuxie.sdk.runtime.NuxieRuntime
-import java.io.ByteArrayInputStream
 import java.io.File
-import java.io.InputStream
 import java.security.MessageDigest
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -27,13 +22,13 @@ internal data class HostRenderFrame(
 internal data class HostRenderResult(val frames: List<HostRenderFrame>)
 
 /**
- * Host-only adapter over the same configured Experience import and owned runtime
- * wrappers used by Android presentation. One [run] owns the complete native graph.
+ * Host-only adapter over the empty-surface (`newEmptyFile`) + asset registration +
+ * NXCB command pipeline used by Android presentation. One [run] owns the complete native graph.
  */
 internal class HostRenderHarness(
     private val runtime: NuxieRuntime = NuxieRuntime.shared,
-    private val imageDecoder: NuxImageDecoder = HostImageDecoder,
-    private val wireExternalAssets: (Map<Int, ByteArray>) -> Map<Int, ByteArray> = { it },
+    private val wireAssets: (List<HostRenderAssetRegistration>) -> List<HostRenderAssetRegistration> = { it },
+    private val trustLocalTestScripts: Boolean = false,
 ) {
     fun run(options: HostRenderOptions): HostRenderResult {
         val input = options.inputDirectory.canonicalFile
@@ -43,7 +38,7 @@ internal class HostRenderHarness(
         val descriptor = Json.parseToJsonElement(descriptorFile.readText()).jsonObject
         val render = descriptor["render"] as? JsonObject
             ?: error("Journey release render is missing")
-        val sceneFile = resolveScene(input, render)
+        val sceneCommandsFile = resolveSceneCommands(input, render)
         val size = options.size ?: render.defaultSize()
         val artifacts = collectArtifacts(input)
         val clearColor = descriptor.clearColor()
@@ -51,11 +46,29 @@ internal class HostRenderHarness(
         check(runtime.isAvailable) {
             "Nuxie host runtime is unavailable; set NUXIE_HOST_CAPI_LIB to the host nux_capi library"
         }
-        val sceneBytes = sceneFile.readBytes()
-        val inspected = checkNotNull(runtime.inspectFileAssets(sceneBytes)) {
-            "Runtime could not inspect the Experience asset catalog"
+        val registrations = wireAssets(HostRenderDescriptor.buildAssetRegistrations(descriptor, artifacts))
+        if (!trustLocalTestScripts) {
+            val unverifiedScript = registrations.firstOrNull {
+                it.kind == HostRenderAssetKind.SCRIPT && it.bytes != null
+            }
+            if (unverifiedScript != null) {
+                error(
+                    "Refusing to register unverified script asset '${unverifiedScript.name}': " +
+                        "nux_file_register_script requires verified release provenance",
+                )
+            }
         }
-        val prepared = HostRenderDescriptor.buildAssetImport(descriptor, artifacts, inspected)
+        val sceneCommands = sceneCommandsFile.readBytes()
+        require(sceneCommands.isNotEmpty()) {
+            "Declared scene commands payload must not be empty: ${sceneCommandsFile.name}"
+        }
+        require(!sceneCommands.hasPrefix(RIVE_MAGIC)) {
+            "Legacy RIVE scene payload is no longer supported; HostRenderHarness requires an NXCB command buffer: ${sceneCommandsFile.name}"
+        }
+        require(sceneCommands.hasPrefix(NXCB_MAGIC)) {
+            "Declared scene commands payload must begin with NXCB magic header: ${sceneCommandsFile.name}"
+        }
+
         var file: ai.nuxie.sdk.runtime.NuxieRuntimeFile? = null
         var artboard: ai.nuxie.sdk.runtime.NuxieRuntimeArtboard? = null
         var player: ai.nuxie.sdk.runtime.NuxieRuntimePlayer? = null
@@ -64,24 +77,51 @@ internal class HostRenderHarness(
         }
         try {
             file = checkNotNull(
-                runtime.importFile(
-                    renderer = renderer,
-                    bytes = sceneBytes,
-                    expectedAssets = prepared.expectedAssets,
-                    externalAssets = wireExternalAssets(prepared.externalAssets),
-                    imageDecoder = imageDecoder,
-                ),
-            ) { "Runtime rejected the configured Experience import" }
-            val artboardName = render.defaultArtboardName()
-            artboard = checkNotNull(file.newArtboard(artboardName)) {
-                "Experience artboard is unavailable"
+                runtime.newEmptyFile(renderer, size.width.toFloat(), size.height.toFloat()),
+            ) { "Runtime rejected empty surface file creation" }
+            for (asset in registrations) {
+                when (asset.kind) {
+                    HostRenderAssetKind.IMAGE -> {
+                        val bytes = asset.bytes
+                        if (bytes != null) {
+                            file.registerImage(asset.name, bytes, asset.width, asset.height)
+                        } else if (asset.width > 0f && asset.height > 0f) {
+                            // Match NuxMachineEdge.registerEmptySurfaceAssets: register a sized
+                            // placeholder so unavailable optional images preserve intrinsic layout
+                            // and their asset slot.
+                            file.registerImage(asset.name, ByteArray(0), asset.width, asset.height)
+                        }
+                    }
+                    HostRenderAssetKind.FONT -> asset.bytes?.let { bytes ->
+                        file.registerFont(asset.name, bytes)
+                    }
+                    HostRenderAssetKind.VIDEO -> file.registerVideo(
+                        name = asset.name,
+                        bytes = asset.bytes,
+                        sourceKey = asset.key,
+                        contentType = asset.contentType,
+                        width = asset.width,
+                        height = asset.height,
+                    )
+                    HostRenderAssetKind.SCRIPT -> asset.bytes?.let { bytes ->
+                        file.registerScript(asset.name, bytes)
+                    }
+                    HostRenderAssetKind.SHADER -> asset.bytes?.let { bytes ->
+                        // Never derive trusted WGSL provenance from an unverified release descriptor.
+                        file.registerShader(asset.name, bytes, trustedNativeShader = false)
+                    }
+                    HostRenderAssetKind.MODEL3D -> asset.bytes?.let { bytes ->
+                        file.registerModel3d(asset.name, bytes)
+                    }
+                }
             }
-            HostRenderDescriptor.defaultSchemaName(descriptor, artboardName)?.let {
-                artboard.bindDefaultViewModel(it)
+            artboard = checkNotNull(file.newArtboard(null)) {
+                "Experience artboard is unavailable"
             }
             player = checkNotNull(artboard.newPlayer()) {
                 "Experience player is unavailable"
             }
+            player.installOneShotSceneCommands(sceneCommands)
 
             val output = options.outputDirectory.canonicalFile
             require(output.mkdirs() || output.isDirectory) {
@@ -130,19 +170,26 @@ internal class HostRenderHarness(
         }
     }
 
-    private fun resolveScene(input: File, render: JsonObject): File {
-        val field = when (render.string("renderer")) {
-            "nux" -> "nux"
+    private fun resolveSceneCommands(input: File, render: JsonObject): File {
+        if (render.containsKey("riv")) {
+            error("Legacy .riv render declarations are no longer supported")
+        }
+        when (render.string("renderer")) {
+            "nux" -> Unit
             else -> error("Journey release renderer is unsupported")
         }
-        val key = (render[field] as? JsonObject)?.string("key")
-            ?: error("Journey release $field key is missing")
-        require(key.endsWith(".$field")) { "Scene extension differs from release renderer" }
+        val nuxObject = render["nux"] as? JsonObject
+            ?: error("Journey release nux declaration is missing")
+        val key = nuxObject.string("key")?.takeIf(String::isNotBlank)
+            ?: error("Journey release nux declaration has no scene commands key")
+        require(!key.endsWith(".riv", ignoreCase = true)) {
+            "Legacy .riv scene payloads are no longer supported: $key"
+        }
         val declared = File(input, key)
         if (declared.isFile) return declared
         val topLevel = File(input, File(key).name)
         if (topLevel.isFile) return topLevel
-        error("Input must contain the declared .$field file: $key")
+        error("Input must contain the declared scene commands file: $key")
     }
 
     private fun collectArtifacts(input: File): Map<String, File> {
@@ -174,9 +221,6 @@ internal class HostRenderHarness(
     }
 
     private fun JsonObject.defaultSize(): HostRenderSize {
-        // The selected first screen's published width/height are its authored
-        // artboard extent in the release contract. nux_capi has no separate
-        // bounds accessor for an opaque artboard handle.
         val first = (this["screens"] as? JsonArray)?.firstOrNull() as? JsonObject
             ?: error("Journey release has no screen size; pass --size WxH")
         val width = first["width"]?.jsonPrimitive?.intOrNull
@@ -185,11 +229,6 @@ internal class HostRenderHarness(
             "Journey release has no valid screen size; pass --size WxH"
         }
         return HostRenderSize(width, height)
-    }
-
-    private fun JsonObject.defaultArtboardName(): String? {
-        val first = (this["screens"] as? JsonArray)?.firstOrNull() as? JsonObject
-        return first?.string("artboardName")
     }
 
     private fun JsonObject.clearColor(): Int {
@@ -211,6 +250,9 @@ internal class HostRenderHarness(
     private fun JsonObject.string(key: String): String? =
         (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
 
+    private fun ByteArray.hasPrefix(prefix: ByteArray): Boolean =
+        size >= prefix.size && prefix.indices.all { this[it] == prefix[it] }
+
     private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
         .digest(bytes)
         .joinToString("") { "%02x".format(it) }
@@ -220,61 +262,10 @@ internal class HostRenderHarness(
         const val MANIFEST_FILE = "manifest.json"
         const val NUX_STATUS_OK = 0
         const val OPAQUE_BLACK = 0xFF000000.toInt()
+        val NXCB_MAGIC = byteArrayOf(0x4e, 0x58, 0x43, 0x42)
+        val RIVE_MAGIC = byteArrayOf(0x52, 0x49, 0x56, 0x45)
         val PRETTY_JSON = Json { prettyPrint = true }
     }
-}
-
-/** JDK image adapter matching AndroidImageDecoder's canonical RGBA contract. */
-private object HostImageDecoder : NuxImageDecoder {
-    override fun decode(
-        encoded: ByteArray,
-        maximumDimension: Int,
-        maximumDecodedBytes: Long,
-    ): DecodedImage? {
-        if (maximumDimension <= 0 || maximumDecodedBytes < 0) return null
-        val imageIo = Class.forName("javax.imageio.ImageIO")
-        val image = imageIo.getMethod("read", InputStream::class.java)
-            .invoke(null, ByteArrayInputStream(encoded)) ?: return null
-        val imageClass = image.javaClass
-        val width = imageClass.getMethod("getWidth").invoke(image) as Int
-        val height = imageClass.getMethod("getHeight").invoke(image) as Int
-        if (width <= 0 || height <= 0 ||
-            width > maximumDimension || height > maximumDimension
-        ) {
-            return null
-        }
-        val rowBytes = width.toLong() * 4L
-        val byteCount = rowBytes * height.toLong()
-        if (rowBytes > Int.MAX_VALUE || byteCount > Int.MAX_VALUE ||
-            byteCount > maximumDecodedBytes
-        ) {
-            return null
-        }
-        val argb = IntArray(width * height)
-        imageClass.getMethod(
-            "getRGB",
-            Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType,
-            IntArray::class.java,
-            Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType,
-        ).invoke(image, 0, 0, width, height, argb, 0, width)
-        val rgba = ByteArray(byteCount.toInt())
-        argb.forEachIndexed { index, color ->
-            val alpha = color ushr 24
-            val destination = index * 4
-            rgba[destination] = premultiply(color ushr 16, alpha).toByte()
-            rgba[destination + 1] = premultiply(color ushr 8, alpha).toByte()
-            rgba[destination + 2] = premultiply(color, alpha).toByte()
-            rgba[destination + 3] = alpha.toByte()
-        }
-        return DecodedImage(width, height, rowBytes.toInt(), rgba)
-    }
-
-    private fun premultiply(channel: Int, alpha: Int): Int =
-        ((channel and 0xff) * alpha + 127) / 255
 }
 
 fun main(args: Array<String>) {

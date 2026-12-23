@@ -6,51 +6,7 @@ import android.graphics.ColorSpace
 import android.os.Build
 import java.nio.ByteBuffer
 
-/** Runtime-native kind values from `NuxFileAssetDescriptorView`. */
-internal enum class FileAssetKind(val nativeValue: Int) {
-    IMAGE(0),
-    FONT(1),
-    AUDIO(2),
-    BLOB(3),
-    SCRIPT(4),
-    SHADER(5),
-    VIDEO(6),
-    MODEL3D(7),
-    ;
-
-    companion object {
-        fun fromNativeValue(value: Int): FileAssetKind? = entries.firstOrNull {
-            it.nativeValue == value
-        }
-    }
-}
-
-/** Complete file-order identity required by `NuxFileImportConfig.expected_assets`. */
-internal data class ExpectedFileAsset(
-    val ordinal: Int,
-    val kind: FileAssetKind,
-    val authoredId: Long?,
-    val name: String,
-    val fileExtension: String,
-    val isEmbedded: Boolean,
-    val hasContentsRecord: Boolean,
-    val requiredProviderFlags: Int,
-)
-
-/** JNI construction shape; converted immediately to the enum-backed model. */
-internal data class NativeExpectedFileAsset(
-    val ordinal: Int,
-    val kind: Int,
-    val hasAuthoredId: Boolean,
-    val authoredId: Long,
-    val name: String,
-    val fileExtension: String,
-    val isEmbedded: Boolean,
-    val hasContentsRecord: Boolean,
-    val requiredProviderFlags: Int,
-)
-
-/** Tightly packed RGBA8 premultiplied-sRGB pixels returned to native import. */
+/** Tightly packed RGBA8 premultiplied-sRGB pixels decoded from encoded image bytes. */
 internal data class DecodedImage(
     val width: Int,
     val height: Int,
@@ -66,7 +22,7 @@ internal fun interface NuxImageDecoder {
     ): DecodedImage?
 }
 
-/** Android host decoder used synchronously by `NuxAssetHooks.decode_image`. */
+/** Android host image decoder producing canonical premultiplied RGBA8 pixels. */
 internal object AndroidImageDecoder : NuxImageDecoder {
     override fun decode(
         encoded: ByteArray,

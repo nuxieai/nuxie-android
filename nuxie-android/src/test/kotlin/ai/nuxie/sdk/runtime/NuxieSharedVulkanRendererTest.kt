@@ -342,7 +342,6 @@ class NuxieSharedVulkanRendererTest {
                     pointerHits = IntArray(pointers.size),
                     events = emptyArray(),
                     hostCommands = emptyArray(),
-                    viewModelChanges = emptyArray(),
                 ),
             )
         }

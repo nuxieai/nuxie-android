@@ -207,12 +207,28 @@ private class ComposedColorProbe : AutoCloseable {
     private val video: NuxieVideoOccurrence
 
     init {
-        val bytes = InstrumentationRegistry.getInstrumentation().context.assets
-            .open("video/greeting.nux").use { it.readBytes() }
-        file = checkNotNull(NuxieRuntime.shared.importFile(renderer, bytes,
-            checkNotNull(NuxieRuntime.shared.inspectFileAssets(bytes)), videoEnabled = true))
-        artboard = checkNotNull(file.newArtboard("Video Frame"))
+        val runtime = NuxieRuntime.shared
+        file = checkNotNull(runtime.newEmptyFile(renderer, 320f, 640f))
+        file.registerVideo(
+            name = "probe.mp4",
+            bytes = null,
+            sourceKey = "video/captions.mp4",
+            contentType = "video/mp4",
+            width = 320f,
+            height = 640f,
+        )
+        artboard = checkNotNull(file.newArtboard())
         player = checkNotNull(artboard.newPlayer())
+        player.installOneShotSceneCommands(
+            NxcbTestBuilder.buildVideoScene(
+                schemaDigest = runtime.sceneCommandSchemaDigest(),
+                width = 320f,
+                height = 640f,
+                videoAssetName = "probe.mp4",
+            ),
+        )
+        player.setLayoutSize(320f, 640f)
+        player.step(0.0)
         video = player.videos().single()
         player.videoStep(video.componentId, 1, video.generation, 2.022)
     }

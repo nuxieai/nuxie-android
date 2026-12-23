@@ -83,12 +83,26 @@ public final class ProbeActivity extends Activity {
         if (!stderr.equals(Os.readlink("/proc/self/fd/2"))) throw new AssertionError("stderr redirected");
         long renderer = NuxieRuntimeBridge.INSTANCE.nativeRendererNewAndroidVulkan(16, 16);
         if (renderer == 0) throw new AssertionError("Renderer unavailable");
+        long file = 0;
+        long artboard = 0;
+        long player = 0;
         try {
+          file = NuxieRuntimeBridge.INSTANCE.nativeFileNewEmpty(renderer, 16f, 16f);
+          if (file == 0) throw new AssertionError("Empty file creation failed");
+          artboard = NuxieRuntimeBridge.INSTANCE.nativeArtboardInstanceNewDefault(file);
+          if (artboard == 0) throw new AssertionError("Default artboard creation failed");
+          player = NuxieRuntimeBridge.INSTANCE.nativePlayerNewDefault(artboard);
+          if (player == 0) throw new AssertionError("Default player creation failed");
           Log.i("NuxieMinifiedProbe", marker + " begin");
-          if (NuxieRuntimeBridge.INSTANCE.nativeFileNew(renderer, new byte[] {1, 2, 3}) != 0)
-            throw new AssertionError("Invalid input accepted");
+          if (NuxieRuntimeBridge.INSTANCE.nativeRendererRenderPlayerToCpuFrame(renderer, player, 0xff000000, 0f) != null)
+            throw new AssertionError("Zero layout scale accepted");
           Log.i("NuxieMinifiedProbe", marker + " end");
-        } finally { NuxieRuntimeBridge.INSTANCE.nativeRendererFree(renderer); }
+        } finally {
+          if (player != 0) NuxieRuntimeBridge.INSTANCE.nativePlayerFree(player);
+          if (artboard != 0) NuxieRuntimeBridge.INSTANCE.nativeArtboardInstanceFree(artboard);
+          if (file != 0) NuxieRuntimeBridge.INSTANCE.nativeFileFree(file);
+          NuxieRuntimeBridge.INSTANCE.nativeRendererFree(renderer);
+        }
         Log.i("NuxieMinifiedProbe", marker + " passed");
       } catch (Throwable error) { Log.e("NuxieMinifiedProbe", marker + " failed", error); }
     }, "native-logging-probe").start();
@@ -130,7 +144,7 @@ try:
         (fixture / (mode + '.log')).write_text(log)
         assert marker + ' passed' in log, f'{mode} failed or timed out; see {fixture / (mode + ".log")}'
         section = log.split(marker + ' begin', 1)[1].split(marker + ' end', 1)[0]
-        warnings = [line for line in section.splitlines() if 'Native runtime call failed operation=file_import_android_vulkan' in line]
+        warnings = [line for line in section.splitlines() if 'Native runtime call failed operation=renderer_android_vulkan_render_player' in line]
         if mode == 'disabled':
             assert not warnings, section
         else:
