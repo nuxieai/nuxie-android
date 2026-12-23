@@ -108,7 +108,7 @@ data class NuxBundleManifest(
     fun asset(path: String): NuxManifestAsset? = assetsByPath[path]
 
     /**
-     * Enforces runtime compatibility (`planFormat == 35`, `engineApi <= 4`) and
+     * Enforces runtime compatibility (`planFormat == 36`, `engineApi <= 4`) and
      * signed trust policy constraints (`bundleId`, `minimumVersion`, `expiresAt`).
      */
     fun validatePolicy(
@@ -161,8 +161,8 @@ data class NuxBundleManifest(
 
     companion object {
         const val SUPPORTED_SCHEMA = "nux.bundle.v2"
-        const val MIN_SUPPORTED_PLAN_FORMAT = 35
-        const val SUPPORTED_PLAN_FORMAT = 35
+        const val MIN_SUPPORTED_PLAN_FORMAT = 36
+        const val SUPPORTED_PLAN_FORMAT = 36
         const val SUPPORTED_ENGINE_API = 4
         const val MAX_MANIFEST_BYTES = 1024 * 1024
         const val MAX_FILE_BYTES = 32L * 1024L * 1024L
@@ -183,8 +183,9 @@ data class NuxBundleManifest(
         }
 
         private val TOP_LEVEL_KEYS = setOf(
-            "schema", "bundleId", "version", "mode", "createdAt", "expiresAt",
-            "minRuntime", "compiler", "program", "assets", "webDom", "capabilities",
+            "schema", "bundleId", "version", "mode", "host", "createdAt", "expiresAt",
+            "exportedOperations", "generatedSkillMd", "minRuntime", "compiler",
+            "operations", "program", "assets", "webDom", "capabilities", "packageLock",
         )
         private val FILE_KEYS = setOf("key", "sha256", "sizeBytes", "contentType")
         private val ASSET_KEYS = setOf("path", "kind", "key", "sha256", "sizeBytes", "contentType", "shaderSpec")
@@ -320,7 +321,7 @@ data class NuxBundleManifest(
             )
         }
 
-        /** Validates that [planBytes] begins with the `"PRMP"` format-35 header. */
+        /** Validates that [planBytes] begins with the `"PRMP"` format-36 header. */
         internal fun validatePlanHeader(planBytes: ByteArray) {
             if (planBytes.size < PLAN_PREFIX_LENGTH) {
                 throw NuxError.InvalidManifest("plan.bin is shorter than 6-byte PRMP header")

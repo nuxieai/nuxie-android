@@ -821,42 +821,47 @@ class NuxHapticEngineTest {
     fun standaloneSessionPassesSupportsHapticsPreStartAndPreservesBuzzOnExitedVsCancelsOnDismiss() = runBlocking {
         val v34Bytes = Base64.decode(IMMEDIATE_FINISH_V34_B64, Base64.DEFAULT)
         val v35Bytes = Base64.decode(IMMEDIATE_FINISH_V35_B64, Base64.DEFAULT)
+        val v36Bytes = Base64.decode(IMMEDIATE_FINISH_V36_B64, Base64.DEFAULT)
 
-        // Real compiled manifest & v35 header pass NuxBundleManifest admission, while v32/v33/v34/v36 fail closed.
+        // Real compiled manifest & v36 header pass NuxBundleManifest admission, while v32/v33/v34/v35/v37 fail closed.
         val compiledManifest = NuxBundleManifest.parse(COMPILED_MANIFEST_JSON.encodeToByteArray())
         assertEquals(true, compiledManifest.capabilities?.hasHaptics)
-        assertEquals(35, compiledManifest.minRuntime?.planFormat)
+        assertEquals(36, compiledManifest.minRuntime?.planFormat)
         compiledManifest.validatePolicy(expectedBundleId = "com.acme.haptics.immediate_finish", minimumVersion = 1L)
-        NuxBundleManifest.validatePlanHeader(v35Bytes)
+        NuxBundleManifest.validatePlanHeader(v36Bytes)
         assertTrue(runCatching { NuxBundleManifest.validatePlanHeader(v34Bytes) }.exceptionOrNull() is NuxError.UnsupportedPlanFormat)
+        assertTrue(runCatching { NuxBundleManifest.validatePlanHeader(v35Bytes) }.exceptionOrNull() is NuxError.UnsupportedPlanFormat)
         assertTrue(runCatching { NuxBundleManifest.validatePlanHeader(byteArrayOf(0x50, 0x52, 0x4D, 0x50, 32, 0)) }.exceptionOrNull() is NuxError.UnsupportedPlanFormat)
         assertTrue(runCatching { NuxBundleManifest.validatePlanHeader(byteArrayOf(0x50, 0x52, 0x4D, 0x50, 33, 0)) }.exceptionOrNull() is NuxError.UnsupportedPlanFormat)
         assertTrue(runCatching { NuxBundleManifest.validatePlanHeader(byteArrayOf(0x50, 0x52, 0x4D, 0x50, 34, 0)) }.exceptionOrNull() is NuxError.UnsupportedPlanFormat)
-        assertTrue(runCatching { NuxBundleManifest.validatePlanHeader(byteArrayOf(0x50, 0x52, 0x4D, 0x50, 36, 0)) }.exceptionOrNull() is NuxError.UnsupportedPlanFormat)
+        assertTrue(runCatching { NuxBundleManifest.validatePlanHeader(byteArrayOf(0x50, 0x52, 0x4D, 0x50, 35, 0)) }.exceptionOrNull() is NuxError.UnsupportedPlanFormat)
+        assertTrue(runCatching { NuxBundleManifest.validatePlanHeader(byteArrayOf(0x50, 0x52, 0x4D, 0x50, 37, 0)) }.exceptionOrNull() is NuxError.UnsupportedPlanFormat)
 
-        // Verify NuxLoader rejects v34 bundles with UnsupportedPlanFormat and admits real v35 bundles with hasHaptics: true.
+        // Verify NuxLoader rejects v34 & v35 bundles with UnsupportedPlanFormat and admits real v36 bundles with hasHaptics: true.
         val tempDir = Files.createTempDirectory("nux-haptics-bundle").toFile()
         try {
             val app = RuntimeEnvironment.getApplication()
             app.applicationInfo.flags = app.applicationInfo.flags or android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE
-            val v34Dir = File(tempDir, "bundle-v34").apply { mkdirs() }
-            File(v34Dir, "plan.bin").writeBytes(v34Bytes)
-            val v34Sha = sha256Hex(v34Bytes)
-            File(v34Dir, "manifest.json").writeText(
-                """{"schema":"nux.bundle.v2","bundleId":"com.acme.haptics.v34","version":1,"mode":"standalone","minRuntime":{"planFormat":34,"engineApi":4},"program":{"key":"plan.bin","sha256":"$v34Sha","sizeBytes":${v34Bytes.size},"contentType":"application/octet-stream"},"assets":[],"capabilities":{"hasHaptics":true}}""",
-            )
-            assertTrue(
-                "Expected PRMP v34 directory bundle to be rejected with UnsupportedPlanFormat",
-                runCatching {
-                    NuxLoader(app).load(NuxSource.Directory(v34Dir, NuxTrustPolicy.Development()))
-                }.exceptionOrNull() is NuxError.UnsupportedPlanFormat,
-            )
+            for ((retiredVersion, retiredBytes) in listOf(34 to v34Bytes, 35 to v35Bytes)) {
+                val retiredDir = File(tempDir, "bundle-v$retiredVersion").apply { mkdirs() }
+                File(retiredDir, "plan.bin").writeBytes(retiredBytes)
+                val retiredSha = sha256Hex(retiredBytes)
+                File(retiredDir, "manifest.json").writeText(
+                    """{"schema":"nux.bundle.v2","bundleId":"com.acme.haptics.v$retiredVersion","version":1,"mode":"standalone","minRuntime":{"planFormat":$retiredVersion,"engineApi":4},"program":{"key":"plan.bin","sha256":"$retiredSha","sizeBytes":${retiredBytes.size},"contentType":"application/octet-stream"},"assets":[],"capabilities":{"hasHaptics":true}}""",
+                )
+                assertTrue(
+                    "Expected PRMP v$retiredVersion directory bundle to be rejected with UnsupportedPlanFormat",
+                    runCatching {
+                        NuxLoader(app).load(NuxSource.Directory(retiredDir, NuxTrustPolicy.Development()))
+                    }.exceptionOrNull() is NuxError.UnsupportedPlanFormat,
+                )
+            }
 
             run {
-                val bundleDir = File(tempDir, "bundle-v35").apply { mkdirs() }
-                File(bundleDir, "plan.bin").writeBytes(v35Bytes)
-                val sha = sha256Hex(v35Bytes)
-                val manifestJson = """{"schema":"nux.bundle.v2","bundleId":"com.acme.haptics.v35","version":1,"mode":"standalone","minRuntime":{"planFormat":35,"engineApi":4},"program":{"key":"plan.bin","sha256":"$sha","sizeBytes":${v35Bytes.size},"contentType":"application/octet-stream"},"assets":[],"capabilities":{"hasHaptics":true}}"""
+                val bundleDir = File(tempDir, "bundle-v36").apply { mkdirs() }
+                File(bundleDir, "plan.bin").writeBytes(v36Bytes)
+                val sha = sha256Hex(v36Bytes)
+                val manifestJson = """{"schema":"nux.bundle.v2","bundleId":"com.acme.haptics.v36","version":1,"mode":"standalone","minRuntime":{"planFormat":36,"engineApi":4},"program":{"key":"plan.bin","sha256":"$sha","sizeBytes":${v36Bytes.size},"contentType":"application/octet-stream"},"assets":[],"capabilities":{"hasHaptics":true}}"""
                 File(bundleDir, "manifest.json").writeText(manifestJson)
                 val loaded = NuxLoader(app).load(NuxSource.Directory(bundleDir, NuxTrustPolicy.Development()))
                 assertEquals(true, loaded.manifest.capabilities?.hasHaptics)
@@ -1000,14 +1005,14 @@ class NuxHapticEngineTest {
 
     @Test
     fun standaloneSessionDismissCancelsBuzzAndHapticsEnabledFalseSuppressesPlayback() = runBlocking<Unit> {
-        val v35Bytes = Base64.decode(IMMEDIATE_FINISH_V35_B64, Base64.DEFAULT)
+        val v36Bytes = Base64.decode(IMMEDIATE_FINISH_V36_B64, Base64.DEFAULT)
         val tempDir = Files.createTempDirectory("nux-haptics-dismiss").toFile()
         try {
             val bundleDir = File(tempDir, "bundle").apply { mkdirs() }
-            File(bundleDir, "plan.bin").writeBytes(v35Bytes)
-            val sha = sha256Hex(v35Bytes)
+            File(bundleDir, "plan.bin").writeBytes(v36Bytes)
+            val sha = sha256Hex(v36Bytes)
             File(bundleDir, "manifest.json").writeText(
-                """{"schema":"nux.bundle.v2","bundleId":"com.acme.haptics.dismiss","version":1,"mode":"standalone","minRuntime":{"planFormat":35,"engineApi":4},"program":{"key":"plan.bin","sha256":"$sha","sizeBytes":${v35Bytes.size},"contentType":"application/octet-stream"},"assets":[]}""",
+                """{"schema":"nux.bundle.v2","bundleId":"com.acme.haptics.dismiss","version":1,"mode":"standalone","minRuntime":{"planFormat":36,"engineApi":4},"program":{"key":"plan.bin","sha256":"$sha","sizeBytes":${v36Bytes.size},"contentType":"application/octet-stream"},"assets":[]}""",
             )
             val app = RuntimeEnvironment.getApplication()
             app.applicationInfo.flags = app.applicationInfo.flags or android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE
@@ -1212,8 +1217,9 @@ class NuxHapticEngineTest {
         private fun sha256Hex(bytes: ByteArray): String =
             MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
+        private const val IMMEDIATE_FINISH_V36_B64 = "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"
         private const val IMMEDIATE_FINISH_V35_B64 = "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"
         private const val IMMEDIATE_FINISH_V34_B64 = "UFJNUCIAAQAAAAAAAAABAAAAAAAAAAABCwAAAAEDCAEAAAAHAAAAAAQAAAAACAMAAAAHBAAAAAIAAAAAAgcGAAAABAAAAAAHCgAAAAEAAAAABwsAAAAAAAAAAAcLAAAAAwAAAAAOAAAAAwAAAAMAAAAAAAAAAAMAAAAEAAAAAAAAAAADAAAABQAAAAIAAAAAAwAAAAYAAAABAAAAAAUAAAAHAAAABAAAAAAFAAAACAAAAAAAAAAABwAAAA0AAAAGAAAAAAcAAAAOAAAABgAAAAAHAAAADwAAAAEAAAAABwAAABAAAAAGAAAAAAgAAAATAAAABgAAAAAKAAAABAAAAAAAAAAACgAAAAUAAAACAAAAAAoAAAAGAAAAAQAAAAAAAAAAAAAAAAAAAAABAAAAAgAAAAUAAAAAAAAAAgAAAAAAAQAAAAAAAAEAAAAUAAAACQAAAAAAAAAAAAAABgAAAA0AAAAAAAEAAAAAAQAAAAkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAA/////wAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAoAAAACAAAABAAAAAAAAQAAAAAAAAAAAAAAAAIAAAAAAAAAAgAAAAAAAAAAAAAAAAADAAAAAAAAAAMAAAAAAAAAAAMAAAALAAAADgAAAJkBAAAAAAACAAAAAEjuAQAAAAACAAAAAwAAAACkAQEAAAAABQAAAAAAAAAAmQEABQAAAAIAAAAASO4BAAAAAAcAAAACAAAAAIYAAQAAAAAJAAAAAQAAAACHAAECAAAACgAAAAIAAAAAiQABAgAAAAwAAAAEAAAAABQAAQQAAAAQAAAAAAAAAAASAAEFAAAAEAAAAAEAAAAAkAABBAAAABEAAAACAAAAAJAAAQQAAAATAAAAAgAAAACcAgECAAAAFQAAAAAAAAAApAEBAAAAABUAAAAAAAAAABUAAAAEAAUXAAAA7gEHAgAAAEjuAgEAAABJ7gIBAAAATu4CAgAAAAQABRgAAADuAQcKAAAASO4CAAAAAEnuAgEAAAAZAQIAAAAAEAEHBAAAAAwBBRkAAAAXAQgaAAAAEgEBAACAQXIBAQAAgL+GAQEAAAAAJQAEAAAA/yEBAnRoZ3cgAQEAAMhDIQECenNwbyABAQAAgEECAAAAAAAAAAEAAAAEAAAAEgECAAAAAAEAAAAIAAAAIAECAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAQoAAAAAAAEAAAALAAAADAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQEWAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAABAAAAEgAAAAgAAAABAAABAAAAAAAAAAAAAAAAAAAAAAEAAAARAAAABwAAAAEBAQAAAAAAAAAAAQAAAAYAAABvcGVuZWQAAAAAAQAAAAEAAAAAAAAAAAAbAAAAAAAAACEAAABjb20uYWNtZS5oYXB0aWNzLmltbWVkaWF0ZV9maW5pc2gDAAAAbmF2AgAAAGlkBQAAAHJvdXRlBgAAAHBhcmFtcwUAAABxdWVyeQcAAABlbnRyaWVzBAAAAG5leHQEAAAASG9tZQkAAABmb250LXNpemUEAAAAaG9tZQEAAAAvBgAAAG9uTGluZRQAAABwcmVmZXJzUmVkdWNlZE1vdGlvbggAAABwbGF0Zm9ybQ8AAABzdXBwb3J0c0hhcHRpY3MGAAAAZGV2aWNlBgAAAHJlcG9ydAkAAABzdXBwb3J0ZWQCAAAAZ28EAAAAYnV6egYAAABvcGVuZWQGAAAAY29sdW1uBAAAAHRleHQEAAAARG9uZQYAAABTeXN0ZW0TAAAANQEwSwIBAAAAAAAA8D8gMEYAAAAALgMAAAAsBAAAAAcAAAAAHAMACgEAPQAAAAADFQAAAAHNzMzMzMzsP04BOwQwAQAAAAYEAAAAAgACAAMAAAAAAgA="
-        private const val COMPILED_MANIFEST_JSON = "{\"assets\":[],\"bundleId\":\"com.acme.haptics.immediate_finish\",\"capabilities\":{\"clientExterns\":[{\"kind\":\"send\",\"library\":null,\"name\":\"report\"}],\"entryEvents\":[{\"name\":\"opened\",\"params\":[]}],\"hasHaptics\":true,\"hasModel3d\":false,\"hasNativeShaders\":false,\"hasScripts\":false,\"libraries\":[\"nux/app\"],\"requiredClientResources\":[]},\"compiler\":{\"name\":\"nux\",\"shaderTargets\":[\"wgsl\",\"glsl\",\"metal\",\"spirv\"],\"version\":\"0.15.0\"},\"createdAt\":\"2026-12-20T08:00:10Z\",\"expiresAt\":null,\"minRuntime\":{\"engineApi\":4,\"planFormat\":35},\"mode\":\"standalone\",\"program\":{\"contentType\":\"application/octet-stream\",\"key\":\"plan.bin\",\"sha256\":\"9715a558c31529f68d2341887fe3e235ff3bce453bb4ab98e2cbcf9ec81368ea\",\"sizeBytes\":1655},\"schema\":\"nux.bundle.v2\",\"version\":1}"
+        private const val COMPILED_MANIFEST_JSON = "{\"assets\":[],\"bundleId\":\"com.acme.haptics.immediate_finish\",\"capabilities\":{\"clientExterns\":[{\"kind\":\"send\",\"library\":null,\"name\":\"report\"}],\"entryEvents\":[{\"name\":\"opened\",\"params\":[]}],\"hasHaptics\":true,\"hasModel3d\":false,\"hasNativeShaders\":false,\"hasScripts\":false,\"libraries\":[\"nux/app\"],\"requiredClientResources\":[]},\"compiler\":{\"name\":\"nux\",\"shaderTargets\":[\"wgsl\",\"glsl\",\"metal\",\"spirv\"],\"version\":\"0.17.0\"},\"createdAt\":\"2026-12-23T00:00:00Z\",\"expiresAt\":null,\"minRuntime\":{\"engineApi\":4,\"planFormat\":36},\"mode\":\"standalone\",\"program\":{\"contentType\":\"application/octet-stream\",\"key\":\"plan.bin\",\"sha256\":\"350fb05051cbfababbab53d3c66e8ff94e896907272daf5e95240aa109e9e1cd\",\"sizeBytes\":1578},\"schema\":\"nux.bundle.v2\",\"version\":1}"
     }
 }

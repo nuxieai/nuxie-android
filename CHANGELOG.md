@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.14.0
+
+- Updates the embedded runtime from `nux-android-v0.16.0` to [nux-android-v0.17.0](https://github.com/nuxieai/nux/releases/tag/nux-android-v0.17.0) (C-API ABI v5, zero legacy `.riv` engine code; `NuxAndroid.zip` reduced from 8.01 MB to 6.37 MB, `arm64-v8a/libnux_capi.so` reduced from 6.24 MB to 4.78 MB).
+- **Breaking standalone bundle format change (`PRMP` v35 → v36):** `NuxBundleManifest.MIN_SUPPORTED_PLAN_FORMAT` and `SUPPORTED_PLAN_FORMAT` enforce a strict `PRMP` v36 floor to match `nux-android-v0.17.0` (adding root `status-bar` and `home-bar` appearance fields to compiled components). Standalone `.nux` bundles built for `0.13.0` (`planFormat: 35`) or earlier pre-v36 plans are rejected by manifest and binary-header validation. Rebuild standalone bundles with a PRMP v36-compatible `nux` compiler (`0.17.0+`), re-sign signed bundles, and increment the bundle `version` when anti-rollback protection is enabled (since `NuxAntiRollbackStore` rejects modified manifests at the same version).
+- Removes legacy `.riv` import paths, retired ABI v4 C-API wrappers, and `.riv` fixtures in favor of zero-`.riv` empty-surface command views (`NXCB`).
+- Wires Primer root `status-bar` and `home-bar` appearance to Android `WindowInsetsControllerCompat` with modal edge-to-edge gating and inline stack ownership preservation.
+- Adds `pk_draft` staging preview keys, W25 `PreviewSession` redemption, `show_experience` push delivery, and fail-closed HTTP 410 handling.
+
+Nux Android 0.17.0
+
+Source: `a9f419961e97c3181dd49ce5e6e725c03d7400d9`
+C ABI runtime: `0.17.0@a9f419961e97c3181dd49ce5e6e725c03d7400d9`
+
+Pinned release cut:
+
+- Rust 1.94.1
+- Bazel 9.3.0 (`//crates/nux-capi:nux-capi__android__cdylib`)
+- Android NDK 29.0.14206865
+- Android API 23
+- ABIs: arm64-v8a, x86_64
+- Features: android-authored-wgsl, android-vulkan, machine, scripting
+- Luau bytecode versions: 3..=11
+
+Archive bytes: 6372235
+Expanded bytes: 11048259
+Archive SHA-256: `bd67c81f134f02d175e478088f8f9a8dcfe8ca475b56115f3e6ef0780cbb9b66`
+
 ## 0.13.0
 
 - Updates the embedded runtime from `nux-android-v0.13.0` to [nux-android-v0.16.0](https://github.com/nuxieai/nux/releases/tag/nux-android-v0.16.0).
