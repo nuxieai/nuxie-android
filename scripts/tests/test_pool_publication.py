@@ -44,6 +44,7 @@ class PoolPublicationTests(unittest.TestCase):
             with patch.object(sdk,'ROOT',Path(temporary)),patch.object(sdk,'source_identity',return_value=('a'*40,False)), \
                     patch.dict(sys.modules,{'pool':SimpleNamespace(dispatch=dispatch)}),patch.dict(os.environ,{'_NUXIE_POOL_NESTED':'0','NUXIE_CI_RUNNER_POLICY_VERSION':'0','NUXIE_HOMELAB':'1','NUXIE_EXECUTION':'pool'}):
                 self.assertEqual(sdk.pool_dispatch(args),9)
+            self.assertIn('--with-docs',dispatch.call_args.args[1])
             self.assertNotIn('--sign',dispatch.call_args.args[1])
             self.assertNotEqual(dispatch.call_args.kwargs['output'],args.output)
 

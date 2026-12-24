@@ -2,6 +2,9 @@
 """Deterministic packaging of directly compiled Android SDK outputs."""
 
 import argparse
+import json
+import subprocess
+import tempfile
 import io
 from pathlib import Path
 import zipfile
@@ -109,16 +112,25 @@ def main():
     native = commands.add_parser("native-aar")
     native.add_argument("--input", type=Path, required=True)
     native.add_argument("--output", type=Path, required=True)
-    directory = commands.add_parser("directory")
-    directory.add_argument("--input", type=Path, required=True)
-    directory.add_argument("--output", type=Path, required=True)
+    docs = commands.add_parser("docs")
+    docs.add_argument("--dokka", required=True)
+    docs.add_argument("--config", type=Path, required=True)
+    docs.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "aar":
         aar(args.base, args.lint, args.consumer_rules, args.shim, args.runtime, args.notices, args.output)
     elif args.command == "sources":
         sources(args.sources, args.output)
-    elif args.command == "directory":
-        entries = {path.relative_to(args.input).as_posix(): path.read_bytes() for path in args.input.rglob("*") if path.is_file()}
+    elif args.command == "docs":
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary) / "html"
+            config = Path(temporary) / "dokka.json"
+            settings = json.loads(args.config.read_text())
+            settings["outputDir"] = str(directory)
+            config.write_text(json.dumps(settings))
+            subprocess.run([args.dokka, str(config)], check=True)
+            entries = {path.relative_to(directory).as_posix(): path.read_bytes()
+                       for path in directory.rglob("*") if path.is_file()}
         if not entries.get("ai/nuxie/sdk/Nuxie.html"):
             raise ValueError("Dokka did not generate documentation for the public Nuxie API")
         write_zip(args.output, entries)

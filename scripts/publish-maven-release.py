@@ -50,6 +50,25 @@ def save(path, value, exclusive=False):
         temporary.replace(path)
 
 
+def verified_ci(head):
+    """Re-check the selected CI run at signing time. Missing proof costs time only."""
+    token = os.environ.get('BUILDKITE_API_TOKEN')
+    number = os.environ.get('NUXIE_ANDROID_CI_BUILD', '')
+    if (not token or os.environ.get('BUILDKITE_PIPELINE_SLUG') != 'nuxie-runtime-release'
+            or os.environ.get('BUILDKITE_BRANCH') != 'main' or not re.fullmatch(r'[1-9][0-9]{0,11}', number)):
+        return False
+    url = 'https://api.buildkite.com/v2/organizations/basis/pipelines/nuxie-android-ci/builds/' + number
+    req = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + token})
+    try:
+        with urllib.request.build_opener(NoRedirects).open(req, timeout=15) as response:
+            build = json.load(response)
+    except (OSError, ValueError):
+        return False
+    return (isinstance(build, dict) and build.get('state') == 'passed' and build.get('branch') == 'main'
+            and build.get('commit') == head and build.get('number') == int(number)
+            and not build.get('pull_request'))
+
+
 def prepare(version, public_key, fingerprint, directory):
     if os.environ.get('NUX_RUNTIME_USE_LOCAL') != '0':
         raise ValueError('Release preparation requires NUX_RUNTIME_USE_LOCAL=0 for the public pinned runtime')
@@ -57,11 +76,14 @@ def prepare(version, public_key, fingerprint, directory):
     if not os.environ.get('NUXIE_SIGNING_KEY'):
         raise ValueError('NUXIE_SIGNING_KEY is required for release preparation')
     directory.mkdir(parents=True, exist_ok=False)
-    commands = [
+    reuse = verified_ci(head)
+    checks = [
         [str(ROOT / 'scripts/bazel/sdk.sh'), 'test'],
         [str(ROOT / 'gradlew'), '--no-daemon', '--max-workers=2', ':nuxie-android:test', ':nuxie-android:apiCheck',
          ':nuxie-android:lint', ':nuxie-compose:test', ':nuxie-compose:apiCheck', ':nuxie-compose:lint',
          ':example-app:assembleDebug'],
+    ]
+    commands = ([] if reuse else checks) + [
         [str(ROOT / 'scripts/bazel/sdk.sh'), 'prepare', '--output', str(ROOT / 'build/maven-repository'),
          '--maven-version', version, '--sign'],
         [sys.executable, str(ROOT / 'scripts/test-maven-consumer.py'), '--version', version],
@@ -77,6 +99,8 @@ def prepare(version, public_key, fingerprint, directory):
     data = (directory / 'bundle.zip').read_bytes()
     manifest = {'version': version, 'sourceCommit': head, 'bundleSha256': hashlib.sha256(data).hexdigest(),
                 'signingFingerprint': fingerprint.upper(), 'checks': commands}
+    if reuse:
+        manifest['verifiedAndroidCiBuild'] = os.environ['NUXIE_ANDROID_CI_BUILD']
     save(directory / 'release.json', manifest, exclusive=True)
     print(f'Qualified release manifest: {directory / "release.json"}')
 

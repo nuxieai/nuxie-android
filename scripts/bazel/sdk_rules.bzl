@@ -102,14 +102,12 @@ sdk_aar = rule(
 
 def _docs_impl(ctx):
     output = ctx.actions.declare_file(ctx.label.name + ".jar")
-    directory = ctx.actions.declare_directory(ctx.label.name + "_html")
     config = ctx.actions.declare_file(ctx.label.name + ".json")
     jars = ctx.attr.sdk[JavaInfo].transitive_compile_time_jars.to_list()
     jars.append(get_android_sdk(ctx).android_jar)
     plugins = depset(transitive = [dep[JavaInfo].transitive_runtime_jars for dep in ctx.attr.plugins]).to_list()
     ctx.actions.write(config, json.encode({
         "moduleName": "Nuxie Android SDK",
-        "outputDir": directory.path,
         "offlineMode": True,
         "sourceSets": [{
             "sourceSetID": {"scopeId": "nuxie-android", "sourceSetName": "main"},
@@ -125,17 +123,13 @@ def _docs_impl(ctx):
         }],
         "pluginsClasspath": [file.path for file in plugins],
     }))
-    ctx.actions.run(
-        executable = ctx.attr._dokka[DefaultInfo].files_to_run,
-        arguments = [config.path],
-        inputs = ctx.files.srcs + jars + plugins + [config],
-        outputs = [directory],
-        mnemonic = "NuxieAndroidDocs",
-    )
+    # Only the deterministic jar crosses the action boundary. Dokka's HTML
+    # tree contains volatile files and must never become the packer's cache key.
     ctx.actions.run(
         executable = ctx.attr._packager[DefaultInfo].files_to_run,
-        arguments = ["directory", "--input", directory.path, "--output", output.path],
-        inputs = [directory],
+        tools = [ctx.attr._dokka[DefaultInfo].files_to_run],
+        arguments = ["docs", "--dokka", ctx.executable._dokka.path, "--config", config.path, "--output", output.path],
+        inputs = ctx.files.srcs + jars + plugins + [config],
         outputs = [output],
         mnemonic = "NuxieAndroidDocsJar",
     )

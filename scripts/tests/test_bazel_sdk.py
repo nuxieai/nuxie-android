@@ -397,6 +397,14 @@ class BazelSdkPackagingTests(unittest.TestCase):
                 patch.object(sdk, "bazel"), patch.object(sdk, "artifact", side_effect=inputs.__getitem__), \
                 patch.object(sdk, "verify_api"), patch.object(sdk, "verify_native"):
             sdk.prepare(args)
+            module = next(output.rglob("*.module"))
+            self.assertEqual(len(json.loads(module.read_text())["variants"]), 2)
+            self.assertFalse(list(output.rglob("*.jar")))
+            args.with_docs = True
+            sdk.prepare(args)
+            self.assertEqual(len(json.loads(module.read_text())["variants"]), 4)
+            self.assertEqual(len(list(output.rglob("*.jar"))), 2)
+            args.with_docs = False
             license_path = output / "licenses/LICENSE"
             previous = license_path.stat().st_mtime_ns
             sdk.prepare(args)
