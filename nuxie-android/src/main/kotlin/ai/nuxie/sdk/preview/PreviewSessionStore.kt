@@ -110,3 +110,60 @@ internal class PreviewSessionStore(
         const val LOG_TAG = "NuxiePreview"
     }
 }
+
+/**
+ * Atomic JSON store for cached `platform_runtime_identifier` scoped per `(apiKey, endpoint)`,
+ * intentionally persisted outside wiped preview caches so `NuxiePreviewMode.AUTOMATIC` can
+ * evaluate synchronously before restoring any persisted `PreviewSession`.
+ */
+internal class PreviewPlatformMetadataStore(
+    private val file: File,
+) {
+    private val lock = Any()
+
+    fun loadPlatformRuntimeIdentifier(): String? = synchronized(lock) {
+        if (!file.isFile) return@synchronized null
+        try {
+            val bytes = file.readBytes()
+            if (bytes.isEmpty()) return@synchronized null
+            val obj = SyncJsonCodec.parseObject(bytes)
+            SyncJsonCodec.optionalString(obj, "platform_runtime_identifier")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        } catch (error: Throwable) {
+            NuxieLog.w(LOG_TAG, "Could not decode cached platform metadata", error)
+            null
+        }
+    }
+
+    fun savePlatformRuntimeIdentifier(identifier: String?) = synchronized(lock) {
+        val normalized = identifier?.trim()?.takeIf { it.isNotEmpty() }
+        val existing = loadPlatformRuntimeIdentifier()
+        if (existing == normalized) return@synchronized
+        try {
+            if (normalized == null) {
+                if (file.exists()) {
+                    file.delete()
+                }
+                return@synchronized
+            }
+            file.parentFile?.mkdirs()
+            val obj = JsonObject(
+                mapOf("platform_runtime_identifier" to JsonPrimitive(normalized)),
+            )
+            val encoded = SyncJsonCodec.encodeToBytes(obj)
+            val tmp = File(file.parentFile, "${file.name}.${UUID.randomUUID()}.tmp")
+            tmp.writeBytes(encoded)
+            if (!tmp.renameTo(file)) {
+                file.writeBytes(encoded)
+                runCatching { tmp.delete() }
+            }
+        } catch (error: Throwable) {
+            NuxieLog.w(LOG_TAG, "Failed to persist cached platform metadata", error)
+        }
+    }
+
+    private companion object {
+        const val LOG_TAG = "NuxiePreview"
+    }
+}

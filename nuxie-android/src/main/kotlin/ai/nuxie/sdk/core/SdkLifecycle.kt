@@ -55,6 +55,11 @@ internal class SdkLifecycle<G : Any>(
 
     val graph: G? get() = synchronized(lock) { (state as? Running<G>)?.graph }
 
+    val isStopping: Boolean
+        get() = synchronized(lock) {
+            state is Stopping<*> || (state as? Starting<*>)?.stopRequested == true
+        }
+
     /** Build outside the lock; a shutdown during construction prevents publication. */
     fun install(create: () -> G, start: (G) -> Unit = {}): Boolean {
         val starting = synchronized(lock) {

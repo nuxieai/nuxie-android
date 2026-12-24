@@ -99,6 +99,7 @@ internal class SyncCoordinator(
     private val previewPushSeqProvider: (() -> Int?)? = null,
     private val onPreviewCommandMetadata: ((SyncPreviewCommandMetadata) -> Unit)? = null,
     private val onPreviewSessionEnded: ((PreviewSessionEndedReason, String?) -> Unit)? = null,
+    private val onPlatformRuntimeIdentifier: ((String?) -> Unit)? = null,
 ) {
     /** Default environment for `NuxPublication` manifests that omit `environment`. */
     val defaultPublicationEnvironment: String
@@ -1080,6 +1081,9 @@ internal class SyncCoordinator(
                 }
             }
             loop.totalAcknowledgedEvents += applied.acknowledgedEventCount
+            onPlatformRuntimeIdentifier?.invoke(
+                response.platformRuntimeIdentifier?.trim()?.takeIf { it.isNotEmpty() },
+            )
             response.previewMetadata?.let { onPreviewCommandMetadata?.invoke(it) }
             currentCoroutineContext().ensureActive()
 

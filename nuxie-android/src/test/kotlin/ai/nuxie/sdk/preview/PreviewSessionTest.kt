@@ -4,8 +4,10 @@ import ai.nuxie.sdk.AppAction
 import ai.nuxie.sdk.LogLevel
 import ai.nuxie.sdk.Nuxie
 import ai.nuxie.sdk.NuxieConfiguration
+import ai.nuxie.sdk.NuxieDeepLinkResult
 import ai.nuxie.sdk.NuxieEnvironment
 import ai.nuxie.sdk.NuxieListener
+import ai.nuxie.sdk.NuxiePreviewMode
 import ai.nuxie.sdk.NuxieRuntimeMode
 import ai.nuxie.sdk.billing.BillingClientAdapter
 import ai.nuxie.sdk.billing.BillingClientAdapterFactory
@@ -49,11 +51,15 @@ import com.android.billingclient.api.PurchasesResponseListener
 import com.android.billingclient.api.QueryProductDetailsParams
 import com.android.billingclient.api.QueryPurchasesParams
 import java.io.File
+import java.io.StringReader
 import java.net.URI
 import java.net.URL
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import org.xmlpull.v1.XmlPullParserFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -1347,6 +1353,394 @@ class PreviewSessionTest {
             coordinator.close()
             store.close()
         }
+    }
+
+    // MARK: - W46 Host-App QR Preview Links, Scheme Collector & Build Gating
+
+    @Test
+    fun canonicalParserFragmentPrecedencePlatformPathAndSecurityRejects() {
+        val fragPreferred = PreviewUrlParser.parse(
+            "https://acme.nuxie.app/nuxie-preview/plat_android_1?token=query_tok&exp=exp_q#token=frag_tok_1&exp=exp_frag_1",
+        )
+        assertEquals(ParsedPreviewLink("frag_tok_1", "exp_frag_1"), fragPreferred)
+
+        assertEquals(
+            ParsedPreviewLink("boot_abc.123_~-", "exp_paywall_2"),
+            PreviewUrlParser.parse("stillwater://nuxie-preview#token=boot_abc.123_~-&experience_id=exp_paywall_2"),
+        )
+        assertEquals(
+            ParsedPreviewLink("loose_tok_1", "exp_1"),
+            PreviewUrlParser.parse("https://acme.example.com/some/page?nuxie_preview_token=loose_tok_1&exp=exp_1"),
+        )
+        assertEquals(
+            ParsedPreviewLink("v1_tok", null),
+            PreviewUrlParser.parse("https://acme.nuxie.app/v1/preview/redeem#token=v1_tok"),
+        )
+        // Invalid `exp` is ignored while valid token still parses.
+        assertEquals(
+            ParsedPreviewLink("valid_tok", null),
+            PreviewUrlParser.parse("stillwater://nuxie-preview#token=valid_tok&exp=bad%20exp!"),
+        )
+
+        // Loose route MUST NOT hijack generic `token` when `nuxie_preview_token` is invalid/empty.
+        assertNull(PreviewUrlParser.parse("stillwater://login?token=accountToken#nuxie_preview_token="))
+        assertNull(PreviewUrlParser.parse("https://acme.example.com/auth?token=accountToken&nuxie_preview_token=bad%20token"))
+
+        // Reject userinfo, whitespace inside URL tokens, shell injection chars, blocked schemes.
+        assertNull(PreviewUrlParser.parse("https://evil@acme.nuxie.app/nuxie-preview/plat_1#token=tok_1"))
+        assertNull(PreviewUrlParser.parse("stillwater://user:pass@nuxie-preview?token=tok_1"))
+        assertNull(PreviewUrlParser.parse("stillwater://nuxie-preview?token=%20tok_1%20"))
+        assertNull(PreviewUrlParser.parse("stillwater://nuxie-preview?token=tok;rm-rf"))
+        assertNull(PreviewUrlParser.parse("https://acme.nuxie.app/nuxie-preview/plat_1/extra#token=tok_1"))
+        assertNull(PreviewUrlParser.parse("intent://nuxie-preview?token=tok_1"))
+        assertNull(PreviewUrlParser.parse("android-app://nuxie-preview?token=tok_1"))
+        assertNull(PreviewUrlParser.parse("file:///nuxie-preview?token=tok_1"))
+    }
+
+    @Test
+    fun manifestXmlSchemeCollectorExtractsBrowsableViewSchemesFiltersOAuthAndHeaderOmittedInPreview() = runBlocking {
+        val manifestXml = """
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.acme.stillwater">
+              <application>
+                <activity android:name=".MainActivity">
+                  <intent-filter>
+                    <action android:name="android.intent.action.VIEW" />
+                    <category android:name="android.intent.category.DEFAULT" />
+                    <category android:name="android.intent.category.BROWSABLE" />
+                    <data android:scheme="Stillwater" android:host="nuxie-preview" />
+                    <data android:scheme="fb123456789" />
+                    <data android:scheme="com.googleusercontent.apps.999-abc" />
+                    <data android:scheme="https" />
+                    <data android:scheme="nuxie-preview" />
+                    <data android:scheme="${'$'}{unresolvedPlaceholder}" />
+                    <data android:scheme="@12345" />
+                  </intent-filter>
+                  <intent-filter>
+                    <!-- Missing CATEGORY_BROWSABLE -> ignored -->
+                    <action android:name="android.intent.action.VIEW" />
+                    <data android:scheme="nonbrowsable" />
+                  </intent-filter>
+                </activity>
+                <activity-alias android:name=".AliasActivity" android:targetActivity=".MainActivity">
+                  <intent-filter>
+                    <action android:name="android.intent.action.VIEW" />
+                    <category android:name="android.intent.category.BROWSABLE" />
+                    <data android:scheme="stillwater-qa" />
+                  </intent-filter>
+                </activity-alias>
+              </application>
+            </manifest>
+        """.trimIndent()
+
+        val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }
+        val parser = factory.newPullParser()
+        parser.setInput(StringReader(manifestXml))
+        val raw = PreviewUrlSchemeCollector.collectSchemesFromXmlParser(parser) { resId ->
+            if (resId == 12345) "stillwater-res" else null
+        }
+        val filtered = PreviewUrlSchemeCollector.filterSchemes(raw + listOf("stillwater", "db-999", "branchio"))
+        assertEquals(listOf("stillwater", "stillwater-qa", "stillwater-res"), filtered)
+
+        // Cap at 8 sorted schemes.
+        val many = PreviewUrlSchemeCollector.filterSchemes((1..12).map { "scheme-%02d".format(it) })
+        assertEquals(8, many.size)
+        assertEquals("scheme-01", many.first())
+        assertEquals("scheme-08", many.last())
+
+        // Verify X-Nuxie-URL-Schemes is attached on non-preview /v1/sync and omitted on preview /v1/sync.
+        val transport = FakeTransport { req ->
+            when (req.url.path) {
+                "/v1/preview/redeem" -> HttpTransport.Response(
+                    200,
+                    """{"session_token":"pst_hdr","session_id":"ps_hdr","draft_id":"drf_1","pin_mode":"follow_head","build_id":"bld_1","state_generation":1,"clock_offset_secs":0,"expires_at":"2099-01-01T00:00:00Z","push_seq":0}""".encodeToByteArray(),
+                )
+                "/v1/sync" -> HttpTransport.Response(200, syncResponseJson(req, revision = 1L).encodeToByteArray())
+                else -> FakeTransport.defaultSyncResponse(req)
+            }
+        }
+        val storage = temporary.newFolder("scheme-hdr")
+        val config = testConfig(apiKey = "pk_live_scheme_hdr", storageDir = storage)
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            transport = transport,
+            debugBuild = true,
+            detectedUrlSchemesHeader = "stillwater,stillwater-qa",
+            disableDefaultNuxRunner = true,
+        )
+        Nuxie.setup(RuntimeEnvironment.getApplication(), config)
+        Nuxie.syncForTesting()
+        val prodSync = transport.requests.last { it.url.path == "/v1/sync" }
+        assertEquals("stillwater,stillwater-qa", prodSync.headers[PreviewHeaders.URL_SCHEMES])
+
+        transport.requests.clear()
+        Nuxie.startPreviewSession("boot_hdr")
+        val previewSync = transport.requests.last { it.url.path == "/v1/sync" }
+        assertEquals("pst_hdr", previewSync.headers[PreviewHeaders.SESSION])
+        assertNull(previewSync.headers[PreviewHeaders.URL_SCHEMES])
+    }
+
+    @Test
+    fun handleIntentSyncBuffersBeforeSetupDrainsWithExpAndClearsOnShutdown() = runBlocking {
+        val transport = FakeTransport { req ->
+            when (req.url.path) {
+                "/v1/preview/redeem" -> {
+                    val body = Json.parseToJsonElement(req.body!!.decodeToString()).jsonObject
+                    val tok = body["bootstrap_token"]!!.jsonPrimitive.content
+                    HttpTransport.Response(
+                        200,
+                        """{"session_token":"pst_cold","session_id":"ps_cold_$tok","draft_id":"drf_cold","pin_mode":"follow_head","build_id":"bld_1","state_generation":1,"clock_offset_secs":0,"expires_at":"2099-01-01T00:00:00Z","initial_experience_id":null,"push_seq":0}""".encodeToByteArray(),
+                    )
+                }
+                "/v1/sync" -> HttpTransport.Response(200, syncResponseJson(req, revision = 1L).encodeToByteArray())
+                else -> FakeTransport.defaultSyncResponse(req)
+            }
+        }
+
+        // Unrelated intent returns false without buffering.
+        assertFalse(Nuxie.handleIntentSync(Intent(Intent.ACTION_VIEW, Uri.parse("stillwater://settings"))))
+
+        // Buffer two preview intents before setup -> last-write-wins, cleared by shutdown().
+        assertTrue(Nuxie.handleIntentSync(Intent(Intent.ACTION_VIEW, Uri.parse("stillwater://nuxie-preview#token=stale_first"))))
+        Nuxie.shutdownAndAwait()
+
+        // Buffer real cold-start link with `#token` + `&exp`.
+        assertTrue(
+            Nuxie.handleIntentSync(
+                Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse("https://acme.nuxie.app/nuxie-preview/plat_and_1#token=cold_final&exp=exp_url_1"),
+                ),
+            ),
+        )
+
+        val storage = temporary.newFolder("cold-start")
+        val config = testConfig(apiKey = "pk_live_cold_start", storageDir = storage)
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            transport = transport,
+            debugBuild = true,
+            disableDefaultNuxRunner = true,
+        )
+        Nuxie.setup(RuntimeEnvironment.getApplication(), config)
+        Nuxie.awaitPendingDeepLinkForTesting()
+
+        assertEquals(NuxieRuntimeMode.PREVIEW_SESSION, Nuxie.runtimeMode)
+        val active = Nuxie.activePreviewSession
+        assertNotNull(active)
+        assertEquals("ps_cold_cold_final", active?.sessionId)
+        assertEquals("exp_url_1", active?.initialExperienceId)
+    }
+
+    @Test
+    fun previewModeDisabledAndEnabledWithConfirmationDialog() = runBlocking {
+        val confirmCalls = AtomicInteger(0)
+        val shouldConfirm = AtomicBoolean(false)
+        val transport = FakeTransport { req ->
+            when (req.url.path) {
+                "/v1/preview/redeem" -> HttpTransport.Response(
+                    200,
+                    """{"session_token":"pst_en","session_id":"ps_en","draft_id":"drf_1","pin_mode":"follow_head","build_id":"bld_1","state_generation":1,"clock_offset_secs":0,"expires_at":"2099-01-01T00:00:00Z","push_seq":0}""".encodeToByteArray(),
+                )
+                "/v1/sync" -> HttpTransport.Response(200, syncResponseJson(req, revision = 1L).encodeToByteArray())
+                else -> FakeTransport.defaultSyncResponse(req)
+            }
+        }
+
+        // 1. DISABLED drops links silently, returns false from canHandlePreviewUrl & handleDeepLinkSync, throws on startPreviewSession.
+        val disabledStorage = temporary.newFolder("disabled-mode")
+        val disabledConfig = testConfig(apiKey = "pk_live_disabled", storageDir = disabledStorage) {
+            previewMode = NuxiePreviewMode.DISABLED
+        }
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            transport = transport,
+            debugBuild = true,
+            disableDefaultNuxRunner = true,
+        )
+        Nuxie.setup(RuntimeEnvironment.getApplication(), disabledConfig)
+        val link = "stillwater://nuxie-preview#token=boot_disabled"
+        assertFalse(Nuxie.canHandlePreviewUrl(link))
+        assertFalse(Nuxie.handleDeepLinkSync(link))
+        assertNull(Nuxie.handleDeepLink(link))
+        assertNull(Nuxie.handlePreviewUrl(link))
+        try {
+            Nuxie.startPreviewSession("boot_disabled")
+            fail("Expected PreviewDisabledInBuild")
+        } catch (_: PreviewSessionException.PreviewDisabledInBuild) {
+            // expected
+        }
+        assertEquals(0, transport.requests.size)
+        Nuxie.shutdownAndAwait()
+
+        // 2. ENABLED on non-debuggable build requires Layer 2 confirmation dialog.
+        val enabledStorage = temporary.newFolder("enabled-mode")
+        val enabledConfig = testConfig(apiKey = "pk_live_enabled", storageDir = enabledStorage) {
+            previewMode = NuxiePreviewMode.ENABLED
+        }
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            transport = transport,
+            debugBuild = false,
+            packageName = "com.acme.app",
+            confirmPreviewSession = {
+                confirmCalls.incrementAndGet()
+                shouldConfirm.get()
+            },
+            disableDefaultNuxRunner = true,
+        )
+        Nuxie.setup(RuntimeEnvironment.getApplication(), enabledConfig)
+
+        shouldConfirm.set(false)
+        assertNull(Nuxie.handleDeepLink("stillwater://nuxie-preview#token=boot_confirm"))
+        assertEquals(1, confirmCalls.get())
+        assertEquals(0, transport.requests.size)
+
+        try {
+            Nuxie.startPreviewSession("boot_confirm")
+            fail("Expected UserCancelled")
+        } catch (_: PreviewSessionException.UserCancelled) {
+            // expected
+        }
+        assertEquals(2, confirmCalls.get())
+        assertEquals(0, transport.requests.size)
+
+        shouldConfirm.set(true)
+        val result = Nuxie.handleDeepLink("stillwater://nuxie-preview#token=boot_confirm")
+        assertTrue(result is NuxieDeepLinkResult.Preview)
+        assertEquals("ps_en", (result as NuxieDeepLinkResult.Preview).session.sessionId)
+        assertEquals(3, confirmCalls.get())
+        assertEquals(1, transport.requests.count { it.url.path == "/v1/preview/redeem" })
+    }
+
+    @Test
+    fun automaticModeFreshInstallWaitsForSyncClearsStaleIdentifierAndWipesOnPlayStoreUpgrade() = runBlocking {
+        val serverPlatformId = AtomicReference<String?>(null)
+        val confirmCalls = AtomicInteger(0)
+        val transport = FakeTransport { req ->
+            when (req.url.path) {
+                "/v1/sync" -> {
+                    val hasPreview = req.headers[PreviewHeaders.SESSION] != null
+                    val idField = serverPlatformId.get()?.let { "\"$it\"" } ?: "null"
+                    val accessJson = if (hasPreview) {
+                        """{"draft_only":{"ends":null,"changed":"2026-01-01T00:00:00Z"}}"""
+                    } else {
+                        """{"prod_only":{"ends":null,"changed":"2026-01-01T00:00:00Z"}}"""
+                    }
+                    val body = Json.parseToJsonElement(req.body!!.decodeToString()).jsonObject
+                    val personId = body["person"]?.jsonObject?.get("id")?.jsonPrimitive?.content ?: "anon_1"
+                    HttpTransport.Response(
+                        200,
+                        """{"taken":0,"now":"2026-01-01T00:00:00Z","id":"$personId","heard":"2026-01-01T00:00:00Z","revision":1,"platform_runtime_identifier":$idField,"facts":{"revision":1,"properties":{},"access":$accessJson,"assignments":{}}}""".encodeToByteArray(),
+                    )
+                }
+                "/v1/preview/redeem" -> HttpTransport.Response(
+                    200,
+                    """{"session_token":"pst_qa","session_id":"ps_qa","draft_id":"drf_qa","pin_mode":"follow_head","build_id":"bld_1","state_generation":1,"clock_offset_secs":0,"expires_at":"2099-01-01T00:00:00Z","push_seq":0}""".encodeToByteArray(),
+                )
+                else -> FakeTransport.defaultSyncResponse(req)
+            }
+        }
+
+        // Case A: Fresh install, server returns null -> fail closed (sync fires, 0 redeems, 0 prompts).
+        serverPlatformId.set(null)
+        Nuxie.handleDeepLinkSync("stillwater://nuxie-preview#token=boot_null")
+        val storageA = temporary.newFolder("fresh-null")
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            transport = transport,
+            debugBuild = false,
+            packageName = "com.acme.app",
+            confirmPreviewSession = { confirmCalls.incrementAndGet(); true },
+            disableDefaultNuxRunner = true,
+        )
+        Nuxie.setup(RuntimeEnvironment.getApplication(), testConfig("pk_live_fresh_a", storageA))
+        Nuxie.awaitPendingDeepLinkForTesting()
+        assertEquals(NuxieRuntimeMode.PRODUCTION, Nuxie.runtimeMode)
+        assertEquals(1, transport.requests.count { it.url.path == "/v1/sync" })
+        assertEquals(0, transport.requests.count { it.url.path == "/v1/preview/redeem" })
+        assertEquals(0, confirmCalls.get())
+        Nuxie.shutdownAndAwait()
+
+        // Case B: Fresh install, Play Store build package matches platform_runtime_identifier -> fail closed!
+        transport.requests.clear()
+        serverPlatformId.set("com.acme.app")
+        Nuxie.handleDeepLinkSync("stillwater://nuxie-preview#token=boot_match")
+        val storageB = temporary.newFolder("fresh-match")
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            transport = transport,
+            debugBuild = false,
+            packageName = "com.acme.app",
+            confirmPreviewSession = { confirmCalls.incrementAndGet(); true },
+            disableDefaultNuxRunner = true,
+        )
+        Nuxie.setup(RuntimeEnvironment.getApplication(), testConfig("pk_live_fresh_b", storageB))
+        Nuxie.awaitPendingDeepLinkForTesting()
+        assertEquals(NuxieRuntimeMode.PRODUCTION, Nuxie.runtimeMode)
+        assertEquals(0, transport.requests.count { it.url.path == "/v1/preview/redeem" })
+        assertEquals(0, confirmCalls.get())
+        Nuxie.shutdownAndAwait()
+
+        // Case C: Fresh install, QA package (`com.acme.app.qa`) differs from synced production (`com.acme.app`) ->
+        // sync fires FIRST, then confirmation dialog runs, then redeem succeeds!
+        transport.requests.clear()
+        serverPlatformId.set("com.acme.app")
+        Nuxie.handleDeepLinkSync("stillwater://nuxie-preview#token=boot_qa")
+        val storageC = temporary.newFolder("fresh-qa")
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            transport = transport,
+            debugBuild = false,
+            packageName = "com.acme.app.qa",
+            confirmPreviewSession = { confirmCalls.incrementAndGet(); true },
+            disableDefaultNuxRunner = true,
+        )
+        Nuxie.setup(RuntimeEnvironment.getApplication(), testConfig("pk_live_fresh_c", storageC))
+        Nuxie.awaitPendingDeepLinkForTesting()
+        assertEquals(NuxieRuntimeMode.PREVIEW_SESSION, Nuxie.runtimeMode)
+        assertEquals(1, confirmCalls.get())
+        val paths = transport.requests.map { it.url.path }
+        assertTrue(paths.indexOf("/v1/sync") < paths.indexOf("/v1/preview/redeem"))
+
+        // Exit preview, then server omits platform_runtime_identifier -> stale cached identifier cleared!
+        Nuxie.exitPreviewSession()
+        serverPlatformId.set(null)
+        Nuxie.syncForTesting()
+        transport.requests.clear()
+        assertNull(Nuxie.handleDeepLink("stillwater://nuxie-preview#token=boot_after_clear"))
+        assertEquals(0, transport.requests.count { it.url.path == "/v1/preview/redeem" })
+        Nuxie.shutdownAndAwait()
+
+        // Case D: In-place upgrade from debuggable build (with persisted ps:* session + prod_only cache)
+        // to Play Store release build (same packageName, non-debuggable) wipes preview state with 0 preview requests!
+        transport.requests.clear()
+        serverPlatformId.set("com.acme.app")
+        val storageD = temporary.newFolder("upgrade-wipe")
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            transport = transport,
+            debugBuild = true,
+            packageName = "com.acme.app",
+            disableDefaultNuxRunner = true,
+        )
+        Nuxie.setup(RuntimeEnvironment.getApplication(), testConfig("pk_live_upgrade", storageD))
+        assertTrue(Nuxie.hasFeature("prod_only").allowed)
+        Nuxie.startPreviewSession("boot_upgrade")
+        assertTrue(Nuxie.hasFeature("draft_only").allowed)
+        val previewFile = NuxInstall.previewSessionFile(storageD, "pk_live_upgrade", URL("https://device.nuxie.test"))
+        assertTrue(previewFile.exists())
+        Nuxie.shutdownAndAwait()
+
+        transport.requests.clear()
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            transport = transport,
+            debugBuild = false,
+            packageName = "com.acme.app",
+            disableDefaultNuxRunner = true,
+        )
+        Nuxie.setup(RuntimeEnvironment.getApplication(), testConfig("pk_live_upgrade", storageD))
+        assertEquals(NuxieRuntimeMode.PRODUCTION, Nuxie.runtimeMode)
+        assertEquals(PreviewSessionState.Inactive, Nuxie.previewSessionState.value)
+        assertFalse("Persisted preview state file must be wiped on release upgrade", previewFile.exists())
+        assertEquals(
+            "Zero preview requests may fire after upgrade to release build",
+            0,
+            transport.requests.count { it.headers[PreviewHeaders.SESSION] != null },
+        )
+        assertTrue("Production cache must hydrate intact after upgrade wipe", Nuxie.features.isAllowed("prod_only"))
+        assertFalse("Wiped preview state must never leak into Production", Nuxie.features.isAllowed("draft_only"))
     }
 
     private suspend fun awaitCondition(

@@ -3,6 +3,7 @@ package ai.nuxie.sdk.core
 import ai.nuxie.nux.NuxHapticAdapter
 import ai.nuxie.sdk.LogLevel
 import ai.nuxie.sdk.NuxieEnvironment
+import ai.nuxie.sdk.NuxiePreviewMode
 import ai.nuxie.sdk.NuxieRuntimeMode
 import ai.nuxie.sdk.billing.AndroidTestStoreChoices
 import ai.nuxie.sdk.billing.BillingClientAdapterFactory
@@ -48,10 +49,12 @@ import ai.nuxie.sdk.nux.NuxieStoreService
 import ai.nuxie.sdk.nux.NuxieTrackService
 import ai.nuxie.sdk.preview.AndroidPreviewOverlayHost
 import ai.nuxie.sdk.preview.AndroidPreviewPurchaseConfirmer
+import ai.nuxie.sdk.preview.ParsedPreviewLink
 import ai.nuxie.sdk.preview.PersistedPreviewSession
 import ai.nuxie.sdk.preview.PreviewHeaderState
 import ai.nuxie.sdk.preview.PreviewHeartbeatResponse
 import ai.nuxie.sdk.preview.PreviewOverlayHost
+import ai.nuxie.sdk.preview.PreviewPlatformMetadataStore
 import ai.nuxie.sdk.preview.PreviewPurchaseConfirmer
 import ai.nuxie.sdk.preview.PreviewPurchaseHandler
 import ai.nuxie.sdk.preview.PreviewRedeemRequest
@@ -64,6 +67,7 @@ import ai.nuxie.sdk.preview.PreviewSessionStore
 import ai.nuxie.sdk.preview.PreviewSimulatedPurchaseOutcome
 import ai.nuxie.sdk.preview.PreviewSimulatedPurchaseStore
 import ai.nuxie.sdk.preview.PreviewUrlParser
+import ai.nuxie.sdk.preview.PreviewUrlSchemeCollector
 import ai.nuxie.sdk.preview.SyncPreviewCommandMetadata
 import ai.nuxie.sdk.runtime.NuxieSharedVulkanRenderer
 import ai.nuxie.sdk.runtime.VkPipelineCacheStore
@@ -131,6 +135,8 @@ internal class NuxieCore(
     val hapticsEnabled: Boolean = true,
     val hapticAdapter: NuxHapticAdapter? = null,
     val previewOverlayEnabled: Boolean = true,
+    val previewMode: NuxiePreviewMode = NuxiePreviewMode.AUTOMATIC,
+    val previewUrlScheme: String? = null,
     apiEndpointOverride: URL? = null,
     webApiEndpointOverride: URL? = null,
     customStoragePath: File? = null,
@@ -176,6 +182,9 @@ internal class NuxieCore(
         val nuxExperiences: NuxExperienceRunner? = null,
         val disableDefaultNuxRunner: Boolean = false,
         val debugBuild: Boolean? = null,
+        val packageName: String? = null,
+        val detectedUrlSchemesHeader: String? = null,
+        val confirmPreviewSession: (suspend () -> Boolean)? = null,
         val sharedVulkanRenderer: NuxieSharedVulkanRenderer? = null,
         val previewPurchaseConfirmer: PreviewPurchaseConfirmer? = null,
         val previewOverlayHost: PreviewOverlayHost? = null,
@@ -242,6 +251,14 @@ internal class NuxieCore(
     private val previewSessionStore = PreviewSessionStore(
         NuxInstall.previewSessionFile(storageBase, apiKey, apiEndpoint),
     )
+    private val platformMetadataStore = PreviewPlatformMetadataStore(
+        NuxInstall.previewPlatformMetadataFile(storageBase, apiKey, apiEndpoint),
+    )
+    private val runningPackageName: String? = overrides.packageName?.trim()?.takeIf { it.isNotEmpty() }
+        ?: appContext.packageName?.trim()?.takeIf { it.isNotEmpty() }
+    private val confirmPreviewSessionOverride: (suspend () -> Boolean)? = overrides.confirmPreviewSession
+    private val detectedUrlSchemesHeader: String? = overrides.detectedUrlSchemesHeader
+        ?: PreviewUrlSchemeCollector.collectHeaderValue(appContext, previewUrlScheme)
     private val previewHeartbeatIntervalMillis: Long =
         maxOf(50L, overrides.previewHeartbeatIntervalMillis ?: DEFAULT_PREVIEW_HEARTBEAT_INTERVAL_MILLIS)
     private val previewDeviceNameProvider: () -> String? =
@@ -316,6 +333,7 @@ internal class NuxieCore(
         transport = transport,
         nowMillis = nowMillis,
         previewHeaderProvider = ::previewHeaderState,
+        detectedUrlSchemesHeader = detectedUrlSchemesHeader,
     )
 
     val webFunnelApi: WebFunnelApiClient = overrides.webFunnelApi ?: WebFunnelApi(
@@ -335,6 +353,7 @@ internal class NuxieCore(
         config = syncCoordinatorConfig,
         nowMillis = nowMillis,
         startupMetrics = startupMetrics,
+        onPlatformRuntimeIdentifier = platformMetadataStore::savePlatformRuntimeIdentifier,
     ).also { coordinator -> construction?.onFailure { coordinator.close() } }
 
     private var previewSyncCoordinator: SyncCoordinator? = previewSyncStore?.let { store ->
@@ -925,39 +944,46 @@ internal class NuxieCore(
 
     // MARK: - Preview Session Lifecycle (`W25` / `W28`)
 
-    internal fun previewHeaderState(): PreviewHeaderState = synchronized(previewLock) {
-        val current = persistedPreview ?: return@synchronized PreviewHeaderState.None
-        if (current.endedReason != null) {
-            return@synchronized PreviewHeaderState.BlockedEnded(
-                reason = current.endedReason,
-                rawReason = current.endedRawReason,
-            )
+    internal fun previewHeaderState(): PreviewHeaderState {
+        var newlyExpiredEndedState: PreviewSessionState.Ended? = null
+        val result = synchronized(previewLock) {
+            val current = persistedPreview ?: return@synchronized PreviewHeaderState.None
+            if (current.endedReason != null) {
+                return@synchronized PreviewHeaderState.BlockedEnded(
+                    reason = current.endedReason,
+                    rawReason = current.endedRawReason,
+                )
+            }
+            if (current.session.expiresAtMillis <= nowMillis()) {
+                val expired = current.copy(
+                    endedReason = PreviewSessionEndedReason.EXPIRED,
+                    endedRawReason = PreviewSessionEndedReason.EXPIRED.wireValue,
+                )
+                persistedPreview = expired
+                previewSessionStore.save(expired)
+                val endedState = PreviewSessionState.Ended(
+                    session = expired.session,
+                    reason = PreviewSessionEndedReason.EXPIRED,
+                    rawReason = PreviewSessionEndedReason.EXPIRED.wireValue,
+                )
+                _previewSessionState.value = endedState
+                newlyExpiredEndedState = endedState
+                return@synchronized PreviewHeaderState.BlockedEnded(
+                    reason = PreviewSessionEndedReason.EXPIRED,
+                    rawReason = PreviewSessionEndedReason.EXPIRED.wireValue,
+                )
+            }
+            PreviewHeaderState.Active(current.sessionToken)
         }
-        if (current.session.expiresAtMillis <= nowMillis()) {
-            val expired = current.copy(
-                endedReason = PreviewSessionEndedReason.EXPIRED,
-                endedRawReason = PreviewSessionEndedReason.EXPIRED.wireValue,
-            )
-            persistedPreview = expired
-            previewSessionStore.save(expired)
-            val endedState = PreviewSessionState.Ended(
-                session = expired.session,
-                reason = PreviewSessionEndedReason.EXPIRED,
-                rawReason = PreviewSessionEndedReason.EXPIRED.wireValue,
-            )
-            _previewSessionState.value = endedState
+        newlyExpiredEndedState?.let { endedState ->
+            onPreviewSessionStateChanged(endedState)
             scope.launch {
                 stopPreviewHeartbeatLoop()
                 activeSyncCoordinator.stopForeground()
                 previewOverlayHost.render(endedState)
-                onPreviewSessionStateChanged(endedState)
             }
-            return@synchronized PreviewHeaderState.BlockedEnded(
-                reason = PreviewSessionEndedReason.EXPIRED,
-                rawReason = PreviewSessionEndedReason.EXPIRED.wireValue,
-            )
         }
-        PreviewHeaderState.Active(current.sessionToken)
+        return result
     }
 
     private fun currentPreviewPushSeq(): Int? = synchronized(previewLock) {
@@ -967,8 +993,64 @@ internal class NuxieCore(
 
     private fun isPreviewEnded(): Boolean = _previewSessionState.value is PreviewSessionState.Ended
 
+    private fun evaluatePreviewModeForRestoration(): Boolean = when (previewMode) {
+        NuxiePreviewMode.DISABLED -> false
+        NuxiePreviewMode.ENABLED -> true
+        NuxiePreviewMode.AUTOMATIC -> {
+            if (isDebuggableApp) {
+                true
+            } else {
+                val runningId = runningPackageName
+                val cachedProdId = platformMetadataStore.loadPlatformRuntimeIdentifier()
+                !runningId.isNullOrEmpty() && !cachedProdId.isNullOrEmpty() && cachedProdId != runningId
+            }
+        }
+    }
+
+    private sealed class PreviewAccessDecision {
+        data object Disallowed : PreviewAccessDecision()
+        data class Allowed(val requiresConfirmation: Boolean) : PreviewAccessDecision()
+    }
+
+    private suspend fun evaluatePreviewAccessForIncomingLink(): PreviewAccessDecision = when (previewMode) {
+        NuxiePreviewMode.DISABLED -> PreviewAccessDecision.Disallowed
+        NuxiePreviewMode.ENABLED -> PreviewAccessDecision.Allowed(requiresConfirmation = !isDebuggableApp)
+        NuxiePreviewMode.AUTOMATIC -> {
+            if (isDebuggableApp) {
+                PreviewAccessDecision.Allowed(requiresConfirmation = false)
+            } else {
+                val runningId = runningPackageName
+                if (runningId.isNullOrEmpty()) {
+                    PreviewAccessDecision.Disallowed
+                } else {
+                    var cachedProdId = platformMetadataStore.loadPlatformRuntimeIdentifier()
+                    if (cachedProdId == null && _previewSessionState.value is PreviewSessionState.Inactive) {
+                        runCatching { baseSyncCoordinator.sync() }
+                        cachedProdId = platformMetadataStore.loadPlatformRuntimeIdentifier()
+                    }
+                    if (!cachedProdId.isNullOrEmpty() && cachedProdId != runningId) {
+                        PreviewAccessDecision.Allowed(requiresConfirmation = true)
+                    } else {
+                        PreviewAccessDecision.Disallowed
+                    }
+                }
+            }
+        }
+    }
+
     private fun hydrateInitialPersistedPreview(): PersistedPreviewSession? {
         val loaded = previewSessionStore.load() ?: return null
+        if (!evaluatePreviewModeForRestoration()) {
+            Log.d(
+                LOG_TAG,
+                "Clearing persisted preview session because previewMode disallows previews in this build",
+            )
+            previewSessionStore.clear()
+            runCatching {
+                NuxInstall.previewSessionsBaseDirectory(storageBase, apiKey, apiEndpoint).deleteRecursively()
+            }
+            return null
+        }
         if (!loaded.isEnded && loaded.session.expiresAtMillis <= nowMillis()) {
             val expired = loaded.copy(
                 endedReason = PreviewSessionEndedReason.EXPIRED,
@@ -1242,6 +1324,21 @@ internal class NuxieCore(
     }
 
     /**
+     * Handles an incoming parsed preview deep link, dropping silently (`null`) when
+     * `previewMode` disallows previews in this build or when the user cancels the Layer 2
+     * confirmation dialog (`Spec 7 §4`).
+     */
+    suspend fun handlePreviewLink(
+        parsed: ParsedPreviewLink,
+        deviceName: String? = null,
+    ): PreviewSession? = redeemPreviewLink(
+        token = parsed.bootstrapToken,
+        explicitExperienceId = parsed.experienceId,
+        deviceName = deviceName,
+        dropSilentlyIfDisallowed = true,
+    )
+
+    /**
      * Redeems a `PreviewSession` bootstrap token (or preview deep-link URL) via
      * `POST /v1/preview/redeem`, switches the SDK into an isolated `ps:*` storage plane,
      * attaches `X-Nuxie-Preview-Session` to all subsequent requests, and presents any initial or
@@ -1251,7 +1348,7 @@ internal class NuxieCore(
         bootstrapTokenOrUrl: String,
         deviceName: String? = null,
         requestedExperienceId: String? = null,
-    ): PreviewSession = previewTransitionMutex.withLock {
+    ): PreviewSession {
         val trimmedInput = bootstrapTokenOrUrl.trim()
         val parsedLink = if (trimmedInput.contains("://")) {
             PreviewUrlParser.parse(trimmedInput)
@@ -1267,6 +1364,49 @@ internal class NuxieCore(
             )
         val explicitExperienceId = requestedExperienceId?.trim()?.takeIf { it.isNotEmpty() }
             ?: parsedLink?.experienceId
+        return redeemPreviewLink(
+            token = token,
+            explicitExperienceId = explicitExperienceId,
+            deviceName = deviceName,
+            dropSilentlyIfDisallowed = false,
+        ) ?: throw PreviewSessionException.PreviewDisabledInBuild()
+    }
+
+    private suspend fun redeemPreviewLink(
+        token: String,
+        explicitExperienceId: String?,
+        deviceName: String?,
+        dropSilentlyIfDisallowed: Boolean,
+    ): PreviewSession? = previewTransitionMutex.withLock {
+        if (stopped.get()) {
+            if (dropSilentlyIfDisallowed) return@withLock null
+            throw IllegalStateException("Nuxie SDK is shutting down.")
+        }
+
+        when (val decision = evaluatePreviewAccessForIncomingLink()) {
+            PreviewAccessDecision.Disallowed -> {
+                Log.d(LOG_TAG, "Dropping preview request because previewMode disallows previews in this build")
+                if (dropSilentlyIfDisallowed) return@withLock null
+                throw PreviewSessionException.PreviewDisabledInBuild()
+            }
+            is PreviewAccessDecision.Allowed -> {
+                if (decision.requiresConfirmation) {
+                    val confirmed = confirmPreviewSessionOverride?.invoke()
+                        ?: previewOverlayHost.confirmEnterPreviewMode()
+                    if (!confirmed) {
+                        Log.d(LOG_TAG, "User cancelled entering Nuxie preview mode")
+                        if (dropSilentlyIfDisallowed) return@withLock null
+                        throw PreviewSessionException.UserCancelled()
+                    }
+                }
+            }
+        }
+
+        if (stopped.get()) {
+            if (dropSilentlyIfDisallowed) return@withLock null
+            throw IllegalStateException("Nuxie SDK is shutting down.")
+        }
+
         val sanitizedDeviceName = PreviewUrlParser.sanitizeDeviceName(
             deviceName ?: previewDeviceNameProvider(),
         )
@@ -1284,6 +1424,11 @@ internal class NuxieCore(
             throw mapPreviewApiError(error)
         }
 
+        if (stopped.get()) {
+            if (dropSilentlyIfDisallowed) return@withLock null
+            throw IllegalStateException("Nuxie SDK is shutting down.")
+        }
+
         val session = redeemed.session
         val initialPushCommand = if (session.pushSeq > 0 && !session.lastPushedExperienceId.isNullOrEmpty()) {
             session.lastPushedExperienceId to session.pushSeq
@@ -1295,9 +1440,14 @@ internal class NuxieCore(
         } else {
             null
         }
+        val effectiveSession = if (session.initialExperienceId == null && !explicitExperienceId.isNullOrEmpty()) {
+            session.copy(initialExperienceId = explicitExperienceId)
+        } else {
+            session
+        }
         val initialRecord = PersistedPreviewSession(
             sessionToken = redeemed.sessionToken,
-            session = session,
+            session = effectiveSession,
             lastHandledPushSeq = initialPushCommand?.second ?: 0,
             initialExperiencePresented = initialTargetExperience != null || initialPushCommand != null,
         )
@@ -1332,7 +1482,7 @@ internal class NuxieCore(
                 dispatchPreviewExperience(initialTargetExperience, 0)
             }
         }
-        session
+        effectiveSession
     }
 
     /**

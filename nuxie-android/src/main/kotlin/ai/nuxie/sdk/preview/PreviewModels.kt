@@ -126,6 +126,16 @@ sealed class PreviewSessionException(
     override val message: String,
     cause: Throwable? = null,
 ) : Exception(message, cause) {
+    /** Preview sessions are disabled in this build by [ai.nuxie.sdk.NuxiePreviewMode]. */
+    class PreviewDisabledInBuild(
+        message: String = "Preview sessions are disabled in this build.",
+    ) : PreviewSessionException(message)
+
+    /** The user cancelled the non-debuggable preview confirmation dialog. */
+    class UserCancelled(
+        message: String = "Preview session was cancelled.",
+    ) : PreviewSessionException(message)
+
     /** `403 preview_override_disabled`: the channel key does not permit PreviewSession overrides. */
     class OverrideDisabled(message: String) : PreviewSessionException(message)
 
@@ -157,6 +167,7 @@ sealed class PreviewSessionException(
 
 internal object PreviewHeaders {
     const val SESSION = "X-Nuxie-Preview-Session"
+    const val URL_SCHEMES = "X-Nuxie-URL-Schemes"
     const val PUSH_SEQ = "x-nuxie-preview-push-seq"
     const val LAST_EXPERIENCE = "x-nuxie-preview-last-experience"
     const val INITIAL_EXPERIENCE = "x-nuxie-preview-initial-experience"

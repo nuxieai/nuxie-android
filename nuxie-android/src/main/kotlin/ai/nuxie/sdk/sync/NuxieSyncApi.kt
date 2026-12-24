@@ -168,6 +168,7 @@ internal class NuxieSyncApi(
     private val nowMillis: () -> Long = System::currentTimeMillis,
     private val compressSyncRequests: Boolean = false,
     private val previewHeaderProvider: () -> PreviewHeaderState = { PreviewHeaderState.None },
+    private val detectedUrlSchemesHeader: String? = null,
 ) : NuxieSyncApiClient {
 
     // MARK: - Stateful Routes
@@ -180,6 +181,7 @@ internal class NuxieSyncApi(
             compressGzip = compressSyncRequests,
             timeoutMillis = requestTimeoutMillis,
             exactWireResponse = true,
+            includeDetectedUrlSchemes = true,
         )
         validateStatus(response, RouteKind.SYNC)
         val decoded = decodeStrictCatalogJson(response.body, insidePublishedObject = true, SyncResponse::fromJson)
@@ -463,10 +465,14 @@ internal class NuxieSyncApi(
         timeoutMillis: Int,
         exactWireResponse: Boolean = false,
         attachPreviewSession: Boolean = true,
+        includeDetectedUrlSchemes: Boolean = false,
     ): HttpTransport.Response {
         val url = buildUrl(base = targetBaseUrl, path = path, queryParams = emptyList())
         val jsonBytes = SyncJsonCodec.encodeToBytes(body)
-        val headers = baseHeaders(attachPreviewSession = attachPreviewSession).apply {
+        val headers = baseHeaders(
+            attachPreviewSession = attachPreviewSession,
+            includeDetectedUrlSchemes = includeDetectedUrlSchemes,
+        ).apply {
             put("Content-Type", "application/json")
             put("Accept", "application/json")
         }
@@ -495,7 +501,10 @@ internal class NuxieSyncApi(
         )
     }
 
-    private fun baseHeaders(attachPreviewSession: Boolean = true): MutableMap<String, String> {
+    private fun baseHeaders(
+        attachPreviewSession: Boolean = true,
+        includeDetectedUrlSchemes: Boolean = false,
+    ): MutableMap<String, String> {
         val headers = linkedMapOf(
             "Authorization" to "Bearer $apiKey",
             "Accept-Encoding" to "gzip",
@@ -503,7 +512,11 @@ internal class NuxieSyncApi(
         )
         if (attachPreviewSession) {
             when (val previewState = previewHeaderProvider()) {
-                PreviewHeaderState.None -> Unit
+                PreviewHeaderState.None -> {
+                    if (includeDetectedUrlSchemes && !detectedUrlSchemesHeader.isNullOrEmpty()) {
+                        headers[PreviewHeaders.URL_SCHEMES] = detectedUrlSchemesHeader
+                    }
+                }
                 is PreviewHeaderState.Active -> headers[PreviewHeaders.SESSION] = previewState.sessionToken
                 is PreviewHeaderState.BlockedEnded -> throw NuxieSyncApiError.PreviewSessionEnded(
                     reason = previewState.reason,
