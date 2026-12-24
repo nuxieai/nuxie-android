@@ -139,6 +139,12 @@ internal class SyncCoordinator(
     private val laneWaiters = ArrayDeque<LaneWaiter>()
     private var activeLaneCancel: (() -> Unit)? = null
     private var activeLaneForegroundGeneration: ULong? = null
+    /**
+     * Preview command metadata accumulated across wire rounds inside an active [runSerialized]
+     * operation and delivered once after the serial lane is released, preventing intermediate
+     * rounds from firing a preview push before the final catalog snapshot is published.
+     */
+    private var pendingSerializedPreviewMetadata: SyncPreviewCommandMetadata? = null
 
     // Single-flight sync coalescing (guarded by stateLock)
     private var inFlightSyncDeferred: CompletableDeferred<SyncRunResult>? = null
@@ -185,6 +191,7 @@ internal class SyncCoordinator(
         synchronized(stateLock) {
             if (closed) return
             closed = true
+            pendingSerializedPreviewMetadata = null
             isForeground = false
             foregroundGeneration += 1uL
             waitJob?.cancel()
@@ -662,6 +669,18 @@ internal class SyncCoordinator(
         forceFullSync = forceFullSync,
     ).snapshot
 
+    /**
+     * Runs a fresh open `/v1/sync` before polling `/v1/preview/heartbeat` so periodic preview
+     * heartbeats never consume a `push_seq` against a stale Draft catalog. Returns `false`
+     * when the sync was deferred without hitting `/v1/sync`.
+     */
+    internal suspend fun syncForPreviewHeartbeat(): Boolean = !syncInternal(
+        open = true,
+        haveProvider = null,
+        forceFullSync = false,
+        allowCoalescing = false,
+    ).wasDeferred
+
     private suspend fun syncInternal(
         open: Boolean? = null,
         haveProvider: HaveProvider? = null,
@@ -1093,7 +1112,12 @@ internal class SyncCoordinator(
             )
             response.previewMetadata?.let { metadata ->
                 loop.previewMetadata = SyncPreviewCommandMetadata.merge(metadata, loop.previewMetadata)
-                onPreviewCommandMetadata?.invoke(metadata)
+                synchronized(stateLock) {
+                    pendingSerializedPreviewMetadata = SyncPreviewCommandMetadata.merge(
+                        metadata,
+                        pendingSerializedPreviewMetadata,
+                    )
+                }
             }
             currentCoroutineContext().ensureActive()
 
@@ -2174,6 +2198,7 @@ internal class SyncCoordinator(
             pendingTombstoneInstallId = installId
             installGeneration += 1uL
             syncRetryNotBeforeMillis = null
+            pendingSerializedPreviewMetadata = null
             // Stop foreground state immediately so no new iterations start, while deferring
             // cancellation of waitJob/heartbeatJob until after the durable SQLite tombstone
             // commits so a foreground 410 does not cancel itself before persisting the wipe.
@@ -2226,6 +2251,7 @@ internal class SyncCoordinator(
             installGeneration += 1uL
             resetGeneration = installGeneration
             syncRetryNotBeforeMillis = null
+            pendingSerializedPreviewMetadata = null
             cancelActive = activeLaneCancel
         }
         stopForeground()
@@ -2293,14 +2319,16 @@ internal class SyncCoordinator(
         operation: suspend () -> T,
     ): T {
         acquireLane()
-        try {
+        var succeeded = false
+        var deferredPreviewMetadata: SyncPreviewCommandMetadata? = null
+        val result: T = try {
             currentCoroutineContext().ensureActive()
             checkGeneration(entryGeneration)
             if (expectedForegroundGeneration != null && expectedForegroundGeneration != currentForegroundGeneration()) {
                 throw CancellationException("Foreground generation changed before lane execution")
             }
 
-            return coroutineScope {
+            val value = coroutineScope {
                 val child = async { operation() }
                 val registerError: Throwable? = synchronized(stateLock) {
                     when {
@@ -2333,9 +2361,22 @@ internal class SyncCoordinator(
                     }
                 }
             }
+            succeeded = true
+            value
         } finally {
+            deferredPreviewMetadata = synchronized(stateLock) {
+                val pending = pendingSerializedPreviewMetadata
+                pendingSerializedPreviewMetadata = null
+                if (succeeded && pending != null && entryGeneration == installGeneration && !closed && !locallyTombstoned) {
+                    pending
+                } else {
+                    null
+                }
+            }
             releaseLane()
         }
+        deferredPreviewMetadata?.let { onPreviewCommandMetadata?.invoke(it) }
+        return result
     }
 
     private suspend fun acquireLane() {

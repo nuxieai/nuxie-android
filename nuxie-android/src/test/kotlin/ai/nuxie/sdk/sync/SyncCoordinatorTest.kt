@@ -977,4 +977,71 @@ class SyncCoordinatorTest {
             store.close()
         }
     }
+
+    @Test
+    fun multiRoundSyncDeliversMergedPreviewMetadataOnceAfterFinalRound() = runBlocking {
+        val db = File(temp.root, "multi-round-preview-meta.db")
+        val api = FakeSyncApi()
+        val delivered = CopyOnWriteArrayList<String>()
+        val round = AtomicInteger(0)
+
+        lateinit var coordinator: SyncCoordinator
+        val store = SyncStore(databaseFile = db, initialDistinctId = "u_multi")
+        coordinator = SyncCoordinator(
+            api = api,
+            store = store,
+            config = SyncCoordinatorConfiguration(maxSyncBatchSize = 1),
+            onPreviewCommandMetadata = { metadata ->
+                val tag = coordinator.state.value.published?.tag ?: "none"
+                delivered.add("${metadata.effectiveExperienceId}:${metadata.effectivePushSeq}@$tag")
+            },
+        )
+
+        coordinator.setProperties(set = JsonObject(mapOf("a" to JsonPrimitive(1))))
+        coordinator.setProperties(set = JsonObject(mapOf("b" to JsonPrimitive(2))))
+
+        api.onSync = { req, _ ->
+            when (round.getAndIncrement()) {
+                0 -> SyncResponse(
+                    taken = req.items.last().n,
+                    nowMillis = 1_764_613_800_000L,
+                    id = "u_multi",
+                    heardMillis = 1_764_613_800_000L,
+                    revision = 1L,
+                    published = SyncPublished(tag = "draft_v1"),
+                    previewMetadata = SyncPreviewCommandMetadata(
+                        pushSeq = 1,
+                        lastPushedExperienceId = "exp_A",
+                        previewCommand = PreviewCommandEnvelope(
+                            kind = PreviewCommandEnvelope.KIND_SHOW_EXPERIENCE,
+                            experienceId = "exp_A",
+                            pushSeq = 1,
+                        ),
+                    ),
+                )
+                else -> SyncResponse(
+                    taken = req.items.last().n,
+                    nowMillis = 1_764_613_801_000L,
+                    id = "u_multi",
+                    heardMillis = 1_764_613_801_000L,
+                    revision = 2L,
+                    published = SyncPublished(tag = "draft_v2"),
+                    // Header-only newer push_seq must supersede earlier explicit command for exp_A.
+                    previewMetadata = SyncPreviewCommandMetadata(
+                        pushSeq = 2,
+                        lastPushedExperienceId = "exp_B",
+                        previewCommand = null,
+                    ),
+                )
+            }
+        }
+
+        try {
+            coordinator.sync(open = true)
+            assertEquals(listOf("exp_B:2@draft_v2"), delivered.toList())
+        } finally {
+            coordinator.close()
+            store.close()
+        }
+    }
 }
