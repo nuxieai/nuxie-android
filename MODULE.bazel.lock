@@ -251,7 +251,7 @@
     "//scripts/bazel:repositories.bzl%runtime_artifacts": {
       "general": {
         "bzlTransitiveDigest": "IREqhsZ73DK9hj8lEaxQpUs8h2gqq3owsE98QJ475LU=",
-        "usagesDigest": "h/+It1/ABufbznleZLGU19bYr6QAo5wfDSR4thA0+s4=",
+        "usagesDigest": "8XfcKh5DK//zPEW2JE8nQU99Onp2CEYQYx28DAIzZBE=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
           "nuxie_runtime_android": {
@@ -290,7 +290,7 @@
     "@@rules_android_ndk+//:extension.bzl%android_ndk_repository_extension": {
       "general": {
         "bzlTransitiveDigest": "j+NMXk5/a1vnDypModKL+ToEo/4o7DJeXSFhTfbJ7rI=",
-        "usagesDigest": "TO5EpeCgt1ZFluyTcNPcPxcVGPiSRrpImfsns6wsODA=",
+        "usagesDigest": "1GP8+pXwpDX5O9Ypt4W6at4xIzCEGWd3yG8zFYddCck=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
           "androidndk": {
@@ -306,7 +306,7 @@
     "@@rules_kotlin+//src/main/starlark/core/repositories:bzlmod_setup.bzl%rules_kotlin_extensions": {
       "general": {
         "bzlTransitiveDigest": "1eDDuTFD39r/W+K8QY/4BN9y/SvxQjD9Z0bTSo8NWTM=",
-        "usagesDigest": "7xDqoRQ0FxfPRXIHDllijifHY3Xtt6ZOESNKkxYP0Mk=",
+        "usagesDigest": "SVrYO8DCzU61Zdygb9uLJfT59MByEu0zoLwqOlUwHFw=",
         "recordedInputs": [
           "REPO_MAPPING:rules_kotlin+,bazel_tools bazel_tools"
         ],

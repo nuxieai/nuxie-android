@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.1
+
+- **Preview `Show` sync ordering:** Defers `/v1/wait` preview push commands when `changed == true` until the follow-up `/v1/sync` publishes the updated Draft catalog (without coalescing onto pre-change syncs), delivers preview commands off the serial sync lane once a non-deferred sync completes, and gates unseen periodic heartbeat commands on a post-push sync while respecting `Retry-After`.
+- **Smooth preview live-swap without premature dismissal:** Keeps the currently showing preview Experience visible in `NuxHost` while the updated `.nux` plan downloads and opens, then awaits full sheet/dialog dismissal and copy release before queuing the replacement.
+- Keeps the embedded runtime pinned at [nux-android-v0.17.0](https://github.com/nuxieai/nux/releases/tag/nux-android-v0.17.0) (C-API ABI v5, `PRMP` v36, archive SHA-256 `bd67c81f134f02d175e478088f8f9a8dcfe8ca475b56115f3e6ef0780cbb9b66`).
+
 ## 0.15.0
 
 - Adds Host-App QR preview link handling and unified deep-link routing (`NuxieDeepLinkResult`, `Nuxie.handleDeepLinkSync`, `Nuxie.handleIntentSync`, and unified `Nuxie.handleDeepLink` / `Nuxie.handleIntent`), build-gated preview authorization (`NuxiePreviewMode`, `NuxieConfiguration.previewMode`), and automatic merged `AndroidManifest.xml` URL scheme discovery (`NuxieConfiguration.previewUrlScheme`, `X-Nuxie-URL-Schemes`), including split-APK base-APK cookie scanning, confirmation dialog rotation rebinding and resumed-activity attachment, full web-claim identity pinning, and cancellation-safe deep-link admission.
