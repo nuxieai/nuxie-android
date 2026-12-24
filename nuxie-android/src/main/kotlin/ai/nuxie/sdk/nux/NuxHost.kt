@@ -615,6 +615,9 @@ internal class NuxHost(
         if (trimmed.isEmpty() || services == null) return@withContext false
         pendingPreviewRequestToken += 1L
         val requestToken = pendingPreviewRequestToken
+        // Immediately invalidate any superseded target before awaiting sync state so an older
+        // pending Experience cannot open or dismiss the current sheet while this request resolves.
+        pendingPreviewShowExperienceId = null
 
         val deviceSync = services?.syncChannel
         if (deviceSync != null) {
@@ -704,9 +707,19 @@ internal class NuxHost(
                 }
                 if (blocking != null) {
                     if (blocking.presenter?.screenClaim?.showing == true) {
+                        val expectedRequestToken = pendingPreviewRequestToken
+                        val expectedListing = listing
                         val device = blocking.device
                         val dismissedCopy = device?.heldCopyForSync()
                         if (!currentCoroutineContext().isActive || services == null) return
+                        val rechecked = readyPendingPreviewListing()
+                        if (pendingPreviewRequestToken != expectedRequestToken ||
+                            rechecked?.first !== expectedListing ||
+                            blocking.closing ||
+                            blocking.presenter?.screenClaim?.showing != true
+                        ) {
+                            continue
+                        }
                         val activePresenter = blocking.presenter
                         if (activePresenter != null) {
                             activePresenter.dismissPresented()

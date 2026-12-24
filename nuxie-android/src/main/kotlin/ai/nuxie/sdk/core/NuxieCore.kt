@@ -1905,6 +1905,10 @@ internal class NuxieCore(
                     delay(previewHeartbeatIntervalMillis)
                     if (_previewSessionState.value !is PreviewSessionState.Active) return@launch
                     try {
+                        // Sync any pending Draft build before polling heartbeat so periodic
+                        // heartbeats cannot consume a `push_seq` against a stale catalog.
+                        if (!activeSyncCoordinator.syncForPreviewHeartbeat()) continue
+                        if (_previewSessionState.value !is PreviewSessionState.Active) return@launch
                         val heartbeat = syncApi.previewHeartbeat()
                         applyHeartbeatResponse(heartbeat)
                     } catch (cancelled: CancellationException) {

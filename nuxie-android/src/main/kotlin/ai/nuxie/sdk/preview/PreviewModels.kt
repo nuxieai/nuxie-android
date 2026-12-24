@@ -308,26 +308,28 @@ internal data class SyncPreviewCommandMetadata(
             if (body == null) return headers
             if (headers == null) return body
             val seq = maxOf(body.effectivePushSeq, headers.effectivePushSeq)
+            val sameSeq = body.effectivePushSeq == headers.effectivePushSeq
             val useBody = body.effectivePushSeq >= headers.effectivePushSeq
-            val lastExp = if (useBody) {
-                body.effectiveExperienceId ?: headers.effectiveExperienceId
+            val primary = if (useBody) body else headers
+            val secondary = if (useBody) headers else body
+            val lastExp = if (sameSeq) {
+                primary.effectiveExperienceId ?: secondary.effectiveExperienceId
             } else {
-                headers.effectiveExperienceId ?: body.effectiveExperienceId
+                primary.effectiveExperienceId
             }
             val initExp = body.initialExperienceId ?: headers.initialExperienceId
-            val cmd = if (useBody) {
-                body.previewCommand ?: headers.previewCommand
-            } else {
-                headers.previewCommand ?: body.previewCommand
-            } ?: if (seq > 0 && lastExp != null) {
-                PreviewCommandEnvelope(
-                    kind = PreviewCommandEnvelope.KIND_SHOW_EXPERIENCE,
-                    experienceId = lastExp,
-                    pushSeq = seq,
-                )
-            } else {
-                null
-            }
+            val cmd = primary.previewCommand
+                ?: if (primary.effectivePushSeq > 0 && !primary.effectiveExperienceId.isNullOrEmpty()) {
+                    PreviewCommandEnvelope(
+                        kind = PreviewCommandEnvelope.KIND_SHOW_EXPERIENCE,
+                        experienceId = primary.effectiveExperienceId!!,
+                        pushSeq = primary.effectivePushSeq,
+                    )
+                } else if (sameSeq) {
+                    secondary.previewCommand
+                } else {
+                    null
+                }
             return SyncPreviewCommandMetadata(
                 pushSeq = seq,
                 lastPushedExperienceId = lastExp,
