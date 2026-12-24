@@ -1319,7 +1319,8 @@ internal class AndroidNuxSegmentDialog(
     } else {
         null
     }
-    private var legacyNavBarInsetPx: Int = 0
+    private var legacyNavBarEdgeGravity: Int = Gravity.BOTTOM
+    private var legacyNavBarThicknessPx: Int = 0
 
     private inner class SheetDragContainer(context: Context) : FrameLayout(context) {
         private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
@@ -1722,34 +1723,39 @@ internal class AndroidNuxSegmentDialog(
         recomputeModalReasons()
         if (legacyNavBarScrim != null) {
             pageContainer.setOnApplyWindowInsetsListener { v, insets ->
+                // Use stable insets only so IME height (included in systemWindowInsetBottom)
+                // never expands the navigation bar scrim, and follow side-mounted nav bars
+                // in landscape (leaving 0px when hardware keys report zero nav insets).
                 @Suppress("DEPRECATION")
-                val bottomInset = maxOf(insets.systemWindowInsetBottom, insets.stableInsetBottom)
-                if (bottomInset != legacyNavBarInsetPx) {
-                    legacyNavBarInsetPx = bottomInset
-                    updateLegacyNavBarScrimHeight()
+                val edge = when {
+                    insets.stableInsetBottom > 0 -> Gravity.BOTTOM to insets.stableInsetBottom
+                    insets.stableInsetRight > 0 -> Gravity.END to insets.stableInsetRight
+                    insets.stableInsetLeft > 0 -> Gravity.START to insets.stableInsetLeft
+                    else -> Gravity.BOTTOM to 0
+                }
+                val gravity = edge.first
+                val thickness = edge.second
+                if (gravity != legacyNavBarEdgeGravity || thickness != legacyNavBarThicknessPx) {
+                    legacyNavBarEdgeGravity = gravity
+                    legacyNavBarThicknessPx = thickness
+                    updateLegacyNavBarScrimLayout()
                 }
                 v.onApplyWindowInsets(insets)
             }
         }
     }
 
-    private fun updateLegacyNavBarScrimHeight() {
+    private fun updateLegacyNavBarScrimLayout() {
         val scrim = legacyNavBarScrim ?: return
-        val heightPx = if (legacyNavBarInsetPx > 0) {
-            legacyNavBarInsetPx
-        } else {
-            val res = hostActivity.resources
-            val id = res.getIdentifier("navigation_bar_height", "dimen", "android")
-            if (id > 0) res.getDimensionPixelSize(id) else 0
-        }
+        val isVerticalEdge = legacyNavBarEdgeGravity == Gravity.END || legacyNavBarEdgeGravity == Gravity.START
+        val width = if (isVerticalEdge) legacyNavBarThicknessPx else FrameLayout.LayoutParams.MATCH_PARENT
+        val height = if (isVerticalEdge) FrameLayout.LayoutParams.MATCH_PARENT else legacyNavBarThicknessPx
         val lp = (scrim.layoutParams as? FrameLayout.LayoutParams)
-            ?: FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                heightPx,
-                Gravity.BOTTOM,
-            )
-        if (lp.height != heightPx) {
-            lp.height = heightPx
+            ?: FrameLayout.LayoutParams(width, height, legacyNavBarEdgeGravity)
+        if (lp.width != width || lp.height != height || lp.gravity != legacyNavBarEdgeGravity) {
+            lp.width = width
+            lp.height = height
+            lp.gravity = legacyNavBarEdgeGravity
             scrim.layoutParams = lp
         }
     }
@@ -1937,7 +1943,7 @@ internal class AndroidNuxSegmentDialog(
         if (legacyNavBarScrim != null) {
             val needsScrim = !effectiveBars.homeLightInk && !effectiveBars.homeAutoHide
             if (needsScrim) {
-                updateLegacyNavBarScrimHeight()
+                updateLegacyNavBarScrimLayout()
                 legacyNavBarScrim.visibility = View.VISIBLE
             } else {
                 legacyNavBarScrim.visibility = View.GONE
@@ -2023,11 +2029,11 @@ internal class AndroidNuxSegmentDialog(
                 scrim,
                 FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
-                    legacyNavBarInsetPx,
-                    Gravity.BOTTOM,
+                    legacyNavBarThicknessPx,
+                    legacyNavBarEdgeGravity,
                 ),
             )
-            updateLegacyNavBarScrimHeight()
+            updateLegacyNavBarScrimLayout()
         }
     }
 
