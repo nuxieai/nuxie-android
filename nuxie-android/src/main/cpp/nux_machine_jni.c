@@ -380,7 +380,7 @@ static bool populate_machine_api_locked(void *handle) {
   RESOLVE_REQ(handle, api.scene_records, "nux_machine_scene_records");
   RESOLVE_REQ(handle, api.scene_artboard, "nux_machine_scene_artboard");
   RESOLVE_REQ(handle, api.scene_canvas, "nux_machine_scene_canvas");
-  RESOLVE_OPT(handle, api.scene_system_bars, "nux_machine_scene_system_bars");
+  RESOLVE_REQ(handle, api.scene_system_bars, "nux_machine_scene_system_bars");
   RESOLVE_REQ(handle, api.scene_asset_count, "nux_machine_scene_asset_count");
   RESOLVE_REQ(handle, api.scene_asset, "nux_machine_scene_asset");
   RESOLVE_OPT(handle, api.scene_asset_dimensions, "nux_machine_scene_asset_dimensions");

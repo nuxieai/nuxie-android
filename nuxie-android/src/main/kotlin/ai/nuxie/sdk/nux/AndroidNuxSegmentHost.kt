@@ -282,6 +282,24 @@ internal object AndroidSystemBarsController {
     }
 
     /**
+     * Coordinates system-bar visibility on an immersive host Activity [window] while
+     * a root sheet (`NATIVE_MODALS`) is presented above it, preserving the Activity's
+     * captured icon polarity while ensuring the status bar is revealed and navigation
+     * bar visibility matches [homeAutoHide].
+     */
+    fun coordinateSheetVisibility(window: Window, owner: Any, homeAutoHide: Boolean) {
+        val state = inlineOwnership.getOrPut(window) { InlineWindowOwnership() }
+        val baseline = state.baseline ?: capture(window).also { state.baseline = it }
+        val coordinated = NuxMachineSystemBars(
+            statusLightInk = !baseline.isAppearanceLightStatusBars,
+            statusVisible = true,
+            homeLightInk = !baseline.isAppearanceLightNavigationBars,
+            homeAutoHide = homeAutoHide,
+        )
+        updateInline(window, owner, coordinated)
+    }
+
+    /**
      * Releases inline bar ownership for [owner] on [window]. Releasing a non-top
      * owner leaves the active top owner untouched; releasing the last owner
      * restores the Activity's original pre-experience baseline if it was modified.
@@ -1285,6 +1303,23 @@ internal class AndroidNuxSegmentDialog(
 
     val modalReasons: MutableSet<NuxMachineModalReason> = LinkedHashSet()
     private var dialogSystemBarsBaseline: AndroidSystemBarsController.Snapshot? = null
+    /**
+     * On API 23-25, Android cannot draw dark navigation icons and `DecorView` skips
+     * system-bar color views for floating dialogs. Draw an explicit inset-sized dark
+     * scrim at the bottom edge whenever a light surface requests dark nav icons.
+     */
+    internal val legacyNavBarScrim: View? = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+        View(hostActivity).apply {
+            setBackgroundColor(Color.argb(0x99, 0x00, 0x00, 0x00))
+            isClickable = false
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            visibility = View.GONE
+        }
+    } else {
+        null
+    }
+    private var legacyNavBarInsetPx: Int = 0
 
     private inner class SheetDragContainer(context: Context) : FrameLayout(context) {
         private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
@@ -1685,6 +1720,38 @@ internal class AndroidNuxSegmentDialog(
 
         syncPageContainer()
         recomputeModalReasons()
+        if (legacyNavBarScrim != null) {
+            pageContainer.setOnApplyWindowInsetsListener { v, insets ->
+                @Suppress("DEPRECATION")
+                val bottomInset = maxOf(insets.systemWindowInsetBottom, insets.stableInsetBottom)
+                if (bottomInset != legacyNavBarInsetPx) {
+                    legacyNavBarInsetPx = bottomInset
+                    updateLegacyNavBarScrimHeight()
+                }
+                v.onApplyWindowInsets(insets)
+            }
+        }
+    }
+
+    private fun updateLegacyNavBarScrimHeight() {
+        val scrim = legacyNavBarScrim ?: return
+        val heightPx = if (legacyNavBarInsetPx > 0) {
+            legacyNavBarInsetPx
+        } else {
+            val res = hostActivity.resources
+            val id = res.getIdentifier("navigation_bar_height", "dimen", "android")
+            if (id > 0) res.getDimensionPixelSize(id) else 0
+        }
+        val lp = (scrim.layoutParams as? FrameLayout.LayoutParams)
+            ?: FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                heightPx,
+                Gravity.BOTTOM,
+            )
+        if (lp.height != heightPx) {
+            lp.height = heightPx
+            scrim.layoutParams = lp
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -1847,6 +1914,7 @@ internal class AndroidNuxSegmentDialog(
         val win = window ?: return
         val rawBars = _pages.lastOrNull()?.activeWindowSystemBars
         if (rawBars == null) {
+            legacyNavBarScrim?.visibility = View.GONE
             val baseline = dialogSystemBarsBaseline ?: return
             dialogSystemBarsBaseline = null
             AndroidSystemBarsController.restoreModalEdgeToEdge(win, baseline)
@@ -1866,6 +1934,15 @@ internal class AndroidNuxSegmentDialog(
         }
         AndroidSystemBarsController.applyModalEdgeToEdge(win, effectiveBars, isSheet = isSheet)
         AndroidSystemBarsController.apply(win, effectiveBars, isSheet = isSheet)
+        if (legacyNavBarScrim != null) {
+            val needsScrim = !effectiveBars.homeLightInk && !effectiveBars.homeAutoHide
+            if (needsScrim) {
+                updateLegacyNavBarScrimHeight()
+                legacyNavBarScrim.visibility = View.VISIBLE
+            } else {
+                legacyNavBarScrim.visibility = View.GONE
+            }
+        }
     }
 
     /** Handles a user attempting to swipe/dismiss a sheet (scrim tap, drag, or Back on bottom sheet page). */
@@ -1939,6 +2016,18 @@ internal class AndroidNuxSegmentDialog(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                 ),
             )
+        }
+        legacyNavBarScrim?.let { scrim ->
+            (scrim.parent as? ViewGroup)?.removeView(scrim)
+            pageContainer.addView(
+                scrim,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    legacyNavBarInsetPx,
+                    Gravity.BOTTOM,
+                ),
+            )
+            updateLegacyNavBarScrimHeight()
         }
     }
 
@@ -2706,8 +2795,21 @@ internal class AndroidNuxSegmentHost(
         val win = activityRef?.window
         val hasInlineSegments = segments.values.any { it.isInline }
         val hasDialogSegments = segments.values.any { !it.isInline }
+        val hasCoverDialog = segments.values.any { it is DialogSegmentSlot && !it.dialog.isSheet }
         if (!hasInlineSegments) {
-            restoreHostWindowSystemBars()
+            if (activeSheetOverride != null && !hasCoverDialog && win != null) {
+                if (inlineWindowClaimed != null && inlineWindowClaimed !== win) {
+                    restoreHostWindowSystemBars()
+                }
+                inlineWindowClaimed = win
+                AndroidSystemBarsController.coordinateSheetVisibility(
+                    win,
+                    this,
+                    homeAutoHide = activeSheetOverride.homeAutoHide,
+                )
+            } else {
+                restoreHostWindowSystemBars()
+            }
             return
         }
         if (win == null) return

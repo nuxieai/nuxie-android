@@ -555,19 +555,103 @@ class AndroidSystemBarsControllerTest {
     @Test
     @Config(sdk = [Build.VERSION_CODES.M])
     @Suppress("DEPRECATION")
-    fun modalUsesDarkNavigationScrimFallbackBeforeApi26WhenDarkIconsRequested() {
+    fun modalDialogShowsExplicitNavigationScrimBeforeApi26WhenDarkIconsRequested() {
         val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
-        val window = activity.window
-        AndroidSystemBarsController.applyModalEdgeToEdge(
-            window = window,
-            bars = NuxMachineSystemBars(
+        val host = AndroidNuxSegmentHost(
+            activity = activity,
+            presentationMode = NuxMachinePresentationMode.NATIVE_MODALS,
+        )
+
+        val cover = presented(
+            instance = 70L,
+            route = "light-paywall",
+            presentation = NuxMachinePresentation.COVER,
+            systemBars = NuxMachineSystemBars(
                 statusLightInk = false,
                 statusVisible = true,
                 homeLightInk = false,
                 homeAutoHide = false,
             ),
-            isSheet = false,
         )
-        assertEquals(Color.argb(0x99, 0x00, 0x00, 0x00), window.navigationBarColor)
+        host.present(listOf(cover), over = null) {}
+        val dialog = host.segmentDialog(cover.shown)!!
+        val scrim = dialog.legacyNavBarScrim
+        assertNotNull("API 23-25 modal must create an explicit nav-bar scrim view", scrim)
+        assertEquals(View.VISIBLE, scrim!!.visibility)
+
+        // Switching to light icons hides the fallback scrim.
+        host.updatePresented(
+            listOf(
+                cover.copy(
+                    systemBars = NuxMachineSystemBars(
+                        statusLightInk = true,
+                        statusVisible = true,
+                        homeLightInk = true,
+                        homeAutoHide = false,
+                    ),
+                ),
+            ),
+        )
+        assertEquals(View.GONE, scrim.visibility)
+
+        // Auto-hide hides the fallback scrim too.
+        host.updatePresented(
+            listOf(
+                cover.copy(
+                    systemBars = NuxMachineSystemBars(
+                        statusLightInk = false,
+                        statusVisible = true,
+                        homeLightInk = false,
+                        homeAutoHide = true,
+                    ),
+                ),
+            ),
+        )
+        assertEquals(View.GONE, scrim.visibility)
+        host.onReleased()
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.R])
+    @Suppress("DEPRECATION")
+    fun rootSheetCoordinatesVisibilityWithImmersiveHostActivityAndRestoresOnDismiss() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val hostWindow = activity.window
+        val immersiveVis = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+            View.SYSTEM_UI_FLAG_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+        hostWindow.decorView.systemUiVisibility = immersiveVis
+        hostWindow.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+
+        val host = AndroidNuxSegmentHost(
+            activity = activity,
+            presentationMode = NuxMachinePresentationMode.NATIVE_MODALS,
+        )
+        val sheet = presented(
+            instance = 80L,
+            route = "root-sheet",
+            presentation = NuxMachinePresentation.SHEET,
+            systemBars = NuxMachineSystemBars(
+                statusLightInk = false,
+                statusVisible = false,
+                homeLightInk = false,
+                homeAutoHide = false,
+            ),
+        )
+        host.present(listOf(sheet), over = null) {}
+        val hostController = WindowInsetsControllerCompat(hostWindow, hostWindow.decorView)
+        assertEquals(
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE,
+            hostController.systemBarsBehavior,
+        )
+
+        // Dismissing the root sheet restores the host Activity's original immersive state.
+        host.dismiss(sheet.shown, animated = false) {}
+        assertEquals(immersiveVis, hostWindow.decorView.systemUiVisibility)
+        assertTrue(
+            "Host Activity FLAG_FULLSCREEN must be restored after root sheet dismiss",
+            (hostWindow.attributes.flags and WindowManager.LayoutParams.FLAG_FULLSCREEN) != 0,
+        )
+        host.onReleased()
     }
 }
