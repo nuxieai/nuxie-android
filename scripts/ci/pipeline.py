@@ -75,8 +75,7 @@ def split_steps():
         'export ANDROID_SDK_ROOT="$ANDROID_HOME"', 'export PATH="$JAVA_HOME/bin:$PATH"',
         'scripts/bazel/sdk.sh test', 'scripts/bazel/sdk.sh build', 'scripts/bazel/sdk.sh example',
         'scripts/bazel/sdk.sh instrumentation', 'scripts/bazel/sdk.sh prepare --output build/maven-repository',
-        './gradlew --no-daemon --max-workers=1 :nuxie-android:test :nuxie-android:apiCheck :nuxie-android:lint :example-app:assembleDebug',
-        './gradlew --no-daemon --max-workers=1 verifyAndroidReleaseArtifacts',
+        './gradlew --no-daemon --max-workers=1 :nuxie-android:apiCheck :nuxie-android:lint :nuxie-compose:apiCheck :nuxie-compose:lint :example-app:assembleDebug verifyAndroidReleaseArtifacts',
         'python3 scripts/test-maven-consumer.py --version "$(python3 -c \'import sys; sys.path.insert(0, "scripts/bazel"); import sdk; print(sdk.declared_version())\')"',
         'scripts/verify-fixtures.sh',
     ])]

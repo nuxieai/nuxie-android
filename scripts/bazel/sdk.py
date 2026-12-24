@@ -216,6 +216,8 @@ def module_metadata(version, directory):
                                         "org.jetbrains.kotlin.platform.type": "androidJvm"},
                          "dependencies": deps, "files": [file(".aar")]})
     for kind, suffix in (("sources", "-sources.jar"), ("javadoc", "-javadoc.jar")):
+        if not (directory / (stem + suffix)).is_file():
+            continue
         variants.append({"name": "release" + kind.title() + "Elements-published",
                          "attributes": {"org.gradle.category": "documentation", "org.gradle.dependency.bundling": "external",
                                         "org.gradle.docstype": kind, "org.gradle.usage": "java-runtime"},
@@ -412,8 +414,9 @@ def prepare(args):
         raise ValueError("Signed or source-addressed Maven preparation requires NUX_RUNTIME_USE_LOCAL=0 for the published pinned runtime")
     revision, dirty = source_identity(args.maven_version, args.sign)
     _, ndk = toolchain()
-    bazel("build", *TARGETS.values())
-    inputs = {suffix: artifact(label) for suffix, label in TARGETS.items()}
+    targets = TARGETS if args.sign or getattr(args, "with_docs", False) else {".aar": TARGETS[".aar"]}
+    bazel("build", *targets.values())
+    inputs = {suffix: artifact(label) for suffix, label in targets.items()}
     provenance = json.loads(artifact("@nuxie_runtime_android//:provenance.json").read_text())
     if provenance["mode"] != "published" and release_prepare:
         raise ValueError("Signed or source-addressed Maven preparation requires the published pinned runtime")
@@ -526,7 +529,10 @@ def pool_dispatch(args):
         state = ROOT / '.nuxie'; state.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=state, prefix='sdk-prepare-') as temporary:
             incoming = Path(temporary) / 'maven'
-            status = dispatch('sdk', ['prepare', '--output', str(incoming), '--maven-version', args.maven_version],
+            options = ['prepare', '--output', str(incoming), '--maven-version', args.maven_version]
+            if args.sign or getattr(args, 'with_docs', False):
+                options.append('--with-docs')
+            status = dispatch('sdk', options,
                               command='prepare', output=incoming)
             if status is None or status != 0: return status
             publish_prepared(args, incoming, identity)
@@ -574,6 +580,8 @@ def publish_prepared(args, incoming, identity):
         if args.sign:
             stem = ARTIFACT + '-' + args.maven_version
             products = [staging / (stem + suffix) for suffix in ('.aar', '-sources.jar', '-javadoc.jar', '.pom', '.module')]
+            if not all(product.is_file() for product in products):
+                raise ValueError("Incomplete Maven publication products")
             sign(staging, products)
             for file in staging.glob('*.asc'):
                 for algorithm in ('md5', 'sha1', 'sha256', 'sha512'):
@@ -609,6 +617,7 @@ def main():
     prepared = commands.add_parser("prepare")
     prepared.add_argument("--output", type=Path, default=ROOT / "build/bazel-sdk/maven")
     prepared.add_argument("--maven-version", default=declared_version())
+    prepared.add_argument("--with-docs", action="store_true", help="Include source and Dokka jars (automatic for signing)")
     prepared.add_argument("--sign", action="store_true")
     for name in ("build", "test", "example", "instrumentation", "doctor", "check", "api-check", "lint", "providers", "host-render-smoke"):
         commands.add_parser(name)

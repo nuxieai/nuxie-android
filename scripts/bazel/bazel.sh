@@ -104,6 +104,11 @@ case "$command" in
         [[ ! -L "${evidence_path}" ]] || { echo "Refusing symlinked Bazel evidence path" >&2; exit 1; }
       done
       mkdir -p "${evidence_dir}"
+      # CI actions consume generated manifests and processed jars whose ctime
+      # may change after materialization. Retain Bazel's source-file guard.
+      if [[ "${BUILDKITE:-}" == true ]]; then
+        command_args+=("--guard_against_concurrent_changes=lite")
+      fi
       invocation="$(python3 -c 'import uuid; print(uuid.uuid4())')"
       command_args+=("--profile=${evidence_dir}/${invocation}.profile.gz")
       case "${command}" in
