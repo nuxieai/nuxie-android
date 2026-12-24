@@ -1710,7 +1710,10 @@ internal class NuxieCore(
         onPreviewSessionStateChanged(nextState)
     }
 
-    private suspend fun applyHeartbeatResponse(response: PreviewHeartbeatResponse): PreviewSession {
+    private suspend fun applyHeartbeatResponse(
+        response: PreviewHeartbeatResponse,
+        syncBeforeCommand: Boolean = false,
+    ): PreviewSession {
         var generationBumpedSession: PreviewSession? = null
         var activeToken: String? = null
         var previousSession: PreviewSession? = null
@@ -1785,9 +1788,34 @@ internal class NuxieCore(
             }
         }
 
-        handlePreviewCommandMetadata(response.toCommandMetadata())
+        val commandMetadata = response.toCommandMetadata()
+        if (syncBeforeCommand && hasUnseenPreviewCommand(commandMetadata)) {
+            // Sync after observing the heartbeat push so the latest Draft catalog is published
+            // before advancing `lastHandledPushSeq`. If sync is deferred or backed off, skip
+            // consuming the push here so `/v1/wait` or a later heartbeat can deliver it safely.
+            val synced = try {
+                activeSyncCoordinator.syncForPreviewHeartbeat()
+            } catch (ended: NuxieSyncApiError.PreviewSessionEnded) {
+                handlePreviewSessionEnded(ended.reason, ended.rawReason)
+                throw PreviewSessionException.Ended(ended.reason, ended.rawReason, ended.detail)
+            }
+            if (!synced) {
+                return resultingSession ?: throw PreviewSessionException.NotActive()
+            }
+        }
+
+        handlePreviewCommandMetadata(commandMetadata)
         return resultingSession ?: throw PreviewSessionException.NotActive()
     }
+
+    private fun hasUnseenPreviewCommand(metadata: SyncPreviewCommandMetadata): Boolean =
+        synchronized(previewLock) {
+            val current = persistedPreview ?: return@synchronized false
+            if (current.isEnded) return@synchronized false
+            val incomingSeq = metadata.effectivePushSeq
+            val expId = metadata.effectiveExperienceId
+            incomingSeq > current.lastHandledPushSeq && !expId.isNullOrEmpty()
+        }
 
     internal fun handlePreviewCommandMetadata(metadata: SyncPreviewCommandMetadata) {
         var updatedState: PreviewSessionState? = null
@@ -1905,12 +1933,8 @@ internal class NuxieCore(
                     delay(previewHeartbeatIntervalMillis)
                     if (_previewSessionState.value !is PreviewSessionState.Active) return@launch
                     try {
-                        // Sync any pending Draft build before polling heartbeat so periodic
-                        // heartbeats cannot consume a `push_seq` against a stale catalog.
-                        if (!activeSyncCoordinator.syncForPreviewHeartbeat()) continue
-                        if (_previewSessionState.value !is PreviewSessionState.Active) return@launch
                         val heartbeat = syncApi.previewHeartbeat()
-                        applyHeartbeatResponse(heartbeat)
+                        applyHeartbeatResponse(heartbeat, syncBeforeCommand = true)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (ended: NuxieSyncApiError.PreviewSessionEnded) {

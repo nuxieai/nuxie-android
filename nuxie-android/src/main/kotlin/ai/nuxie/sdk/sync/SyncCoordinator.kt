@@ -670,16 +670,20 @@ internal class SyncCoordinator(
     ).snapshot
 
     /**
-     * Runs a fresh open `/v1/sync` before polling `/v1/preview/heartbeat` so periodic preview
-     * heartbeats never consume a `push_seq` against a stale Draft catalog. Returns `false`
-     * when the sync was deferred without hitting `/v1/sync`.
+     * Runs a fresh open `/v1/sync` after a periodic preview heartbeat observes an unseen
+     * `show_experience` push so the latest Draft catalog is published before the command
+     * is consumed. Returns `false` when a shared `Retry-After` backoff is active or when
+     * the sync was deferred without completing `/v1/sync`.
      */
-    internal suspend fun syncForPreviewHeartbeat(): Boolean = !syncInternal(
-        open = true,
-        haveProvider = null,
-        forceFullSync = false,
-        allowCoalescing = false,
-    ).wasDeferred
+    internal suspend fun syncForPreviewHeartbeat(): Boolean {
+        if (remainingRetryDelayMillis() != null) return false
+        return !syncInternal(
+            open = true,
+            haveProvider = null,
+            forceFullSync = false,
+            allowCoalescing = false,
+        ).wasDeferred
+    }
 
     private suspend fun syncInternal(
         open: Boolean? = null,
@@ -2320,6 +2324,7 @@ internal class SyncCoordinator(
     ): T {
         acquireLane()
         var succeeded = false
+        var deferredRun = false
         var deferredPreviewMetadata: SyncPreviewCommandMetadata? = null
         val result: T = try {
             currentCoroutineContext().ensureActive()
@@ -2362,15 +2367,23 @@ internal class SyncCoordinator(
                 }
             }
             succeeded = true
+            deferredRun = (value as? SyncRunResult)?.wasDeferred == true
             value
         } finally {
             deferredPreviewMetadata = synchronized(stateLock) {
-                val pending = pendingSerializedPreviewMetadata
-                pendingSerializedPreviewMetadata = null
-                if (succeeded && pending != null && entryGeneration == installGeneration && !closed && !locallyTombstoned) {
-                    pending
-                } else {
+                val generationValid = entryGeneration == installGeneration && !closed && !locallyTombstoned
+                if (succeeded && deferredRun && generationValid) {
+                    // Retain any accumulated preview metadata across a deferred multi-round sync
+                    // so a subsequent non-deferred sync delivers it after the full catalog lands.
                     null
+                } else {
+                    val pending = pendingSerializedPreviewMetadata
+                    pendingSerializedPreviewMetadata = null
+                    if (succeeded && pending != null && generationValid) {
+                        pending
+                    } else {
+                        null
+                    }
                 }
             }
             releaseLane()
