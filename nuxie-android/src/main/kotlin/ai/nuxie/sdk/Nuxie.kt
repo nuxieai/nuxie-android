@@ -39,6 +39,7 @@ import android.os.Looper
 import java.lang.ref.WeakReference
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -69,6 +70,15 @@ object Nuxie {
             }
         },
     )
+
+    private data class PendingDeepLink(
+        val url: String,
+        val claimQueryParameter: String?,
+    )
+
+    private val pendingDeepLinkLock = Any()
+    private var pendingDeepLink: PendingDeepLink? = null
+    private val activeDeepLinkJobs = mutableSetOf<Job>()
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val callbackLock = Any()
@@ -154,6 +164,8 @@ object Nuxie {
                     hapticsEnabled = configuration.hapticsEnabled,
                     hapticAdapter = configuration.hapticAdapter,
                     previewOverlayEnabled = configuration.previewOverlayEnabled,
+                    previewMode = configuration.previewMode,
+                    previewUrlScheme = configuration.previewUrlScheme,
                     apiEndpointOverride = configuration.testingOverrides.apiEndpoint,
                     webApiEndpointOverride = configuration.testingOverrides.webApiEndpoint,
                     customStoragePath = configuration.testingOverrides.customStoragePath,
@@ -197,11 +209,22 @@ object Nuxie {
         }, start = { it.start(context as? Activity) })
         if (!installed) {
             Log.w(LOG_TAG, "SDK setup ignored while a graph is active or changing.")
+            return
+        }
+
+        val buffered = synchronized(pendingDeepLinkLock) {
+            val pending = pendingDeepLink
+            pendingDeepLink = null
+            pending
+        }
+        if (buffered != null) {
+            launchDeepLinkDrain(buffered.url, buffered.claimQueryParameter)
         }
     }
 
     /** Close admission and initiate teardown without blocking the calling thread. */
     fun shutdown() {
+        clearPendingDeepLink()
         lifecycle.requestShutdown()
         listener = null
     }
@@ -211,6 +234,7 @@ object Nuxie {
         check((callbackDepth.get() ?: 0) == 0) {
             "An SDK callback cannot await its own shutdown. Call shutdown() and await completion after returning."
         }
+        clearPendingDeepLink()
         lifecycle.shutdownAndAwait()
     }
 
@@ -516,16 +540,20 @@ object Nuxie {
     fun canHandlePreviewUri(uri: Uri): Boolean = canHandlePreviewUrl(uri.toString())
 
     /**
-     * Returns `true` when [url] carries a Nuxie `PreviewSession` bootstrap token.
+     * Returns `true` when [url] carries a Nuxie `PreviewSession` bootstrap token and
+     * `previewMode` is not configured as [NuxiePreviewMode.DISABLED].
      */
-    fun canHandlePreviewUrl(url: String): Boolean = PreviewUrlParser.parse(url) != null
+    fun canHandlePreviewUrl(url: String): Boolean {
+        if (core?.previewMode == NuxiePreviewMode.DISABLED) return false
+        return PreviewUrlParser.parse(url) != null
+    }
 
     /**
      * Inspects an Android App Link or custom-scheme [uri] and redeems any embedded `PreviewSession`
      * bootstrap token via `POST /v1/preview/redeem`.
      *
-     * Returns `null` when [uri] is not a Nuxie preview URL so callers can fall through to other
-     * deep-link handlers.
+     * Returns `null` when [uri] is not a Nuxie preview URL, when `previewMode` disallows previews
+     * in this build, or when the user declines the non-debuggable confirmation dialog.
      */
     suspend fun handlePreviewUri(
         uri: Uri,
@@ -540,12 +568,10 @@ object Nuxie {
         deviceName: String? = null,
     ): PreviewSession? {
         val parsed = PreviewUrlParser.parse(url) ?: return null
-        return lifecycle.withOperation { core ->
-            core.startPreviewSession(
-                bootstrapTokenOrUrl = parsed.bootstrapToken,
-                deviceName = deviceName,
-                requestedExperienceId = parsed.experienceId,
-            )
+        val operation = lifecycle.admit()
+            ?: throw IllegalStateException("Call Nuxie.setup first; shutdown closes operation admission.")
+        return lifecycle.executeOwned(operation, { it.producerScope }) { core ->
+            core.handlePreviewLink(parsed = parsed, deviceName = deviceName)
         }
     }
 
@@ -568,11 +594,15 @@ object Nuxie {
     suspend fun startPreviewSession(
         bootstrapToken: String,
         deviceName: String? = null,
-    ): PreviewSession = lifecycle.withOperation { core ->
-        core.startPreviewSession(
-            bootstrapTokenOrUrl = bootstrapToken,
-            deviceName = deviceName,
-        )
+    ): PreviewSession {
+        val operation = lifecycle.admit()
+            ?: throw IllegalStateException("Call Nuxie.setup first; shutdown closes operation admission.")
+        return lifecycle.executeOwned(operation, { it.producerScope }) { core ->
+            core.startPreviewSession(
+                bootstrapTokenOrUrl = bootstrapToken,
+                deviceName = deviceName,
+            )
+        }
     }
 
     /**
@@ -620,37 +650,133 @@ object Nuxie {
         WebClaimUrlParser.extractToken(url, claimQueryParameter) != null
 
     /**
-     * Inspects an incoming Android App Link or MMP deep link [uri] and redeems any embedded
-     * Web-to-App or web session return claim token.
+     * Non-suspending Activity lifecycle entry point (`onCreate` / `onNewIntent`) inspecting an
+     * [intent]'s `data` URI for a Nuxie `PreviewSession` link or Web-to-App claim link.
      *
-     * Returns `null` when [uri] does not carry a web claim token so callers can fall through to
-     * other deep-link handlers or [navigate].
+     * Safe to call before [setup]: recognized URLs are buffered in a single-slot queue and drained
+     * automatically once [setup] completes.
+     *
+     * Returns `true` when Nuxie claimed the URI (buffered or dispatched), or `false` so the host
+     * app's own router can handle it.
+     */
+    fun handleIntentSync(
+        intent: Intent?,
+        claimQueryParameter: String? = null,
+    ): Boolean {
+        val data = intent?.data ?: return false
+        return handleDeepLinkSync(data, claimQueryParameter)
+    }
+
+    /**
+     * Non-suspending unified deep-link entry point inspecting [uri] for a Nuxie `PreviewSession`
+     * link (checked first) or Web-to-App claim link.
+     */
+    fun handleDeepLinkSync(
+        uri: Uri,
+        claimQueryParameter: String? = null,
+    ): Boolean = handleDeepLinkSync(uri.toString(), claimQueryParameter)
+
+    /**
+     * Non-suspending unified deep-link entry point inspecting [url] for a Nuxie `PreviewSession`
+     * link (checked first) or Web-to-App claim link.
+     */
+    fun handleDeepLinkSync(
+        url: String,
+        claimQueryParameter: String? = null,
+    ): Boolean {
+        val isPreview = PreviewUrlParser.parse(url) != null
+        val isWebClaim = !isPreview && WebClaimUrlParser.extractToken(url, claimQueryParameter) != null
+        if (!isPreview && !isWebClaim) return false
+
+        if (lifecycle.isStopping) return false
+
+        val activeCore = core
+        if (activeCore == null) {
+            synchronized(pendingDeepLinkLock) {
+                if (lifecycle.isStopping) return false
+                if (core == null) {
+                    pendingDeepLink = PendingDeepLink(url, claimQueryParameter)
+                    return true
+                }
+            }
+        }
+
+        val currentCore = core
+        if (isPreview && currentCore?.previewMode == NuxiePreviewMode.DISABLED) {
+            Log.d(LOG_TAG, "Ignoring preview deep link because previewMode is DISABLED")
+            return false
+        }
+        return launchDeepLinkDrain(url, claimQueryParameter)
+    }
+
+    /**
+     * Inspects an incoming Android App Link, custom URL scheme, or MMP deep link [uri] and handles
+     * any embedded Nuxie `PreviewSession` link (checked first) or Web-to-App / web session return
+     * claim token.
+     *
+     * If called before [setup], recognized links are buffered for automatic drain once [setup]
+     * completes and this method returns `null`.
      */
     suspend fun handleDeepLink(
         uri: Uri,
         claimQueryParameter: String? = null,
-    ): WebClaimRedemptionResult? = handleDeepLink(uri.toString(), claimQueryParameter)
+    ): NuxieDeepLinkResult? = handleDeepLink(uri.toString(), claimQueryParameter)
 
     /**
-     * Inspects an incoming App Link or MMP deep link [url] and redeems any embedded Web-to-App or
-     * web session return claim token.
+     * Inspects an incoming App Link, custom URL scheme, or MMP deep link [url] and handles any
+     * embedded Nuxie `PreviewSession` link (checked first) or Web-to-App claim token.
      */
     suspend fun handleDeepLink(
         url: String,
         claimQueryParameter: String? = null,
-    ): WebClaimRedemptionResult? {
-        val token = WebClaimUrlParser.extractToken(url, claimQueryParameter) ?: return null
-        return redeemWebClaim(token)
+    ): NuxieDeepLinkResult? {
+        val parsedPreview = PreviewUrlParser.parse(url)
+        if (parsedPreview != null) {
+            val operation = admitOrBufferDeepLink(url, claimQueryParameter) ?: return null
+            val session = lifecycle.executeOwned(operation, { it.producerScope }) { core ->
+                core.handlePreviewLink(parsed = parsedPreview, deviceName = null)
+            } ?: return null
+            return NuxieDeepLinkResult.Preview(session)
+        }
+
+        val webClaimToken = WebClaimUrlParser.extractToken(url, claimQueryParameter) ?: return null
+        val operation = admitOrBufferDeepLink(url, claimQueryParameter) ?: return null
+        val result = lifecycle.execute(operation) { core ->
+            var initiatingGeneration = 0L
+            core.runFacadeOperation {
+                initiatingGeneration = core.identity.snapshot().personGeneration
+            }
+            core.webFunnel.redeemClaim(
+                rawToken = webClaimToken,
+                expectedPersonGeneration = initiatingGeneration,
+            )
+        }
+        return NuxieDeepLinkResult.WebClaim(result)
+    }
+
+    private fun admitOrBufferDeepLink(
+        url: String,
+        claimQueryParameter: String?,
+    ): SdkLifecycle.Operation<NuxieCore>? {
+        lifecycle.admit()?.let { return it }
+        if (lifecycle.isStopping) return null
+        synchronized(pendingDeepLinkLock) {
+            lifecycle.admit()?.let { return it }
+            if (!lifecycle.isStopping) {
+                pendingDeepLink = PendingDeepLink(url, claimQueryParameter)
+            }
+            return null
+        }
     }
 
     /**
-     * Inspects an Activity [intent]'s `data` URI and redeems any embedded Web-to-App or web
-     * session return claim token.
+     * Inspects an Activity [intent]'s `data` URI and handles any embedded Nuxie `PreviewSession`
+     * link (checked first) or Web-to-App / web session return claim token.
      */
     suspend fun handleIntent(
         intent: Intent?,
         claimQueryParameter: String? = null,
-    ): WebClaimRedemptionResult? {
+    ): NuxieDeepLinkResult? {
         val data = intent?.data ?: return null
         return handleDeepLink(data, claimQueryParameter)
     }
@@ -662,7 +788,10 @@ object Nuxie {
     suspend fun redeemWebClaim(
         uri: Uri,
         claimQueryParameter: String? = null,
-    ): WebClaimRedemptionResult? = handleDeepLink(uri, claimQueryParameter)
+    ): WebClaimRedemptionResult? {
+        val token = WebClaimUrlParser.extractToken(uri.toString(), claimQueryParameter) ?: return null
+        return redeemWebClaim(token)
+    }
 
     /**
      * Redeems a raw Web-to-App or web session return claim token (for example, forwarded from an
@@ -1011,7 +1140,56 @@ object Nuxie {
         core.syncCoordinator.flushEvents()
     }
 
+    internal suspend fun awaitPendingDeepLinkForTesting() {
+        val jobs = synchronized(pendingDeepLinkLock) { activeDeepLinkJobs.toList() }
+        for (job in jobs) {
+            job.join()
+        }
+    }
+
+    private fun clearPendingDeepLink() {
+        synchronized(pendingDeepLinkLock) {
+            pendingDeepLink = null
+        }
+    }
+
+    private fun launchDeepLinkDrain(
+        url: String,
+        claimQueryParameter: String?,
+    ): Boolean {
+        val job = lifecycle.launchOperation({ it.producerScope }) { core ->
+            runCatching {
+                val parsedPreview = PreviewUrlParser.parse(url)
+                if (parsedPreview != null) {
+                    core.handlePreviewLink(parsed = parsedPreview, deviceName = null)
+                } else {
+                    val token = WebClaimUrlParser.extractToken(url, claimQueryParameter)
+                    if (token != null) {
+                        var initiatingGeneration = 0L
+                        core.runFacadeOperation {
+                            initiatingGeneration = core.identity.snapshot().personGeneration
+                        }
+                        core.webFunnel.redeemClaim(
+                            rawToken = token,
+                            expectedPersonGeneration = initiatingGeneration,
+                        )
+                    }
+                }
+            }
+        } ?: return false
+        synchronized(pendingDeepLinkLock) {
+            activeDeepLinkJobs.add(job)
+        }
+        job.invokeOnCompletion {
+            synchronized(pendingDeepLinkLock) {
+                activeDeepLinkJobs.remove(job)
+            }
+        }
+        return true
+    }
+
     internal fun resetForTesting() {
+        clearPendingDeepLink()
         kotlinx.coroutines.runBlocking { shutdownAndAwait() }
     }
 }

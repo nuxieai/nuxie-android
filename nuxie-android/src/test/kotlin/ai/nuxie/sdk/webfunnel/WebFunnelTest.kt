@@ -5,6 +5,7 @@ import ai.nuxie.sdk.AppActionValue
 import ai.nuxie.sdk.LogLevel
 import ai.nuxie.sdk.Nuxie
 import ai.nuxie.sdk.NuxieConfiguration
+import ai.nuxie.sdk.NuxieDeepLinkResult
 import ai.nuxie.sdk.NuxieEnvironment
 import ai.nuxie.sdk.NuxieListener
 import ai.nuxie.sdk.core.NuxieCore
@@ -727,9 +728,10 @@ class WebFunnelTest {
             Intent.ACTION_VIEW,
             Uri.parse("https://calm.nuxie.app/r/ClaimToken_0123456789abcdef_Alice"),
         )
-        val result = Nuxie.handleIntent(claimIntent)
+        val deepLinkResult = Nuxie.handleIntent(claimIntent)
         ShadowLooper.idleMainLooper()
 
+        val result = (deepLinkResult as? NuxieDeepLinkResult.WebClaim)?.result
         assertEquals("redeemed", result?.status)
         assertEquals("pro@example.com", result?.verifiedEmail)
         assertEquals(AppActionValue.String("focus"), result?.webContext?.quizAnswers?.get("goal"))
@@ -1877,7 +1879,7 @@ class WebFunnelTest {
         reconcileEntered.await()
 
         // Explicit deep link redeems and settles the pending session first.
-        val deepLinkResult = Nuxie.handleDeepLink("https://calm.nuxie.app/r/DeepLinkWins_0123456789abcdef")
+        val deepLinkResult = (Nuxie.handleDeepLink("https://calm.nuxie.app/r/DeepLinkWins_0123456789abcdef") as? NuxieDeepLinkResult.WebClaim)?.result
         ShadowLooper.idleMainLooper()
         assertEquals("redeemed", deepLinkResult?.status)
         assertEquals(1, redeemed.size)
@@ -1944,7 +1946,7 @@ class WebFunnelTest {
         assertTrue(failed.isEmpty())
 
         // Settle the pending session via explicit deep link BEFORE draining the queued runnable.
-        val settledDeepLink = Nuxie.handleDeepLink("https://calm.nuxie.app/r/DeepLinkSettlesQ_0123456789abcdef")
+        val settledDeepLink = (Nuxie.handleDeepLink("https://calm.nuxie.app/r/DeepLinkSettlesQ_0123456789abcdef") as? NuxieDeepLinkResult.WebClaim)?.result
         assertEquals("redeemed", settledDeepLink?.status)
         assertFalse(Nuxie.core!!.webFunnel.hasPendingWebSession())
 

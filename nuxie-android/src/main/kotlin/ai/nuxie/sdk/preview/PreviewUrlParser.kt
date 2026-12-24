@@ -1,9 +1,11 @@
 package ai.nuxie.sdk.preview
 
+import android.content.Context
 import android.os.Build
 import java.net.URI
 import java.net.URLDecoder
 import java.util.Locale
+import org.xmlpull.v1.XmlPullParser
 
 internal data class ParsedPreviewLink(
     val bootstrapToken: String,
@@ -36,13 +38,28 @@ internal object PreviewUrlParser {
 
     private val SCHEME_PATTERN = Regex("^[a-z][a-z0-9+.-]*$")
     private val HTTPS_PREVIEW_PATH_PATTERN =
-        Regex("^/(?:nuxie-preview|preview(?:/redeem)?|v1/preview/redeem)/?$")
+        Regex("^/(?:nuxie-preview(?:/[A-Za-z0-9_-]{1,128})?|preview(?:/redeem)?|v1/preview/redeem)/?$")
+
+    private val ACCEPTED_TOKEN_PARAMS = listOf(
+        "token",
+        "bootstrap_token",
+        "nuxie_preview_token",
+    )
+
+    private val ACCEPTED_EXPERIENCE_PARAMS = listOf(
+        "exp",
+        "experience_id",
+    )
 
     /**
-     * Extracts a [ParsedPreviewLink] from a custom-scheme deep link
-     * (`<scheme>://nuxie-preview?token=...`, `nuxie://preview?token=...`) or an
-     * HTTPS App Link (`https://<host>/preview?token=...`, `https://<host>/nuxie-preview?token=...`,
-     * `https://<host>/preview/redeem?token=...`, `https://<host>/v1/preview/redeem?token=...`).
+     * Extracts a [ParsedPreviewLink] from a custom-scheme deep link, an HTTPS Smart Preview / App
+     * Link (`https://<host>/nuxie-preview/<appPlatformId>#token=...`, `/preview`, `/preview/redeem`,
+     * `/v1/preview/redeem`), or a loose `?nuxie_preview_token=...` parameter (`Spec 7 §3.4`).
+     *
+     * - Rejects blocked schemes and ANY URL carrying userinfo (`user@` / `user:pass@`).
+     * - Inspects fragment parameters (`#...`) before query parameters (`?...`).
+     * - Enforces strict `^[A-Za-z0-9._~-]{1,512}$` URL tokens and `^[A-Za-z0-9_-]{1,128}$`
+     *   experience IDs without whitespace trimming.
      */
     fun extractLink(rawUrl: String?): ParsedPreviewLink? {
         val trimmed = rawUrl?.trim() ?: return null
@@ -55,34 +72,57 @@ internal object PreviewUrlParser {
         if (rawAuthority != null && rawAuthority.contains('@')) return null
         if (uri.rawUserInfo != null) return null
 
-        val host = uri.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
+        val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
         val path = uri.rawPath.orEmpty()
+        val pathSegments = path.split('/').filter { it.isNotEmpty() }
+        val lowerPathSegments = pathSegments.map { it.lowercase(Locale.ROOT) }
 
-        val validRoute = when (scheme) {
-            "https" -> HTTPS_PREVIEW_PATH_PATTERN.matches(path)
-            "http" -> isLoopbackHost(host) && HTTPS_PREVIEW_PATH_PATTERN.matches(path)
+        val rawFragment = uri.rawFragment ?: extractRawFragment(trimmed)
+        val rawQuery = uri.rawQuery ?: extractRawQuery(trimmed)
+        val fragmentPairs = rawFragment?.takeIf { it.isNotEmpty() }?.let(::parseKeyValuePairs).orEmpty()
+        val queryPairs = rawQuery?.takeIf { it.isNotEmpty() }?.let(::parseKeyValuePairs).orEmpty()
+        val hasLoosePreviewTokenParam =
+            fragmentPairs.any { (k, _) -> k == "nuxie_preview_token" } ||
+                queryPairs.any { (k, _) -> k == "nuxie_preview_token" }
+
+        val matchesStrictPreviewRoute = when (scheme) {
+            "https" -> {
+                if (host.isEmpty()) return null
+                HTTPS_PREVIEW_PATH_PATTERN.matches(path)
+            }
+            "http" -> {
+                if (host.isEmpty() || !isLoopbackHost(host)) return null
+                HTTPS_PREVIEW_PATH_PATTERN.matches(path)
+            }
             else -> {
-                val allowedHost = host == "nuxie-preview" ||
-                    ((scheme == "nuxie" || scheme == "nuxie-preview") && host == "preview")
-                val allowedPath = path.isEmpty() || path == "/" || path == "/redeem"
-                allowedHost && allowedPath
+                val emptyOrRedeemPath = lowerPathSegments.isEmpty() || lowerPathSegments == listOf("redeem")
+                val matchesCustomHost =
+                    (host == "nuxie-preview" || host == "preview") && emptyOrRedeemPath
+                val matchesLegacyScheme =
+                    scheme == "nuxie-preview" &&
+                        (host.isEmpty() || host == "nuxie-preview" || host == "preview") &&
+                        emptyOrRedeemPath
+                val matchesCustomPath =
+                    host.isEmpty() && (
+                        lowerPathSegments == listOf("nuxie-preview") ||
+                            lowerPathSegments == listOf("preview") ||
+                            lowerPathSegments == listOf("nuxie-preview", "redeem") ||
+                            lowerPathSegments == listOf("preview", "redeem")
+                        )
+                matchesCustomHost || matchesLegacyScheme || matchesCustomPath
             }
         }
-        if (!validRoute) return null
+        if (!matchesStrictPreviewRoute && !hasLoosePreviewTokenParam) return null
 
-        val rawQuery = uri.rawQuery ?: extractRawQuery(trimmed) ?: return null
-        if (rawQuery.isEmpty()) return null
-        val pairs = parseQueryPairs(rawQuery)
-
-        val token = pairs.firstOrNull { (k, _) -> k == "token" || k == "bootstrap_token" }
-            ?.second
-            ?.let(::validateUrlToken)
+        // Fragment parameters always take precedence over query parameters (`Spec 7 §3.4`).
+        // On non-preview routes, ONLY accept `nuxie_preview_token` (never generic `token`).
+        val tokenKeys = if (matchesStrictPreviewRoute) ACCEPTED_TOKEN_PARAMS else listOf("nuxie_preview_token")
+        val token = extractParam(fragmentPairs, tokenKeys, ::validateUrlToken)
+            ?: extractParam(queryPairs, tokenKeys, ::validateUrlToken)
             ?: return null
 
-        val expId = pairs.firstOrNull { (k, _) -> k == "exp" || k == "experience_id" }
-            ?.second
-            ?.trim()
-            ?.takeIf(::isSafeSegment)
+        val expId = extractParam(fragmentPairs, ACCEPTED_EXPERIENCE_PARAMS, ::validateExperienceId)
+            ?: extractParam(queryPairs, ACCEPTED_EXPERIENCE_PARAMS, ::validateExperienceId)
 
         return ParsedPreviewLink(bootstrapToken = token, experienceId = expId)
     }
@@ -120,20 +160,38 @@ internal object PreviewUrlParser {
     }
 
     /**
-     * Stricter token validation for URL query parameters (`[A-Za-z0-9._~-]{1,512}`), matching
-     * `apps/nuxie-desktop/src/main/simulators.ts` against injection metacharacters.
+     * Strict token validation for URL parameters (`^[A-Za-z0-9._~-]{1,512}$`), without whitespace
+     * trimming (`Spec 7 §3.4`).
      */
     private fun validateUrlToken(raw: String): String? {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty() || trimmed.length > MAX_BOOTSTRAP_TOKEN_LENGTH) return null
-        for (ch in trimmed) {
+        if (raw.isEmpty() || raw.length > MAX_BOOTSTRAP_TOKEN_LENGTH) return null
+        for (ch in raw) {
             val allowed = (ch in '0'..'9') ||
                 (ch in 'A'..'Z') ||
                 (ch in 'a'..'z') ||
                 ch == '-' || ch == '_' || ch == '.' || ch == '~'
             if (!allowed) return null
         }
-        return trimmed
+        return raw
+    }
+
+    private fun validateExperienceId(raw: String): String? =
+        if (isSafeSegment(raw)) raw else null
+
+    private fun extractParam(
+        pairs: List<Pair<String, String>>,
+        keys: List<String>,
+        validator: (String) -> String?,
+    ): String? {
+        for (key in keys) {
+            for ((name, value) in pairs) {
+                if (name == key) {
+                    val validated = validator(value)
+                    if (validated != null) return validated
+                }
+            }
+        }
+        return null
     }
 
     /**
@@ -231,6 +289,12 @@ internal object PreviewUrlParser {
         return true
     }
 
+    private fun extractRawFragment(url: String): String? {
+        val hashIdx = url.indexOf('#')
+        if (hashIdx < 0) return null
+        return url.substring(hashIdx + 1)
+    }
+
     private fun extractRawQuery(url: String): String? {
         val beforeHash = url.substringBefore('#')
         val qIdx = beforeHash.indexOf('?')
@@ -238,17 +302,205 @@ internal object PreviewUrlParser {
         return beforeHash.substring(qIdx + 1)
     }
 
-    private fun parseQueryPairs(rawQuery: String): List<Pair<String, String>> {
+    private fun parseKeyValuePairs(rawEncoded: String): List<Pair<String, String>> {
         val pairs = ArrayList<Pair<String, String>>()
-        for (part in rawQuery.split('&')) {
+        for (part in rawEncoded.split('&')) {
             if (part.isEmpty()) continue
             val eqIdx = part.indexOf('=')
             val rawName = if (eqIdx >= 0) part.substring(0, eqIdx) else part
             val rawValue = if (eqIdx >= 0) part.substring(eqIdx + 1) else ""
-            val name = runCatching { URLDecoder.decode(rawName.replace("+", "%2B"), "UTF-8") }.getOrNull() ?: continue
-            val value = runCatching { URLDecoder.decode(rawValue.replace("+", "%2B"), "UTF-8") }.getOrNull() ?: continue
+            val name = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrNull() ?: continue
+            val value = runCatching { URLDecoder.decode(rawValue, "UTF-8") }.getOrNull() ?: continue
             pairs.add(name to value)
         }
         return pairs
+    }
+}
+
+/**
+ * Collects and filters registered custom URL schemes from the APK's compiled merged
+ * `AndroidManifest.xml` (`context.assets.openXmlResourceParser("AndroidManifest.xml")`) merged
+ * with any explicit `NuxieConfiguration.previewUrlScheme` (`Spec 7 §5.2`).
+ */
+internal object PreviewUrlSchemeCollector {
+    const val MAX_SCHEMES = 8
+    private const val ANDROID_NAMESPACE = "http://schemas.android.com/apk/res/android"
+    private const val ACTION_VIEW = "android.intent.action.VIEW"
+    private const val CATEGORY_BROWSABLE = "android.intent.category.BROWSABLE"
+
+    private val BLOCKED_SCHEMES = setOf(
+        "http",
+        "https",
+        "javascript",
+        "data",
+        "vbscript",
+        "file",
+        "content",
+        "blob",
+        "about",
+        "intent",
+        "android-app",
+        "package",
+        "nuxie-preview",
+    )
+
+    private val THIRD_PARTY_OAUTH_PREFIXES = listOf(
+        "fb",
+        "com.googleusercontent.apps.",
+        "db-",
+        "twitterkit-",
+        "msauth.",
+        "kakao",
+        "line3rdp.",
+        "vk",
+        "tencent",
+        "wx",
+        "appcenter-",
+        "branch",
+    )
+
+    fun collectHeaderValue(
+        context: Context,
+        explicitPreviewUrlScheme: String? = null,
+    ): String? {
+        val schemes = collectSchemes(context, explicitPreviewUrlScheme)
+        return if (schemes.isEmpty()) null else schemes.joinToString(",")
+    }
+
+    fun collectSchemes(
+        context: Context,
+        explicitPreviewUrlScheme: String? = null,
+    ): List<String> {
+        val candidates = ArrayList<String>()
+        if (!explicitPreviewUrlScheme.isNullOrBlank()) {
+            candidates.add(explicitPreviewUrlScheme)
+        }
+        runCatching {
+            context.assets.openXmlResourceParser("AndroidManifest.xml").use { parser ->
+                candidates.addAll(
+                    collectSchemesFromXmlParser(parser) { resId ->
+                        runCatching { context.resources.getString(resId) }.getOrNull()
+                    },
+                )
+            }
+        }
+        return filterSchemes(candidates)
+    }
+
+    internal fun collectSchemesFromXmlParser(
+        parser: XmlPullParser,
+        resolveStringRes: (Int) -> String? = { null },
+    ): List<String> {
+        val rawSchemes = ArrayList<String>()
+        var insideActivity = false
+        var insideIntentFilter = false
+        var hasActionView = false
+        var hasCategoryBrowsable = false
+        val filterSchemes = ArrayList<String>()
+
+        var eventType = parser.eventType
+        while (eventType != XmlPullParser.END_DOCUMENT) {
+            when (eventType) {
+                XmlPullParser.START_TAG -> {
+                    when (parser.name) {
+                        "activity", "activity-alias" -> {
+                            insideActivity = true
+                        }
+                        "intent-filter" -> if (insideActivity) {
+                            insideIntentFilter = true
+                            hasActionView = false
+                            hasCategoryBrowsable = false
+                            filterSchemes.clear()
+                        }
+                        "action" -> if (insideIntentFilter) {
+                            if (readAndroidAttribute(parser, "name", resolveStringRes) == ACTION_VIEW) {
+                                hasActionView = true
+                            }
+                        }
+                        "category" -> if (insideIntentFilter) {
+                            if (readAndroidAttribute(parser, "name", resolveStringRes) == CATEGORY_BROWSABLE) {
+                                hasCategoryBrowsable = true
+                            }
+                        }
+                        "data" -> if (insideIntentFilter) {
+                            val scheme = readAndroidAttribute(parser, "scheme", resolveStringRes)
+                            if (!scheme.isNullOrBlank() && !scheme.contains("\${")) {
+                                filterSchemes.add(scheme)
+                            }
+                        }
+                    }
+                }
+                XmlPullParser.END_TAG -> {
+                    when (parser.name) {
+                        "intent-filter" -> if (insideIntentFilter) {
+                            if (hasActionView && hasCategoryBrowsable) {
+                                rawSchemes.addAll(filterSchemes)
+                            }
+                            insideIntentFilter = false
+                            hasActionView = false
+                            hasCategoryBrowsable = false
+                            filterSchemes.clear()
+                        }
+                        "activity", "activity-alias" -> {
+                            insideActivity = false
+                            insideIntentFilter = false
+                            filterSchemes.clear()
+                        }
+                    }
+                }
+            }
+            eventType = parser.next()
+        }
+        return rawSchemes
+    }
+
+    private fun readAndroidAttribute(
+        parser: XmlPullParser,
+        attrName: String,
+        resolveStringRes: (Int) -> String?,
+    ): String? {
+        // Binary AndroidManifest.xml (XmlResourceParser) supports resolving `@string/...` refs.
+        if (parser is android.content.res.XmlResourceParser) {
+            val resId = parser.getAttributeResourceValue(ANDROID_NAMESPACE, attrName, 0)
+            if (resId != 0) {
+                val resolved = resolveStringRes(resId)
+                if (!resolved.isNullOrBlank()) return resolved
+            }
+        }
+        val direct = parser.getAttributeValue(ANDROID_NAMESPACE, attrName)
+            ?: parser.getAttributeValue(null, attrName)
+            ?: return null
+        if (direct.startsWith("@")) {
+            val resId = direct.removePrefix("@").toIntOrNull()
+            if (resId != null && resId != 0) {
+                return resolveStringRes(resId)
+            }
+            return null
+        }
+        return direct
+    }
+
+    fun filterSchemes(rawCandidates: Iterable<String>): List<String> {
+        val unique = HashSet<String>()
+        for (raw in rawCandidates) {
+            val candidate = raw.trim().lowercase(Locale.ROOT)
+            if (isValidCandidateScheme(candidate)) {
+                unique.add(candidate)
+            }
+        }
+        return unique.sorted().take(MAX_SCHEMES)
+    }
+
+    private fun isValidCandidateScheme(scheme: String): Boolean {
+        if (scheme.length !in 2..32) return false
+        if (scheme[0] !in 'a'..'z') return false
+        for (i in 1 until scheme.length) {
+            val ch = scheme[i]
+            val ok = (ch in 'a'..'z') || (ch in '0'..'9') || ch == '+' || ch == '.' || ch == '-'
+            if (!ok) return false
+        }
+        if (scheme in BLOCKED_SCHEMES) return false
+        if (THIRD_PARTY_OAUTH_PREFIXES.any { scheme.startsWith(it) }) return false
+        return true
     }
 }

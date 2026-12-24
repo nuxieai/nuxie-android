@@ -2391,8 +2391,14 @@ public final class ai/nuxie/sdk/Nuxie {
 	public final fun handleDeepLink (Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static synthetic fun handleDeepLink$default (Lai/nuxie/sdk/Nuxie;Landroid/net/Uri;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 	public static synthetic fun handleDeepLink$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun handleDeepLinkSync (Landroid/net/Uri;Ljava/lang/String;)Z
+	public final fun handleDeepLinkSync (Ljava/lang/String;Ljava/lang/String;)Z
+	public static synthetic fun handleDeepLinkSync$default (Lai/nuxie/sdk/Nuxie;Landroid/net/Uri;Ljava/lang/String;ILjava/lang/Object;)Z
+	public static synthetic fun handleDeepLinkSync$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Z
 	public final fun handleIntent (Landroid/content/Intent;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static synthetic fun handleIntent$default (Lai/nuxie/sdk/Nuxie;Landroid/content/Intent;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun handleIntentSync (Landroid/content/Intent;Ljava/lang/String;)Z
+	public static synthetic fun handleIntentSync$default (Lai/nuxie/sdk/Nuxie;Landroid/content/Intent;Ljava/lang/String;ILjava/lang/Object;)Z
 	public final fun handlePreviewIntent (Landroid/content/Intent;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static synthetic fun handlePreviewIntent$default (Lai/nuxie/sdk/Nuxie;Landroid/content/Intent;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 	public final fun handlePreviewUri (Landroid/net/Uri;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
@@ -2444,7 +2450,9 @@ public final class ai/nuxie/sdk/NuxieConfiguration {
 	public final fun getHapticAdapter ()Lai/nuxie/nux/NuxHapticAdapter;
 	public final fun getHapticsEnabled ()Z
 	public final fun getLogLevel ()Lai/nuxie/sdk/LogLevel;
+	public final fun getPreviewMode ()Lai/nuxie/sdk/NuxiePreviewMode;
 	public final fun getPreviewOverlayEnabled ()Z
+	public final fun getPreviewUrlScheme ()Ljava/lang/String;
 	public final fun getPurchaseDelegate ()Lai/nuxie/sdk/billing/NuxiePurchaseDelegate;
 	public final fun getPurchaseHandlingMode ()Lai/nuxie/sdk/billing/PurchaseHandlingMode;
 	public final fun getRedactSensitiveData ()Z
@@ -2455,11 +2463,38 @@ public final class ai/nuxie/sdk/NuxieConfiguration {
 	public final fun setHapticAdapter (Lai/nuxie/nux/NuxHapticAdapter;)V
 	public final fun setHapticsEnabled (Z)V
 	public final fun setLogLevel (Lai/nuxie/sdk/LogLevel;)V
+	public final fun setPreviewMode (Lai/nuxie/sdk/NuxiePreviewMode;)V
 	public final fun setPreviewOverlayEnabled (Z)V
+	public final fun setPreviewUrlScheme (Ljava/lang/String;)V
 	public final fun setPurchaseDelegate (Lai/nuxie/sdk/billing/NuxiePurchaseDelegate;)V
 	public final fun setPurchaseHandlingMode (Lai/nuxie/sdk/billing/PurchaseHandlingMode;)V
 	public final fun setRedactSensitiveData (Z)V
 	public final fun setTestStoreEnabled (Z)V
+}
+
+public abstract class ai/nuxie/sdk/NuxieDeepLinkResult {
+}
+
+public final class ai/nuxie/sdk/NuxieDeepLinkResult$Preview : ai/nuxie/sdk/NuxieDeepLinkResult {
+	public fun <init> (Lai/nuxie/sdk/preview/PreviewSession;)V
+	public final fun component1 ()Lai/nuxie/sdk/preview/PreviewSession;
+	public final fun copy (Lai/nuxie/sdk/preview/PreviewSession;)Lai/nuxie/sdk/NuxieDeepLinkResult$Preview;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieDeepLinkResult$Preview;Lai/nuxie/sdk/preview/PreviewSession;ILjava/lang/Object;)Lai/nuxie/sdk/NuxieDeepLinkResult$Preview;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getSession ()Lai/nuxie/sdk/preview/PreviewSession;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/NuxieDeepLinkResult$WebClaim : ai/nuxie/sdk/NuxieDeepLinkResult {
+	public fun <init> (Lai/nuxie/sdk/webfunnel/WebClaimRedemptionResult;)V
+	public final fun component1 ()Lai/nuxie/sdk/webfunnel/WebClaimRedemptionResult;
+	public final fun copy (Lai/nuxie/sdk/webfunnel/WebClaimRedemptionResult;)Lai/nuxie/sdk/NuxieDeepLinkResult$WebClaim;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/NuxieDeepLinkResult$WebClaim;Lai/nuxie/sdk/webfunnel/WebClaimRedemptionResult;ILjava/lang/Object;)Lai/nuxie/sdk/NuxieDeepLinkResult$WebClaim;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getResult ()Lai/nuxie/sdk/webfunnel/WebClaimRedemptionResult;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
 }
 
 public final class ai/nuxie/sdk/NuxieEnvironment : java/lang/Enum {
@@ -2477,6 +2512,15 @@ public abstract interface class ai/nuxie/sdk/NuxieListener {
 	public fun onPreviewSessionStateChanged (Lai/nuxie/sdk/Nuxie;Lai/nuxie/sdk/preview/PreviewSessionState;)V
 	public fun onWebClaimFailed (Lai/nuxie/sdk/Nuxie;Lai/nuxie/sdk/webfunnel/WebFunnelException;)V
 	public fun onWebClaimRedeemed (Lai/nuxie/sdk/Nuxie;Lai/nuxie/sdk/webfunnel/WebClaimRedemptionResult;)V
+}
+
+public final class ai/nuxie/sdk/NuxiePreviewMode : java/lang/Enum {
+	public static final field AUTOMATIC Lai/nuxie/sdk/NuxiePreviewMode;
+	public static final field DISABLED Lai/nuxie/sdk/NuxiePreviewMode;
+	public static final field ENABLED Lai/nuxie/sdk/NuxiePreviewMode;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/sdk/NuxiePreviewMode;
+	public static fun values ()[Lai/nuxie/sdk/NuxiePreviewMode;
 }
 
 public final class ai/nuxie/sdk/NuxieRuntimeMode : java/lang/Enum {
@@ -2835,6 +2879,18 @@ public final class ai/nuxie/sdk/preview/PreviewSessionException$NotActive : ai/n
 
 public final class ai/nuxie/sdk/preview/PreviewSessionException$OverrideDisabled : ai/nuxie/sdk/preview/PreviewSessionException {
 	public fun <init> (Ljava/lang/String;)V
+}
+
+public final class ai/nuxie/sdk/preview/PreviewSessionException$PreviewDisabledInBuild : ai/nuxie/sdk/preview/PreviewSessionException {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class ai/nuxie/sdk/preview/PreviewSessionException$UserCancelled : ai/nuxie/sdk/preview/PreviewSessionException {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 }
 
 public abstract class ai/nuxie/sdk/preview/PreviewSessionState {

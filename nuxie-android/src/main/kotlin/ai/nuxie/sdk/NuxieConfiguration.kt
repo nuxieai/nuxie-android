@@ -48,6 +48,18 @@ class NuxieConfiguration(val apiKey: String) {
      */
     var previewOverlayEnabled: Boolean = true
 
+    /**
+     * Controls when the SDK permits Host-App `PreviewSession` redemption and persisted restoration
+     * (default: [NuxiePreviewMode.AUTOMATIC]).
+     */
+    var previewMode: NuxiePreviewMode = NuxiePreviewMode.AUTOMATIC
+
+    /**
+     * Optional explicit custom URL scheme (e.g. `"stillwater"`) reported via `X-Nuxie-URL-Schemes`
+     * alongside schemes auto-discovered from the merged `AndroidManifest.xml`.
+     */
+    var previewUrlScheme: String? = null
+
     /** Explicit test-host overrides. Production integrations should leave these unset. */
     val testingOverrides: NuxieTestingOverrides = NuxieTestingOverrides()
 }
@@ -104,6 +116,25 @@ enum class NuxieRuntimeMode {
         fun forChannelKey(apiKey: String): NuxieRuntimeMode =
             if (apiKey.startsWith("pk_draft_")) STAGING else PRODUCTION
     }
+}
+
+/** Controls when the SDK permits Host-App `PreviewSession` redemption and persisted restoration. */
+enum class NuxiePreviewMode {
+    /**
+     * Allows preview sessions in debuggable builds (`FLAG_DEBUGGABLE`) and
+     * applicationId-differentiated QA builds (when synced `platform_runtime_identifier` strictly
+     * differs from `context.packageName`). Fails closed on public Play Store builds (default).
+     */
+    AUTOMATIC,
+
+    /**
+     * Explicitly allows preview sessions on any build (gated by a native confirmation dialog on
+     * non-debuggable builds).
+     */
+    ENABLED,
+
+    /** Completely disables preview link handling, redemption, and persisted restoration. */
+    DISABLED,
 }
 
 enum class LogLevel {

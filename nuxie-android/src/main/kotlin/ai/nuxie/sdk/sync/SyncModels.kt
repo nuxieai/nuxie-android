@@ -1332,6 +1332,7 @@ internal data class SyncResponse(
     val facts: SyncFacts? = null,
     val home: String? = null,
     val assetBaseUrl: String? = null,
+    val platformRuntimeIdentifier: String? = null,
     val blobs: Map<String, SyncInlineBlob>? = null,
     val previewMetadata: SyncPreviewCommandMetadata? = null,
 ) {
@@ -1389,6 +1390,7 @@ internal data class SyncResponse(
                 facts = facts,
                 home = SyncJsonCodec.optionalString(obj, "home"),
                 assetBaseUrl = SyncJsonCodec.optionalString(obj, "asset_base_url"),
+                platformRuntimeIdentifier = SyncJsonCodec.optionalString(obj, "platform_runtime_identifier"),
                 blobs = blobs,
                 previewMetadata = SyncPreviewCommandMetadata.fromJsonOrNull(obj),
             )
@@ -1735,6 +1737,7 @@ internal data class SyncStateSnapshot(
     val stateSequence: ULong = 0uL,
     val home: URL? = null,
     val assetBaseUrl: URL? = null,
+    val platformRuntimeIdentifier: String? = null,
     val isTombstoned: Boolean = false,
     val pendingRegionFactsReset: Boolean = false,
     val publishedETag: String? = null,
@@ -1849,6 +1852,9 @@ internal data class SyncStateSnapshot(
             put("answersWereOpen", JsonPrimitive(answersWereOpen))
             if (home != null) put("home", JsonPrimitive(home.toExternalForm()))
             if (assetBaseUrl != null) put("assetBaseUrl", JsonPrimitive(assetBaseUrl.toExternalForm()))
+            if (platformRuntimeIdentifier != null) {
+                put("platformRuntimeIdentifier", JsonPrimitive(platformRuntimeIdentifier))
+            }
             put("isTombstoned", JsonPrimitive(isTombstoned))
             put("pendingRegionFactsReset", JsonPrimitive(pendingRegionFactsReset))
             if (publishedETag != null) put("publishedETag", JsonPrimitive(publishedETag))
@@ -1889,6 +1895,7 @@ internal data class SyncStateSnapshot(
                 stateSequence = 0uL,
                 home = SyncJsonCodec.optionalString(obj, "home")?.let(SyncEndpoints::validatedOrigin),
                 assetBaseUrl = SyncJsonCodec.optionalString(obj, "assetBaseUrl")?.let(SyncEndpoints::validatedOrigin),
+                platformRuntimeIdentifier = SyncJsonCodec.optionalString(obj, "platformRuntimeIdentifier"),
                 isTombstoned = SyncJsonCodec.optionalBoolean(obj, "isTombstoned") ?: false,
                 pendingRegionFactsReset = SyncJsonCodec.optionalBoolean(obj, "pendingRegionFactsReset") ?: false,
                 publishedETag = SyncJsonCodec.optionalString(obj, "publishedETag"),

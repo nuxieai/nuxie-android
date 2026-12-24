@@ -21,8 +21,12 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import java.lang.ref.WeakReference
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 
 /**
  * Presentation seam for the subtle active Preview pill (`Previewing · Reset · Exit`) and the
@@ -33,6 +37,12 @@ internal interface PreviewOverlayHost {
     fun onActivityResumed(activity: Activity, state: PreviewSessionState)
     fun onActivityPaused(activity: Activity)
     fun dismissAll()
+
+    /**
+     * Presents the Layer 2 interactive confirmation dialog before entering preview mode on
+     * non-debuggable builds (`Spec 7 §4 Layer 2`).
+     */
+    suspend fun confirmEnterPreviewMode(): Boolean = false
 }
 
 /**
@@ -54,6 +64,16 @@ internal class AndroidPreviewOverlayHost(
     private val onReconnectRequested: suspend (String) -> Result<PreviewSession>,
     private val overlayEnabled: Boolean = true,
 ) : PreviewOverlayHost {
+    private class PendingConfirmation(
+        val id: UUID,
+        val onResolved: (Boolean) -> Unit,
+    ) {
+        var dialog: AlertDialog? = null
+        var activityRef = WeakReference<Activity>(null)
+        var timeoutRunnable: Runnable? = null
+        var resolved: Boolean = false
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private var currentState: PreviewSessionState = PreviewSessionState.Inactive
     private var pillActivityRef = WeakReference<Activity>(null)
@@ -61,6 +81,7 @@ internal class AndroidPreviewOverlayHost(
     private var endedDialogRef = WeakReference<AlertDialog>(null)
     private var endedDialogActivityRef = WeakReference<Activity>(null)
     private var endedDialogKey: String? = null
+    private var pendingConfirmation: PendingConfirmation? = null
 
     override fun render(state: PreviewSessionState) {
         postOnMain {
@@ -73,6 +94,10 @@ internal class AndroidPreviewOverlayHost(
         postOnMain {
             currentState = state
             applyStateOnMain(activity, state)
+            val pending = pendingConfirmation
+            if (pending != null && !pending.resolved && pending.dialog == null) {
+                showConfirmationDialogOnMain(activity, pending)
+            }
         }
     }
 
@@ -84,15 +109,127 @@ internal class AndroidPreviewOverlayHost(
             if (endedDialogActivityRef.get() === activity) {
                 dismissEndedDialogOnMain()
             }
+            val pending = pendingConfirmation
+            if (pending != null && pending.activityRef.get() === activity &&
+                (activity.isFinishing || activity.isDestroyed)
+            ) {
+                finishPendingConfirmationOnMain(pending.id, false)
+            }
         }
     }
 
     override fun dismissAll() {
         postOnMain {
             currentState = PreviewSessionState.Inactive
+            cancelPendingConfirmationOnMain(null)
             removePillOnMain()
             dismissEndedDialogOnMain()
         }
+    }
+
+    override suspend fun confirmEnterPreviewMode(): Boolean = suspendCancellableCoroutine { continuation ->
+        val resumed = AtomicBoolean(false)
+        val pendingId = UUID.randomUUID()
+        val pending = PendingConfirmation(pendingId) { decision ->
+            if (resumed.compareAndSet(false, true) && continuation.isActive) {
+                continuation.resume(decision)
+            }
+        }
+        continuation.invokeOnCancellation {
+            postOnMain {
+                cancelPendingConfirmationOnMain(pendingId)
+            }
+        }
+        postOnMain {
+            if (!continuation.isActive) {
+                pending.resolved = true
+                return@postOnMain
+            }
+            cancelPendingConfirmationOnMain(null)
+            pendingConfirmation = pending
+            val host = activityProvider()?.takeUnless { it.isFinishing || it.isDestroyed }
+            if (host != null && showConfirmationDialogOnMain(host, pending)) {
+                return@postOnMain
+            }
+            // Defer until an Activity resumes (cold launch from Application.onCreate / early onCreate),
+            // bounded by 15 seconds so we never wedge indefinitely on headless or background launches.
+            val timeout = Runnable {
+                finishPendingConfirmationOnMain(pendingId, false)
+            }
+            pending.timeoutRunnable = timeout
+            mainHandler.postDelayed(timeout, CONFIRMATION_ACTIVITY_WAIT_TIMEOUT_MILLIS)
+        }
+    }
+
+    private fun showConfirmationDialogOnMain(
+        activity: Activity,
+        pending: PendingConfirmation,
+    ): Boolean {
+        if (pending.resolved || pending.dialog != null) return true
+        if (activity.isFinishing || activity.isDestroyed) return false
+        pending.timeoutRunnable?.let(mainHandler::removeCallbacks)
+        pending.timeoutRunnable = null
+
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle("Enter Nuxie Preview Mode?")
+            .setMessage(
+                "This will temporarily switch the app to an isolated preview sandbox. " +
+                    "Real purchases and account data will not be affected.",
+            )
+            .setNegativeButton("Cancel") { _, _ ->
+                finishPendingConfirmationOnMain(pending.id, false)
+            }
+            .setPositiveButton("Start Preview") { _, _ ->
+                finishPendingConfirmationOnMain(pending.id, true)
+            }
+            .setOnCancelListener {
+                finishPendingConfirmationOnMain(pending.id, false)
+            }
+            .create()
+        dialog.setOnDismissListener {
+            finishPendingConfirmationOnMain(pending.id, false)
+        }
+        return try {
+            dialog.show()
+            pending.dialog = dialog
+            pending.activityRef = WeakReference(activity)
+            true
+        } catch (error: WindowManager.BadTokenException) {
+            NuxieLog.d(LOG_TAG, "Could not show preview confirmation dialog", error)
+            false
+        }
+    }
+
+    private fun finishPendingConfirmationOnMain(id: UUID, result: Boolean) {
+        val current = pendingConfirmation ?: return
+        if (current.id != id) return
+        pendingConfirmation = null
+        resolvePendingConfirmationOnMain(current, result)
+    }
+
+    private fun cancelPendingConfirmationOnMain(id: UUID?) {
+        val current = pendingConfirmation ?: return
+        if (id != null && current.id != id) return
+        pendingConfirmation = null
+        resolvePendingConfirmationOnMain(current, false)
+    }
+
+    private fun resolvePendingConfirmationOnMain(pending: PendingConfirmation, result: Boolean) {
+        if (pending.resolved) return
+        pending.resolved = true
+        pending.timeoutRunnable?.let(mainHandler::removeCallbacks)
+        pending.timeoutRunnable = null
+        val dialog = pending.dialog
+        pending.dialog = null
+        pending.activityRef.clear()
+        if (dialog != null) {
+            runCatching {
+                if (dialog.isShowing) {
+                    dialog.dismiss()
+                }
+            }
+        }
+        pending.onResolved(result)
     }
 
     private fun postOnMain(block: () -> Unit) {
@@ -393,6 +530,7 @@ internal class AndroidPreviewOverlayHost(
 
     internal companion object {
         const val LOG_TAG = "NuxiePreview"
+        const val CONFIRMATION_ACTIVITY_WAIT_TIMEOUT_MILLIS = 15_000L
         const val PILL_VIEW_TAG = "nuxie_preview_pill"
         const val RECONNECT_INPUT_TAG = "nuxie_preview_reconnect_input"
         const val RECONNECT_BUTTON_TAG = "nuxie_preview_reconnect_button"

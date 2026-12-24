@@ -62,6 +62,17 @@ internal object NuxInstall {
         return File(dir, "preview-session-${scopeHash(apiKey, endpoint)}.json")
     }
 
+    /**
+     * Cached per-`(apiKey, endpoint)` platform metadata persisted outside wiped preview storage
+     * so `setup()` can evaluate `NuxiePreviewMode.AUTOMATIC` synchronously before restoring a
+     * persisted preview session.
+     */
+    fun previewPlatformMetadataFile(baseDirectory: File, apiKey: String, endpoint: URL): File {
+        val dir = File(baseDirectory, "nuxie")
+        dir.mkdirs()
+        return File(dir, "preview-platform-meta-${scopeHash(apiKey, endpoint)}.json")
+    }
+
     /** Parent directory containing all isolated `PreviewSession` working directories for this channel. */
     fun previewSessionsBaseDirectory(baseDirectory: File, apiKey: String, endpoint: URL): File =
         File(File(baseDirectory, "nuxie"), "preview-${scopeHash(apiKey, endpoint)}")

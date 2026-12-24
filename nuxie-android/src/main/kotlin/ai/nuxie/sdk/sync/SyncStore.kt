@@ -1230,6 +1230,9 @@ internal class SyncStore(
             val nextAssetBaseUrl = response.assetBaseURL
                 ?: response.published?.assetBaseUrl?.let(SyncEndpoints::validatedOrigin)
                 ?: cachedState.assetBaseUrl
+            val nextPlatformRuntimeIdentifier = response.platformRuntimeIdentifier
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
 
             val nextState = cachedState.copy(
                 installId = installId,
@@ -1253,6 +1256,7 @@ internal class SyncStore(
                 pendingRegionFactsReset = nextPendingRegionFactsReset,
                 home = nextHome,
                 assetBaseUrl = nextAssetBaseUrl,
+                platformRuntimeIdentifier = nextPlatformRuntimeIdentifier,
             )
 
             val promotedInTxn = nextPublished?.let { pub ->
