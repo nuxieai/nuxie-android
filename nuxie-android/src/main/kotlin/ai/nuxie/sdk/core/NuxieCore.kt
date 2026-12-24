@@ -277,7 +277,7 @@ internal class NuxieCore(
 
     val runtimeMode: NuxieRuntimeMode
         get() = when (_previewSessionState.value) {
-            PreviewSessionState.Inactive -> NuxieRuntimeMode.forChannelKey(apiKey)
+            PreviewSessionState.Inactive -> NuxieRuntimeMode.PRODUCTION
             is PreviewSessionState.Active,
             is PreviewSessionState.Ended,
             -> NuxieRuntimeMode.PREVIEW_SESSION

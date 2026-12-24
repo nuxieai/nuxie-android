@@ -293,10 +293,10 @@ class PreviewSessionTest {
             failPlay("consumeAsync")
     }
 
-    // MARK: - 1. pk_draft_... Staging Keys & Storage Namespace Isolation
+    // MARK: - 1. Publishable Key & Storage Namespace Isolation
 
     @Test
-    fun pkDraftKeyEnablesStagingModeAndIsolatesStorageFromProduction() = runBlocking {
+    fun distinctPublishableKeysIsolateStorageNamespacesFromProduction() = runBlocking {
         val context = RuntimeEnvironment.getApplication()
         val sharedStorage = temporary.newFolder("shared-storage")
 
@@ -320,43 +320,43 @@ class PreviewSessionTest {
         val prodDistinctId = Nuxie.distinctId
         Nuxie.syncForTesting()
         assertTrue(Nuxie.hasFeature("prod_pro").allowed)
-        assertFalse(Nuxie.hasFeature("staging_beta").allowed)
+        assertFalse(Nuxie.hasFeature("legacy_test_beta").allowed)
         Nuxie.shutdownAndAwait()
 
-        // Switch to pk_draft_... Staging channel sharing the exact same storage base directory!
-        val draftTransport = FakeTransport { req ->
+        // Switch to legacy pk_test_ key sharing the exact same storage base directory!
+        val legacyTransport = FakeTransport { req ->
             when (req.url.path) {
-                "/v1/sync" -> HttpTransport.Response(200, syncResponseJson(req, revision = 1L, featureId = "staging_beta").encodeToByteArray())
+                "/v1/sync" -> HttpTransport.Response(200, syncResponseJson(req, revision = 1L, featureId = "legacy_test_beta").encodeToByteArray())
                 else -> FakeTransport.defaultSyncResponse(req)
             }
         }
-        val draftRunner = RecordingExperienceRunner()
+        val legacyRunner = RecordingExperienceRunner()
         Nuxie.overridesForTesting = NuxieCore.Overrides(
-            transport = draftTransport,
+            transport = legacyTransport,
             registerLifecycle = false,
-            nuxExperiences = draftRunner,
+            nuxExperiences = legacyRunner,
             billingClientFactory = InertBillingClientAdapter.factory,
         )
-        Nuxie.setup(context, testConfig(apiKey = "pk_draft_channel_1", storageDir = sharedStorage))
-        assertEquals(NuxieRuntimeMode.STAGING, Nuxie.runtimeMode)
-        val stagingNamespace = Nuxie.core!!.activeStorageNamespace
-        assertTrue(stagingNamespace.startsWith("staging:"))
-        assertNotEquals(prodNamespace, stagingNamespace)
+        Nuxie.setup(context, testConfig(apiKey = "pk_test_legacy_1", storageDir = sharedStorage))
+        assertEquals(NuxieRuntimeMode.PRODUCTION, Nuxie.runtimeMode)
+        val legacyNamespace = Nuxie.core!!.activeStorageNamespace
+        assertTrue(legacyNamespace.startsWith("test:"))
+        assertNotEquals(prodNamespace, legacyNamespace)
         assertNotEquals(prodDistinctId, Nuxie.distinctId)
-        // Before sync, Production's cached "prod_pro" entitlement MUST NOT leak into Staging!
+        // Before sync, Production's cached "prod_pro" entitlement MUST NOT leak into legacy Test!
         assertFalse(Nuxie.features.isAllowed("prod_pro"))
         Nuxie.syncForTesting()
-        assertTrue(Nuxie.hasFeature("staging_beta").allowed)
+        assertTrue(Nuxie.hasFeature("legacy_test_beta").allowed)
         assertFalse(Nuxie.hasFeature("prod_pro").allowed)
-        assertNotEquals(liveRunner.beganDirectories.single(), draftRunner.beganDirectories.single())
+        assertNotEquals(liveRunner.beganDirectories.single(), legacyRunner.beganDirectories.single())
 
         // Verify distinct SQLite files were created and did not collide.
         val endpoint = URL("https://device.nuxie.test")
         val prodDb = NuxInstall.syncDatabaseFile(sharedStorage, "pk_live_channel_1", endpoint)
-        val draftDb = NuxInstall.syncDatabaseFile(sharedStorage, "pk_draft_channel_1", endpoint)
-        assertNotEquals(prodDb.absolutePath, draftDb.absolutePath)
+        val legacyDb = NuxInstall.syncDatabaseFile(sharedStorage, "pk_test_legacy_1", endpoint)
+        assertNotEquals(prodDb.absolutePath, legacyDb.absolutePath)
         assertTrue(prodDb.isFile)
-        assertTrue(draftDb.isFile)
+        assertTrue(legacyDb.isFile)
     }
 
     // MARK: - 2. Deep-Link Parsing & Unicode Scalar-Safe device_name Truncation
