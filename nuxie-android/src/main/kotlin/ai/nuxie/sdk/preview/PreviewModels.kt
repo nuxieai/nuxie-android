@@ -103,7 +103,7 @@ data class PreviewSession(
 
 /** Fail-closed lifecycle state of the SDK's `PreviewSession`. */
 sealed class PreviewSessionState {
-    /** No `PreviewSession` is active; the SDK is using its configured channel (`PRODUCTION` or `STAGING`). */
+    /** No `PreviewSession` is active; the SDK is using its configured channel (`PRODUCTION`). */
     data object Inactive : PreviewSessionState()
 
     /** An isolated `PreviewSession` is active and attaching `X-Nuxie-Preview-Session` to all requests. */

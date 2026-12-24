@@ -36,7 +36,7 @@ internal object NuxInstall {
 
     /**
      * Deterministic logical storage namespace identifier separating Production (`pk_live_*`),
-     * Staging (`pk_draft_*`), and ephemeral `PreviewSession` (`ps:<sessionId>_g<gen>`) planes.
+     * legacy Test (`pk_test_*`), and ephemeral `PreviewSession` (`ps:<sessionId>_g<gen>`) planes.
      */
     fun storageNamespace(
         apiKey: String,
@@ -48,7 +48,6 @@ internal object NuxInstall {
         }
         val keyHash = sha256HexPrefix(apiKey, bytes = 8)
         val prefix = when {
-            apiKey.startsWith("pk_draft_") -> "staging"
             apiKey.startsWith("pk_test_") -> "test"
             else -> "prod"
         }

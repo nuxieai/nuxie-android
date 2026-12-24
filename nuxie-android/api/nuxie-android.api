@@ -2526,7 +2526,6 @@ public final class ai/nuxie/sdk/NuxiePreviewMode : java/lang/Enum {
 public final class ai/nuxie/sdk/NuxieRuntimeMode : java/lang/Enum {
 	public static final field PREVIEW_SESSION Lai/nuxie/sdk/NuxieRuntimeMode;
 	public static final field PRODUCTION Lai/nuxie/sdk/NuxieRuntimeMode;
-	public static final field STAGING Lai/nuxie/sdk/NuxieRuntimeMode;
 	public static fun getEntries ()Lkotlin/enums/EnumEntries;
 	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/sdk/NuxieRuntimeMode;
 	public static fun values ()[Lai/nuxie/sdk/NuxieRuntimeMode;

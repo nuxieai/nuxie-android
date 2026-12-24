@@ -104,18 +104,11 @@ enum class NuxieEnvironment {
 
 /** Active runtime channel mode of the Nuxie SDK. */
 enum class NuxieRuntimeMode {
-    /** Production channel (`pk_live_...` or `pk_test_...`). */
+    /** Normal channel mode (`pk_live_...` or legacy `pk_test_...`). */
     PRODUCTION,
-    /** Staging channel (`pk_draft_...`). */
-    STAGING,
     /** Ephemeral isolated `PreviewSession` (`ps:*`) overriding the configured channel. */
     PREVIEW_SESSION,
     ;
-
-    internal companion object {
-        fun forChannelKey(apiKey: String): NuxieRuntimeMode =
-            if (apiKey.startsWith("pk_draft_")) STAGING else PRODUCTION
-    }
 }
 
 /** Controls when the SDK permits Host-App `PreviewSession` redemption and persisted restoration. */

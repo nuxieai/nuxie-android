@@ -114,7 +114,7 @@ object Nuxie {
     val features: FeatureInfo
         get() = core?.featureInfo ?: featureInfoInstance
 
-    /** Active runtime channel mode (`PRODUCTION`, `STAGING` for `pk_draft_...`, or `PREVIEW_SESSION`). */
+    /** Active runtime channel mode (`PRODUCTION` or `PREVIEW_SESSION`). */
     val runtimeMode: NuxieRuntimeMode
         get() = core?.runtimeMode ?: NuxieRuntimeMode.PRODUCTION
 
