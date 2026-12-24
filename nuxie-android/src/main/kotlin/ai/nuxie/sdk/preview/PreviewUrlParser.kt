@@ -371,26 +371,101 @@ internal object PreviewUrlSchemeCollector {
         context: Context,
         explicitPreviewUrlScheme: String? = null,
     ): List<String> {
+        val appPackage = context.packageName?.trim()?.takeIf { it.isNotEmpty() }
         val candidates = ArrayList<String>()
         if (!explicitPreviewUrlScheme.isNullOrBlank()) {
             candidates.add(explicitPreviewUrlScheme)
         }
-        runCatching {
-            context.assets.openXmlResourceParser("AndroidManifest.xml").use { parser ->
-                candidates.addAll(
-                    collectSchemesFromXmlParser(parser) { resId ->
-                        runCatching { context.resources.getString(resId) }.getOrNull()
-                    },
-                )
+        val cookieSchemes = collectSchemesFromManifestCookies(
+            expectedPackageName = appPackage,
+            openCookieManifest = { cookie ->
+                runCatching { context.assets.openXmlResourceParser(cookie, "AndroidManifest.xml") }.getOrNull()
+            },
+            openDefaultManifest = {
+                runCatching { context.assets.openXmlResourceParser("AndroidManifest.xml") }.getOrNull()
+            },
+            resolveStringRes = { resId ->
+                runCatching { context.resources.getString(resId) }.getOrNull()
+            },
+        )
+        candidates.addAll(cookieSchemes)
+        return filterSchemes(candidates)
+    }
+
+    /**
+     * Scans APK asset cookies explicitly (`openXmlResourceParser(cookie, "AndroidManifest.xml")`)
+     * so Play-distributed App Bundle split APKs (`split_config.*.apk`, which shadow the default
+     * reverse-order lookup) never hide `<intent-filter>` declarations in the base APK or dynamic
+     * feature splits. Falls back to [openDefaultManifest] when cookie probing opens no matching
+     * manifests (e.g. Robolectric test environments).
+     */
+    internal fun collectSchemesFromManifestCookies(
+        expectedPackageName: String?,
+        openCookieManifest: (Int) -> XmlPullParser?,
+        openDefaultManifest: () -> XmlPullParser?,
+        resolveStringRes: (Int) -> String? = { null },
+        maxCookies: Int = 32,
+    ): List<String> {
+        val rawSchemes = ArrayList<String>()
+        var matchedAnyCookieManifest = false
+        var consecutiveMisses = 0
+        for (cookie in 1..maxCookies) {
+            val parser = openCookieManifest(cookie)
+            if (parser == null) {
+                consecutiveMisses += 1
+                if (matchedAnyCookieManifest && consecutiveMisses >= 4) break
+                continue
+            }
+            consecutiveMisses = 0
+            try {
+                val parsed = parseManifestPackageAndSchemes(parser, resolveStringRes)
+                val pkg = parsed.packageName
+                val matchesApp = when {
+                    pkg == "android" -> false
+                    expectedPackageName == null -> true
+                    pkg == null -> true
+                    else -> pkg == expectedPackageName
+                }
+                if (matchesApp) {
+                    matchedAnyCookieManifest = true
+                    rawSchemes.addAll(parsed.schemes)
+                }
+            } finally {
+                if (parser is AutoCloseable) {
+                    runCatching { parser.close() }
+                }
             }
         }
-        return filterSchemes(candidates)
+        if (!matchedAnyCookieManifest) {
+            val fallback = openDefaultManifest()
+            if (fallback != null) {
+                try {
+                    rawSchemes.addAll(parseManifestPackageAndSchemes(fallback, resolveStringRes).schemes)
+                } finally {
+                    if (fallback is AutoCloseable) {
+                        runCatching { fallback.close() }
+                    }
+                }
+            }
+        }
+        return rawSchemes
     }
 
     internal fun collectSchemesFromXmlParser(
         parser: XmlPullParser,
         resolveStringRes: (Int) -> String? = { null },
-    ): List<String> {
+    ): List<String> = parseManifestPackageAndSchemes(parser, resolveStringRes).schemes
+
+    private data class ParsedManifestSchemes(
+        val packageName: String?,
+        val schemes: List<String>,
+    )
+
+    private fun parseManifestPackageAndSchemes(
+        parser: XmlPullParser,
+        resolveStringRes: (Int) -> String?,
+    ): ParsedManifestSchemes {
+        var manifestPackage: String? = null
         val rawSchemes = ArrayList<String>()
         var insideActivity = false
         var insideIntentFilter = false
@@ -403,6 +478,11 @@ internal object PreviewUrlSchemeCollector {
             when (eventType) {
                 XmlPullParser.START_TAG -> {
                     when (parser.name) {
+                        "manifest" -> {
+                            manifestPackage = parser.getAttributeValue(null, "package")
+                                ?.trim()
+                                ?.takeIf { it.isNotEmpty() }
+                        }
                         "activity", "activity-alias" -> {
                             insideActivity = true
                         }
@@ -451,7 +531,7 @@ internal object PreviewUrlSchemeCollector {
             }
             eventType = parser.next()
         }
-        return rawSchemes
+        return ParsedManifestSchemes(packageName = manifestPackage, schemes = rawSchemes)
     }
 
     private fun readAndroidAttribute(

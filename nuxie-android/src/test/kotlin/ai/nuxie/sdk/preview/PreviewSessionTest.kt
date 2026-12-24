@@ -65,6 +65,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -1447,6 +1448,42 @@ class PreviewSessionTest {
         assertEquals("scheme-01", many.first())
         assertEquals("scheme-08", many.last())
 
+        // Split-APK cookie scan: cookie 1 is framework ("android"), cookie 2 is base APK with
+        // preview scheme, cookie 3 is split_config.arm64_v8a (empty manifest, also what reverse-order
+        // openDefaultManifest() returns). Collector must extract base APK's scheme!
+        fun makeParser(xml: String) = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }
+            .newPullParser().apply { setInput(StringReader(xml)) }
+        val frameworkXml = """<manifest package="android"><application /></manifest>"""
+        val baseApkXml = """
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.acme.stillwater">
+              <application>
+                <activity android:name=".MainActivity">
+                  <intent-filter>
+                    <action android:name="android.intent.action.VIEW" />
+                    <category android:name="android.intent.category.BROWSABLE" />
+                    <data android:scheme="stillwater" android:host="nuxie-preview" />
+                  </intent-filter>
+                </activity>
+              </application>
+            </manifest>
+        """.trimIndent()
+        val configSplitXml = """<manifest package="com.acme.stillwater" split="config.arm64_v8a"><application /></manifest>"""
+        val splitResult = PreviewUrlSchemeCollector.filterSchemes(
+            PreviewUrlSchemeCollector.collectSchemesFromManifestCookies(
+                expectedPackageName = "com.acme.stillwater",
+                openCookieManifest = { cookie ->
+                    when (cookie) {
+                        1 -> makeParser(frameworkXml)
+                        2 -> makeParser(baseApkXml)
+                        3 -> makeParser(configSplitXml)
+                        else -> null
+                    }
+                },
+                openDefaultManifest = { makeParser(configSplitXml) },
+            ),
+        )
+        assertEquals(listOf("stillwater"), splitResult)
+
         // Verify X-Nuxie-URL-Schemes is attached on non-preview /v1/sync and omitted on preview /v1/sync.
         val transport = FakeTransport { req ->
             when (req.url.path) {
@@ -1741,6 +1778,85 @@ class PreviewSessionTest {
         )
         assertTrue("Production cache must hydrate intact after upgrade wipe", Nuxie.features.isAllowed("prod_only"))
         assertFalse("Wiped preview state must never leak into Production", Nuxie.features.isAllowed("draft_only"))
+    }
+
+    @Test
+    fun serverInitialExperienceTakesPrecedenceOverUrlExpAndConfirmationSurvivesActivityRotation() = runBlocking {
+        val presented = CopyOnWriteArrayList<String>()
+        val listener = object : NuxieListener {
+            override fun onAppActionRequested(sdk: Nuxie, action: AppAction) {}
+
+            override fun onPreviewExperienceRequested(sdk: Nuxie, experienceId: String, pushSeq: Int) {
+                presented.add("$experienceId:$pushSeq")
+            }
+        }
+        strongListener = listener
+        Nuxie.listener = listener
+
+        val transport = FakeTransport { req ->
+            when (req.url.path) {
+                "/v1/preview/redeem" -> HttpTransport.Response(
+                    200,
+                    """{"session_token":"pst_prec","session_id":"ps_prec","draft_id":"drf_prec","pin_mode":"follow_head","build_id":"bld_1","state_generation":1,"clock_offset_secs":0,"expires_at":"2099-01-01T00:00:00Z","initial_experience_id":"exp_server_wins","push_seq":0}""".encodeToByteArray(),
+                )
+                "/v1/sync" -> HttpTransport.Response(200, syncResponseJson(req, revision = 1L).encodeToByteArray())
+                else -> FakeTransport.defaultSyncResponse(req)
+            }
+        }
+
+        val storage = temporary.newFolder("server-precedence")
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            transport = transport,
+            debugBuild = true,
+            disableDefaultNuxRunner = true,
+        )
+        Nuxie.setup(RuntimeEnvironment.getApplication(), testConfig("pk_live_prec", storage))
+
+        val res = Nuxie.handleDeepLink("stillwater://nuxie-preview#token=boot_prec&exp=exp_url_loses")
+        ShadowLooper.idleMainLooper()
+        val session = (res as? NuxieDeepLinkResult.Preview)?.session
+        assertEquals("exp_server_wins", session?.initialExperienceId)
+        assertEquals(listOf("exp_server_wins:0"), presented.toList())
+
+        // Verify AndroidPreviewOverlayHost re-presents confirmation dialog across Activity rotation.
+        val activityA = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val activityB = Robolectric.buildActivity(Activity::class.java).setup().get()
+        var currentActivity: Activity? = activityA
+        val overlayScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val host = AndroidPreviewOverlayHost(
+                activityProvider = { currentActivity },
+                scope = overlayScope,
+                onResetRequested = {},
+                onExitRequested = {},
+                onReconnectRequested = { Result.failure(IllegalStateException("unused")) },
+            )
+            val confirmDeferred = kotlinx.coroutines.CompletableDeferred<Boolean>()
+            overlayScope.launch {
+                confirmDeferred.complete(host.confirmEnterPreviewMode())
+            }
+            awaitCondition {
+                ShadowLooper.idleMainLooper()
+                ShadowAlertDialog.getLatestAlertDialog()?.isShowing == true
+            }
+            // Simulate rotation: Activity A pauses (not finishing), then Activity B resumes.
+            host.onActivityPaused(activityA)
+            ShadowLooper.idleMainLooper()
+            assertFalse("Confirmation must stay pending across rotation", confirmDeferred.isCompleted)
+
+            currentActivity = activityB
+            host.onActivityResumed(activityB, PreviewSessionState.Inactive)
+            ShadowLooper.idleMainLooper()
+            val rotatedDialog = ShadowAlertDialog.getLatestAlertDialog()
+            assertNotNull("Dialog must re-present on replacement Activity", rotatedDialog)
+            assertTrue(rotatedDialog.isShowing)
+            rotatedDialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick()
+            ShadowLooper.idleMainLooper()
+
+            assertTrue(confirmDeferred.await())
+        } finally {
+            overlayScope.cancel()
+        }
     }
 
     private suspend fun awaitCondition(

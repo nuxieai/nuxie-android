@@ -1430,20 +1430,21 @@ internal class NuxieCore(
         }
 
         val session = redeemed.session
-        val initialPushCommand = if (session.pushSeq > 0 && !session.lastPushedExperienceId.isNullOrEmpty()) {
-            session.lastPushedExperienceId to session.pushSeq
-        } else {
-            null
-        }
-        val initialTargetExperience = if (initialPushCommand == null) {
-            explicitExperienceId ?: session.initialExperienceId
-        } else {
-            null
-        }
         val effectiveSession = if (session.initialExperienceId == null && !explicitExperienceId.isNullOrEmpty()) {
             session.copy(initialExperienceId = explicitExperienceId)
         } else {
             session
+        }
+        val initialPushCommand = if (effectiveSession.pushSeq > 0 && !effectiveSession.lastPushedExperienceId.isNullOrEmpty()) {
+            effectiveSession.lastPushedExperienceId to effectiveSession.pushSeq
+        } else {
+            null
+        }
+        // Server `initial_experience_id` ALWAYS wins over URL `exp` (`Spec 7 §3.4` / iOS parity).
+        val initialTargetExperience = if (initialPushCommand == null) {
+            effectiveSession.initialExperienceId
+        } else {
+            null
         }
         val initialRecord = PersistedPreviewSession(
             sessionToken = redeemed.sessionToken,
