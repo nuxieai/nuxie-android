@@ -1723,14 +1723,15 @@ internal class AndroidNuxSegmentDialog(
         recomputeModalReasons()
         if (legacyNavBarScrim != null) {
             pageContainer.setOnApplyWindowInsetsListener { v, insets ->
-                // Use stable insets only so IME height (included in systemWindowInsetBottom)
-                // never expands the navigation bar scrim, and follow side-mounted nav bars
-                // in landscape (leaving 0px when hardware keys report zero nav insets).
+                // On API 23-25, DecorView.updateColorViews() calls consumeStableInsets()
+                // before child dispatch; read the unconsumed stable insets from the
+                // attached window's rootWindowInsets (falling back to dispatched insets).
+                val source = window?.decorView?.rootWindowInsets ?: insets
                 @Suppress("DEPRECATION")
                 val edge = when {
-                    insets.stableInsetBottom > 0 -> Gravity.BOTTOM to insets.stableInsetBottom
-                    insets.stableInsetRight > 0 -> Gravity.END to insets.stableInsetRight
-                    insets.stableInsetLeft > 0 -> Gravity.START to insets.stableInsetLeft
+                    source.stableInsetBottom > 0 -> Gravity.BOTTOM to source.stableInsetBottom
+                    source.stableInsetRight > 0 -> Gravity.RIGHT to source.stableInsetRight
+                    source.stableInsetLeft > 0 -> Gravity.LEFT to source.stableInsetLeft
                     else -> Gravity.BOTTOM to 0
                 }
                 val gravity = edge.first
@@ -1747,7 +1748,7 @@ internal class AndroidNuxSegmentDialog(
 
     private fun updateLegacyNavBarScrimLayout() {
         val scrim = legacyNavBarScrim ?: return
-        val isVerticalEdge = legacyNavBarEdgeGravity == Gravity.END || legacyNavBarEdgeGravity == Gravity.START
+        val isVerticalEdge = legacyNavBarEdgeGravity == Gravity.RIGHT || legacyNavBarEdgeGravity == Gravity.LEFT
         val width = if (isVerticalEdge) legacyNavBarThicknessPx else FrameLayout.LayoutParams.MATCH_PARENT
         val height = if (isVerticalEdge) FrameLayout.LayoutParams.MATCH_PARENT else legacyNavBarThicknessPx
         val lp = (scrim.layoutParams as? FrameLayout.LayoutParams)
@@ -1943,6 +1944,18 @@ internal class AndroidNuxSegmentDialog(
         if (legacyNavBarScrim != null) {
             val needsScrim = !effectiveBars.homeLightInk && !effectiveBars.homeAutoHide
             if (needsScrim) {
+                val rootInsets = win.decorView.rootWindowInsets
+                if (rootInsets != null) {
+                    @Suppress("DEPRECATION")
+                    val edge = when {
+                        rootInsets.stableInsetBottom > 0 -> Gravity.BOTTOM to rootInsets.stableInsetBottom
+                        rootInsets.stableInsetRight > 0 -> Gravity.RIGHT to rootInsets.stableInsetRight
+                        rootInsets.stableInsetLeft > 0 -> Gravity.LEFT to rootInsets.stableInsetLeft
+                        else -> Gravity.BOTTOM to 0
+                    }
+                    legacyNavBarEdgeGravity = edge.first
+                    legacyNavBarThicknessPx = edge.second
+                }
                 updateLegacyNavBarScrimLayout()
                 legacyNavBarScrim.visibility = View.VISIBLE
             } else {
