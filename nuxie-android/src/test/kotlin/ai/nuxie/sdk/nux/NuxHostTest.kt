@@ -13,6 +13,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -852,5 +854,120 @@ class NuxHostTest {
         assertEquals(1, cancelCalls)
         assertFalse(waiting)
         host.end()
+    }
+
+    @Test
+    fun showPreviewExperienceKeepsCurrentSheetVisibleUntilNewPlanOpensThenAwaitsTeardown() = kotlinx.coroutines.runBlocking {
+        val actorExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val dispatcher = actorExecutor.asCoroutineDispatcher()
+        val v1Bytes = "plan-paywall-v1".encodeToByteArray()
+        val v2Bytes = "plan-paywall-v2".encodeToByteArray()
+        val v1Base = samplePublication(experienceId = "exp_paywall", planBytes = v1Bytes)
+        val v2Base = samplePublication(experienceId = "exp_paywall", planBytes = v2Bytes)
+        val v1Pub = v1Base.copy(plan = v1Base.plan.copy(key = "plans/exp_paywall/v1.bin"))
+        val v2Pub = v2Base.copy(plan = v2Base.plan.copy(key = "plans/exp_paywall/v2.bin"))
+
+        val v2DownloadStarted = CompletableDeferred<Unit>()
+        val allowV2Download = java.util.concurrent.CountDownLatch(1)
+        val baseTransport = FakeHttpAssetTransport().apply {
+            register(v1Pub, v1Bytes)
+            register(v2Pub, v2Bytes)
+        }
+        val gatedTransport = ai.nuxie.sdk.network.HttpTransport { request ->
+            if (request.url.path == "/nux/${v2Pub.plan.key}") {
+                v2DownloadStarted.complete(Unit)
+                allowV2Download.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            }
+            baseTransport.execute(request)
+        }
+
+        val syncChannel = FakeNuxSyncChannel(initialDistinctId = "user_preview")
+        val services = testServices(
+            tempDir,
+            httpTransport = gatedTransport,
+            syncChannel = syncChannel,
+            ioDispatcher = kotlinx.coroutines.Dispatchers.IO,
+        )
+
+        val presenters = java.util.concurrent.CopyOnWriteArrayList<FakeNuxRecordPresenter>()
+        val v1Showing = CompletableDeferred<Unit>()
+        val v2Showing = CompletableDeferred<Unit>()
+        val v1DismissEntered = CompletableDeferred<Unit>()
+        val allowV1Teardown = CompletableDeferred<Unit>()
+
+        val host = NuxHost(
+            sessionFactory = { _ -> FakeNuxMachineSession(starts = setOf("show_paywall")) },
+            presenterFactory = { req ->
+                val index = presenters.size
+                val presenter = FakeNuxRecordPresenter(
+                    request = req,
+                    startBehavior = { p, _, edge ->
+                        (edge.session as? FakeNuxMachineSession)?.openRecord = true
+                        p.updateStatus(NuxRecordStatus.OPEN)
+                        p.updateScreenClaim(wants = true, showing = true)
+                        if (index == 0) v1Showing.complete(Unit) else v2Showing.complete(Unit)
+                    },
+                )
+                if (index == 0) {
+                    // Hold v1 teardown on a gate to prove v2 never starts before v1 finishes ending.
+                    presenter.onDismissPresented = { p ->
+                        v1DismissEntered.complete(Unit)
+                        allowV1Teardown.await()
+                        p.end()
+                    }
+                }
+                presenters.add(presenter)
+                presenter
+            },
+            askWaitMillis = 50L,
+            actorDispatcher = dispatcher,
+            ioDispatcher = kotlinx.coroutines.Dispatchers.IO,
+            clockMillis = { 10_000L },
+        )
+
+        try {
+            host.begin(services)
+            host.personIs(person = 1L, distinctId = "user_preview")
+            syncChannel.emitSnapshot(published = syncPublishedOf(listOf(v1Pub)))
+            host.waitForIdle()
+
+            // Present v1 via Show.
+            assertTrue(host.showPreviewExperience("exp_paywall"))
+            kotlinx.coroutines.withTimeout(5_000L) { v1Showing.await() }
+            assertEquals(1, presenters.size)
+            assertTrue("v1 must be showing", presenters[0].screenClaim.showing)
+
+            // Publish v2 into syncChannel's currentState() and immediately trigger Show while v2 is
+            // still downloading: v1 must stay visible until v2's plan finishes opening!
+            syncChannel.emitSnapshot(published = syncPublishedOf(listOf(v2Pub)))
+            assertTrue(host.showPreviewExperience("exp_paywall"))
+            kotlinx.coroutines.withTimeout(5_000L) { v2DownloadStarted.await() }
+            kotlinx.coroutines.delay(100L)
+
+            assertEquals(0, presenters[0].dismissPresentedCount)
+            assertTrue("v1 must stay visible while v2 downloads", presenters[0].screenClaim.showing)
+            assertEquals(1, presenters.size)
+
+            // Release v2 download -> v1 dismiss begins, and v2 must NOT start until v1 finishes teardown!
+            allowV2Download.countDown()
+            kotlinx.coroutines.withTimeout(5_000L) { v1DismissEntered.await() }
+            kotlinx.coroutines.delay(100L)
+            assertEquals(1, presenters[0].dismissPresentedCount)
+            assertEquals(1, presenters.size)
+
+            // Finish v1 teardown -> v2 starts and takes the screen cleanly!
+            allowV1Teardown.complete(Unit)
+            kotlinx.coroutines.withTimeout(5_000L) { v2Showing.await() }
+            host.waitForIdle()
+
+            assertEquals(2, presenters.size)
+            assertFalse(presenters[0].screenClaim.showing)
+            assertTrue("v2 must be showing after v1 teardown", presenters[1].screenClaim.showing)
+        } finally {
+            allowV2Download.countDown()
+            allowV1Teardown.complete(Unit)
+            host.end()
+            actorExecutor.shutdownNow()
+        }
     }
 }

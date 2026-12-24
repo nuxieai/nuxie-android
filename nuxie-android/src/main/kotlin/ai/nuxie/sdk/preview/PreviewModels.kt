@@ -229,6 +229,18 @@ internal data class SyncPreviewCommandMetadata(
         get() = previewCommand?.takeIf { it.isShowExperience }?.experienceId
             ?: lastPushedExperienceId?.takeIf { it.isNotEmpty() }
 
+    fun isCoveredBy(newer: SyncPreviewCommandMetadata?): Boolean {
+        if (newer == null) return false
+        if (effectivePushSeq > 0 && !effectiveExperienceId.isNullOrEmpty()) {
+            return !newer.effectiveExperienceId.isNullOrEmpty() && newer.effectivePushSeq >= effectivePushSeq
+        }
+        if (initialExperienceId != null) {
+            return newer.initialExperienceId != null ||
+                (newer.effectivePushSeq > 0 && !newer.effectiveExperienceId.isNullOrEmpty())
+        }
+        return true
+    }
+
     companion object {
         fun fromJsonOrNull(obj: JsonObject): SyncPreviewCommandMetadata? {
             val hasAnyField = obj.containsKey("push_seq") ||

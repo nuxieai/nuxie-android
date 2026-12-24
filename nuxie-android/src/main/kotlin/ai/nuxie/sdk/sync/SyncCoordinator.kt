@@ -666,6 +666,7 @@ internal class SyncCoordinator(
         open: Boolean? = null,
         haveProvider: HaveProvider? = null,
         forceFullSync: Boolean = false,
+        allowCoalescing: Boolean = true,
     ): SyncRunResult {
         ensureOperationAllowed()
         val effectiveOpen: Boolean
@@ -681,7 +682,8 @@ internal class SyncCoordinator(
             entryForegroundGen = if (effectiveOpen) foregroundGeneration else null
 
             val existing = inFlightSyncDeferred
-            coalesced = if (!forceFullSync &&
+            coalesced = if (allowCoalescing &&
+                !forceFullSync &&
                 haveProvider == null &&
                 existing != null &&
                 existing.isActive &&
@@ -762,6 +764,7 @@ internal class SyncCoordinator(
         val snapshot: SyncStateSnapshot,
         val wasDeferred: Boolean,
         val acknowledgedEventCount: Int,
+        val previewMetadata: SyncPreviewCommandMetadata? = null,
     )
 
     private class SyncLoopState(
@@ -772,6 +775,7 @@ internal class SyncCoordinator(
         var omitHaveOnce: Boolean = false,
         var omitHaveNeedsOpenFollowUp: Boolean = false,
         var totalAcknowledgedEvents: Int = 0,
+        var previewMetadata: SyncPreviewCommandMetadata? = null,
     )
 
     private sealed class WireRoundOutcome {
@@ -876,6 +880,7 @@ internal class SyncCoordinator(
                             snapshot = store.snapshot(),
                             wasDeferred = true,
                             acknowledgedEventCount = loop.totalAcknowledgedEvents,
+                            previewMetadata = loop.previewMetadata,
                         )
                     }
                 }
@@ -898,6 +903,7 @@ internal class SyncCoordinator(
                         snapshot = outcome.snapshot,
                         wasDeferred = false,
                         acknowledgedEventCount = loop.totalAcknowledgedEvents,
+                        previewMetadata = loop.previewMetadata,
                     )
                     WireRoundOutcome.ContinueLoop -> continue
                 }
@@ -952,6 +958,7 @@ internal class SyncCoordinator(
                         snapshot = outcome.snapshot,
                         wasDeferred = false,
                         acknowledgedEventCount = loop.totalAcknowledgedEvents,
+                        previewMetadata = loop.previewMetadata,
                     )
                     WireRoundOutcome.ContinueLoop -> continue
                 }
@@ -1084,7 +1091,10 @@ internal class SyncCoordinator(
             onPlatformRuntimeIdentifier?.invoke(
                 response.platformRuntimeIdentifier?.trim()?.takeIf { it.isNotEmpty() },
             )
-            response.previewMetadata?.let { onPreviewCommandMetadata?.invoke(it) }
+            response.previewMetadata?.let { metadata ->
+                loop.previewMetadata = SyncPreviewCommandMetadata.merge(metadata, loop.previewMetadata)
+                onPreviewCommandMetadata?.invoke(metadata)
+            }
             currentCoroutineContext().ensureActive()
 
             if (isEmptyBootstrapOnly) {
@@ -1969,6 +1979,8 @@ internal class SyncCoordinator(
     ) {
         var backoffMillis = initialBackoffMillis
         var needsOpenSync = true
+        var needsFreshPostWaitSync = false
+        var pendingWaitPreviewMetadata: SyncPreviewCommandMetadata? = null
 
         while (currentCoroutineContext().isActive) {
             when (
@@ -1984,7 +1996,12 @@ internal class SyncCoordinator(
                 }
                 WaitDirective.Sync -> {
                     try {
-                        val result = syncInternal(open = true, haveProvider = null, forceFullSync = false)
+                        val result = syncInternal(
+                            open = true,
+                            haveProvider = null,
+                            forceFullSync = false,
+                            allowCoalescing = !needsFreshPostWaitSync,
+                        )
                         if (result.wasDeferred) {
                             needsOpenSync = true
                             val retryDelay = backoffMillis
@@ -1992,7 +2009,15 @@ internal class SyncCoordinator(
                             if (!sleepCancellable(retryDelay)) return
                         } else {
                             needsOpenSync = false
+                            needsFreshPostWaitSync = false
                             backoffMillis = initialBackoffMillis
+                            val deferred = pendingWaitPreviewMetadata
+                            if (deferred != null) {
+                                pendingWaitPreviewMetadata = null
+                                if (!deferred.isCoveredBy(result.previewMetadata)) {
+                                    onPreviewCommandMetadata?.invoke(deferred)
+                                }
+                            }
                         }
                     } catch (_: CancellationException) {
                         // A coalesced external Sync may be cancelled while this foreground loop
@@ -2040,9 +2065,17 @@ internal class SyncCoordinator(
                             )
                         }
                         backoffMillis = initialBackoffMillis
-                        result.previewMetadata?.let { onPreviewCommandMetadata?.invoke(it) }
                         if (result.changed) {
+                            result.previewMetadata?.let { metadata ->
+                                pendingWaitPreviewMetadata = SyncPreviewCommandMetadata.merge(
+                                    metadata,
+                                    pendingWaitPreviewMetadata,
+                                )
+                            }
                             needsOpenSync = true
+                            needsFreshPostWaitSync = true
+                        } else {
+                            result.previewMetadata?.let { onPreviewCommandMetadata?.invoke(it) }
                         }
                     } catch (_: CancellationException) {
                         return
