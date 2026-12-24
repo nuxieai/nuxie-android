@@ -145,6 +145,7 @@ internal class SyncCoordinator(
      * rounds from firing a preview push before the final catalog snapshot is published.
      */
     private var pendingSerializedPreviewMetadata: SyncPreviewCommandMetadata? = null
+    private var pendingSerializedPreviewReady: Boolean = false
 
     // Single-flight sync coalescing (guarded by stateLock)
     private var inFlightSyncDeferred: CompletableDeferred<SyncRunResult>? = null
@@ -192,6 +193,7 @@ internal class SyncCoordinator(
             if (closed) return
             closed = true
             pendingSerializedPreviewMetadata = null
+            pendingSerializedPreviewReady = false
             isForeground = false
             foregroundGeneration += 1uL
             waitJob?.cancel()
@@ -682,6 +684,7 @@ internal class SyncCoordinator(
             haveProvider = null,
             forceFullSync = false,
             allowCoalescing = false,
+            respectRetryDelay = true,
         ).wasDeferred
     }
 
@@ -690,6 +693,7 @@ internal class SyncCoordinator(
         haveProvider: HaveProvider? = null,
         forceFullSync: Boolean = false,
         allowCoalescing: Boolean = true,
+        respectRetryDelay: Boolean = false,
     ): SyncRunResult {
         ensureOperationAllowed()
         val effectiveOpen: Boolean
@@ -736,6 +740,13 @@ internal class SyncCoordinator(
                 ensureOperationAllowed()
                 if (entryForegroundGen != null && entryForegroundGen != currentForegroundGeneration()) {
                     throw CancellationException("Foreground generation changed before sync started")
+                }
+                if (respectRetryDelay && remainingRetryDelayMillis() != null) {
+                    return@runSerialized SyncRunResult(
+                        snapshot = store.snapshot(),
+                        wasDeferred = true,
+                        acknowledgedEventCount = 0,
+                    )
                 }
                 val shared = CompletableDeferred<SyncRunResult>()
                 synchronized(stateLock) {
@@ -922,12 +933,17 @@ internal class SyncCoordinator(
                         loop = loop,
                     )
                 ) {
-                    is WireRoundOutcome.Done -> return SyncRunResult(
-                        snapshot = outcome.snapshot,
-                        wasDeferred = false,
-                        acknowledgedEventCount = loop.totalAcknowledgedEvents,
-                        previewMetadata = loop.previewMetadata,
-                    )
+                    is WireRoundOutcome.Done -> {
+                        synchronized(stateLock) {
+                            pendingSerializedPreviewReady = true
+                        }
+                        return SyncRunResult(
+                            snapshot = outcome.snapshot,
+                            wasDeferred = false,
+                            acknowledgedEventCount = loop.totalAcknowledgedEvents,
+                            previewMetadata = loop.previewMetadata,
+                        )
+                    }
                     WireRoundOutcome.ContinueLoop -> continue
                 }
             } else {
@@ -977,12 +993,17 @@ internal class SyncCoordinator(
                         loop = loop,
                     )
                 ) {
-                    is WireRoundOutcome.Done -> return SyncRunResult(
-                        snapshot = outcome.snapshot,
-                        wasDeferred = false,
-                        acknowledgedEventCount = loop.totalAcknowledgedEvents,
-                        previewMetadata = loop.previewMetadata,
-                    )
+                    is WireRoundOutcome.Done -> {
+                        synchronized(stateLock) {
+                            pendingSerializedPreviewReady = true
+                        }
+                        return SyncRunResult(
+                            snapshot = outcome.snapshot,
+                            wasDeferred = false,
+                            acknowledgedEventCount = loop.totalAcknowledgedEvents,
+                            previewMetadata = loop.previewMetadata,
+                        )
+                    }
                     WireRoundOutcome.ContinueLoop -> continue
                 }
             }
@@ -2203,6 +2224,7 @@ internal class SyncCoordinator(
             installGeneration += 1uL
             syncRetryNotBeforeMillis = null
             pendingSerializedPreviewMetadata = null
+            pendingSerializedPreviewReady = false
             // Stop foreground state immediately so no new iterations start, while deferring
             // cancellation of waitJob/heartbeatJob until after the durable SQLite tombstone
             // commits so a foreground 410 does not cancel itself before persisting the wipe.
@@ -2256,6 +2278,7 @@ internal class SyncCoordinator(
             resetGeneration = installGeneration
             syncRetryNotBeforeMillis = null
             pendingSerializedPreviewMetadata = null
+            pendingSerializedPreviewReady = false
             cancelActive = activeLaneCancel
         }
         stopForeground()
@@ -2323,8 +2346,10 @@ internal class SyncCoordinator(
         operation: suspend () -> T,
     ): T {
         acquireLane()
+        synchronized(stateLock) {
+            pendingSerializedPreviewReady = false
+        }
         var succeeded = false
-        var deferredRun = false
         var deferredPreviewMetadata: SyncPreviewCommandMetadata? = null
         val result: T = try {
             currentCoroutineContext().ensureActive()
@@ -2367,21 +2392,25 @@ internal class SyncCoordinator(
                 }
             }
             succeeded = true
-            deferredRun = (value as? SyncRunResult)?.wasDeferred == true
             value
         } finally {
             deferredPreviewMetadata = synchronized(stateLock) {
                 val generationValid = entryGeneration == installGeneration && !closed && !locallyTombstoned
-                if (succeeded && deferredRun && generationValid) {
-                    // Retain any accumulated preview metadata across a deferred multi-round sync
-                    // so a subsequent non-deferred sync delivers it after the full catalog lands.
-                    null
-                } else {
-                    val pending = pendingSerializedPreviewMetadata
-                    pendingSerializedPreviewMetadata = null
-                    if (succeeded && pending != null && generationValid) {
+                val ready = pendingSerializedPreviewReady
+                pendingSerializedPreviewReady = false
+                when {
+                    !generationValid -> {
+                        pendingSerializedPreviewMetadata = null
+                        null
+                    }
+                    succeeded && ready -> {
+                        val pending = pendingSerializedPreviewMetadata
+                        pendingSerializedPreviewMetadata = null
                         pending
-                    } else {
+                    }
+                    else -> {
+                        // Retain pending metadata across transient failures, deferred syncs, or
+                        // non-sync serialized ops until a non-deferred sync completes.
                         null
                     }
                 }
