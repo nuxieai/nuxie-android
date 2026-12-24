@@ -517,6 +517,7 @@ internal class NuxieCore(
                 runCatching { startPreviewSession(rawInput, deviceName = null) }
             },
             overlayEnabled = previewOverlayEnabled,
+            confirmationActivityProvider = { lifecycleCoordinator.resumedActivity() },
         )
 
     val features: FeatureService = FeatureService(

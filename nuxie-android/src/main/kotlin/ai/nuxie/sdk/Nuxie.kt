@@ -15,6 +15,7 @@ import ai.nuxie.sdk.features.FeatureAccess
 import ai.nuxie.sdk.features.FeatureInfo
 import ai.nuxie.sdk.features.SpendResult
 import ai.nuxie.sdk.identity.IdentityService
+import ai.nuxie.sdk.identity.IdentitySnapshot
 import ai.nuxie.sdk.logging.NuxieLog as Log
 import ai.nuxie.sdk.nux.ExperienceAddresses
 import ai.nuxie.sdk.nux.NuxEvent
@@ -1169,12 +1170,13 @@ object Nuxie {
         val core = operation.graph
 
         // For synchronous web-claim dispatch (`handleIntentSync` / `handleDeepLinkSync`), pin the
-        // initiating identity generation on the FIFO facade lane BEFORE returning so an immediate
-        // subsequent `identify()` or `reset()` cannot execute ahead of the claim's identity check.
-        val pinnedPersonGeneration: CompletableDeferred<Long>? = if (webClaimToken != null) {
-            CompletableDeferred<Long>().also { deferred ->
+        // full initiating identity snapshot (`personGeneration` AND `distinctId`) on the FIFO
+        // facade lane BEFORE returning so even a first anonymous->identified `identify()` call
+        // (which preserves `personGeneration`) or `reset()` cannot hijack the pending claim.
+        val pinnedIdentity: CompletableDeferred<IdentitySnapshot>? = if (webClaimToken != null) {
+            CompletableDeferred<IdentitySnapshot>().also { deferred ->
                 val enqueued = core.enqueueFacadeOperation {
-                    deferred.complete(core.identity.snapshot().personGeneration)
+                    deferred.complete(core.identity.snapshot())
                 }
                 if (!enqueued) {
                     deferred.cancel()
@@ -1186,20 +1188,17 @@ object Nuxie {
 
         val job = try {
             core.producerScope.launch {
-                try {
-                    runCatching {
-                        if (parsedPreview != null) {
-                            core.handlePreviewLink(parsed = parsedPreview, deviceName = null)
-                        } else if (webClaimToken != null && pinnedPersonGeneration != null) {
-                            val expectedGeneration = pinnedPersonGeneration.await()
-                            core.webFunnel.redeemClaim(
-                                rawToken = webClaimToken,
-                                expectedPersonGeneration = expectedGeneration,
-                            )
-                        }
+                runCatching {
+                    if (parsedPreview != null) {
+                        core.handlePreviewLink(parsed = parsedPreview, deviceName = null)
+                    } else if (webClaimToken != null && pinnedIdentity != null) {
+                        val expectedIdentity = pinnedIdentity.await()
+                        core.webFunnel.redeemClaim(
+                            rawToken = webClaimToken,
+                            expectedPersonGeneration = expectedIdentity.personGeneration,
+                            expectedDistinctId = expectedIdentity.distinctId,
+                        )
                     }
-                } finally {
-                    operation.finish()
                 }
             }
         } catch (failure: Throwable) {
@@ -1209,7 +1208,10 @@ object Nuxie {
         synchronized(pendingDeepLinkLock) {
             activeDeepLinkJobs.add(job)
         }
+        // Release admission in `invokeOnCompletion` (not inside the coroutine body) so cancelling
+        // `producerScope` before the coroutine even starts still drains `SdkLifecycle` cleanly.
         job.invokeOnCompletion {
+            operation.finish()
             synchronized(pendingDeepLinkLock) {
                 activeDeepLinkJobs.remove(job)
             }
