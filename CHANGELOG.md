@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.15.0
+
+- Adds Host-App QR preview link handling and unified deep-link routing (`NuxieDeepLinkResult`, `Nuxie.handleDeepLinkSync`, `Nuxie.handleIntentSync`, and unified `Nuxie.handleDeepLink` / `Nuxie.handleIntent`), build-gated preview authorization (`NuxiePreviewMode`, `NuxieConfiguration.previewMode`), and automatic merged `AndroidManifest.xml` URL scheme discovery (`NuxieConfiguration.previewUrlScheme`, `X-Nuxie-URL-Schemes`), including split-APK base-APK cookie scanning, confirmation dialog rotation rebinding and resumed-activity attachment, full web-claim identity pinning, and cancellation-safe deep-link admission.
+- **Breaking change — retires `NuxieRuntimeMode.STAGING` and the `pk_draft_` staging namespace:** removes `NuxieRuntimeMode.STAGING` from the public API (`NuxieRuntimeMode` now exposes `PRODUCTION` and `PREVIEW_SESSION` only) and removes `pk_draft_` staging storage namespace routing in favor of isolated `PreviewSession` links.
+- Hardens Android system bars and `NuxMachine` modal presentation: requires the `nux_machine_scene_system_bars` JNI symbol on `nux-android-v0.17.0` (`RESOLVE_REQ`), adds an API 23–25 dialog navigation bar scrim sized from unconsumed `rootWindowInsets` stable navigation insets with physical gravity, and coordinates root sheet visibility with system bar updates.
+- Keeps the embedded runtime pinned at [nux-android-v0.17.0](https://github.com/nuxieai/nux/releases/tag/nux-android-v0.17.0) (C-API ABI v5, `PRMP` v36, archive SHA-256 `bd67c81f134f02d175e478088f8f9a8dcfe8ca475b56115f3e6ef0780cbb9b66`).
+
 ## 0.14.0
 
 - Updates the embedded runtime from `nux-android-v0.16.0` to [nux-android-v0.17.0](https://github.com/nuxieai/nux/releases/tag/nux-android-v0.17.0) (C-API ABI v5, zero legacy `.riv` engine code; `NuxAndroid.zip` reduced from 8.01 MB to 6.37 MB, `arm64-v8a/libnux_capi.so` reduced from 6.24 MB to 4.78 MB).
