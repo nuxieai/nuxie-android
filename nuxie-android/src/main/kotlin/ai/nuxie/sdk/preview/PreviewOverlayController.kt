@@ -110,10 +110,28 @@ internal class AndroidPreviewOverlayHost(
                 dismissEndedDialogOnMain()
             }
             val pending = pendingConfirmation
-            if (pending != null && pending.activityRef.get() === activity &&
-                (activity.isFinishing || activity.isDestroyed)
-            ) {
-                finishPendingConfirmationOnMain(pending.id, false)
+            if (pending != null && !pending.resolved && pending.activityRef.get() === activity) {
+                if (activity.isFinishing || activity.isDestroyed) {
+                    finishPendingConfirmationOnMain(pending.id, false)
+                } else {
+                    // Detach the dialog without resolving so configuration changes / Activity
+                    // recreation neither leak a window nor wedge `previewTransitionMutex`.
+                    // Re-arm the wait timeout so a replacement Activity re-shows the prompt on
+                    // resume or resolves `false` if the app never returns.
+                    val existingDialog = pending.dialog
+                    pending.dialog = null
+                    pending.activityRef.clear()
+                    if (existingDialog != null) {
+                        runCatching {
+                            existingDialog.setOnDismissListener(null)
+                            existingDialog.setOnCancelListener(null)
+                            if (existingDialog.isShowing) {
+                                existingDialog.dismiss()
+                            }
+                        }
+                    }
+                    armConfirmationTimeoutOnMain(pending)
+                }
             }
         }
     }
@@ -153,12 +171,18 @@ internal class AndroidPreviewOverlayHost(
             }
             // Defer until an Activity resumes (cold launch from Application.onCreate / early onCreate),
             // bounded by 15 seconds so we never wedge indefinitely on headless or background launches.
-            val timeout = Runnable {
-                finishPendingConfirmationOnMain(pendingId, false)
-            }
-            pending.timeoutRunnable = timeout
-            mainHandler.postDelayed(timeout, CONFIRMATION_ACTIVITY_WAIT_TIMEOUT_MILLIS)
+            armConfirmationTimeoutOnMain(pending)
         }
+    }
+
+    private fun armConfirmationTimeoutOnMain(pending: PendingConfirmation) {
+        if (pending.resolved || pending.timeoutRunnable != null) return
+        val pendingId = pending.id
+        val timeout = Runnable {
+            finishPendingConfirmationOnMain(pendingId, false)
+        }
+        pending.timeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, CONFIRMATION_ACTIVITY_WAIT_TIMEOUT_MILLIS)
     }
 
     private fun showConfirmationDialogOnMain(
@@ -167,8 +191,6 @@ internal class AndroidPreviewOverlayHost(
     ): Boolean {
         if (pending.resolved || pending.dialog != null) return true
         if (activity.isFinishing || activity.isDestroyed) return false
-        pending.timeoutRunnable?.let(mainHandler::removeCallbacks)
-        pending.timeoutRunnable = null
 
         val dialog = AlertDialog.Builder(activity)
             .setTitle("Enter Nuxie Preview Mode?")
@@ -191,11 +213,16 @@ internal class AndroidPreviewOverlayHost(
         }
         return try {
             dialog.show()
+            // Clear the wait timeout ONLY after `dialog.show()` succeeds so a `BadTokenException`
+            // never leaves the pending continuation without a fallback timeout.
+            pending.timeoutRunnable?.let(mainHandler::removeCallbacks)
+            pending.timeoutRunnable = null
             pending.dialog = dialog
             pending.activityRef = WeakReference(activity)
             true
         } catch (error: WindowManager.BadTokenException) {
             NuxieLog.d(LOG_TAG, "Could not show preview confirmation dialog", error)
+            armConfirmationTimeoutOnMain(pending)
             false
         }
     }

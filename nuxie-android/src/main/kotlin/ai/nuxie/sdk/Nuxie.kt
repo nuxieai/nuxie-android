@@ -1157,26 +1157,55 @@ object Nuxie {
         url: String,
         claimQueryParameter: String?,
     ): Boolean {
-        val job = lifecycle.launchOperation({ it.producerScope }) { core ->
-            runCatching {
-                val parsedPreview = PreviewUrlParser.parse(url)
-                if (parsedPreview != null) {
-                    core.handlePreviewLink(parsed = parsedPreview, deviceName = null)
-                } else {
-                    val token = WebClaimUrlParser.extractToken(url, claimQueryParameter)
-                    if (token != null) {
-                        var initiatingGeneration = 0L
-                        core.runFacadeOperation {
-                            initiatingGeneration = core.identity.snapshot().personGeneration
-                        }
-                        core.webFunnel.redeemClaim(
-                            rawToken = token,
-                            expectedPersonGeneration = initiatingGeneration,
-                        )
-                    }
+        val parsedPreview = PreviewUrlParser.parse(url)
+        val webClaimToken = if (parsedPreview == null) {
+            WebClaimUrlParser.extractToken(url, claimQueryParameter)
+        } else {
+            null
+        }
+        if (parsedPreview == null && webClaimToken == null) return false
+
+        val operation = lifecycle.admit() ?: return false
+        val core = operation.graph
+
+        // For synchronous web-claim dispatch (`handleIntentSync` / `handleDeepLinkSync`), pin the
+        // initiating identity generation on the FIFO facade lane BEFORE returning so an immediate
+        // subsequent `identify()` or `reset()` cannot execute ahead of the claim's identity check.
+        val pinnedPersonGeneration: CompletableDeferred<Long>? = if (webClaimToken != null) {
+            CompletableDeferred<Long>().also { deferred ->
+                val enqueued = core.enqueueFacadeOperation {
+                    deferred.complete(core.identity.snapshot().personGeneration)
+                }
+                if (!enqueued) {
+                    deferred.cancel()
                 }
             }
-        } ?: return false
+        } else {
+            null
+        }
+
+        val job = try {
+            core.producerScope.launch {
+                try {
+                    runCatching {
+                        if (parsedPreview != null) {
+                            core.handlePreviewLink(parsed = parsedPreview, deviceName = null)
+                        } else if (webClaimToken != null && pinnedPersonGeneration != null) {
+                            val expectedGeneration = pinnedPersonGeneration.await()
+                            core.webFunnel.redeemClaim(
+                                rawToken = webClaimToken,
+                                expectedPersonGeneration = expectedGeneration,
+                            )
+                        }
+                    }
+                } finally {
+                    operation.finish()
+                }
+            }
+        } catch (failure: Throwable) {
+            operation.finish()
+            throw failure
+        }
         synchronized(pendingDeepLinkLock) {
             activeDeepLinkJobs.add(job)
         }
