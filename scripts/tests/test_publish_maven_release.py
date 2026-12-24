@@ -20,10 +20,12 @@ class CentralDeploymentTests(unittest.TestCase):
         with patch.dict(os.environ, dict(BUILDKITE_API_TOKEN='test', NUXIE_ANDROID_CI_BUILD='14',
                                         BUILDKITE_PIPELINE_SLUG='nuxie-runtime-release', BUILDKITE_BRANCH='main')), \
                 patch.object(publisher.urllib.request, 'build_opener') as opener:
-            build = dict(state='passed', branch='main', number=14, commit='a'*40)
-            for changes in ({}, {'state':'failed'}, {'branch':'other'}, {'commit':'b'*40}, {'number':15}):
+            build = dict(state='passed', branch='main', number=14, commit='a'*40, jobs=[dict(step_key='android',state='passed')])
+            for changes in ({}, {'jobs':[]}, {'state':'failed'}, {'branch':'other'}, {'commit':'b'*40}, {'number':15}):
                 opener.return_value.open.return_value.__enter__.return_value = io.StringIO(json.dumps({**build, **changes}))
                 self.assertEqual(publisher.verified_ci('a'*40), not changes)
+            opener.return_value.open.side_effect = publisher.http.client.IncompleteRead(b'')
+            self.assertFalse(publisher.verified_ci('a'*40))
             opener.return_value.open.side_effect = TimeoutError()
             self.assertFalse(publisher.verified_ci('a'*40))
 

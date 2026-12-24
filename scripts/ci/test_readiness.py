@@ -49,7 +49,7 @@ if sys.argv[1:2] == ['-c']: print('0.1.0')
             self.assertEqual([item['args'] for item in commands if item['command'] == 'sdk.sh'],
                              [['test'], ['build'], ['example'], ['instrumentation'], ['prepare', '--output', 'build/maven-repository']])
             gradle = [item['args'] for item in commands if item['command'] == 'gradlew']
-            self.assertEqual(gradle, [['--no-daemon', '--max-workers=1', ':nuxie-android:apiCheck',
+            self.assertEqual(gradle, [['--no-daemon', '--max-workers=1', ':nuxie-android:testDebugUnitTest', '--tests', 'ai.nuxie.sdk.preview.PreviewSessionTest', '--tests', 'ai.nuxie.sdk.runtime.TestRuntimeLaneTest', 'runtimeArtifactTests', ':nuxie-android:apiCheck',
                                       ':nuxie-android:lint', ':nuxie-compose:apiCheck', ':nuxie-compose:lint',
                                       ':example-app:assembleDebug', 'verifyAndroidReleaseArtifacts']])
             self.assertTrue(any(item['args'] == ['scripts/test-maven-consumer.py', '--version', '0.1.0'] for item in commands))

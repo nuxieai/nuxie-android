@@ -3,6 +3,7 @@
 import argparse
 import base64
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -62,11 +63,14 @@ def verified_ci(head):
     try:
         with urllib.request.build_opener(NoRedirects).open(req, timeout=15) as response:
             build = json.load(response)
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         return False
     return (isinstance(build, dict) and build.get('state') == 'passed' and build.get('branch') == 'main'
             and build.get('commit') == head and build.get('number') == int(number)
-            and not build.get('pull_request'))
+            and not build.get('pull_request') and isinstance(build.get('jobs'), list)
+            and any(isinstance(job, dict) and job.get('step_key') == 'android'
+                    and job.get('state') == 'passed' and not job.get('soft_failed')
+                    and not job.get('retried') for job in build['jobs']))
 
 
 def prepare(version, public_key, fingerprint, directory):
