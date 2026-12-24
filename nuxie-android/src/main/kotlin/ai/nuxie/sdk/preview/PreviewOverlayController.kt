@@ -63,6 +63,7 @@ internal class AndroidPreviewOverlayHost(
     private val onExitRequested: suspend () -> Unit,
     private val onReconnectRequested: suspend (String) -> Result<PreviewSession>,
     private val overlayEnabled: Boolean = true,
+    private val confirmationActivityProvider: () -> Activity? = activityProvider,
 ) : PreviewOverlayHost {
     private class PendingConfirmation(
         val id: UUID,
@@ -165,7 +166,7 @@ internal class AndroidPreviewOverlayHost(
             }
             cancelPendingConfirmationOnMain(null)
             pendingConfirmation = pending
-            val host = activityProvider()?.takeUnless { it.isFinishing || it.isDestroyed }
+            val host = confirmationActivityProvider()?.takeUnless { it.isFinishing || it.isDestroyed }
             if (host != null && showConfirmationDialogOnMain(host, pending)) {
                 return@postOnMain
             }

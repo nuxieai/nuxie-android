@@ -89,15 +89,18 @@ internal class WebFunnelService(
     suspend fun redeemClaim(
         rawToken: String,
         expectedPersonGeneration: Long? = null,
+        expectedDistinctId: String? = null,
     ): WebClaimRedemptionResult = redeemClaimInternal(
         rawToken = rawToken,
         expectedPersonGeneration = expectedPersonGeneration,
+        expectedDistinctId = expectedDistinctId,
         reconcilingSessionId = null,
     )
 
     private suspend fun redeemClaimInternal(
         rawToken: String,
         expectedPersonGeneration: Long?,
+        expectedDistinctId: String? = null,
         reconcilingSessionId: String?,
     ): WebClaimRedemptionResult {
         ensureNotStopped()
@@ -105,6 +108,9 @@ internal class WebFunnelService(
         val startIdentity = identity.snapshot()
         if (expectedPersonGeneration != null && startIdentity.personGeneration != expectedPersonGeneration) {
             throw CancellationException("Identity changed before web claim redemption started.")
+        }
+        if (expectedDistinctId != null && startIdentity.distinctId != expectedDistinctId) {
+            throw CancellationException("Distinct ID changed before web claim redemption started.")
         }
         val token = WebClaimUrlParser.validateToken(rawToken) ?: run {
             val error = WebFunnelException(
