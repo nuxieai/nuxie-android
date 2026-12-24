@@ -1,6 +1,8 @@
 package ai.nuxie.sdk.sync
 
 import ai.nuxie.sdk.nux.DefaultNuxSyncChannel
+import ai.nuxie.sdk.preview.PreviewCommandEnvelope
+import ai.nuxie.sdk.preview.SyncPreviewCommandMetadata
 import java.io.File
 import java.net.URL
 import java.util.UUID
@@ -795,6 +797,182 @@ class SyncCoordinatorTest {
             }
             assertTrue(spendResp.spent)
         } finally {
+            coordinator.close()
+            store.close()
+        }
+    }
+
+    @Test
+    fun waitChangedWithPreviewCommandSyncsBeforeDeliveringCommand() = runBlocking {
+        val db = File(temp.root, "wait-preview-order.db")
+        val api = FakeSyncApi()
+        val events = CopyOnWriteArrayList<String>()
+        val syncAttempt = AtomicInteger(0)
+        val waitAttempt = AtomicInteger(0)
+        val seq1Delivered = CompletableDeferred<Unit>()
+        val seq2Delivered = CompletableDeferred<Unit>()
+        val seq3Delivered = CompletableDeferred<Unit>()
+        val allowWait2 = CompletableDeferred<Unit>()
+        val allowWait3 = CompletableDeferred<Unit>()
+        val holdFinalWait = CompletableDeferred<Unit>()
+
+        lateinit var coordinator: SyncCoordinator
+        val store = SyncStore(databaseFile = db, initialDistinctId = "u_preview")
+        coordinator = SyncCoordinator(
+            api = api,
+            store = store,
+            config = SyncCoordinatorConfiguration(heartbeatIntervalMillis = 60_000L),
+            onPreviewCommandMetadata = { metadata ->
+                val tag = coordinator.state.value.published?.tag ?: "none"
+                val seq = metadata.effectivePushSeq
+                val expId = metadata.effectiveExperienceId ?: "none"
+                events.add("cmd:$expId:$seq@$tag")
+                when (seq) {
+                    1 -> {
+                        seq1Delivered.complete(Unit)
+                        allowWait2.complete(Unit)
+                    }
+                    2 -> {
+                        seq2Delivered.complete(Unit)
+                        allowWait3.complete(Unit)
+                    }
+                    3 -> seq3Delivered.complete(Unit)
+                }
+            },
+        )
+
+        api.onSync = { req, _ ->
+            when (syncAttempt.getAndIncrement()) {
+                0 -> {
+                    events.add("sync:draft_v1")
+                    SyncResponse(
+                        taken = req.items.lastOrNull()?.n ?: 0L,
+                        nowMillis = 1_764_613_800_000L,
+                        id = "u_preview",
+                        heardMillis = 1_764_613_800_000L,
+                        revision = 1L,
+                        published = SyncPublished(tag = "draft_v1"),
+                    )
+                }
+                1 -> {
+                    // Intentionally omit previewMetadata on /v1/sync to verify wait's deferred
+                    // metadata still delivers after draft_v2 is published.
+                    events.add("sync:draft_v2")
+                    SyncResponse(
+                        taken = req.items.lastOrNull()?.n ?: 0L,
+                        nowMillis = 1_764_613_801_000L,
+                        id = "u_preview",
+                        heardMillis = 1_764_613_801_000L,
+                        revision = 2L,
+                        published = SyncPublished(tag = "draft_v2"),
+                    )
+                }
+                2 -> {
+                    // Repeat push_seq=2 on /v1/sync to verify it delivers ONCE after draft_v3.
+                    events.add("sync:draft_v3")
+                    SyncResponse(
+                        taken = req.items.lastOrNull()?.n ?: 0L,
+                        nowMillis = 1_764_613_802_000L,
+                        id = "u_preview",
+                        heardMillis = 1_764_613_802_000L,
+                        revision = 3L,
+                        published = SyncPublished(tag = "draft_v3"),
+                        previewMetadata = SyncPreviewCommandMetadata(
+                            pushSeq = 2,
+                            lastPushedExperienceId = "exp_paywall",
+                            previewCommand = PreviewCommandEnvelope(
+                                kind = PreviewCommandEnvelope.KIND_SHOW_EXPERIENCE,
+                                experienceId = "exp_paywall",
+                                pushSeq = 2,
+                            ),
+                        ),
+                    )
+                }
+                else -> SyncResponse(
+                    taken = req.items.lastOrNull()?.n ?: 0L,
+                    nowMillis = 1_764_613_803_000L,
+                    id = "u_preview",
+                    heardMillis = 1_764_613_803_000L,
+                    revision = 3L,
+                    published = SyncPublished(tag = "draft_v3"),
+                )
+            }
+        }
+
+        api.onWait = { _, _, _ ->
+            when (waitAttempt.getAndIncrement()) {
+                0 -> SyncWaitResponse(
+                    changed = true,
+                    previewMetadata = SyncPreviewCommandMetadata(
+                        pushSeq = 1,
+                        lastPushedExperienceId = "exp_paywall",
+                        previewCommand = PreviewCommandEnvelope(
+                            kind = PreviewCommandEnvelope.KIND_SHOW_EXPERIENCE,
+                            experienceId = "exp_paywall",
+                            pushSeq = 1,
+                        ),
+                    ),
+                )
+                1 -> {
+                    allowWait2.await()
+                    SyncWaitResponse(
+                        changed = true,
+                        previewMetadata = SyncPreviewCommandMetadata(
+                            pushSeq = 2,
+                            lastPushedExperienceId = "exp_paywall",
+                            previewCommand = PreviewCommandEnvelope(
+                                kind = PreviewCommandEnvelope.KIND_SHOW_EXPERIENCE,
+                                experienceId = "exp_paywall",
+                                pushSeq = 2,
+                            ),
+                        ),
+                    )
+                }
+                2 -> {
+                    allowWait3.await()
+                    SyncWaitResponse(
+                        changed = false,
+                        previewMetadata = SyncPreviewCommandMetadata(
+                            pushSeq = 3,
+                            lastPushedExperienceId = "exp_paywall",
+                            previewCommand = PreviewCommandEnvelope(
+                                kind = PreviewCommandEnvelope.KIND_SHOW_EXPERIENCE,
+                                experienceId = "exp_paywall",
+                                pushSeq = 3,
+                            ),
+                        ),
+                    )
+                }
+                else -> {
+                    holdFinalWait.await()
+                    SyncWaitResponse(changed = false)
+                }
+            }
+        }
+
+        try {
+            coordinator.startForeground()
+            withTimeout(5_000L) {
+                seq1Delivered.await()
+                seq2Delivered.await()
+                seq3Delivered.await()
+            }
+            coordinator.stopForeground()
+            holdFinalWait.complete(Unit)
+
+            assertEquals(
+                listOf(
+                    "sync:draft_v1",
+                    "sync:draft_v2",
+                    "cmd:exp_paywall:1@draft_v2",
+                    "sync:draft_v3",
+                    "cmd:exp_paywall:2@draft_v3",
+                    "cmd:exp_paywall:3@draft_v3",
+                ),
+                events.toList(),
+            )
+        } finally {
+            holdFinalWait.complete(Unit)
             coordinator.close()
             store.close()
         }

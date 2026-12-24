@@ -21,6 +21,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
@@ -355,6 +356,9 @@ internal class NuxHost(
     private var activeDisk: NuxDisk? = null
     private var mediaScheduler: NuxMediaScheduler? = null
     private var pendingPreviewShowExperienceId: String? = null
+    private var pendingPreviewRequestToken: Long = 0L
+    private var previewPresentationJob: Job? = null
+    private var previewPresentationJobToken: Long = 0L
 
     @Volatile
     var recordsStarted: Int = 0
@@ -526,7 +530,7 @@ internal class NuxHost(
                 catalogIncomplete = false
                 catalogProvisional = false
                 retainedOmittedFiles.clear()
-                pendingPreviewShowExperienceId = null
+                cancelPendingPreviewPresentation()
                 wanted = Wanted.Withdrawn
                 endingAll = true
             }
@@ -609,21 +613,161 @@ internal class NuxHost(
     override suspend fun showPreviewExperience(experienceId: String): Boolean = withContext(actorDispatcher) {
         val trimmed = experienceId.trim()
         if (trimmed.isEmpty() || services == null) return@withContext false
+        pendingPreviewRequestToken += 1L
+        val requestToken = pendingPreviewRequestToken
 
-        // Dismiss any currently presented Experience so the pushed preview Experience can take the screen.
-        val presented = records.filter { !it.closing && it.presenter?.screenClaim?.showing == true }
-        for (record in presented) {
-            close(record)
-        }
-        // Close any existing record for the same Experience so a fresh push_seq re-presents cleanly.
-        val existingSame = records.filter { !it.closing && it.id == trimmed }
-        for (record in existingSame) {
-            close(record)
+        val deviceSync = services?.syncChannel
+        if (deviceSync != null) {
+            val sessionToken = deviceSyncSessionToken
+            val latest = deviceSync.currentState()
+            if (services == null || deviceSyncSessionToken != sessionToken) return@withContext false
+            applyDeviceState(latest)
         }
 
+        if (services == null || pendingPreviewRequestToken != requestToken) return@withContext false
         pendingPreviewShowExperienceId = trimmed
-        settle()
+        presentPendingPreviewExperienceIfReady()
         true
+    }
+
+    private fun readyPendingPreviewListing(): Pair<Listed, Long>? {
+        if (services == null) return null
+        val targetId = pendingPreviewShowExperienceId ?: return null
+        val currentWanted = wanted as? Wanted.ListedPublications ?: return null
+        if (currentWanted.person != here) return null
+        val listing = openListings().firstOrNull { it.id == targetId } ?: return null
+        if (listing.opened == null) return null
+        return listing to currentWanted.person
+    }
+
+    private fun hasBlockingRecordForPreview(targetId: String): Boolean = records.any {
+        it.presenter?.screenClaim?.showing == true || it.id == targetId
+    }
+
+    private fun tryEnqueuePendingPreviewWithoutTeardown(callSettle: Boolean): Boolean {
+        if (previewPresentationJob != null) return false
+        val (listing, listedPerson) = readyPendingPreviewListing() ?: return false
+        val opened = listing.opened ?: return false
+        if (hasBlockingRecordForPreview(listing.id)) return false
+        val startEventName = opened.starts.firstOrNull() ?: PREVIEW_SHOW_EVENT_NAME
+        pendingPreviewShowExperienceId = null
+        records.add(
+            NuxRecord(
+                experience = listing,
+                person = listedPerson,
+                phase = RecordPhase.Queued(NuxRecordStart.Event(startEventName, emptyMap())),
+                isPreviewShow = true,
+            ),
+        )
+        if (callSettle) {
+            settle()
+        }
+        return true
+    }
+
+    private fun startPendingPreviewPresentationJob(): Job {
+        previewPresentationJobToken += 1L
+        val jobToken = previewPresentationJobToken
+        val job = actorScope.launch {
+            runPendingPreviewPresentationLoop(jobToken)
+        }
+        previewPresentationJob = job
+        return job
+    }
+
+    private fun schedulePendingPreviewPresentationIfReady() {
+        if (previewPresentationJob != null) return
+        if (tryEnqueuePendingPreviewWithoutTeardown(callSettle = false)) return
+        if (readyPendingPreviewListing() == null) return
+        startPendingPreviewPresentationJob()
+    }
+
+    private suspend fun presentPendingPreviewExperienceIfReady() {
+        previewPresentationJob?.join()
+        if (services == null || previewPresentationJob != null) return
+        if (tryEnqueuePendingPreviewWithoutTeardown(callSettle = true)) return
+        if (readyPendingPreviewListing() == null) return
+        startPendingPreviewPresentationJob().join()
+    }
+
+    private suspend fun runPendingPreviewPresentationLoop(jobToken: Long) {
+        try {
+            while (currentCoroutineContext().isActive && services != null) {
+                val (listing, listedPerson) = readyPendingPreviewListing() ?: return
+                val targetId = listing.id
+
+                // Dismiss any currently presented Experience (or non-closing record for the same target)
+                // and await full teardown before queuing the replacement so the current sheet stays
+                // visible while a new Draft bundle is still downloading and never collides with dismiss.
+                val blocking = records.firstOrNull {
+                    !it.closing && (it.presenter?.screenClaim?.showing == true || it.id == targetId)
+                }
+                if (blocking != null) {
+                    if (blocking.presenter?.screenClaim?.showing == true) {
+                        val device = blocking.device
+                        val dismissedCopy = device?.heldCopyForSync()
+                        if (!currentCoroutineContext().isActive || services == null) return
+                        val activePresenter = blocking.presenter
+                        if (activePresenter != null) {
+                            activePresenter.dismissPresented()
+                            settle()
+                        }
+                        if (!blocking.closing && blocking.presenter?.status?.isFinal != true) {
+                            close(blocking)
+                            settle()
+                            val teardownJob = actorScope.launch {
+                                blocking.ending.await()
+                                if (device != null && dismissedCopy != null) {
+                                    device.releaseDismissedCopy(matching = dismissedCopy)
+                                }
+                            }
+                            teardownJob.join()
+                        } else {
+                            blocking.ending.await()
+                        }
+                    } else {
+                        close(blocking)
+                        settle()
+                        blocking.ending.await()
+                    }
+                    continue
+                }
+
+                val closingBlocking = records.firstOrNull {
+                    it.closing && (it.presenter?.screenClaim?.showing == true || it.id == targetId)
+                }
+                if (closingBlocking != null) {
+                    closingBlocking.ending.await()
+                    continue
+                }
+
+                val opened = listing.opened ?: return
+                val startEventName = opened.starts.firstOrNull() ?: PREVIEW_SHOW_EVENT_NAME
+                pendingPreviewShowExperienceId = null
+                records.add(
+                    NuxRecord(
+                        experience = listing,
+                        person = listedPerson,
+                        phase = RecordPhase.Queued(NuxRecordStart.Event(startEventName, emptyMap())),
+                        isPreviewShow = true,
+                    ),
+                )
+                settle()
+                return
+            }
+        } finally {
+            if (previewPresentationJobToken == jobToken) {
+                previewPresentationJob = null
+            }
+        }
+    }
+
+    private fun cancelPendingPreviewPresentation() {
+        pendingPreviewShowExperienceId = null
+        pendingPreviewRequestToken += 1L
+        previewPresentationJobToken += 1L
+        previewPresentationJob?.cancel()
+        previewPresentationJob = null
     }
 
     override suspend fun handleWebSurfaceReturn(webReturn: NuxWebSurfaceReturn) = withContext(actorDispatcher) {
@@ -700,7 +844,7 @@ internal class NuxHost(
         admission = 0L
         offers.clear()
         readinessDeferredOffers.clear()
-        pendingPreviewShowExperienceId = null
+        cancelPendingPreviewPresentation()
         refusals.clear()
         connectionHandle?.stop()
         connectionHandle = null
@@ -798,15 +942,18 @@ internal class NuxHost(
         while (true) {
             val fetchJobs = listed.flatMap { it.fetching }.filter { it.isActive }
             val pruneJob = pruning?.takeIf { it.isActive }
+            val previewJob = previewPresentationJob?.takeIf { it.isActive }
             val startJobs = records.mapNotNull { it.startJob }.filter { it.isActive }
             val activeDevices = devices.values.toList()
             fetchJobs.forEach { it.join() }
             pruneJob?.join()
+            previewJob?.join()
             startJobs.forEach { it.join() }
             activeDevices.forEach { it.waitForAllWalks() }
             activeDisk?.flush()
             val stillBusy = listed.any { l -> l.fetching.any { it.isActive } } ||
                 (pruning?.isActive == true) ||
+                (previewPresentationJob?.isActive == true) ||
                 records.any { it.startJob?.isActive == true }
             if (!stillBusy) break
         }
@@ -860,7 +1007,7 @@ internal class NuxHost(
         if (endingAll) {
             endingAll = false
             readinessDeferredOffers.clear()
-            pendingPreviewShowExperienceId = null
+            cancelPendingPreviewPresentation()
             for (record in records) {
                 if (!record.closing) close(record)
             }
@@ -966,7 +1113,9 @@ internal class NuxHost(
         offers.addAll(waiting)
 
         openDevices(activeServices)
-        tryEnqueuePendingPreviewShow()
+        if (pendingPreviewShowExperienceId != null) {
+            schedulePendingPreviewPresentationIfReady()
+        }
         reconcileReadinessDeferredOffers(activeServices)
 
         for (record in records) {
@@ -1050,31 +1199,6 @@ internal class NuxHost(
             }
             readinessDeferredOffers.add(deferred.copy(recordedBlockingSyncWait = true))
         }
-    }
-
-    private fun tryEnqueuePendingPreviewShow() {
-        val targetId = pendingPreviewShowExperienceId ?: return
-        val currentWanted = wanted
-        if (currentWanted !is Wanted.ListedPublications || currentWanted.person != here) return
-        val listedPerson = currentWanted.person
-        val listing = openListings().firstOrNull { it.id == targetId } ?: return
-        val opened = listing.opened ?: return
-        val runningSame = records.firstOrNull { !it.closing && it.id == targetId }
-        if (runningSame != null) {
-            close(runningSame)
-            settleAgain = true
-            return
-        }
-        val startEventName = opened.starts.firstOrNull() ?: PREVIEW_SHOW_EVENT_NAME
-        pendingPreviewShowExperienceId = null
-        records.add(
-            NuxRecord(
-                experience = listing,
-                person = listedPerson,
-                phase = RecordPhase.Queued(NuxRecordStart.Event(startEventName, emptyMap())),
-                isPreviewShow = true,
-            ),
-        )
     }
 
     private fun parkReadinessDeferredRecords(activeServices: NuxExperienceServices) {
