@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.15.2
+
+- **Breaking standalone bundle format change (`PRMP` v36 → v37, wire v7):** `NuxBundleManifest.MIN_SUPPORTED_PLAN_FORMAT` and `SUPPORTED_PLAN_FORMAT` enforce a strict `PRMP` v37 floor to match `nux-android-v0.18.0` (adding unified `needs` capabilities, `app.open` / `AppOpen`, and finite owed timed tasks `within <dur> [else <action>]`). Standalone `.nux` bundles built for `0.15.x` (`planFormat: 36`) or earlier pre-v37 plans are rejected by manifest and binary-header validation. Rebuild standalone bundles with a PRMP v37-compatible `nux` compiler (`0.18.0+`), re-sign signed bundles, and increment the bundle `version` when anti-rollback protection is enabled (since `NuxAntiRollbackStore` rejects modified manifests at the same version).
+
+Updates the embedded runtime to [nux-android-v0.18.0](https://github.com/nuxieai/nux/releases/tag/nux-android-v0.18.0).
+
+Nux Android 0.18.0
+
+Source: `f8ddd659a0dbf21eb2e18356ce8a972ceed98eec`
+C ABI runtime: `0.18.0@f8ddd659a0dbf21eb2e18356ce8a972ceed98eec`
+
+Pinned release cut:
+
+- Rust 1.94.1
+- Bazel 9.3.0 (`//crates/nux-capi:nux-capi__android__cdylib`)
+- Android NDK 29.0.14206865
+- Android API 23
+- ABIs: arm64-v8a, x86_64
+- Features: android-authored-wgsl, android-vulkan, machine, scripting
+- Luau bytecode versions: 3..=11
+
+Archive bytes: 6821459
+Expanded bytes: 11838692
+Archive SHA-256: `52af95d42dd66296e290d303dec7b7c6d13799b7a043f309e1e1e80ea558495e`
+
 ## 0.15.1
 
 - **Preview `Show` sync ordering:** Defers `/v1/wait` preview push commands when `changed == true` until the follow-up `/v1/sync` publishes the updated Draft catalog (without coalescing onto pre-change syncs), delivers preview commands off the serial sync lane once a non-deferred sync completes, and gates unseen periodic heartbeat commands on a post-push sync while respecting `Retry-After`.
