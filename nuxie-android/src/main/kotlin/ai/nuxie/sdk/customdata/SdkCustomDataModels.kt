@@ -3,6 +3,7 @@ package ai.nuxie.sdk.customdata
 import ai.nuxie.sdk.logging.NuxieLog
 import ai.nuxie.sdk.sync.SyncJsonCodec
 import ai.nuxie.sdk.sync.SyncJsonDecodeException
+import java.util.Collections
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -126,6 +127,14 @@ sealed class SdkCustomFieldType {
         }
     }
 
+    internal fun frozen(): SdkCustomFieldType = when (this) {
+        is Scalar -> this
+        is Enum -> Enum(values = Collections.unmodifiableList(ArrayList(values)))
+        is Ref -> this
+        is ListType -> ListType(element = element.frozen())
+        is Unknown -> Unknown(kind = kind, raw = CustomDataJsonCodec.deepFreezeMap(raw))
+    }
+
     internal companion object {
         internal fun fromJson(element: JsonElement, allowList: Boolean = true): SdkCustomFieldType {
             val obj = SyncJsonCodec.requireObject(element, "type")
@@ -146,7 +155,7 @@ sealed class SdkCustomFieldType {
                     if (values.isEmpty() || values.any { it.isEmpty() }) {
                         throw SyncJsonDecodeException("Field 'type.values' must be a non-empty list of non-empty strings")
                     }
-                    Enum(values = values)
+                    Enum(values = Collections.unmodifiableList(ArrayList(values)))
                 }
                 "ref" -> {
                     val target = SyncJsonCodec.requireString(obj, "target")
@@ -184,6 +193,8 @@ data class SdkCustomFieldDefinition @JvmOverloads constructor(
     val type: SdkCustomFieldType,
     val helpText: String? = null,
 ) {
+    internal fun frozen(): SdkCustomFieldDefinition = copy(type = type.frozen())
+
     internal fun toJsonObject(): JsonObject = JsonObject(
         buildMap {
             put("key", JsonPrimitive(key))
@@ -244,6 +255,10 @@ data class SdkExposedCustomTypeDefinition(
     val fieldsSchema: List<SdkCustomFieldDefinition>,
     val accessPolicy: SdkCustomRecordAccessPolicy,
 ) {
+    internal fun frozen(): SdkExposedCustomTypeDefinition = copy(
+        fieldsSchema = Collections.unmodifiableList(fieldsSchema.map(SdkCustomFieldDefinition::frozen)),
+    )
+
     internal fun toJsonObject(): JsonObject = JsonObject(
         linkedMapOf<String, JsonElement>().apply {
             put("id", JsonPrimitive(id))
@@ -293,7 +308,7 @@ data class SdkExposedCustomTypeDefinition(
             if (rawFields.isEmpty()) {
                 throw SyncJsonDecodeException("Field 'definition.fieldsSchema' must not be empty")
             }
-            val fieldsSchema = rawFields.map(SdkCustomFieldDefinition::fromJson)
+            val fieldsSchema = Collections.unmodifiableList(rawFields.map(SdkCustomFieldDefinition::fromJson))
             val rawPolicy = SyncJsonCodec.requireString(obj, "accessPolicy")
             val accessPolicy = SdkCustomRecordAccessPolicy.fromWireValue(rawPolicy)
                 ?: throw SyncJsonDecodeException("Disallowed or unknown custom record accessPolicy: $rawPolicy")
@@ -330,6 +345,10 @@ data class SdkExposedCustomRecord(
     val values: Map<String, Any?>,
     val revision: Int,
 ) {
+    internal fun frozen(): SdkExposedCustomRecord = copy(
+        values = CustomDataJsonCodec.deepFreezeMap(values),
+    )
+
     internal fun toJsonObject(): JsonObject = JsonObject(
         linkedMapOf<String, JsonElement>().apply {
             put("id", JsonPrimitive(id))
@@ -482,18 +501,38 @@ data class SdkPublicCustomData(
     val definitions: List<SdkExposedCustomTypeDefinition> = emptyList(),
     val publicRecords: List<SdkExposedCustomRecord> = emptyList(),
 ) {
-    fun filteredDefinitions(filter: SdkCustomDataFilter?): List<SdkExposedCustomTypeDefinition> {
-        if (filter == null) return definitions
-        return definitions.filter { def ->
-            filter.matches(definitionId = def.id, namespace = def.namespace, handle = def.handle)
+    private var deeplyFrozen: Boolean = false
+
+    internal fun frozen(): SdkPublicCustomData {
+        if (deeplyFrozen) return this
+        return SdkPublicCustomData(
+            definitions = Collections.unmodifiableList(definitions.map(SdkExposedCustomTypeDefinition::frozen)),
+            publicRecords = Collections.unmodifiableList(publicRecords.map(SdkExposedCustomRecord::frozen)),
+        ).apply {
+            deeplyFrozen = true
         }
     }
 
-    fun filteredPublicRecords(filter: SdkCustomDataFilter?): List<SdkExposedCustomRecord> {
-        if (filter == null) return publicRecords
-        return publicRecords.filter { rec ->
-            filter.matches(definitionId = rec.definitionId, namespace = rec.namespace, handle = rec.handle)
+    fun filteredDefinitions(filter: SdkCustomDataFilter?): List<SdkExposedCustomTypeDefinition> {
+        if (filter == null) {
+            return if (deeplyFrozen) definitions else Collections.unmodifiableList(ArrayList(definitions))
         }
+        return Collections.unmodifiableList(
+            definitions.filter { def ->
+                filter.matches(definitionId = def.id, namespace = def.namespace, handle = def.handle)
+            },
+        )
+    }
+
+    fun filteredPublicRecords(filter: SdkCustomDataFilter?): List<SdkExposedCustomRecord> {
+        if (filter == null) {
+            return if (deeplyFrozen) publicRecords else Collections.unmodifiableList(ArrayList(publicRecords))
+        }
+        return Collections.unmodifiableList(
+            publicRecords.filter { rec ->
+                filter.matches(definitionId = rec.definitionId, namespace = rec.namespace, handle = rec.handle)
+            },
+        )
     }
 
     internal fun toJsonObject(): JsonObject = JsonObject(
@@ -572,9 +611,11 @@ data class SdkPublicCustomData(
             }
 
             return SdkPublicCustomData(
-                definitions = definitions,
-                publicRecords = publicRecords,
-            )
+                definitions = Collections.unmodifiableList(definitions),
+                publicRecords = Collections.unmodifiableList(publicRecords),
+            ).apply {
+                deeplyFrozen = true
+            }
         }
 
         internal fun fromJsonString(json: String): SdkPublicCustomData =
@@ -678,8 +719,8 @@ data class SdkCustomerCustomData(
 
             return SdkCustomerCustomData(
                 customerId = customerId,
-                definitions = definitions,
-                records = records,
+                definitions = Collections.unmodifiableList(definitions),
+                records = Collections.unmodifiableList(records),
             )
         }
 
@@ -780,13 +821,13 @@ internal object CustomDataJsonCodec {
         for ((key, value) in obj) {
             result[key] = decodeValue(value)
         }
-        return result
+        return Collections.unmodifiableMap(result)
     }
 
     fun decodeValue(element: JsonElement): Any? = when (element) {
         JsonNull -> null
         is JsonObject -> decodeObject(element)
-        is JsonArray -> element.map(::decodeValue)
+        is JsonArray -> Collections.unmodifiableList(element.map(::decodeValue))
         is JsonPrimitive -> when {
             element.isString -> element.content
             element.booleanOrNull != null -> element.booleanOrNull
@@ -800,6 +841,35 @@ internal object CustomDataJsonCodec {
                 parsed
             }
         }
+    }
+
+    fun deepFreezeMap(values: Map<String, Any?>): Map<String, Any?> {
+        val copy = LinkedHashMap<String, Any?>(values.size)
+        for ((key, value) in values) {
+            copy[key] = deepFreezeValue(value)
+        }
+        return Collections.unmodifiableMap(copy)
+    }
+
+    fun deepFreezeValue(value: Any?): Any? = when (value) {
+        null -> null
+        is Map<*, *> -> {
+            val copy = LinkedHashMap<Any?, Any?>(value.size)
+            for ((k, v) in value) {
+                copy[k] = deepFreezeValue(v)
+            }
+            Collections.unmodifiableMap(copy)
+        }
+        is List<*> -> Collections.unmodifiableList(value.map(::deepFreezeValue))
+        is Set<*> -> {
+            val copy = LinkedHashSet<Any?>(value.size)
+            for (item in value) {
+                copy.add(deepFreezeValue(item))
+            }
+            Collections.unmodifiableSet(copy)
+        }
+        is Array<*> -> Collections.unmodifiableList(value.map(::deepFreezeValue))
+        else -> value
     }
 
     fun encodeMap(values: Map<String, Any?>): JsonObject {

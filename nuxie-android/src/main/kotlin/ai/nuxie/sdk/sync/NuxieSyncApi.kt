@@ -59,6 +59,14 @@ internal sealed class NuxieSyncApiError(
 
     data class BadRequest(val detail: String) : NuxieSyncApiError("Bad request (400): $detail")
     data class Unauthorized(val detail: String) : NuxieSyncApiError("Unauthorized (401): $detail")
+    data class SignedInCustomerRequired(val detail: String) :
+        NuxieSyncApiError("Signed-in customer required (401): $detail")
+    data class IdentityProofRequired(val detail: String) :
+        NuxieSyncApiError("Identity proof required (401): $detail")
+    data class InvalidIdentityProof(val detail: String) :
+        NuxieSyncApiError("Invalid identity proof (401): $detail")
+    data class CustomDataAccessDenied(val detail: String) :
+        NuxieSyncApiError("Custom data access denied (403): $detail")
     data class PreviewOverrideDisabled(val detail: String) :
         NuxieSyncApiError("Preview override disabled (403): $detail")
     data class NotFound(val detail: String) : NuxieSyncApiError("Not found (404): $detail")
@@ -89,6 +97,10 @@ internal sealed class NuxieSyncApiError(
         override val retryAfterMillis: Long?,
         val detail: String,
     ) : NuxieSyncApiError("Rate limited (429): $detail")
+    data class DraftSnapshotUnavailable(
+        override val retryAfterMillis: Long?,
+        val detail: String,
+    ) : NuxieSyncApiError("Draft snapshot unavailable (503): $detail")
     data class ServiceUnavailable(
         override val retryAfterMillis: Long?,
         val detail: String,
@@ -823,11 +835,18 @@ internal class NuxieSyncApi(
 
         return when (status) {
             400 -> NuxieSyncApiError.BadRequest(message)
-            401 -> NuxieSyncApiError.Unauthorized(message)
+            401 -> when (wire?.error?.trim()) {
+                "signed_in_customer_required" -> NuxieSyncApiError.SignedInCustomerRequired(message)
+                "identity_proof_required" -> NuxieSyncApiError.IdentityProofRequired(message)
+                "invalid_identity_proof" -> NuxieSyncApiError.InvalidIdentityProof(message)
+                else -> NuxieSyncApiError.Unauthorized(message)
+            }
             403 -> {
                 if (wire?.error == "preview_override_disabled") {
                     val detail = wire.message?.takeIf { it.isNotEmpty() } ?: message
                     NuxieSyncApiError.PreviewOverrideDisabled(detail)
+                } else if (wire?.error == "sdk_custom_record_access_denied") {
+                    NuxieSyncApiError.CustomDataAccessDenied(message)
                 } else {
                     NuxieSyncApiError.HttpError(
                         statusCode = status,
@@ -893,7 +912,11 @@ internal class NuxieSyncApi(
                 }
             }
             429 -> NuxieSyncApiError.RateLimited(retryAfterMillis = retryAfterMillis, detail = message)
-            503 -> NuxieSyncApiError.ServiceUnavailable(retryAfterMillis = retryAfterMillis, detail = message)
+            503 -> if (wire?.error == "draft_snapshot_sdk_custom_data_unavailable") {
+                NuxieSyncApiError.DraftSnapshotUnavailable(retryAfterMillis = retryAfterMillis, detail = message)
+            } else {
+                NuxieSyncApiError.ServiceUnavailable(retryAfterMillis = retryAfterMillis, detail = message)
+            }
             else -> NuxieSyncApiError.HttpError(
                 statusCode = status,
                 detail = message,

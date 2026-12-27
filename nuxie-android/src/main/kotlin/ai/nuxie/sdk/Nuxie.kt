@@ -60,7 +60,6 @@ object Nuxie {
 
     private val featureInfoInstance = FeatureInfo()
     private val previewSessionStateFlow = MutableStateFlow<PreviewSessionState>(PreviewSessionState.Inactive)
-    private val identityAdmissionLock = Any()
     private val lifecycle = SdkLifecycle<NuxieCore>(
         prepareStop = { listener = null; it.prepareForShutdown() },
         stop = { state ->
@@ -354,18 +353,51 @@ object Nuxie {
     // MARK: - Identity
 
     /**
-     * Associates this install with a known user ID, optional properties, and an optional
-     * signed HMAC-SHA256 customer identity proof (`v1.<expires_unix_secs>.<64_hex>`).
+     * Associates this install with a known user ID and optional properties.
      *
-     * The [proof] is stored strictly in memory (never persisted to disk). Switching to a
-     * different [distinctId] without supplying a new [proof] clears any stale previous user's proof.
+     * Switching to a different [distinctId] without supplying a new proof clears any stale
+     * previous user's in-memory identity proof.
      */
     @JvmOverloads
     fun identify(
         distinctId: String,
         userProperties: Map<String, Any?>? = null,
         userPropertiesSetOnce: Map<String, Any?>? = null,
-        proof: String? = null,
+    ) {
+        performIdentify(
+            distinctId = distinctId,
+            userProperties = userProperties,
+            userPropertiesSetOnce = userPropertiesSetOnce,
+            proof = null,
+        )
+    }
+
+    /**
+     * Associates this install with a known user ID, optional properties, and an optional
+     * signed HMAC-SHA256 customer identity proof (`v1.<expires_unix_secs>.<64_hex>`).
+     *
+     * The [proof] is stored strictly in memory (never persisted to disk). Switching to a
+     * different [distinctId] without supplying a new [proof] clears any stale previous user's proof.
+     */
+    fun identify(
+        distinctId: String,
+        userProperties: Map<String, Any?>? = null,
+        userPropertiesSetOnce: Map<String, Any?>? = null,
+        proof: String?,
+    ) {
+        performIdentify(
+            distinctId = distinctId,
+            userProperties = userProperties,
+            userPropertiesSetOnce = userPropertiesSetOnce,
+            proof = proof,
+        )
+    }
+
+    private fun performIdentify(
+        distinctId: String,
+        userProperties: Map<String, Any?>?,
+        userPropertiesSetOnce: Map<String, Any?>?,
+        proof: String?,
     ) {
         val operation = lifecycle.admit() ?: return
         val core = operation.graph
@@ -373,7 +405,6 @@ object Nuxie {
             val trimmed = distinctId.trim()
             require(trimmed.isNotEmpty()) { "distinctId must not be blank." }
             val normalizedProof = IdentityService.normalizeIdentityProof(proof)
-            val mutationOrder = core.nextIdentityMutationOrder()
 
             val sanitizedSet = JsonValueConverter.fromMap(
                 EventSanitizer.sanitizeDataTypes(userProperties.orEmpty()),
@@ -382,69 +413,112 @@ object Nuxie {
                 EventSanitizer.sanitizeDataTypes(userPropertiesSetOnce.orEmpty()),
             )
 
-            core.enqueueIdentityOperation {
-                val alreadyCurrent = synchronized(identityAdmissionLock) {
-                    val snap = core.identity.snapshot()
-                    snap.isIdentified && snap.distinctId == trimmed
-                }
-                if (!alreadyCurrent) {
-                    try {
-                        core.syncCoordinator.identify(trimmed, proof = normalizedProof)
-                    } catch (error: Throwable) {
-                        Log.w(LOG_TAG, "Failed to persist identify transition", error)
-                        return@enqueueIdentityOperation
-                    }
-                } else if (normalizedProof != null && core.identity.isProofMutationCurrent(mutationOrder)) {
-                    runCatching {
-                        core.syncCoordinator.updatePendingIdentifyProof(trimmed, normalizedProof)
-                    }
-                }
-                val result = synchronized(identityAdmissionLock) {
-                    core.identity.applyIdentify(
-                        newDistinctId = trimmed,
-                        proof = normalizedProof,
-                        mutationOrder = mutationOrder,
-                    )
-                }
-                if (result.changed) {
-                    core.webFunnel.handleIdentityChanged()
-                    if (result.personChanged) {
-                        core.clearNuxOwnershipCache()
-                    }
-                    core.featureInfo.reset(
-                        identityGeneration = result.snapshot.personGeneration,
-                        notifyListener = result.personChanged,
-                    )
-                    core.nuxExperiences?.let { runner ->
-                        core.awaitNuxReady()
-                        val admission = core.nextNuxAdmission()
-                        runner.personIs(result.snapshot.personGeneration, trimmed)
-                        if (result.personChanged) {
-                            runner.withdraw(admission, NuxWithdrawal.PERSON_CHANGED)
-                        } else {
-                            runner.withdraw(admission, NuxWithdrawal.SIGNED_IN)
-                        }
-                    }
-                    core.features.handleIdentityChanged(
-                        distinctId = trimmed,
-                        identityGeneration = result.snapshot.personGeneration,
-                    )
-                }
-                if (sanitizedSet.isNotEmpty() || sanitizedSetOnce.isNotEmpty()) {
-                    runCatching {
-                        core.syncCoordinator.setProperties(
-                            set = sanitizedSet,
-                            setOnce = sanitizedSetOnce,
-                            expectedDistinctId = trimmed,
+            val slot = NuxieCore.QueuedIdentitySlot(
+                distinctId = trimmed,
+                proof = normalizedProof,
+                hasProofOverride = normalizedProof != null,
+            )
+            val enqueued = synchronized(core.identityAdmissionLock) {
+                core.latestQueuedIdentitySlot = slot
+                core.enqueueIdentityOperation {
+                    val (alreadyCurrent, initialProof, initialExplicitProof) = synchronized(core.identityAdmissionLock) {
+                        slot.started = true
+                        val snap = core.identity.snapshot()
+                        Triple(
+                            snap.isIdentified && snap.distinctId == trimmed,
+                            slot.proof,
+                            slot.hasProofOverride,
                         )
                     }
-                }
-                if (!core.effectiveSuppressBackgroundWork) {
-                    core.producerScope.launch {
-                        runCatching { core.syncCoordinator.sync() }
-                        if (result.changed) {
-                            runCatching { core.purchases.handleIdentityChanged() }
+                    try {
+                        if (!alreadyCurrent) {
+                            try {
+                                core.syncCoordinator.identify(trimmed, proof = initialProof)
+                            } catch (error: Throwable) {
+                                Log.w(LOG_TAG, "Failed to persist identify transition", error)
+                                return@enqueueIdentityOperation
+                            }
+                        } else if (initialExplicitProof) {
+                            runCatching {
+                                core.syncCoordinator.updatePendingIdentifyProof(trimmed, initialProof)
+                            }
                         }
+                        val (result, finalProof, updatedAfterStart) = synchronized(core.identityAdmissionLock) {
+                            val resolvedProof = slot.proof
+                            val explicitProofUpdate = slot.hasProofOverride
+                            val needsPendingProofUpdate = slot.proofUpdatedAfterStart
+                            val transition = core.identity.applyIdentify(
+                                newDistinctId = trimmed,
+                                proof = resolvedProof,
+                                explicitProofUpdate = explicitProofUpdate,
+                            )
+                            slot.applied = true
+                            if (core.latestQueuedIdentitySlot === slot) {
+                                core.latestQueuedIdentitySlot = null
+                            }
+                            Triple(transition, resolvedProof, needsPendingProofUpdate)
+                        }
+                        if (updatedAfterStart) {
+                            runCatching {
+                                core.syncCoordinator.updatePendingIdentifyProof(trimmed, finalProof)
+                            }
+                        }
+                        if (result.changed) {
+                            core.webFunnel.handleIdentityChanged()
+                            if (result.personChanged) {
+                                core.clearNuxOwnershipCache()
+                            }
+                            core.featureInfo.reset(
+                                identityGeneration = result.snapshot.personGeneration,
+                                notifyListener = result.personChanged,
+                            )
+                            core.nuxExperiences?.let { runner ->
+                                core.awaitNuxReady()
+                                val admission = core.nextNuxAdmission()
+                                runner.personIs(result.snapshot.personGeneration, trimmed)
+                                if (result.personChanged) {
+                                    runner.withdraw(admission, NuxWithdrawal.PERSON_CHANGED)
+                                } else {
+                                    runner.withdraw(admission, NuxWithdrawal.SIGNED_IN)
+                                }
+                            }
+                            core.features.handleIdentityChanged(
+                                distinctId = trimmed,
+                                identityGeneration = result.snapshot.personGeneration,
+                            )
+                        }
+                        if (sanitizedSet.isNotEmpty() || sanitizedSetOnce.isNotEmpty()) {
+                            runCatching {
+                                core.syncCoordinator.setProperties(
+                                    set = sanitizedSet,
+                                    setOnce = sanitizedSetOnce,
+                                    expectedDistinctId = trimmed,
+                                )
+                            }
+                        }
+                        if (!core.effectiveSuppressBackgroundWork) {
+                            core.producerScope.launch {
+                                runCatching { core.syncCoordinator.sync() }
+                                if (result.changed) {
+                                    runCatching { core.purchases.handleIdentityChanged() }
+                                }
+                            }
+                        }
+                    } finally {
+                        synchronized(core.identityAdmissionLock) {
+                            slot.applied = true
+                            if (core.latestQueuedIdentitySlot === slot) {
+                                core.latestQueuedIdentitySlot = null
+                            }
+                        }
+                    }
+                }
+            }
+            if (!enqueued) {
+                synchronized(core.identityAdmissionLock) {
+                    slot.applied = true
+                    if (core.latestQueuedIdentitySlot === slot) {
+                        core.latestQueuedIdentitySlot = null
                     }
                 }
             }
@@ -455,7 +529,8 @@ object Nuxie {
 
     /**
      * Sets or clears the active in-memory HMAC-SHA256 customer identity proof
-     * (`X-Nuxie-Identity-Proof`) for the currently active customer.
+     * (`X-Nuxie-Identity-Proof`) for the currently active customer (or the latest queued
+     * `identify` transition when called immediately after `identify(...)`).
      *
      * Proofs are held strictly in memory and are never persisted to disk. Pass `null` or a blank
      * string to clear the active proof.
@@ -465,24 +540,29 @@ object Nuxie {
         val core = operation.graph
         try {
             val normalized = IdentityService.normalizeIdentityProof(proof)
-            val mutationOrder = core.nextIdentityMutationOrder()
-            synchronized(identityAdmissionLock) {
-                core.identity.setIdentityProof(normalized, mutationOrder = mutationOrder)
-            }
-            core.enqueueIdentityOperation {
-                val target = synchronized(identityAdmissionLock) {
-                    if (core.identity.isProofMutationCurrent(mutationOrder)) {
-                        core.identity.distinctId() to core.identity.getIdentityProof()
+            synchronized(core.identityAdmissionLock) {
+                val pending = core.latestQueuedIdentitySlot
+                if (pending != null && !pending.applied) {
+                    if (pending.isReset) {
+                        pending.postResetProof = normalized
                     } else {
-                        null
+                        pending.proof = normalized
+                        pending.hasProofOverride = true
+                        if (pending.started) {
+                            pending.proofUpdatedAfterStart = true
+                        }
                     }
-                }
-                if (target != null) {
-                    runCatching {
-                        core.syncCoordinator.updatePendingIdentifyProof(
-                            distinctId = target.first,
-                            proof = target.second,
-                        )
+                } else {
+                    val targetDistinctId = core.identity.distinctId()
+                    val targetCoordinator = core.syncCoordinator
+                    core.identity.setIdentityProof(normalized)
+                    core.enqueueIdentityOperation {
+                        runCatching {
+                            targetCoordinator.updatePendingIdentifyProof(
+                                distinctId = targetDistinctId,
+                                proof = normalized,
+                            )
+                        }
                     }
                 }
             }
@@ -503,45 +583,70 @@ object Nuxie {
         lifecycle.execute(operation) { core ->
             val freshAnon = IdentityService.generateAnonymousId()
             val completion = CompletableDeferred<Unit>()
-            val enqueued = core.enqueueIdentityOperation {
-                try {
-                    // Persist durable reset first; if SQLite fails, propagate without
-                    // mutating in-memory identity so durable and in-memory state stay aligned.
-                    core.syncCoordinator.resetInstall(newDistinctId = freshAnon)
-                    core.webFunnel.handleIdentityChanged()
-                    val snap = synchronized(identityAdmissionLock) {
-                        core.identity.applyReset(
-                            newAnonymousId = freshAnon,
-                            mutationOrder = core.nextIdentityMutationOrder(),
+            val slot = NuxieCore.QueuedIdentitySlot(
+                distinctId = freshAnon,
+                isReset = true,
+            )
+            val enqueued = synchronized(core.identityAdmissionLock) {
+                core.latestQueuedIdentitySlot = slot
+                core.enqueueIdentityOperation {
+                    try {
+                        // Persist durable reset first; if SQLite fails, propagate without
+                        // mutating in-memory identity so durable and in-memory state stay aligned.
+                        core.syncCoordinator.resetInstall(newDistinctId = freshAnon)
+                        core.webFunnel.handleIdentityChanged()
+                        val snap = synchronized(core.identityAdmissionLock) {
+                            val resetSnap = core.identity.applyReset(newAnonymousId = freshAnon)
+                            slot.postResetProof?.let { postProof ->
+                                core.identity.setIdentityProof(postProof)
+                            }
+                            slot.applied = true
+                            if (core.latestQueuedIdentitySlot === slot) {
+                                core.latestQueuedIdentitySlot = null
+                            }
+                            resetSnap
+                        }
+                        core.clearNuxOwnershipCache()
+                        core.featureInfo.reset(
+                            identityGeneration = snap.personGeneration,
+                            notifyListener = true,
                         )
-                    }
-                    core.clearNuxOwnershipCache()
-                    core.featureInfo.reset(
-                        identityGeneration = snap.personGeneration,
-                        notifyListener = true,
-                    )
-                    core.nuxExperiences?.let { runner ->
-                        core.awaitNuxReady()
-                        val admission = core.nextNuxAdmission()
-                        runner.personIs(snap.personGeneration, freshAnon)
-                        runner.withdraw(admission, NuxWithdrawal.PERSON_CHANGED)
-                    }
-                    core.features.handleIdentityChanged(
-                        distinctId = freshAnon,
-                        identityGeneration = snap.personGeneration,
-                    )
-                    if (!core.effectiveSuppressBackgroundWork) {
-                        core.syncCoordinator.startForeground()
-                        core.producerScope.launch {
-                            runCatching { core.purchases.handleIdentityChanged() }
+                        core.nuxExperiences?.let { runner ->
+                            core.awaitNuxReady()
+                            val admission = core.nextNuxAdmission()
+                            runner.personIs(snap.personGeneration, freshAnon)
+                            runner.withdraw(admission, NuxWithdrawal.PERSON_CHANGED)
+                        }
+                        core.features.handleIdentityChanged(
+                            distinctId = freshAnon,
+                            identityGeneration = snap.personGeneration,
+                        )
+                        if (!core.effectiveSuppressBackgroundWork) {
+                            core.syncCoordinator.startForeground()
+                            core.producerScope.launch {
+                                runCatching { core.purchases.handleIdentityChanged() }
+                            }
+                        }
+                        completion.complete(Unit)
+                    } catch (error: Throwable) {
+                        completion.completeExceptionally(error)
+                    } finally {
+                        synchronized(core.identityAdmissionLock) {
+                            slot.applied = true
+                            if (core.latestQueuedIdentitySlot === slot) {
+                                core.latestQueuedIdentitySlot = null
+                            }
                         }
                     }
-                    completion.complete(Unit)
-                } catch (error: Throwable) {
-                    completion.completeExceptionally(error)
                 }
             }
             if (!enqueued) {
+                synchronized(core.identityAdmissionLock) {
+                    slot.applied = true
+                    if (core.latestQueuedIdentitySlot === slot) {
+                        core.latestQueuedIdentitySlot = null
+                    }
+                }
                 throw IllegalStateException("Nuxie SDK is shutting down.")
             }
             completion.await()

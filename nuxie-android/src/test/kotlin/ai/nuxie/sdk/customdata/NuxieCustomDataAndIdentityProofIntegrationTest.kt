@@ -3,17 +3,23 @@ package ai.nuxie.sdk.customdata
 import ai.nuxie.sdk.LogLevel
 import ai.nuxie.sdk.Nuxie
 import ai.nuxie.sdk.NuxieConfiguration
+import ai.nuxie.sdk.NuxiePreviewMode
 import ai.nuxie.sdk.core.NuxieCore
 import ai.nuxie.sdk.network.HttpTransport
+import ai.nuxie.sdk.preview.PreviewSessionState
 import ai.nuxie.sdk.sync.NuxieSyncApi
+import ai.nuxie.sdk.sync.SyncCoordinatorError
 import ai.nuxie.sdk.sync.SyncJsonCodec
 import ai.nuxie.sdk.sync.SyncTimestamp
 import ai.nuxie.sdk.testsupport.FakeTransport
 import ai.nuxie.sdk.testsupport.InertBillingClientAdapter
 import java.io.File
 import java.net.URL
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -578,5 +584,632 @@ class NuxieCustomDataAndIdentityProofIntegrationTest {
                 error is SdkCustomDataException.IdentityChanged,
             )
         }
+    }
+
+    @Test
+    fun fetchCustomDataFlushesPendingIdentifyWithOverrideProofBeforeGet() = runBlocking {
+        val storageDir = temporary.newFolder("flush-pending-identify")
+        val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+        val requestOrder = CopyOnWriteArrayList<String>()
+        var syncHeaderProof: String? = null
+        var syncIdentifyProof: String? = null
+        var customDataHeaderProof: String? = null
+
+        val transport = FakeTransport { request ->
+            requestOrder.add(request.url.path)
+            when (request.url.path) {
+                "/v1/sync" -> {
+                    val body = SyncJsonCodec.parseObject(request.body)
+                    val items = body.getValue("items").jsonArray
+                    val idItem = items.firstOrNull {
+                        it.jsonObject["kind"]?.jsonPrimitive?.content == "identify"
+                    }?.jsonObject
+                    if (idItem != null) {
+                        syncHeaderProof = request.headers[NuxieSyncApi.HEADER_IDENTITY_PROOF]
+                        syncIdentifyProof = idItem["proof"]?.jsonPrimitive?.content
+                    }
+                    val personId = FakeTransport.requestPersonId(request)
+                    val taken = FakeTransport.requestTaken(request)
+                    HttpTransport.Response(
+                        200,
+                        """{"taken":$taken,"now":"$nowIso","id":"$personId","heard":null,"revision":1,"published":{"tag":"t0","experiences":[],"counted_events":[]}}"""
+                            .encodeToByteArray(),
+                    )
+                }
+                "/v1/custom-data" -> {
+                    customDataHeaderProof = request.headers[NuxieSyncApi.HEADER_IDENTITY_PROOF]
+                    HttpTransport.Response(
+                        200,
+                        """{"customerId":"cust_alice","definitions":[],"records":[]}""".encodeToByteArray(),
+                    )
+                }
+                else -> FakeTransport.defaultSyncResponse(request)
+            }
+        }
+
+        setupSdk(storageDir, transport)
+        // Identify WITHOUT storing a proof, then immediately fetchCustomData with per-call override proof.
+        Nuxie.identify("alice")
+        val result = Nuxie.fetchCustomData(proof = aliceProofRefreshed)
+
+        assertEquals("cust_alice", result.customerId)
+        val syncIndex = requestOrder.indexOf("/v1/sync")
+        val customDataIndex = requestOrder.indexOf("/v1/custom-data")
+        assertTrue("Expected /v1/sync before /v1/custom-data, got $requestOrder", syncIndex in 0 until customDataIndex)
+        assertEquals(aliceProofRefreshed, syncHeaderProof)
+        assertEquals(aliceProofRefreshed, syncIdentifyProof)
+        assertEquals(aliceProofRefreshed, customDataHeaderProof)
+        assertNull("Per-call proof override must not overwrite stored proof", Nuxie.getIdentityProof())
+    }
+
+    @Test
+    fun fetchCustomDataFlushesAccountSwitchAndRejectsUnacknowledgedIdentity() = runBlocking {
+        val storageDir = temporary.newFolder("flush-account-switch")
+        val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+        val requestLog = CopyOnWriteArrayList<String>()
+        var staleServerIdentity = false
+
+        val transport = FakeTransport { request ->
+            when (request.url.path) {
+                "/v1/sync" -> {
+                    val personId = FakeTransport.requestPersonId(request)
+                    val taken = FakeTransport.requestTaken(request)
+                    val ackId = if (staleServerIdentity) "bob" else personId
+                    requestLog.add("sync:$personId->$ackId")
+                    HttpTransport.Response(
+                        200,
+                        """{"taken":$taken,"now":"$nowIso","id":"$ackId","heard":null,"revision":2,"published":{"tag":"t0","experiences":[],"counted_events":[]}}"""
+                            .encodeToByteArray(),
+                    )
+                }
+                "/v1/custom-data" -> {
+                    requestLog.add("custom-data:${request.headers[NuxieSyncApi.HEADER_IDENTITY_PROOF]}")
+                    HttpTransport.Response(
+                        200,
+                        """{"customerId":"cust_bob","definitions":[],"records":[]}""".encodeToByteArray(),
+                    )
+                }
+                else -> FakeTransport.defaultSyncResponse(request)
+            }
+        }
+
+        setupSdk(storageDir, transport)
+        Nuxie.identify("alice", proof = aliceProof)
+        Nuxie.syncForTesting()
+        requestLog.clear()
+
+        // Switch from Alice to Bob and immediately call fetchCustomData() without syncing first.
+        Nuxie.identify("bob", proof = bobProof)
+        val bobData = Nuxie.fetchCustomData()
+        assertEquals("cust_bob", bobData.customerId)
+        assertEquals(listOf("sync:bob->bob", "custom-data:$bobProof"), requestLog)
+
+        // If the server fails to acknowledge the switched identity, fetchCustomData must fail closed
+        // without issuing GET /v1/custom-data.
+        requestLog.clear()
+        staleServerIdentity = true
+        Nuxie.identify("charlie", proof = aliceProofRefreshed)
+        try {
+            Nuxie.fetchCustomData()
+            fail("Expected IdentityChanged when server did not acknowledge charlie")
+        } catch (_: SdkCustomDataException.IdentityChanged) {
+            // expected
+        }
+        assertEquals(listOf("sync:charlie->bob"), requestLog)
+    }
+
+    @Test
+    fun queuedSetIdentityProofDoesNotLeakToPreviousUserOrGetSkippedAcrossUsers() = runBlocking {
+        val storageDir = temporary.newFolder("bound-queued-proofs")
+        val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+        val syncRequests = CopyOnWriteArrayList<HttpTransport.Request>()
+
+        val transport = FakeTransport { request ->
+            if (request.url.path == "/v1/sync") {
+                syncRequests.add(request)
+                val personId = FakeTransport.requestPersonId(request)
+                val taken = FakeTransport.requestTaken(request)
+                HttpTransport.Response(
+                    200,
+                    """{"taken":$taken,"now":"$nowIso","id":"$personId","heard":null,"revision":1,"published":{"tag":"t0","experiences":[],"counted_events":[]}}"""
+                        .encodeToByteArray(),
+                )
+            } else {
+                FakeTransport.defaultSyncResponse(request)
+            }
+        }
+
+        setupSdk(storageDir, transport)
+        Nuxie.identify("alice", proof = aliceProof)
+        Nuxie.syncForTesting()
+        syncRequests.clear()
+
+        // Stall the FIFO facade lane so queued identify("bob") + setIdentityProof(bobProof)
+        // stay pending while Alice is still active.
+        val gateEntered = CompletableDeferred<Unit>()
+        val releaseGate = CompletableDeferred<Unit>()
+        val core = requireNotNull(Nuxie.core)
+        assertTrue(
+            core.enqueueFacadeOperation {
+                gateEntered.complete(Unit)
+                releaseGate.await()
+            },
+        )
+        gateEntered.await()
+
+        Nuxie.identify("bob")
+        Nuxie.setIdentityProof(bobProof)
+
+        // While identify("bob") is still queued, Alice's active identity & proof must remain intact
+        // and a concurrent sync for Alice must NEVER attach bobProof!
+        assertEquals("alice", Nuxie.distinctId)
+        assertEquals(aliceProof, Nuxie.getIdentityProof())
+        core.syncCoordinator.sync()
+        assertEquals(aliceProof, syncRequests.last().headers[NuxieSyncApi.HEADER_IDENTITY_PROOF])
+
+        // Release gate -> Bob becomes active atomically with bobProof.
+        releaseGate.complete(Unit)
+        core.awaitPendingIdentityTransitions()
+        assertEquals("bob", Nuxie.distinctId)
+        assertEquals(bobProof, Nuxie.getIdentityProof())
+
+        // Now queue two distinct customers with separate setIdentityProof calls back-to-back:
+        // neither queued proof update may be skipped by the later customer's proof update.
+        syncRequests.clear()
+        val gate2Entered = CompletableDeferred<Unit>()
+        val releaseGate2 = CompletableDeferred<Unit>()
+        assertTrue(
+            core.enqueueFacadeOperation {
+                gate2Entered.complete(Unit)
+                releaseGate2.await()
+            },
+        )
+        gate2Entered.await()
+
+        Nuxie.identify("carol")
+        Nuxie.setIdentityProof(aliceProofRefreshed)
+        Nuxie.identify("dave")
+        Nuxie.setIdentityProof(bobProof)
+
+        releaseGate2.complete(Unit)
+        Nuxie.syncForTesting()
+
+        val carolBatch = syncRequests.first { req ->
+            SyncJsonCodec.parseObject(req.body).getValue("items").jsonArray.any {
+                it.jsonObject["kind"]?.jsonPrimitive?.content == "identify" &&
+                    it.jsonObject["id"]?.jsonPrimitive?.content == "carol"
+            }
+        }
+        val daveBatch = syncRequests.first { req ->
+            SyncJsonCodec.parseObject(req.body).getValue("items").jsonArray.any {
+                it.jsonObject["kind"]?.jsonPrimitive?.content == "identify" &&
+                    it.jsonObject["id"]?.jsonPrimitive?.content == "dave"
+            }
+        }
+        val carolItem = SyncJsonCodec.parseObject(carolBatch.body).getValue("items").jsonArray.single().jsonObject
+        val daveItem = SyncJsonCodec.parseObject(daveBatch.body).getValue("items").jsonArray.single().jsonObject
+        assertEquals(JsonPrimitive(aliceProofRefreshed), carolItem["proof"])
+        assertEquals(JsonPrimitive(bobProof), daveItem["proof"])
+        assertEquals(bobProof, daveBatch.headers[NuxieSyncApi.HEADER_IDENTITY_PROOF])
+    }
+
+    @Test
+    fun fetchCustomData410GoneTombstonesAndWipesInstallBeforeThrowing() = runBlocking {
+        val storageDir = temporary.newFolder("custom-data-410-tombstone")
+        val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+        val customDataCalls = AtomicInteger(0)
+
+        val transport = FakeTransport { request ->
+            when (request.url.path) {
+                "/v1/sync" -> {
+                    val personId = FakeTransport.requestPersonId(request)
+                    val taken = FakeTransport.requestTaken(request)
+                    HttpTransport.Response(
+                        200,
+                        """
+                        {
+                          "taken": $taken,
+                          "now": "$nowIso",
+                          "id": "$personId",
+                          "heard": null,
+                          "revision": 1,
+                          "published": {
+                            "tag": "pub_t1",
+                            "experiences": [],
+                            "counted_events": [],
+                            "sdk_custom_data": {
+                              "definitions": [
+                                {
+                                  "id": "def_banner",
+                                  "kind": "metaobject",
+                                  "targetEntityKind": null,
+                                  "namespace": "marketing",
+                                  "handle": "banner",
+                                  "schemaVersion": 1,
+                                  "fieldsSchema": [
+                                    { "key": "cta", "label": "CTA", "type": { "kind": "scalar", "scalar": "string" } }
+                                  ],
+                                  "accessPolicy": "sdk_public_read"
+                                }
+                              ],
+                              "publicRecords": [
+                                {
+                                  "id": "rec_1",
+                                  "definitionId": "def_banner",
+                                  "definitionSchemaVersion": 1,
+                                  "namespace": "marketing",
+                                  "handle": "banner",
+                                  "recordKind": "metaobject",
+                                  "targetEntityKind": null,
+                                  "targetEntityId": null,
+                                  "recordHandle": "spring",
+                                  "values": { "cta": "Go" },
+                                  "revision": 1
+                                }
+                              ]
+                            }
+                          }
+                        }
+                        """.trimIndent().encodeToByteArray(),
+                    )
+                }
+                "/v1/custom-data" -> {
+                    customDataCalls.incrementAndGet()
+                    HttpTransport.Response(410, """{"error":"this install was deleted"}""".encodeToByteArray())
+                }
+                else -> FakeTransport.defaultSyncResponse(request)
+            }
+        }
+
+        setupSdk(storageDir, transport)
+        Nuxie.identify("alice", proof = aliceProof)
+        Nuxie.syncForTesting()
+        assertNotNull(Nuxie.getPublishedCustomData())
+
+        // Enqueue an event so we can verify tombstone wipes pending state.
+        Nuxie.trigger("pending_before_gone")
+        requireNotNull(Nuxie.core).runFacadeOperation {}
+
+        try {
+            Nuxie.fetchCustomData()
+            fail("Expected InstallDeleted on 410")
+        } catch (_: SdkCustomDataException.InstallDeleted) {
+            // expected
+        }
+        assertEquals(1, customDataCalls.get())
+        assertNull("410 Gone must wipe cached public custom data", Nuxie.getPublishedCustomData())
+
+        // Subsequent custom-data read fails closed locally without issuing another HTTP request.
+        try {
+            Nuxie.fetchCustomData()
+            fail("Expected local InstallDeleted after tombstone")
+        } catch (_: SdkCustomDataException.InstallDeleted) {
+            // expected
+        }
+        assertEquals(1, customDataCalls.get())
+
+        // Coordinator sync is also tombstoned until reset().
+        try {
+            Nuxie.syncForTesting()
+            fail("Expected Tombstoned after custom-data 410")
+        } catch (_: SyncCoordinatorError.Tombstoned) {
+            // expected
+        }
+    }
+
+    @Test
+    fun fetchCustomData421PersistsValidatedHomeAndRetriesOnce() = runBlocking {
+        val storageDir = temporary.newFolder("custom-data-421-redirect")
+        val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+        val hosts = CopyOnWriteArrayList<String>()
+
+        val transport = FakeTransport { request ->
+            when (request.url.path) {
+                "/v1/sync" -> {
+                    val personId = FakeTransport.requestPersonId(request)
+                    val taken = FakeTransport.requestTaken(request)
+                    HttpTransport.Response(
+                        200,
+                        """{"taken":$taken,"now":"$nowIso","id":"$personId","heard":null,"revision":1}""".encodeToByteArray(),
+                    )
+                }
+                "/v1/custom-data" -> {
+                    hosts.add(request.url.host)
+                    if (request.url.host == "device.nuxie.test") {
+                        HttpTransport.Response(
+                            421,
+                            """{"error":"moved","region":2,"home":"https://eu.device.nuxie.test"}""".encodeToByteArray(),
+                        )
+                    } else {
+                        HttpTransport.Response(
+                            200,
+                            """{"customerId":"cust_eu","definitions":[],"records":[]}""".encodeToByteArray(),
+                        )
+                    }
+                }
+                else -> FakeTransport.defaultSyncResponse(request)
+            }
+        }
+
+        setupSdk(storageDir, transport)
+        Nuxie.identify("alice", proof = aliceProof)
+        Nuxie.syncForTesting()
+
+        val first = Nuxie.fetchCustomData()
+        assertEquals("cust_eu", first.customerId)
+        assertEquals(listOf("device.nuxie.test", "eu.device.nuxie.test"), hosts)
+
+        // Second call uses the persisted regional home directly without hitting 421 again.
+        hosts.clear()
+        val second = Nuxie.fetchCustomData()
+        assertEquals("cust_eu", second.customerId)
+        assertEquals(listOf("eu.device.nuxie.test"), hosts)
+    }
+
+    @Test
+    fun fetchCustomDataFailureAfterIdentitySwitchOrPreviewReconnectDoesNotCorruptNewScope() = runBlocking {
+        // Case 1: 410 Gone arriving AFTER an in-flight identify(bob) must surface IdentityChanged
+        // and MUST NOT tombstone Bob's live install.
+        run {
+            val storageDir = temporary.newFolder("failure-after-switch")
+            val requestStarted = CountDownLatch(1)
+            val allowResponse = CountDownLatch(1)
+            val transport = FakeTransport { request ->
+                if (request.url.path == "/v1/custom-data") {
+                    requestStarted.countDown()
+                    assertTrue(allowResponse.await(5, TimeUnit.SECONDS))
+                    HttpTransport.Response(410, """{"error":"this install was deleted"}""".encodeToByteArray())
+                } else {
+                    FakeTransport.defaultSyncResponse(request)
+                }
+            }
+            setupSdk(storageDir, transport)
+            Nuxie.identify("alice", proof = aliceProof)
+            Nuxie.syncForTesting()
+
+            val inFlight = async(Dispatchers.Default) { runCatching { Nuxie.fetchCustomData() } }
+            assertTrue(requestStarted.await(5, TimeUnit.SECONDS))
+            Nuxie.identify("bob", proof = bobProof)
+            requireNotNull(Nuxie.core).awaitPendingIdentityTransitions()
+            allowResponse.countDown()
+
+            val error = inFlight.await().exceptionOrNull()
+            assertTrue("Expected IdentityChanged, got $error", error is SdkCustomDataException.IdentityChanged)
+            // Bob's install must still be live (not tombstoned by Alice's stale 410).
+            Nuxie.syncForTesting()
+            Nuxie.resetForTesting()
+        }
+
+        // Case 2: 410 preview_session_ended arriving AFTER reconnecting to a new preview session
+        // must surface IdentityChanged and MUST NOT mark the new preview session Ended.
+        run {
+            val storageDir = temporary.newFolder("failure-after-preview-reconnect")
+            val requestStarted = CountDownLatch(1)
+            val allowResponse = CountDownLatch(1)
+            val redeemCount = AtomicInteger(0)
+            val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+            val expiresIso = SyncTimestamp.format(System.currentTimeMillis() + 3_600_000L)
+
+            val transport = FakeTransport { request ->
+                when (request.url.path) {
+                    "/v1/preview/redeem" -> {
+                        val idx = redeemCount.incrementAndGet()
+                        HttpTransport.Response(
+                            200,
+                            """
+                            {
+                              "session_token": "pst_token_$idx",
+                              "session_id": "ps_session_$idx",
+                              "draft_id": "draft_$idx",
+                              "draft_name": "Draft $idx",
+                              "draft_slug": "draft-$idx",
+                              "target_release_id": null,
+                              "pin_mode": "follow_head",
+                              "build_id": "build_$idx",
+                              "state_generation": 1,
+                              "clock_offset_secs": 0,
+                              "expires_at": "$expiresIso",
+                              "initial_experience_id": null,
+                              "last_pushed_experience_id": null,
+                              "push_seq": 0,
+                              "device_name": "Test Device"
+                            }
+                            """.trimIndent().encodeToByteArray(),
+                        )
+                    }
+                    "/v1/sync" -> {
+                        val personId = FakeTransport.requestPersonId(request)
+                        val taken = FakeTransport.requestTaken(request)
+                        HttpTransport.Response(
+                            200,
+                            """{"taken":$taken,"now":"$nowIso","id":"$personId","heard":null,"revision":1,"published":{"tag":"t1","experiences":[],"counted_events":[]}}"""
+                                .encodeToByteArray(),
+                        )
+                    }
+                    "/v1/custom-data" -> {
+                        requestStarted.countDown()
+                        assertTrue(allowResponse.await(5, TimeUnit.SECONDS))
+                        HttpTransport.Response(
+                            410,
+                            """{"error":"preview_session_ended","reason":"revoked","message":"Session 1 revoked"}"""
+                                .encodeToByteArray(),
+                        )
+                    }
+                    else -> FakeTransport.defaultSyncResponse(request)
+                }
+            }
+
+            Nuxie.overridesForTesting = NuxieCore.Overrides(
+                transport = transport,
+                registerLifecycle = false,
+                disableDefaultNuxRunner = true,
+                billingClientFactory = InertBillingClientAdapter.factory,
+                debugBuild = true,
+            )
+            Nuxie.setup(
+                RuntimeEnvironment.getApplication(),
+                NuxieConfiguration("pk_test_preview_custom").apply {
+                    logLevel = LogLevel.NONE
+                    previewMode = NuxiePreviewMode.ENABLED
+                    testingOverrides.apiEndpoint = URL("https://device.nuxie.test")
+                    testingOverrides.customStoragePath = storageDir
+                    testingOverrides.suppressBackgroundWork = true
+                },
+            )
+
+            val session1 = Nuxie.startPreviewSession("bootstrap_token_1")
+            assertEquals("ps_session_1", session1.sessionId)
+            Nuxie.identify("alice", proof = aliceProof)
+            Nuxie.syncForTesting()
+
+            val inFlight = async(Dispatchers.Default) { runCatching { Nuxie.fetchCustomData() } }
+            assertTrue(requestStarted.await(5, TimeUnit.SECONDS))
+
+            val session2 = Nuxie.startPreviewSession("bootstrap_token_2")
+            assertEquals("ps_session_2", session2.sessionId)
+            allowResponse.countDown()
+
+            val error = inFlight.await().exceptionOrNull()
+            assertTrue("Expected IdentityChanged, got $error", error is SdkCustomDataException.IdentityChanged)
+
+            val stateAfter = Nuxie.previewSessionState.value
+            assertTrue("New preview session must remain Active, got $stateAfter", stateAfter is PreviewSessionState.Active)
+            assertEquals("ps_session_2", (stateAfter as PreviewSessionState.Active).session.sessionId)
+        }
+    }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun publicCustomDataResultsAreDeeplyImmutableAndIsolatedFromPersistedCache() = runBlocking {
+        val storageDir = temporary.newFolder("immutable-public-cache")
+        val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+
+        val transport = FakeTransport { request ->
+            if (request.url.path == "/v1/sync") {
+                val personId = FakeTransport.requestPersonId(request)
+                val taken = FakeTransport.requestTaken(request)
+                HttpTransport.Response(
+                    200,
+                    """
+                    {
+                      "taken": $taken,
+                      "now": "$nowIso",
+                      "id": "$personId",
+                      "heard": null,
+                      "revision": 1,
+                      "published": {
+                        "tag": "pub_imm_1",
+                        "experiences": [],
+                        "counted_events": [],
+                        "sdk_custom_data": {
+                          "definitions": [
+                            {
+                              "id": "def_card",
+                              "kind": "metaobject",
+                              "targetEntityKind": null,
+                              "namespace": "ui",
+                              "handle": "card",
+                              "schemaVersion": 1,
+                              "fieldsSchema": [
+                                { "key": "tier", "label": "Tier", "type": { "kind": "enum", "values": ["free", "pro"] } },
+                                { "key": "future", "label": "Future", "type": { "kind": "future_widget", "extra": { "k": "v" } } }
+                              ],
+                              "accessPolicy": "sdk_public_read"
+                            }
+                          ],
+                          "publicRecords": [
+                            {
+                              "id": "rec_card_1",
+                              "definitionId": "def_card",
+                              "definitionSchemaVersion": 1,
+                              "namespace": "ui",
+                              "handle": "card",
+                              "recordKind": "metaobject",
+                              "targetEntityKind": null,
+                              "targetEntityId": null,
+                              "recordHandle": "hero",
+                              "values": {
+                                "title": "Welcome",
+                                "nested": { "badge": "new" },
+                                "tags": ["promo", "spring"]
+                              },
+                              "revision": 1
+                            }
+                          ]
+                        }
+                      }
+                    }
+                    """.trimIndent().encodeToByteArray(),
+                )
+            } else {
+                FakeTransport.defaultSyncResponse(request)
+            }
+        }
+
+        setupSdk(storageDir, transport)
+        Nuxie.syncForTesting()
+
+        val pub = requireNotNull(Nuxie.getPublishedCustomData())
+        val records = Nuxie.getPublicCustomRecords()
+        val defs = Nuxie.getPublishedCustomTypeDefinitions()
+
+        fun assertUnmodifiable(action: () -> Unit) {
+            try {
+                action()
+                fail("Expected UnsupportedOperationException when mutating cached public custom data")
+            } catch (_: UnsupportedOperationException) {
+                // expected
+            }
+        }
+
+        assertUnmodifiable { (pub.definitions as MutableList<Any?>).clear() }
+        assertUnmodifiable { (pub.publicRecords as MutableList<Any?>).clear() }
+        assertUnmodifiable { (records as MutableList<Any?>).clear() }
+        assertUnmodifiable { (defs as MutableList<Any?>).clear() }
+        assertUnmodifiable { (records.single().values as MutableMap<String, Any?>)["tampered"] = true }
+        assertUnmodifiable {
+            (records.single().values["nested"] as MutableMap<String, Any?>)["badge"] = "tampered"
+        }
+        assertUnmodifiable { (records.single().values["tags"] as MutableList<Any?>).add("tampered") }
+        assertUnmodifiable { (defs.single().fieldsSchema as MutableList<Any?>).clear() }
+        val enumType = defs.single().fieldsSchema[0].type as SdkCustomFieldType.Enum
+        assertUnmodifiable { (enumType.values as MutableList<Any?>).clear() }
+        val unknownType = defs.single().fieldsSchema[1].type as SdkCustomFieldType.Unknown
+        assertUnmodifiable { (unknownType.raw as MutableMap<String, Any?>)["extra"] = "tampered" }
+        assertUnmodifiable { (unknownType.raw["extra"] as MutableMap<String, Any?>)["k"] = "tampered" }
+
+        // Subsequent reads are completely unaffected.
+        val fresh = Nuxie.getPublicCustomRecords().single()
+        assertEquals("Welcome", fresh.values["title"])
+        assertEquals(mapOf("badge" to "new"), fresh.values["nested"])
+        assertEquals(listOf("promo", "spring"), fresh.values["tags"])
+    }
+
+    @Test
+    fun identifyPreservesLegacyThreeArgDefaultAbiAlongsideProofOverload() {
+        val methods = Nuxie::class.java.declaredMethods
+            .filter { it.name == "identify\$default" }
+            .map { it.parameterTypes.toList() }
+
+        val legacyDefault = listOf(
+            Nuxie::class.java,
+            String::class.java,
+            Map::class.java,
+            Map::class.java,
+            Int::class.javaPrimitiveType,
+            Any::class.java,
+        )
+        val proofDefault = listOf(
+            Nuxie::class.java,
+            String::class.java,
+            Map::class.java,
+            Map::class.java,
+            String::class.java,
+            Int::class.javaPrimitiveType,
+            Any::class.java,
+        )
+
+        assertTrue("Expected 0.15.1 3-arg identify\$default ABI to be preserved; found $methods", legacyDefault in methods)
+        assertTrue("Expected 4-arg proof identify\$default ABI to be present; found $methods", proofDefault in methods)
     }
 }

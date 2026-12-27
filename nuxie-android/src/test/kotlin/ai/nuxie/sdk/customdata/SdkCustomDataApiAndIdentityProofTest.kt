@@ -5,6 +5,7 @@ import ai.nuxie.sdk.preview.PreviewHeaderState
 import ai.nuxie.sdk.preview.PreviewHeaders
 import ai.nuxie.sdk.sync.IdentityProofOverride
 import ai.nuxie.sdk.sync.NuxieSyncApi
+import ai.nuxie.sdk.sync.NuxieSyncApiError
 import ai.nuxie.sdk.sync.SyncCallId
 import ai.nuxie.sdk.sync.SyncCallRequest
 import ai.nuxie.sdk.sync.SyncEdgeEvent
@@ -451,5 +452,59 @@ class SdkCustomDataApiAndIdentityProofTest {
         assertNotNull(sdkData)
         assertEquals(1, sdkData!!.definitions.size)
         assertEquals("Start free trial", sdkData.publicRecords.single().values["cta_text"])
+    }
+
+    @Test
+    fun syncAndCallDistinguishRecoverableIdentityProofErrorsFromUnauthorized() = runBlocking {
+        fun apiReturning(status: Int, body: String): NuxieSyncApi = NuxieSyncApi(
+            apiKey = "pk_live_abc",
+            baseUrl = URL("https://sdk.nuxie.ai"),
+            transport = HttpTransport {
+                HttpTransport.Response(status, body.encodeToByteArray())
+            },
+        )
+
+        val syncReq = SyncRequest(
+            key = "pk_live_abc",
+            install = installId,
+            personId = "\$anon_1",
+            items = emptyList(),
+            open = false,
+        )
+        val callReq = SyncCallRequest(
+            key = "pk_live_abc",
+            install = installId,
+            experience = "exp_1",
+            call = SyncCallId(1uL, 1u, 1uL),
+            send = "do_thing",
+        )
+
+        try {
+            apiReturning(401, """{"error":"invalid_identity_proof"}""").sync(syncReq)
+            fail("Expected InvalidIdentityProof")
+        } catch (e: NuxieSyncApiError.InvalidIdentityProof) {
+            assertEquals("invalid_identity_proof", e.detail)
+        }
+
+        try {
+            apiReturning(401, """{"error":"identity_proof_required"}""").call(callReq)
+            fail("Expected IdentityProofRequired")
+        } catch (e: NuxieSyncApiError.IdentityProofRequired) {
+            assertEquals("identity_proof_required", e.detail)
+        }
+
+        try {
+            apiReturning(401, """{"error":"signed_in_customer_required"}""").call(callReq)
+            fail("Expected SignedInCustomerRequired")
+        } catch (e: NuxieSyncApiError.SignedInCustomerRequired) {
+            assertEquals("signed_in_customer_required", e.detail)
+        }
+
+        try {
+            apiReturning(401, """{"error":"invalid API key"}""").sync(syncReq)
+            fail("Expected Unauthorized for invalid API key")
+        } catch (e: NuxieSyncApiError.Unauthorized) {
+            assertEquals("invalid API key", e.detail)
+        }
     }
 }

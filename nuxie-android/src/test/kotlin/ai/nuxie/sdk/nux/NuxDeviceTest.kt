@@ -315,6 +315,85 @@ class NuxDeviceTest {
     }
 
     @Test
+    fun expiredOrMissingIdentityProofDoesNotCauseStickyPerPersonRefusal() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val refusal = NuxRefusal()
+        val call1 = NuxMachineCallID(301L)
+        val callAttempt = AtomicInteger(0)
+        var failSyncWithProofError = true
+        val session2 = FakeNuxMachineSession().apply {
+            openRecord = true
+            pendingCalls[call1] = "ask-301".encodeToByteArray() to NuxMachineCallArrivalJson("refresh_fn", "{}")
+            onAsked = { _, _, _ -> NuxMachineAskedResult.REPLIED }
+        }
+        val syncChannel = FakeNuxSyncChannel(initialInstallId = installId, initialDistinctId = "user_7").apply {
+            syncHandler = { _, _, _ ->
+                if (failSyncWithProofError) {
+                    throw NuxieSyncApiError.InvalidIdentityProof("invalid_identity_proof")
+                }
+                answerSnapshot(this, "current".encodeToByteArray(), sequence = 1uL)
+            }
+            callServerHandler = {
+                when (callAttempt.getAndIncrement()) {
+                    0 -> throw NuxieSyncApiError.InvalidIdentityProof("invalid_identity_proof")
+                    1 -> throw NuxieSyncApiError.IdentityProofRequired("identity_proof_required")
+                    else -> SyncCallResponse(
+                        nowMillis = 10_000L,
+                        asked = SyncHex.encode("done".encodeToByteArray()),
+                        statusCode = 200,
+                    )
+                }
+            }
+        }
+        val device1 = NuxDevice(
+            kept = kept,
+            openSession = { FakeNuxMachineSession() },
+            deviceSync = syncChannel,
+            disk = disk,
+            tracks = null,
+            refusal = refusal,
+            askWaitMillis = 1_000L,
+            appHere = { true },
+            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+            deviceInstallId = installId,
+            allowedDeviceDistinctIds = { setOf("user_7") },
+            actorDispatcher = dispatcher,
+        )
+        val device2 = NuxDevice(
+            kept = kept.copy(experience = "exp_other"),
+            openSession = { session2 },
+            deviceSync = syncChannel,
+            disk = disk,
+            tracks = null,
+            refusal = refusal,
+            askWaitMillis = 1_000L,
+            appHere = { true },
+            worldNow = { NuxDeviceWorldState(online = true, clear = true) },
+            deviceInstallId = installId,
+            allowedDeviceDistinctIds = { setOf("user_7") },
+            actorDispatcher = dispatcher,
+        )
+
+        device1.launch()
+        advanceUntilIdle()
+        assertEquals("Recoverable invalid_identity_proof must NOT set sticky refusal", null, refusal.code)
+        val syncsBeforeRecovery = syncChannel.syncRequests.size
+        assertTrue(syncsBeforeRecovery >= 1)
+
+        // After host refreshes the proof, another Experience for the same person syncs AND retries /v1/call cleanly.
+        failSyncWithProofError = false
+        device2.launch()
+        advanceUntilIdle()
+        assertEquals(null, refusal.code)
+        assertTrue("Expected recovery sync after proof refresh", syncChannel.syncRequests.size > syncsBeforeRecovery)
+        assertEquals(3, syncChannel.serverCalls.size)
+        assertFalse("Server call should complete after proof errors recover", call1 in session2.pendingCalls)
+
+        device1.end()
+        device2.end()
+    }
+
+    @Test
     fun presenceGateAdmitsLeaveImmediatelyAndHoldsReturnUntilAskSettles() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val clock = AtomicLong(1_000L)
