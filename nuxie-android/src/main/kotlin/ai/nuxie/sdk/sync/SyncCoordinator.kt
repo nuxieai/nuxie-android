@@ -2815,25 +2815,52 @@ internal class SyncCoordinator(
         if (currentInstallGeneration() != generation || (scopeCheck != null && !scopeCheck())) {
             throw SyncCoordinatorError.IdentityChangedInFlight
         }
-        val wiped = withContext(NonCancellable) {
-            mapStoreError {
-                store.markTombstoned(
-                    expectedInstallId = installId,
-                    expectedDistinctId = expectedDistinctId,
-                    requireNoPendingIdentityMutation = requireNoPendingIdentityMutation,
-                    beforeCommitCheck = {
-                        currentInstallGeneration() == generation && (scopeCheck == null || scopeCheck())
-                    },
-                )
+        var wiped: SyncStateSnapshot? = null
+        var persistFailed = false
+        try {
+            wiped = withContext(NonCancellable) {
+                mapStoreError {
+                    store.markTombstoned(
+                        expectedInstallId = installId,
+                        expectedDistinctId = expectedDistinctId,
+                        requireNoPendingIdentityMutation = requireNoPendingIdentityMutation,
+                        beforeCommitCheck = {
+                            currentInstallGeneration() == generation && (scopeCheck == null || scopeCheck())
+                        },
+                    )
+                }
             }
-        } ?: throw SyncCoordinatorError.InstallResetInFlight
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (coordError: SyncCoordinatorError) {
+            throw coordError
+        } catch (_: Throwable) {
+            // Storage failure (e.g., disk full) while persisting a validated 410: fall through to
+            // fail-closed in-memory tombstoning + pending reconciliation only if scope still matches.
+            persistFailed = true
+        }
+        if (!persistFailed && wiped == null) {
+            throw SyncCoordinatorError.InstallResetInFlight
+        }
 
         val jobsToCancel: Pair<Job?, Job?> = synchronized(stateLock) {
             if (installGeneration != generation) {
+                if (persistFailed) {
+                    throw SyncCoordinatorError.InstallResetInFlight
+                }
                 return
             }
+            if (persistFailed) {
+                val live = store.installStateSync()
+                val stillScoped = live.installId == installId &&
+                    (expectedDistinctId == null || live.currentDistinctId == expectedDistinctId) &&
+                    (scopeCheck == null || scopeCheck())
+                if (!stillScoped) {
+                    throw SyncCoordinatorError.IdentityChangedInFlight
+                }
+            }
             locallyTombstoned = true
-            pendingTombstoneInstallId = null
+            pendingTombstoneInstallId = if (wiped != null) null else installId
             installGeneration += 1uL
             syncRetryNotBeforeMillis = null
             pendingSerializedPreviewMetadata = null
@@ -2845,7 +2872,7 @@ internal class SyncCoordinator(
             heartbeatJob = null
             jobs
         }
-        publish(wiped)
+        publish(wiped ?: SyncStateSnapshot(installId = installId, isTombstoned = true))
         jobsToCancel.first?.cancel()
         jobsToCancel.second?.cancel()
     }
