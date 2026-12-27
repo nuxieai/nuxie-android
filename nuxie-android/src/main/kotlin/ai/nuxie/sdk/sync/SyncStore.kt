@@ -195,6 +195,13 @@ internal class SyncStore(
      */
     private var singleLaneFallbackActive: Boolean = false
 
+    /**
+     * In-memory-only map of `outbox_log.seq -> (distinctId, proof)` for pending `identify` items.
+     * Proofs are NEVER persisted to SQLite (`outbox_log.sync_payload_json` strips `proof` before writing).
+     * Confined to [writerExecutor].
+     */
+    private val pendingIdentifyProofs = HashMap<Long, Pair<String, String>>()
+
     init {
         val hydrated = try {
             writerExecutor.submit<Triple<SyncInstallState, SyncStateSnapshot, PendingHydrationReverify?>> {
@@ -311,6 +318,7 @@ internal class SyncStore(
     private fun closeLocked() {
         if (closed) return
         closed = true
+        pendingIdentifyProofs.clear()
         hasPendingHydrationReverify = false
         reverifyCompletion.complete(Unit)
         runCatching { reverifyThread?.interrupt() }
@@ -405,13 +413,21 @@ internal class SyncStore(
         maxBytes: Int? = null,
     ): Long {
         validateSyncPayloadInput(payload)
+        val inMemoryIdentifyProof: Pair<String, String>? = if (payload is SyncItemPayload.Identify) {
+            payload.proof?.trim()?.takeIf { it.isNotEmpty() }?.let { payload.id to it }
+        } else {
+            null
+        }
+        val persistedPayload = stripInMemoryProof(payload)
         return onWriter { db ->
             val (seq, updatedInstall) = db.immediateTransaction {
                 assertActiveLocked(expectedInstallId = expectedInstallId, expectedDistinctIds = expectedDistinctIds)
-                val data = encodeCheckedSyncPayload(payload, maxBytes = maxBytes)
+                // Validate size with wire payload (including any in-memory proof) while writing only the proof-free payload to SQLite.
+                encodeCheckedSyncPayload(payload, maxBytes = maxBytes)
+                val data = encodeCheckedSyncPayload(persistedPayload, maxBytes = maxBytes)
                 val insertedSeq = insertOutboxRowLocked(
                     db = db,
-                    kind = payload.kindName,
+                    kind = persistedPayload.kindName,
                     needsSync = true,
                     needsEdge = false,
                     eventId = null,
@@ -424,15 +440,55 @@ internal class SyncStore(
                     propertiesAlreadySynced = false,
                     classified = true,
                 )
-                val nextInstall = payload.identityTarget?.let { target ->
+                val nextInstall = persistedPayload.identityTarget?.let { target ->
                     updateCurrentDistinctIdLocked(db = db, distinctId = target)
                 }
                 insertedSeq to nextInstall
+            }
+            if (inMemoryIdentifyProof != null) {
+                pendingIdentifyProofs[seq] = inMemoryIdentifyProof
             }
             if (updatedInstall != null) {
                 cachedInstall = updatedInstall
             }
             seq
+        }
+    }
+
+    /**
+     * Updates or clears the in-memory-only proof attached to any pending `identify` outbox rows
+     * targeting [distinctId], without persisting proof material to SQLite.
+     */
+    suspend fun updatePendingIdentifyProof(distinctId: String, proof: String?) {
+        val normalized = proof?.trim()?.takeIf { it.isNotEmpty() }
+        onWriter { db ->
+            if (cachedInstall.isTombstoned) {
+                pendingIdentifyProofs.clear()
+                return@onWriter
+            }
+            if (normalized == null) {
+                pendingIdentifyProofs.entries.removeAll { (_, pair) -> pair.first == distinctId }
+                return@onWriter
+            }
+            val matchingSeqs = db.prepare(
+                "SELECT seq, sync_payload_json FROM outbox_log WHERE needs_sync = 1 AND kind = 'identify';",
+            ).use { stmt ->
+                val list = ArrayList<Long>()
+                while (stmt.step()) {
+                    val seq = stmt.getLong(0)
+                    val blob = if (stmt.isNull(1)) null else stmt.getBlob(1)
+                    val target = blob?.let {
+                        runCatching { decodeJson(it, SyncItemPayload::fromJson).identityTarget }.getOrNull()
+                    }
+                    if (target == distinctId) {
+                        list.add(seq)
+                    }
+                }
+                list
+            }
+            for (seq in matchingSeqs) {
+                pendingIdentifyProofs[seq] = distinctId to normalized
+            }
         }
     }
 
@@ -888,7 +944,7 @@ internal class SyncStore(
                 if (selectedRows.isNotEmpty() && maxBytes > 0 && totalBytes + row.payloadBytes + 2 > maxBytes) {
                     break
                 }
-                val payload = resolveSyncPayloadLocked(db, row)
+                val payload = attachInMemoryProofLocked(row.seq, resolveSyncPayloadLocked(db, row))
                 val probeN = row.wireN ?: cachedInstall.nextSequenceNumber
                 val encodedSize = SyncJsonCodec.encodeToBytes(SyncItem(n = probeN, payload = payload).toJsonObject()).size
                 if (selectedRows.isNotEmpty() && maxBytes > 0 && totalBytes + encodedSize + 2 > maxBytes) {
@@ -952,7 +1008,7 @@ internal class SyncStore(
                     } else {
                         val assigned = nextN
                         nextN += 1L
-                        val frozenData = SyncJsonCodec.encodeToBytes(payload.toJsonObject())
+                        val frozenData = SyncJsonCodec.encodeToBytes(stripInMemoryProof(payload).toJsonObject())
                         assignStmt.reset()
                         assignStmt.clearBindings()
                         assignStmt.bindLong(1, assigned)
@@ -1317,6 +1373,7 @@ internal class SyncStore(
                 answersUpdatedAtTaken = committedAnswersUpdatedAtTaken,
             )
         }
+        prunePendingIdentifyProofsLocked(db)
         cachedInstall = committed.install
         val committedState = commitCachedStateLocked(
             committed.state,
@@ -1424,6 +1481,7 @@ internal class SyncStore(
             }
             CommittedGap(isContiguous = isContiguous, install = installAfter, state = updatedState)
         }
+        prunePendingIdentifyProofsLocked(db)
         cachedInstall = committed.install
         val committedState = committed.state?.let {
             commitCachedStateLocked(
@@ -1705,7 +1763,8 @@ internal class SyncStore(
         assertActiveLocked(expectedInstallId = installId, expectedDistinctIds = null)
         val existingUnconfirmedEmptyEdge = (cachedState.published?.isFromOrigin == false) &&
             cachedState.published?.experiences?.isEmpty() == true &&
-            cachedState.published?.countedEvents?.isEmpty() == true
+            cachedState.published?.countedEvents?.isEmpty() == true &&
+            cachedState.published?.sdkCustomData == null
         if (cachedState.published?.hasUsableCatalog == true && !existingUnconfirmedEmptyEdge) {
             // Startup overwrite protection: keep the installed catalog, but when both
             // responses came from Edge (`!existing.isFromOrigin`), atomically union any
@@ -1731,7 +1790,8 @@ internal class SyncStore(
         )
         if (existingUnconfirmedEmptyEdge &&
             verifiedPublished.experiences.isEmpty() &&
-            verifiedPublished.countedEvents.isEmpty()
+            verifiedPublished.countedEvents.isEmpty() &&
+            verifiedPublished.sdkCustomData == null
         ) {
             return@onWriter cachedState to false
         }
@@ -1911,6 +1971,7 @@ internal class SyncStore(
             nextInstall to wiped
         }
         if (committed != null) {
+            pendingIdentifyProofs.clear()
             cachedInstall = committed.first
             commitCachedStateLocked(committed.second, catalogReplaced = true, preserveReconciliation = false)
         } else {
@@ -1965,6 +2026,7 @@ internal class SyncStore(
             }
             InstallResetResult(install = freshInstall, state = freshState)
         }
+        pendingIdentifyProofs.clear()
         cachedInstall = result.install
         val committedState = commitCachedStateLocked(
             result.state,
@@ -2412,6 +2474,33 @@ internal class SyncStore(
             result.add(row)
         }
         return result
+    }
+
+    private fun stripInMemoryProof(payload: SyncItemPayload): SyncItemPayload =
+        if (payload is SyncItemPayload.Identify && payload.proof != null) {
+            payload.copy(proof = null)
+        } else {
+            payload
+        }
+
+    private fun attachInMemoryProofLocked(seq: Long, payload: SyncItemPayload): SyncItemPayload {
+        if (payload !is SyncItemPayload.Identify) return payload
+        val entry = pendingIdentifyProofs[seq] ?: return payload
+        return if (entry.first == payload.id) payload.copy(proof = entry.second) else payload
+    }
+
+    private fun prunePendingIdentifyProofsLocked(db: SQLiteConnection) {
+        if (pendingIdentifyProofs.isEmpty()) return
+        val activeSeqs = db.prepare(
+            "SELECT seq FROM outbox_log WHERE needs_sync = 1 AND kind = 'identify';",
+        ).use { stmt ->
+            val set = HashSet<Long>()
+            while (stmt.step()) {
+                set.add(stmt.getLong(0))
+            }
+            set
+        }
+        pendingIdentifyProofs.keys.retainAll(activeSeqs)
     }
 
     private fun resolveSyncPayloadLocked(db: SQLiteConnection, row: RawOutboxRow): SyncItemPayload {

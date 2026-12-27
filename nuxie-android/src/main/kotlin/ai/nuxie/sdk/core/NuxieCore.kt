@@ -19,6 +19,12 @@ import ai.nuxie.sdk.billing.PurchaseSettings
 import ai.nuxie.sdk.billing.SyncPurchaseSynchronizer
 import ai.nuxie.sdk.billing.purchaseAuthorityScope
 import ai.nuxie.sdk.billing.purchaseEvidenceDirectory
+import ai.nuxie.sdk.customdata.SdkCustomDataException
+import ai.nuxie.sdk.customdata.SdkCustomDataFilter
+import ai.nuxie.sdk.customdata.SdkCustomerCustomData
+import ai.nuxie.sdk.customdata.SdkExposedCustomRecord
+import ai.nuxie.sdk.customdata.SdkExposedCustomTypeDefinition
+import ai.nuxie.sdk.customdata.SdkPublicCustomData
 import ai.nuxie.sdk.events.EventSanitizer
 import ai.nuxie.sdk.events.JsonValueConverter
 import ai.nuxie.sdk.events.NuxieContextBuilder
@@ -72,6 +78,7 @@ import ai.nuxie.sdk.preview.SyncPreviewCommandMetadata
 import ai.nuxie.sdk.runtime.NuxieSharedVulkanRenderer
 import ai.nuxie.sdk.runtime.VkPipelineCacheStore
 import ai.nuxie.sdk.sync.HeldCopies
+import ai.nuxie.sdk.sync.IdentityProofOverride
 import ai.nuxie.sdk.sync.NuxieSyncApi
 import ai.nuxie.sdk.sync.NuxieSyncApiClient
 import ai.nuxie.sdk.sync.NuxieSyncApiError
@@ -107,7 +114,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -208,6 +217,7 @@ internal class NuxieCore(
     private val preparationStarted = AtomicBoolean(false)
     private val preparationCompletion = CompletableDeferred<Result<Unit>>()
     private val nuxAdmissionCounter = AtomicLong(0L)
+    private val identityMutationOrderCounter = AtomicLong(0L)
     private val facadeClosed = AtomicBoolean(false)
 
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default).also { construction?.scope = it }
@@ -334,6 +344,7 @@ internal class NuxieCore(
         nowMillis = nowMillis,
         previewHeaderProvider = ::previewHeaderState,
         detectedUrlSchemesHeader = detectedUrlSchemesHeader,
+        identityProofProvider = identity::getIdentityProof,
     )
 
     val webFunnelApi: WebFunnelApiClient = overrides.webFunnelApi ?: WebFunnelApi(
@@ -354,6 +365,7 @@ internal class NuxieCore(
         nowMillis = nowMillis,
         startupMetrics = startupMetrics,
         onPlatformRuntimeIdentifier = platformMetadataStore::savePlatformRuntimeIdentifier,
+        identityProofProvider = identity::distinctIdAndIdentityProof,
     ).also { coordinator -> construction?.onFailure { coordinator.close() } }
 
     private var previewSyncCoordinator: SyncCoordinator? = previewSyncStore?.let { store ->
@@ -716,6 +728,82 @@ internal class NuxieCore(
     }
 
     fun nextNuxAdmission(): Long = nuxAdmissionCounter.incrementAndGet()
+
+    fun nextIdentityMutationOrder(): Long = identityMutationOrderCounter.incrementAndGet()
+
+    // MARK: - Custom Data (`W51`)
+
+    fun getPublishedCustomData(): SdkPublicCustomData? {
+        val snapshot = activeSyncStore.snapshotSync()
+        if (snapshot.isTombstoned) return null
+        return snapshot.published?.sdkCustomData
+    }
+
+    fun getPublicCustomRecords(filter: SdkCustomDataFilter? = null): List<SdkExposedCustomRecord> =
+        getPublishedCustomData()?.filteredPublicRecords(filter).orEmpty()
+
+    fun getPublishedCustomTypeDefinitions(
+        filter: SdkCustomDataFilter? = null,
+    ): List<SdkExposedCustomTypeDefinition> =
+        getPublishedCustomData()?.filteredDefinitions(filter).orEmpty()
+
+    suspend fun fetchCustomData(
+        filter: SdkCustomDataFilter? = null,
+        proof: String? = null,
+    ): SdkCustomerCustomData {
+        val validatedFilter = filter?.validateForRequest()
+        val explicitProof = IdentityService.normalizeIdentityProof(proof)
+        if (explicitProof != null && ('\r' in explicitProof || '\n' in explicitProof || '\u0000' in explicitProof)) {
+            throw SdkCustomDataException.InvalidIdentityProof(
+                "The supplied customer identity proof contains invalid characters.",
+            )
+        }
+
+        awaitPendingIdentityTransitions()
+
+        val (capturedScope, activeProof) = identity.captureScopeAndIdentityProof()
+        val capturedCoordinator = activeSyncCoordinator
+        val capturedInstall = capturedCoordinator.installState()
+        if (capturedInstall.isTombstoned || !capturedCoordinator.isInstallLiveSync(capturedInstall.installId)) {
+            throw SdkCustomDataException.InstallDeleted()
+        }
+        val capturedState = capturedCoordinator.currentState()
+        if (!identity.isCurrentScope(capturedScope) || activeSyncCoordinator !== capturedCoordinator) {
+            throw SdkCustomDataException.IdentityChanged()
+        }
+        val effectiveProof = explicitProof ?: activeProof
+        val proofOverride = if (effectiveProof != null) {
+            IdentityProofOverride.Explicit(effectiveProof)
+        } else {
+            IdentityProofOverride.Suppress
+        }
+
+        val response = try {
+            syncApi.fetchCustomData(
+                install = capturedInstall.installId,
+                filter = validatedFilter,
+                baseUrl = capturedState.home,
+                identityProof = proofOverride,
+            )
+        } catch (ended: NuxieSyncApiError.PreviewSessionEnded) {
+            handlePreviewSessionEnded(ended.reason, ended.rawReason)
+            throw SdkCustomDataException.HttpError(
+                statusCode = 410,
+                message = ended.detail,
+                errorCode = "preview_session_ended",
+            )
+        }
+
+        currentCoroutineContext().ensureActive()
+        awaitPendingIdentityTransitions()
+        val stillSameIdentity = identity.isCurrentScope(capturedScope) &&
+            activeSyncCoordinator === capturedCoordinator &&
+            capturedCoordinator.isInstallLiveSync(capturedInstall.installId)
+        if (!stillSameIdentity) {
+            throw SdkCustomDataException.IdentityChanged()
+        }
+        return response
+    }
 
     // MARK: - Startup
 
@@ -1100,6 +1188,7 @@ internal class NuxieCore(
         previewPushSeqProvider = ::currentPreviewPushSeq,
         onPreviewCommandMetadata = ::handlePreviewCommandMetadata,
         onPreviewSessionEnded = ::handlePreviewSessionEnded,
+        identityProofProvider = identity::distinctIdAndIdentityProof,
     )
 
     private fun currentNuxDirectory(): File? {

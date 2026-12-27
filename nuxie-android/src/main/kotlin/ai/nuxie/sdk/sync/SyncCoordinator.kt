@@ -100,6 +100,7 @@ internal class SyncCoordinator(
     private val onPreviewCommandMetadata: ((SyncPreviewCommandMetadata) -> Unit)? = null,
     private val onPreviewSessionEnded: ((PreviewSessionEndedReason, String?) -> Unit)? = null,
     private val onPlatformRuntimeIdentifier: ((String?) -> Unit)? = null,
+    private val identityProofProvider: (() -> Pair<String, String?>)? = null,
 ) {
     /** Default environment for `NuxPublication` manifests that omit `environment`. */
     val defaultPublicationEnvironment: String
@@ -538,17 +539,23 @@ internal class SyncCoordinator(
         return seq
     }
 
-    suspend fun identify(distinctId: String): Long {
+    suspend fun identify(distinctId: String, proof: String? = null): Long {
         val admittedInstallId = ensureOperationAllowedAndPinInstallId()
+        val normalizedProof = proof?.trim()?.takeIf { it.isNotEmpty() }
         val seq = mapStoreError {
             store.enqueueSyncItem(
-                payload = SyncItemPayload.Identify(distinctId),
+                payload = SyncItemPayload.Identify(distinctId, proof = normalizedProof),
                 expectedInstallId = admittedInstallId,
                 maxBytes = config.maxSyncBatchBytes,
             )
         }
         bumpOutboxVersion()
         return seq
+    }
+
+    suspend fun updatePendingIdentifyProof(distinctId: String, proof: String?) {
+        if (synchronized(stateLock) { closed || locallyTombstoned }) return
+        store.updatePendingIdentifyProof(distinctId = distinctId, proof = proof)
     }
 
     suspend fun resetIdentity(newAnonymousId: String): Long {
@@ -1083,7 +1090,12 @@ internal class SyncCoordinator(
 
         return try {
             startupMetrics?.markSyncStarted()
-            val response = api.sync(request, baseUrl = batch.state.home)
+            val syncIdentityProof = resolveIdentityProofForDistinctId(batch.targetDistinctId)
+            val response = api.sync(
+                request = request,
+                baseUrl = batch.state.home,
+                identityProof = syncIdentityProof,
+            )
             checkGeneration(generation)
             clearRetryNotBefore()
 
@@ -1627,7 +1639,11 @@ internal class SyncCoordinator(
                     operation = operation,
                     facts = state.requestFactsRevision,
                 )
-                val response = api.spend(request, baseUrl = state.home)
+                val response = api.spend(
+                    request = request,
+                    baseUrl = state.home,
+                    identityProof = resolveIdentityProofForDistinctId(pinnedDistinctId),
+                )
                 checkGeneration(generation)
                 withContext(NonCancellable) {
                     checkGeneration(generation)
@@ -1673,7 +1689,11 @@ internal class SyncCoordinator(
                     send = send,
                     arguments = arguments,
                 )
-                val response = api.call(request, baseUrl = state.home)
+                val response = api.call(
+                    request = request,
+                    baseUrl = state.home,
+                    identityProof = resolveIdentityProofForDistinctId(pinnedDistinctId),
+                )
                 checkGeneration(generation)
                 response
             }
@@ -2099,20 +2119,14 @@ internal class SyncCoordinator(
                 is WaitDirective.Poll -> {
                     try {
                         val previewPushSeq = previewPushSeqProvider?.invoke()
-                        val result = if (previewPushSeq != null) {
-                            api.wait(
-                                install = directive.install,
-                                revision = directive.revision,
-                                baseUrl = directive.baseUrl,
-                                pushSeq = previewPushSeq,
-                            )
-                        } else {
-                            api.wait(
-                                install = directive.install,
-                                revision = directive.revision,
-                                baseUrl = directive.baseUrl,
-                            )
-                        }
+                        val waitIdentityProof = resolveIdentityProofForDistinctId(directive.distinctId)
+                        val result = api.wait(
+                            install = directive.install,
+                            revision = directive.revision,
+                            baseUrl = directive.baseUrl,
+                            pushSeq = previewPushSeq,
+                            identityProof = waitIdentityProof,
+                        )
                         backoffMillis = initialBackoffMillis
                         if (result.changed) {
                             result.previewMetadata?.let { metadata ->
@@ -2468,6 +2482,19 @@ internal class SyncCoordinator(
         val current = synchronized(stateLock) { installGeneration }
         if (expected != current) {
             throw SyncCoordinatorError.InstallResetInFlight
+        }
+    }
+
+    private fun resolveIdentityProofForDistinctId(targetDistinctId: String?): IdentityProofOverride {
+        val provider = identityProofProvider ?: return IdentityProofOverride.UseDefault
+        val (activeDistinctId, activeProof) = provider()
+        if (targetDistinctId == null || targetDistinctId != activeDistinctId) {
+            return IdentityProofOverride.Suppress
+        }
+        return if (!activeProof.isNullOrEmpty()) {
+            IdentityProofOverride.Explicit(activeProof)
+        } else {
+            IdentityProofOverride.Suppress
         }
     }
 

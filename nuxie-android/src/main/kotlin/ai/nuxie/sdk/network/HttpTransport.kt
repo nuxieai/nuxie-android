@@ -30,6 +30,12 @@ internal fun interface HttpTransport {
          * redirect-callback body discard.
          */
         val exactWireResponse: Boolean = false,
+        /**
+         * When `false`, disables HTTP response caching on [HttpUrlConnectionTransport]
+         * (`connection.useCaches = false`), ensuring authenticated responses such as
+         * `GET /v1/custom-data` never serve or populate platform HTTP caches.
+         */
+        val useCaches: Boolean = true,
         val cancellation: HttpCancellation? = null,
         val connectTimeoutMillis: Int? = null,
         val readTimeoutMillis: Int? = null,
@@ -117,6 +123,9 @@ internal class HttpUrlConnectionTransport(
             request.cancellation?.checkActive()
             connection.requestMethod = request.method
             connection.instanceFollowRedirects = request.followRedirects
+            if (!request.useCaches) {
+                connection.useCaches = false
+            }
             connection.doOutput = request.body.isNotEmpty() || request.method == "POST"
             connection.connectTimeout = request.connectTimeoutMillis ?: connectTimeoutMillis
             connection.readTimeout = request.readTimeoutMillis ?: readTimeoutMillis

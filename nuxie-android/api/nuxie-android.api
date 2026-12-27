@@ -2378,12 +2378,22 @@ public final class ai/nuxie/sdk/Nuxie {
 	public static synthetic fun canHandleWebClaimUrl$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Z
 	public final fun dismiss (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun exitPreviewSession (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun fetchCustomData (Lai/nuxie/sdk/customdata/SdkCustomDataFilter;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public static synthetic fun fetchCustomData$default (Lai/nuxie/sdk/Nuxie;Lai/nuxie/sdk/customdata/SdkCustomDataFilter;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 	public final fun getActivePreviewSession ()Lai/nuxie/sdk/preview/PreviewSession;
 	public final fun getAnonymousId ()Ljava/lang/String;
 	public final fun getDistinctId ()Ljava/lang/String;
 	public final fun getFeatures ()Lai/nuxie/sdk/features/FeatureInfo;
+	public final fun getIdentityProof ()Ljava/lang/String;
 	public final fun getListener ()Lai/nuxie/sdk/NuxieListener;
 	public final fun getPreviewSessionState ()Lkotlinx/coroutines/flow/StateFlow;
+	public final fun getPublicCustomRecords ()Ljava/util/List;
+	public final fun getPublicCustomRecords (Lai/nuxie/sdk/customdata/SdkCustomDataFilter;)Ljava/util/List;
+	public static synthetic fun getPublicCustomRecords$default (Lai/nuxie/sdk/Nuxie;Lai/nuxie/sdk/customdata/SdkCustomDataFilter;ILjava/lang/Object;)Ljava/util/List;
+	public final fun getPublishedCustomData ()Lai/nuxie/sdk/customdata/SdkPublicCustomData;
+	public final fun getPublishedCustomTypeDefinitions ()Ljava/util/List;
+	public final fun getPublishedCustomTypeDefinitions (Lai/nuxie/sdk/customdata/SdkCustomDataFilter;)Ljava/util/List;
+	public static synthetic fun getPublishedCustomTypeDefinitions$default (Lai/nuxie/sdk/Nuxie;Lai/nuxie/sdk/customdata/SdkCustomDataFilter;ILjava/lang/Object;)Ljava/util/List;
 	public final fun getRuntimeMode ()Lai/nuxie/sdk/NuxieRuntimeMode;
 	public final fun getVersion ()Ljava/lang/String;
 	public final fun getWebSessionStatus (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
@@ -2407,8 +2417,11 @@ public final class ai/nuxie/sdk/Nuxie {
 	public static synthetic fun handlePreviewUrl$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 	public final fun hasFeature (Ljava/lang/String;IZLkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static synthetic fun hasFeature$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;IZLkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
+	public final fun identify (Ljava/lang/String;)V
+	public final fun identify (Ljava/lang/String;Ljava/util/Map;)V
 	public final fun identify (Ljava/lang/String;Ljava/util/Map;Ljava/util/Map;)V
-	public static synthetic fun identify$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;Ljava/util/Map;Ljava/util/Map;ILjava/lang/Object;)V
+	public final fun identify (Ljava/lang/String;Ljava/util/Map;Ljava/util/Map;Ljava/lang/String;)V
+	public static synthetic fun identify$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;Ljava/util/Map;Ljava/util/Map;Ljava/lang/String;ILjava/lang/Object;)V
 	public final fun isIdentified ()Z
 	public final fun isSetup ()Z
 	public final fun navigate (Landroid/net/Uri;)Z
@@ -2428,6 +2441,7 @@ public final class ai/nuxie/sdk/Nuxie {
 	public final fun resetPreviewSession (ZLkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static synthetic fun resetPreviewSession$default (Lai/nuxie/sdk/Nuxie;ZLkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 	public final fun restorePurchases (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun setIdentityProof (Ljava/lang/String;)V
 	public final fun setListener (Lai/nuxie/sdk/NuxieListener;)V
 	public final fun setPurchaseDelegate (Lai/nuxie/sdk/billing/NuxiePurchaseDelegate;)V
 	public final fun setPurchaseHandlingMode (Lai/nuxie/sdk/billing/PurchaseHandlingMode;)V
@@ -2655,6 +2669,307 @@ public final class ai/nuxie/sdk/billing/SubscriptionReplacement {
 }
 
 public final class ai/nuxie/sdk/billing/SubscriptionReplacementRequiredException : java/lang/IllegalStateException {
+}
+
+public abstract class ai/nuxie/sdk/customdata/SdkCustomDataException : java/lang/Exception {
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/Throwable;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/Throwable;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun getMessage ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomDataException$AccessDenied : ai/nuxie/sdk/customdata/SdkCustomDataException {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomDataException$BadRequest : ai/nuxie/sdk/customdata/SdkCustomDataException {
+	public fun <init> (Ljava/lang/String;)V
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomDataException$DraftSnapshotUnavailable : ai/nuxie/sdk/customdata/SdkCustomDataException {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/Long;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/Long;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun getRetryAfterSeconds ()Ljava/lang/Long;
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomDataException$HttpError : ai/nuxie/sdk/customdata/SdkCustomDataException {
+	public fun <init> (ILjava/lang/String;Ljava/lang/String;Ljava/lang/Long;)V
+	public synthetic fun <init> (ILjava/lang/String;Ljava/lang/String;Ljava/lang/Long;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun getErrorCode ()Ljava/lang/String;
+	public final fun getRetryAfterSeconds ()Ljava/lang/Long;
+	public final fun getStatusCode ()I
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomDataException$IdentityChanged : ai/nuxie/sdk/customdata/SdkCustomDataException {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomDataException$IdentityProofRequired : ai/nuxie/sdk/customdata/SdkCustomDataException {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomDataException$InstallDeleted : ai/nuxie/sdk/customdata/SdkCustomDataException {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomDataException$InvalidIdentityProof : ai/nuxie/sdk/customdata/SdkCustomDataException {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomDataException$NetworkError : ai/nuxie/sdk/customdata/SdkCustomDataException {
+	public fun <init> (Ljava/lang/String;Ljava/lang/Throwable;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/Throwable;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomDataException$RegionMoved : ai/nuxie/sdk/customdata/SdkCustomDataException {
+	public fun <init> (ILjava/lang/String;Ljava/lang/String;)V
+	public synthetic fun <init> (ILjava/lang/String;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun getHome ()Ljava/lang/String;
+	public final fun getRegion ()I
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomDataException$SignedInCustomerRequired : ai/nuxie/sdk/customdata/SdkCustomDataException {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomDataFilter {
+	public static final field MAX_FILTER_PARAM_BYTES I
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Lai/nuxie/sdk/customdata/SdkCustomDataFilter;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/customdata/SdkCustomDataFilter;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/customdata/SdkCustomDataFilter;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDefinitionId ()Ljava/lang/String;
+	public final fun getHandle ()Ljava/lang/String;
+	public final fun getNamespace ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomFieldDefinition {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Lai/nuxie/sdk/customdata/SdkCustomFieldType;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;ZLai/nuxie/sdk/customdata/SdkCustomFieldType;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;ZZLai/nuxie/sdk/customdata/SdkCustomFieldType;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;ZZLai/nuxie/sdk/customdata/SdkCustomFieldType;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;ZZLai/nuxie/sdk/customdata/SdkCustomFieldType;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Z
+	public final fun component4 ()Z
+	public final fun component5 ()Lai/nuxie/sdk/customdata/SdkCustomFieldType;
+	public final fun component6 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;ZZLai/nuxie/sdk/customdata/SdkCustomFieldType;Ljava/lang/String;)Lai/nuxie/sdk/customdata/SdkCustomFieldDefinition;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/customdata/SdkCustomFieldDefinition;Ljava/lang/String;Ljava/lang/String;ZZLai/nuxie/sdk/customdata/SdkCustomFieldType;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/customdata/SdkCustomFieldDefinition;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getHelpText ()Ljava/lang/String;
+	public final fun getIndexed ()Z
+	public final fun getKey ()Ljava/lang/String;
+	public final fun getLabel ()Ljava/lang/String;
+	public final fun getRequired ()Z
+	public final fun getType ()Lai/nuxie/sdk/customdata/SdkCustomFieldType;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract class ai/nuxie/sdk/customdata/SdkCustomFieldType {
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomFieldType$Enum : ai/nuxie/sdk/customdata/SdkCustomFieldType {
+	public fun <init> (Ljava/util/List;)V
+	public final fun component1 ()Ljava/util/List;
+	public final fun copy (Ljava/util/List;)Lai/nuxie/sdk/customdata/SdkCustomFieldType$Enum;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/customdata/SdkCustomFieldType$Enum;Ljava/util/List;ILjava/lang/Object;)Lai/nuxie/sdk/customdata/SdkCustomFieldType$Enum;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getValues ()Ljava/util/List;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomFieldType$ListType : ai/nuxie/sdk/customdata/SdkCustomFieldType {
+	public fun <init> (Lai/nuxie/sdk/customdata/SdkCustomFieldType;)V
+	public final fun component1 ()Lai/nuxie/sdk/customdata/SdkCustomFieldType;
+	public final fun copy (Lai/nuxie/sdk/customdata/SdkCustomFieldType;)Lai/nuxie/sdk/customdata/SdkCustomFieldType$ListType;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/customdata/SdkCustomFieldType$ListType;Lai/nuxie/sdk/customdata/SdkCustomFieldType;ILjava/lang/Object;)Lai/nuxie/sdk/customdata/SdkCustomFieldType$ListType;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getElement ()Lai/nuxie/sdk/customdata/SdkCustomFieldType;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomFieldType$Ref : ai/nuxie/sdk/customdata/SdkCustomFieldType {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;)Lai/nuxie/sdk/customdata/SdkCustomFieldType$Ref;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/customdata/SdkCustomFieldType$Ref;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/customdata/SdkCustomFieldType$Ref;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getMetaobjectHandle ()Ljava/lang/String;
+	public final fun getTarget ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomFieldType$Scalar : ai/nuxie/sdk/customdata/SdkCustomFieldType {
+	public fun <init> (Ljava/lang/String;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;)Lai/nuxie/sdk/customdata/SdkCustomFieldType$Scalar;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/customdata/SdkCustomFieldType$Scalar;Ljava/lang/String;ILjava/lang/Object;)Lai/nuxie/sdk/customdata/SdkCustomFieldType$Scalar;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getScalar ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomFieldType$Unknown : ai/nuxie/sdk/customdata/SdkCustomFieldType {
+	public fun <init> (Ljava/lang/String;Ljava/util/Map;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/util/Map;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/util/Map;
+	public final fun copy (Ljava/lang/String;Ljava/util/Map;)Lai/nuxie/sdk/customdata/SdkCustomFieldType$Unknown;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/customdata/SdkCustomFieldType$Unknown;Ljava/lang/String;Ljava/util/Map;ILjava/lang/Object;)Lai/nuxie/sdk/customdata/SdkCustomFieldType$Unknown;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getKind ()Ljava/lang/String;
+	public final fun getRaw ()Ljava/util/Map;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomRecordAccessPolicy : java/lang/Enum {
+	public static final field Companion Lai/nuxie/sdk/customdata/SdkCustomRecordAccessPolicy$Companion;
+	public static final field SDK_CUSTOMER_READ Lai/nuxie/sdk/customdata/SdkCustomRecordAccessPolicy;
+	public static final field SDK_PUBLIC_READ Lai/nuxie/sdk/customdata/SdkCustomRecordAccessPolicy;
+	public static final fun fromWireValue (Ljava/lang/String;)Lai/nuxie/sdk/customdata/SdkCustomRecordAccessPolicy;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getWireValue ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/sdk/customdata/SdkCustomRecordAccessPolicy;
+	public static fun values ()[Lai/nuxie/sdk/customdata/SdkCustomRecordAccessPolicy;
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomRecordAccessPolicy$Companion {
+	public final fun fromWireValue (Ljava/lang/String;)Lai/nuxie/sdk/customdata/SdkCustomRecordAccessPolicy;
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomTypeKind : java/lang/Enum {
+	public static final field Companion Lai/nuxie/sdk/customdata/SdkCustomTypeKind$Companion;
+	public static final field METAFIELD Lai/nuxie/sdk/customdata/SdkCustomTypeKind;
+	public static final field METAOBJECT Lai/nuxie/sdk/customdata/SdkCustomTypeKind;
+	public static final fun fromWireValue (Ljava/lang/String;)Lai/nuxie/sdk/customdata/SdkCustomTypeKind;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getWireValue ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/sdk/customdata/SdkCustomTypeKind;
+	public static fun values ()[Lai/nuxie/sdk/customdata/SdkCustomTypeKind;
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomTypeKind$Companion {
+	public final fun fromWireValue (Ljava/lang/String;)Lai/nuxie/sdk/customdata/SdkCustomTypeKind;
+}
+
+public final class ai/nuxie/sdk/customdata/SdkCustomerCustomData {
+	public fun <init> (Ljava/lang/String;Ljava/util/List;Ljava/util/List;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/util/List;Ljava/util/List;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/util/List;
+	public final fun component3 ()Ljava/util/List;
+	public final fun copy (Ljava/lang/String;Ljava/util/List;Ljava/util/List;)Lai/nuxie/sdk/customdata/SdkCustomerCustomData;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/customdata/SdkCustomerCustomData;Ljava/lang/String;Ljava/util/List;Ljava/util/List;ILjava/lang/Object;)Lai/nuxie/sdk/customdata/SdkCustomerCustomData;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCustomerId ()Ljava/lang/String;
+	public final fun getDefinitions ()Ljava/util/List;
+	public final fun getRecords ()Ljava/util/List;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/customdata/SdkExposedCustomRecord {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Lai/nuxie/sdk/customdata/SdkCustomTypeKind;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;I)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component10 ()Ljava/util/Map;
+	public final fun component11 ()I
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()I
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()Ljava/lang/String;
+	public final fun component6 ()Lai/nuxie/sdk/customdata/SdkCustomTypeKind;
+	public final fun component7 ()Ljava/lang/String;
+	public final fun component8 ()Ljava/lang/String;
+	public final fun component9 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Lai/nuxie/sdk/customdata/SdkCustomTypeKind;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;I)Lai/nuxie/sdk/customdata/SdkExposedCustomRecord;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/customdata/SdkExposedCustomRecord;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Lai/nuxie/sdk/customdata/SdkCustomTypeKind;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;IILjava/lang/Object;)Lai/nuxie/sdk/customdata/SdkExposedCustomRecord;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDefinitionId ()Ljava/lang/String;
+	public final fun getDefinitionSchemaVersion ()I
+	public final fun getHandle ()Ljava/lang/String;
+	public final fun getId ()Ljava/lang/String;
+	public final fun getNamespace ()Ljava/lang/String;
+	public final fun getRecordHandle ()Ljava/lang/String;
+	public final fun getRecordKind ()Lai/nuxie/sdk/customdata/SdkCustomTypeKind;
+	public final fun getRevision ()I
+	public final fun getTargetEntityId ()Ljava/lang/String;
+	public final fun getTargetEntityKind ()Ljava/lang/String;
+	public final fun getValues ()Ljava/util/Map;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/customdata/SdkExposedCustomTypeDefinition {
+	public fun <init> (Ljava/lang/String;Lai/nuxie/sdk/customdata/SdkCustomTypeKind;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/util/List;Lai/nuxie/sdk/customdata/SdkCustomRecordAccessPolicy;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Lai/nuxie/sdk/customdata/SdkCustomTypeKind;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()Ljava/lang/String;
+	public final fun component6 ()I
+	public final fun component7 ()Ljava/util/List;
+	public final fun component8 ()Lai/nuxie/sdk/customdata/SdkCustomRecordAccessPolicy;
+	public final fun copy (Ljava/lang/String;Lai/nuxie/sdk/customdata/SdkCustomTypeKind;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/util/List;Lai/nuxie/sdk/customdata/SdkCustomRecordAccessPolicy;)Lai/nuxie/sdk/customdata/SdkExposedCustomTypeDefinition;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/customdata/SdkExposedCustomTypeDefinition;Ljava/lang/String;Lai/nuxie/sdk/customdata/SdkCustomTypeKind;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/util/List;Lai/nuxie/sdk/customdata/SdkCustomRecordAccessPolicy;ILjava/lang/Object;)Lai/nuxie/sdk/customdata/SdkExposedCustomTypeDefinition;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAccessPolicy ()Lai/nuxie/sdk/customdata/SdkCustomRecordAccessPolicy;
+	public final fun getFieldsSchema ()Ljava/util/List;
+	public final fun getHandle ()Ljava/lang/String;
+	public final fun getId ()Ljava/lang/String;
+	public final fun getKind ()Lai/nuxie/sdk/customdata/SdkCustomTypeKind;
+	public final fun getNamespace ()Ljava/lang/String;
+	public final fun getSchemaVersion ()I
+	public final fun getTargetEntityKind ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class ai/nuxie/sdk/customdata/SdkPublicCustomData {
+	public fun <init> ()V
+	public fun <init> (Ljava/util/List;Ljava/util/List;)V
+	public synthetic fun <init> (Ljava/util/List;Ljava/util/List;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/util/List;
+	public final fun component2 ()Ljava/util/List;
+	public final fun copy (Ljava/util/List;Ljava/util/List;)Lai/nuxie/sdk/customdata/SdkPublicCustomData;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/customdata/SdkPublicCustomData;Ljava/util/List;Ljava/util/List;ILjava/lang/Object;)Lai/nuxie/sdk/customdata/SdkPublicCustomData;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun filteredDefinitions (Lai/nuxie/sdk/customdata/SdkCustomDataFilter;)Ljava/util/List;
+	public final fun filteredPublicRecords (Lai/nuxie/sdk/customdata/SdkCustomDataFilter;)Ljava/util/List;
+	public final fun getDefinitions ()Ljava/util/List;
+	public final fun getPublicRecords ()Ljava/util/List;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
 }
 
 public final class ai/nuxie/sdk/features/FeatureAccess {

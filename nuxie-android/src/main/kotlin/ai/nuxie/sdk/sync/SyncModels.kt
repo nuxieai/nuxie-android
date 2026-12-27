@@ -1,5 +1,6 @@
 package ai.nuxie.sdk.sync
 
+import ai.nuxie.sdk.customdata.SdkPublicCustomData
 import ai.nuxie.sdk.logging.NuxieLog
 import ai.nuxie.sdk.nux.NuxPinnedPublicKey
 import ai.nuxie.sdk.nux.NuxPublication
@@ -626,7 +627,10 @@ internal sealed class SyncItemPayload {
         override val kindName: String = "set"
     }
 
-    data class Identify(val id: String) : SyncItemPayload() {
+    data class Identify(
+        val id: String,
+        val proof: String? = null,
+    ) : SyncItemPayload() {
         override val kindName: String = "identify"
     }
 
@@ -684,6 +688,10 @@ internal sealed class SyncItemPayload {
             }
             is Identify -> {
                 map["id"] = JsonPrimitive(id)
+                val normalizedProof = proof?.trim()?.takeIf { it.isNotEmpty() }
+                if (normalizedProof != null) {
+                    map["proof"] = JsonPrimitive(normalizedProof)
+                }
             }
             is Reset -> {
                 map["id"] = JsonPrimitive(id)
@@ -718,7 +726,10 @@ internal sealed class SyncItemPayload {
                     set = SyncJsonCodec.optionalObject(obj, "set") ?: JsonObject(emptyMap()),
                     setOnce = SyncJsonCodec.optionalObject(obj, "set_once") ?: JsonObject(emptyMap()),
                 )
-                "identify" -> Identify(id = SyncJsonCodec.requireString(obj, "id"))
+                "identify" -> Identify(
+                    id = SyncJsonCodec.requireString(obj, "id"),
+                    proof = SyncJsonCodec.optionalString(obj, "proof"),
+                )
                 "reset" -> Reset(id = SyncJsonCodec.requireString(obj, "id"))
                 else -> {
                     val nuxKind = SyncNuxSaidKind.fromWireName(kind)
@@ -1080,6 +1091,7 @@ internal data class SyncPublished(
     val experiences: List<SyncPublishedExperience> = emptyList(),
     val countedEvents: List<String> = emptyList(),
     val assetBaseUrl: String? = null,
+    val sdkCustomData: SdkPublicCustomData? = null,
     val hasDroppedEntries: Boolean = false,
     val isProvisional: Boolean = false,
     val isFromOrigin: Boolean = false,
@@ -1116,6 +1128,9 @@ internal data class SyncPublished(
             put("counted_events", JsonArray(countedEvents.map(::JsonPrimitive)))
             if (assetBaseUrl != null) {
                 put("asset_base_url", JsonPrimitive(assetBaseUrl))
+            }
+            if (sdkCustomData != null) {
+                put("sdk_custom_data", sdkCustomData.toJsonObject())
             }
             if (hasDroppedEntries) {
                 put("has_dropped_entries", JsonPrimitive(true))
@@ -1157,6 +1172,21 @@ internal data class SyncPublished(
             val countedEvents = SyncJsonCodec.optionalStringList(obj, "counted_events")
             val rawAssetBase = SyncJsonCodec.optionalString(obj, "asset_base_url")?.trim()
             val assetBaseUrl = rawAssetBase?.takeIf { it.isNotEmpty() }
+            val rawSdkCustomData = obj["sdk_custom_data"]
+            val sdkCustomData = if (rawSdkCustomData != null && rawSdkCustomData !is JsonNull) {
+                try {
+                    SdkPublicCustomData.fromJson(rawSdkCustomData)
+                } catch (error: SyncJsonDecodeException) {
+                    NuxieLog.w(
+                        "NuxieSync",
+                        "SyncPublished dropped unreadable sdk_custom_data",
+                        error,
+                    )
+                    null
+                }
+            } else {
+                null
+            }
             val persistedDropped = SyncJsonCodec.optionalBoolean(obj, "has_dropped_entries") ?: false
             val persistedProvisional = SyncJsonCodec.optionalBoolean(obj, "is_provisional") ?: false
             val persistedFromOrigin = SyncJsonCodec.optionalBoolean(obj, "is_from_origin") ?: false
@@ -1165,6 +1195,7 @@ internal data class SyncPublished(
                 experiences = experiences,
                 countedEvents = countedEvents,
                 assetBaseUrl = assetBaseUrl,
+                sdkCustomData = sdkCustomData,
                 hasDroppedEntries = dropped || persistedDropped || persistedProvisional,
                 isProvisional = persistedProvisional,
                 isFromOrigin = persistedFromOrigin,
