@@ -1,5 +1,9 @@
 package ai.nuxie.sdk.sync
 
+import ai.nuxie.sdk.customdata.SdkCustomDataException
+import ai.nuxie.sdk.customdata.SdkCustomDataFilter
+import ai.nuxie.sdk.customdata.SdkCustomerCustomData
+import ai.nuxie.sdk.identity.IdentityService
 import ai.nuxie.sdk.logging.NuxieLog
 import ai.nuxie.sdk.nux.NuxStartupMetrics
 import ai.nuxie.sdk.preview.PreviewSessionEndedReason
@@ -831,6 +835,7 @@ internal class SyncCoordinator(
         emptyBootstrapOnly: Boolean,
         generation: ULong,
         expectedForegroundGeneration: ULong? = null,
+        scopedSyncProofOverride: Pair<String, String>? = null,
     ): SyncRunResult {
         val loop = SyncLoopState(batchLimit = maxOf(1, config.maxSyncBatchSize))
         var attemptedBootstrapPublished = false
@@ -938,6 +943,7 @@ internal class SyncCoordinator(
                         isBootstrapEmptySync = false,
                         generation = generation,
                         loop = loop,
+                        scopedSyncProofOverride = scopedSyncProofOverride,
                     )
                 ) {
                     is WireRoundOutcome.Done -> {
@@ -998,6 +1004,7 @@ internal class SyncCoordinator(
                         isBootstrapEmptySync = isBootstrapEmptySync,
                         generation = generation,
                         loop = loop,
+                        scopedSyncProofOverride = scopedSyncProofOverride,
                     )
                 ) {
                     is WireRoundOutcome.Done -> {
@@ -1028,6 +1035,7 @@ internal class SyncCoordinator(
         isBootstrapEmptySync: Boolean,
         generation: ULong,
         loop: SyncLoopState,
+        scopedSyncProofOverride: Pair<String, String>? = null,
     ): WireRoundOutcome {
         val dedupHave = deduplicateHeldCopies(scopedHave.copies)
         val haveInScope = !omitHave && scopedHave.matches(
@@ -1075,11 +1083,29 @@ internal class SyncCoordinator(
             null
         }
 
+        val wireItems = batch.items.map { item ->
+            val payload = item.payload
+            if (payload is SyncItemPayload.Identify) {
+                val resolvedProof = resolveIdentifyItemProof(
+                    distinctId = payload.id,
+                    existingProof = payload.proof,
+                    scopedProofOverride = scopedSyncProofOverride,
+                )
+                if (resolvedProof != payload.proof) {
+                    item.copy(payload = payload.copy(proof = resolvedProof))
+                } else {
+                    item
+                }
+            } else {
+                item
+            }
+        }
+
         val request = SyncRequest(
             key = api.apiKey,
             install = batch.install.installId,
             personId = batch.install.initialDistinctId,
-            items = batch.items,
+            items = wireItems,
             open = effectiveOpen,
             have = wireHave,
             published = batch.state.publishedTag,
@@ -1090,7 +1116,10 @@ internal class SyncCoordinator(
 
         return try {
             startupMetrics?.markSyncStarted()
-            val syncIdentityProof = resolveIdentityProofForDistinctId(batch.targetDistinctId)
+            val syncIdentityProof = resolveIdentityProofForDistinctId(
+                targetDistinctId = batch.targetDistinctId,
+                scopedProofOverride = scopedSyncProofOverride,
+            )
             val response = api.sync(
                 request = request,
                 baseUrl = batch.state.home,
@@ -1904,6 +1933,441 @@ internal class SyncCoordinator(
         }
     }
 
+    /**
+     * Fetches authenticated customer-scoped custom data (`sdk_customer_read` ONLY) live from
+     * `GET /v1/custom-data` without local caching.
+     *
+     * - Flushes any pending `identify`/`reset` outbox mutation (or server/local identity desync)
+     *   through `/v1/sync` before calling `/v1/custom-data`, scoping any per-call [proofOverride]
+     *   to the pinned customer during that preflight sync without mutating stored proof state.
+     * - Runs the HTTP `GET` off the serialized mutation lane so a concurrent `reset()` or
+     *   `identify(otherUser)` never deadlocks, and revalidates coordinator/install/identity scope
+     *   on both success and failure before applying side effects (`410` tombstone, `421` regional
+     *   home persistence, or `410 preview_session_ended`).
+     */
+    suspend fun fetchCustomData(
+        filter: SdkCustomDataFilter? = null,
+        proofOverride: String? = null,
+        expectedDistinctId: String? = null,
+        isHostScopeCurrent: (suspend () -> Boolean)? = null,
+    ): SdkCustomerCustomData {
+        val validatedFilter = filter?.validateForRequest()
+        val normalizedOverrideProof = IdentityService.normalizeIdentityProof(proofOverride)
+        if (normalizedOverrideProof != null &&
+            ('\r' in normalizedOverrideProof || '\n' in normalizedOverrideProof || '\u0000' in normalizedOverrideProof)
+        ) {
+            throw SdkCustomDataException.InvalidIdentityProof(
+                "The supplied customer identity proof contains invalid characters.",
+            )
+        }
+
+        try {
+            ensureOperationAllowed()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: SyncCoordinatorError) {
+            throw mapSyncCoordinatorErrorToCustomDataException(error)
+        }
+
+        val entryGeneration = currentInstallGeneration()
+        val initialInstall = store.installState()
+        if (initialInstall.isTombstoned) {
+            throw SdkCustomDataException.InstallDeleted()
+        }
+        if (expectedDistinctId != null && initialInstall.currentDistinctId != expectedDistinctId) {
+            throw SdkCustomDataException.IdentityChanged()
+        }
+        val pinnedDistinctId = expectedDistinctId ?: initialInstall.currentDistinctId
+        val pinnedInstallId = initialInstall.installId
+        if (isHostScopeCurrent != null && !isHostScopeCurrent()) {
+            throw SdkCustomDataException.IdentityChanged()
+        }
+
+        val initialState = store.snapshot()
+        val hasPendingIdentity = store.hasPendingIdentityMutation()
+        val hasIdentityDesync = initialState.distinctId != null && initialState.distinctId != pinnedDistinctId
+        var ranPreflightSync = false
+        if (hasPendingIdentity || hasIdentityDesync) {
+            ranPreflightSync = true
+            val scopedOverride = normalizedOverrideProof?.let { pinnedDistinctId to it }
+            try {
+                runSerialized(entryGeneration = entryGeneration) {
+                    ensureOperationAllowed()
+                    val syncResult = runSyncLocked(
+                        open = currentIsForeground(),
+                        explicitHaveProvider = null,
+                        forceFullSync = false,
+                        emptyBootstrapOnly = false,
+                        generation = entryGeneration,
+                        scopedSyncProofOverride = scopedOverride,
+                    )
+                    if (syncResult.wasDeferred &&
+                        (store.hasPendingIdentityMutation() || syncResult.snapshot.distinctId != pinnedDistinctId)
+                    ) {
+                        runSyncLocked(
+                            open = false,
+                            explicitHaveProvider = null,
+                            forceFullSync = false,
+                            emptyBootstrapOnly = false,
+                            generation = entryGeneration,
+                            scopedSyncProofOverride = scopedOverride,
+                        )
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                currentCoroutineContext().ensureActive()
+                val hostChanged = isHostScopeCurrent != null && !isHostScopeCurrent()
+                if (hostChanged) {
+                    throw SdkCustomDataException.IdentityChanged()
+                }
+                val isTombstoneError = error is NuxieSyncApiError.Gone || error == SyncCoordinatorError.Tombstoned
+                if (!isTombstoneError) {
+                    val scopeFailure = runCatching {
+                        verifyCustomDataContextUnchanged(
+                            expectedGeneration = entryGeneration,
+                            expectedInstallId = pinnedInstallId,
+                            expectedDistinctId = pinnedDistinctId,
+                            requireNoPendingIdentity = false,
+                            requireAcknowledgedDistinctId = false,
+                            isHostScopeCurrent = null,
+                        )
+                    }.exceptionOrNull()
+                    if (scopeFailure != null) {
+                        throw when (scopeFailure) {
+                            is CancellationException -> scopeFailure
+                            is SdkCustomDataException -> scopeFailure
+                            else -> SdkCustomDataException.IdentityChanged()
+                        }
+                    }
+                }
+                throw mapCustomDataThrowable(error)
+            }
+        }
+
+        verifyCustomDataContextUnchanged(
+            expectedGeneration = entryGeneration,
+            expectedInstallId = pinnedInstallId,
+            expectedDistinctId = pinnedDistinctId,
+            requireNoPendingIdentity = true,
+            requireAcknowledgedDistinctId = ranPreflightSync,
+            isHostScopeCurrent = isHostScopeCurrent,
+        )
+
+        var currentBaseUrl: URL? = store.snapshot().home
+        var redirected = false
+
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            verifyCustomDataContextUnchanged(
+                expectedGeneration = entryGeneration,
+                expectedInstallId = pinnedInstallId,
+                expectedDistinctId = pinnedDistinctId,
+                requireNoPendingIdentity = true,
+                requireAcknowledgedDistinctId = ranPreflightSync,
+                isHostScopeCurrent = isHostScopeCurrent,
+            )
+
+            val proofHeader = if (normalizedOverrideProof != null) {
+                IdentityProofOverride.Explicit(normalizedOverrideProof)
+            } else {
+                resolveIdentityProofForDistinctId(pinnedDistinctId)
+            }
+
+            try {
+                val data = api.fetchCustomData(
+                    install = pinnedInstallId,
+                    filter = validatedFilter,
+                    baseUrl = currentBaseUrl,
+                    identityProof = proofHeader,
+                )
+                verifyCustomDataContextUnchanged(
+                    expectedGeneration = entryGeneration,
+                    expectedInstallId = pinnedInstallId,
+                    expectedDistinctId = pinnedDistinctId,
+                    requireNoPendingIdentity = true,
+                    requireAcknowledgedDistinctId = ranPreflightSync,
+                    isHostScopeCurrent = isHostScopeCurrent,
+                )
+                return data
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                currentCoroutineContext().ensureActive()
+                // Revalidate captured coordinator, install, and identity BEFORE applying any
+                // side effects (tombstone, regional home move, preview session ended) or
+                // surfacing the underlying error.
+                val scopeFailure = runCatching {
+                    verifyCustomDataContextUnchanged(
+                        expectedGeneration = entryGeneration,
+                        expectedInstallId = pinnedInstallId,
+                        expectedDistinctId = pinnedDistinctId,
+                        requireNoPendingIdentity = true,
+                        requireAcknowledgedDistinctId = ranPreflightSync,
+                        isHostScopeCurrent = isHostScopeCurrent,
+                    )
+                }.exceptionOrNull()
+                if (scopeFailure != null) {
+                    throw when (scopeFailure) {
+                        is CancellationException -> scopeFailure
+                        is SdkCustomDataException -> scopeFailure
+                        else -> SdkCustomDataException.IdentityChanged()
+                    }
+                }
+
+                when (error) {
+                    is SdkCustomDataException.InstallDeleted -> {
+                        val goneFailure = runCatching {
+                            runSerialized(entryGeneration = entryGeneration) {
+                                val liveInstall = store.installState()
+                                if (liveInstall.installId == pinnedInstallId) {
+                                    handleGoneLocked(installId = pinnedInstallId, generation = entryGeneration)
+                                }
+                            }
+                        }.exceptionOrNull()
+                        if (goneFailure is CancellationException) throw goneFailure
+                        if (goneFailure == SyncCoordinatorError.InstallResetInFlight ||
+                            goneFailure == SyncCoordinatorError.IdentityChangedInFlight
+                        ) {
+                            throw SdkCustomDataException.IdentityChanged()
+                        }
+                        throw error
+                    }
+                    is NuxieSyncApiError.Gone -> {
+                        val goneFailure = runCatching {
+                            runSerialized(entryGeneration = entryGeneration) {
+                                val liveInstall = store.installState()
+                                if (liveInstall.installId == pinnedInstallId) {
+                                    handleGoneLocked(installId = pinnedInstallId, generation = entryGeneration)
+                                }
+                            }
+                        }.exceptionOrNull()
+                        if (goneFailure is CancellationException) throw goneFailure
+                        if (goneFailure == SyncCoordinatorError.InstallResetInFlight ||
+                            goneFailure == SyncCoordinatorError.IdentityChangedInFlight
+                        ) {
+                            throw SdkCustomDataException.IdentityChanged()
+                        }
+                        throw SdkCustomDataException.InstallDeleted(error.detail)
+                    }
+                    is NuxieSyncApiError.PreviewSessionEnded -> {
+                        handlePreviewSessionEnded(error)
+                        throw SdkCustomDataException.HttpError(
+                            statusCode = 410,
+                            message = error.detail,
+                            errorCode = "preview_session_ended",
+                        )
+                    }
+                    is SdkCustomDataException.RegionMoved -> {
+                        val validatedHome = SyncEndpoints.validatedOrigin(error.home)
+                        if (validatedHome == null) {
+                            throw error
+                        }
+                        val activeOrigin = currentBaseUrl ?: api.baseUrl
+                        val activeNormalized = SyncEndpoints.validatedOrigin(activeOrigin.toExternalForm())
+                            ?.toExternalForm()
+                            ?: activeOrigin.toExternalForm().trimEnd('/')
+                        val targetNormalized = validatedHome.toExternalForm().trimEnd('/')
+                        runCatching {
+                            runSerialized(entryGeneration = entryGeneration) {
+                                withContext(NonCancellable) {
+                                    checkGeneration(entryGeneration)
+                                    val liveInstall = store.installState()
+                                    if (liveInstall.installId == pinnedInstallId &&
+                                        liveInstall.currentDistinctId == pinnedDistinctId
+                                    ) {
+                                        val updated = store.setHome(validatedHome, installId = pinnedInstallId)
+                                        if (updated.didChange) {
+                                            publish(updated.snapshot)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (!redirected && targetNormalized != activeNormalized) {
+                            redirected = true
+                            currentBaseUrl = validatedHome
+                            continue
+                        }
+                        throw error
+                    }
+                    else -> throw mapCustomDataThrowable(error)
+                }
+            }
+        }
+    }
+
+    private suspend fun verifyCustomDataContextUnchanged(
+        expectedGeneration: ULong,
+        expectedInstallId: UUID,
+        expectedDistinctId: String,
+        requireNoPendingIdentity: Boolean,
+        requireAcknowledgedDistinctId: Boolean,
+        isHostScopeCurrent: (suspend () -> Boolean)?,
+    ) {
+        currentCoroutineContext().ensureActive()
+        val isClosed: Boolean
+        val resetting: Boolean
+        val tombstoned: Boolean
+        val pendingTombstoneId: UUID?
+        val currentGen: ULong
+        synchronized(stateLock) {
+            isClosed = closed
+            resetting = activeResetCount > 0
+            tombstoned = locallyTombstoned
+            pendingTombstoneId = pendingTombstoneInstallId
+            currentGen = installGeneration
+        }
+        if (isClosed || resetting) {
+            throw SdkCustomDataException.IdentityChanged()
+        }
+        if (tombstoned) {
+            reconcilePendingTombstoneIfNeeded()
+            val tombstonedInstall = pendingTombstoneId ?: store.installState().installId
+            if (tombstonedInstall == expectedInstallId) {
+                throw SdkCustomDataException.InstallDeleted()
+            }
+            throw SdkCustomDataException.IdentityChanged()
+        }
+        if (currentGen != expectedGeneration) {
+            throw SdkCustomDataException.IdentityChanged()
+        }
+        if (isHostScopeCurrent != null && !isHostScopeCurrent()) {
+            throw SdkCustomDataException.IdentityChanged()
+        }
+        val currentInstall = store.installState()
+        if (currentInstall.isTombstoned) {
+            if (currentInstall.installId == expectedInstallId) {
+                throw SdkCustomDataException.InstallDeleted()
+            }
+            throw SdkCustomDataException.IdentityChanged()
+        }
+        if (currentInstall.installId != expectedInstallId ||
+            currentInstall.currentDistinctId != expectedDistinctId
+        ) {
+            throw SdkCustomDataException.IdentityChanged()
+        }
+        if (requireNoPendingIdentity && store.hasPendingIdentityMutation()) {
+            throw SdkCustomDataException.IdentityChanged()
+        }
+        val currentState = store.snapshot()
+        if (currentState.distinctId != null && currentState.distinctId != expectedDistinctId) {
+            throw SdkCustomDataException.IdentityChanged()
+        }
+        if (requireAcknowledgedDistinctId && currentState.distinctId != expectedDistinctId) {
+            throw SdkCustomDataException.IdentityChanged()
+        }
+    }
+
+    private fun mapCustomDataThrowable(error: Throwable): SdkCustomDataException = when (error) {
+        is SdkCustomDataException -> error
+        is SyncCoordinatorError -> mapSyncCoordinatorErrorToCustomDataException(error)
+        is NuxieSyncApiError -> mapSyncApiErrorToCustomDataException(error)
+        else -> SdkCustomDataException.NetworkError(
+            error.message ?: error.javaClass.simpleName,
+            cause = error,
+        )
+    }
+
+    private fun mapSyncCoordinatorErrorToCustomDataException(
+        error: SyncCoordinatorError,
+    ): SdkCustomDataException = when (error) {
+        SyncCoordinatorError.Tombstoned -> SdkCustomDataException.InstallDeleted()
+        SyncCoordinatorError.InstallResetInFlight,
+        SyncCoordinatorError.IdentityChangedInFlight,
+        -> SdkCustomDataException.IdentityChanged()
+    }
+
+    private fun mapSyncApiErrorToCustomDataException(
+        error: NuxieSyncApiError,
+    ): SdkCustomDataException = when (error) {
+        is NuxieSyncApiError.BadRequest -> SdkCustomDataException.BadRequest(error.detail)
+        is NuxieSyncApiError.SignedInCustomerRequired ->
+            SdkCustomDataException.SignedInCustomerRequired(error.detail)
+        is NuxieSyncApiError.IdentityProofRequired ->
+            SdkCustomDataException.IdentityProofRequired(error.detail)
+        is NuxieSyncApiError.InvalidIdentityProof ->
+            SdkCustomDataException.InvalidIdentityProof(error.detail)
+        is NuxieSyncApiError.CustomDataAccessDenied ->
+            SdkCustomDataException.AccessDenied(error.detail)
+        is NuxieSyncApiError.Unauthorized -> SdkCustomDataException.HttpError(
+            statusCode = 401,
+            message = error.detail,
+        )
+        is NuxieSyncApiError.PreviewOverrideDisabled -> SdkCustomDataException.HttpError(
+            statusCode = 403,
+            message = error.detail,
+            errorCode = "preview_override_disabled",
+        )
+        is NuxieSyncApiError.NotFound -> SdkCustomDataException.HttpError(
+            statusCode = 404,
+            message = error.detail,
+        )
+        is NuxieSyncApiError.DraftBuildRequired -> SdkCustomDataException.HttpError(
+            statusCode = 409,
+            message = error.detail,
+            errorCode = "draft_build_required",
+        )
+        is NuxieSyncApiError.SyncGap -> SdkCustomDataException.HttpError(
+            statusCode = 409,
+            message = error.detail,
+        )
+        is NuxieSyncApiError.SyncFirstRequired -> SdkCustomDataException.HttpError(
+            statusCode = 409,
+            message = error.detail,
+        )
+        is NuxieSyncApiError.Conflict -> SdkCustomDataException.HttpError(
+            statusCode = 409,
+            message = error.detail,
+        )
+        is NuxieSyncApiError.PreviewSessionEnded -> SdkCustomDataException.HttpError(
+            statusCode = 410,
+            message = error.detail,
+            errorCode = "preview_session_ended",
+        )
+        is NuxieSyncApiError.Gone -> SdkCustomDataException.InstallDeleted(error.detail)
+        is NuxieSyncApiError.PayloadTooLarge -> SdkCustomDataException.HttpError(
+            statusCode = 413,
+            message = error.detail,
+        )
+        is NuxieSyncApiError.Moved -> SdkCustomDataException.RegionMoved(
+            region = error.region,
+            home = error.home.toExternalForm(),
+            message = error.detail,
+        )
+        is NuxieSyncApiError.RateLimited -> SdkCustomDataException.HttpError(
+            statusCode = 429,
+            message = error.detail,
+            retryAfterSeconds = millisToCeilSeconds(error.retryAfterMillis),
+        )
+        is NuxieSyncApiError.DraftSnapshotUnavailable -> SdkCustomDataException.DraftSnapshotUnavailable(
+            retryAfterSeconds = millisToCeilSeconds(error.retryAfterMillis),
+            message = error.detail,
+        )
+        is NuxieSyncApiError.ServiceUnavailable -> SdkCustomDataException.HttpError(
+            statusCode = 503,
+            message = error.detail,
+            retryAfterSeconds = millisToCeilSeconds(error.retryAfterMillis),
+        )
+        is NuxieSyncApiError.HttpError -> SdkCustomDataException.HttpError(
+            statusCode = error.statusCode,
+            message = error.detail,
+            retryAfterSeconds = millisToCeilSeconds(error.retryAfterMillis),
+        )
+        NuxieSyncApiError.InvalidUrl,
+        NuxieSyncApiError.InvalidResponse,
+        NuxieSyncApiError.Timeout,
+        is NuxieSyncApiError.DecodingError,
+        is NuxieSyncApiError.TransportError,
+        -> SdkCustomDataException.NetworkError(error.message, cause = error)
+    }
+
+    private fun millisToCeilSeconds(millis: Long?): Long? {
+        if (millis == null) return null
+        return if (millis <= 0L) 0L else (millis + 999L) / 1_000L
+    }
+
     // MARK: - Foreground Presence (`GET /v1/wait` + 30s `still_open` Heartbeat)
 
     fun startForeground() {
@@ -2485,7 +2949,13 @@ internal class SyncCoordinator(
         }
     }
 
-    private fun resolveIdentityProofForDistinctId(targetDistinctId: String?): IdentityProofOverride {
+    private fun resolveIdentityProofForDistinctId(
+        targetDistinctId: String?,
+        scopedProofOverride: Pair<String, String>? = null,
+    ): IdentityProofOverride {
+        if (scopedProofOverride != null && targetDistinctId != null && scopedProofOverride.first == targetDistinctId) {
+            return IdentityProofOverride.Explicit(scopedProofOverride.second)
+        }
         val provider = identityProofProvider ?: return IdentityProofOverride.UseDefault
         val (activeDistinctId, activeProof) = provider()
         if (targetDistinctId == null || targetDistinctId != activeDistinctId) {
@@ -2496,6 +2966,23 @@ internal class SyncCoordinator(
         } else {
             IdentityProofOverride.Suppress
         }
+    }
+
+    private fun resolveIdentifyItemProof(
+        distinctId: String,
+        existingProof: String?,
+        scopedProofOverride: Pair<String, String>?,
+    ): String? {
+        if (scopedProofOverride != null && scopedProofOverride.first == distinctId) {
+            return scopedProofOverride.second
+        }
+        existingProof?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        val provider = identityProofProvider ?: return null
+        val (activeDistinctId, activeProof) = provider()
+        if (activeDistinctId == distinctId) {
+            return activeProof?.trim()?.takeIf { it.isNotEmpty() }
+        }
+        return null
     }
 
     private fun currentInstallGeneration(): ULong = synchronized(stateLock) { installGeneration }

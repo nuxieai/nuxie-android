@@ -1619,6 +1619,42 @@ internal class WebFunnelService(
                 isRetryable = false,
                 cause = error,
             )
+            is NuxieSyncApiError.SignedInCustomerRequired -> WebFunnelException(
+                code = "signed_in_customer_required",
+                message = error.detail,
+                statusCode = 401,
+                isRetryable = false,
+                cause = error,
+            )
+            is NuxieSyncApiError.IdentityProofRequired -> WebFunnelException(
+                code = "identity_proof_required",
+                message = error.detail,
+                statusCode = 401,
+                isRetryable = false,
+                cause = error,
+            )
+            is NuxieSyncApiError.InvalidIdentityProof -> WebFunnelException(
+                code = "invalid_identity_proof",
+                message = error.detail,
+                statusCode = 401,
+                isRetryable = false,
+                cause = error,
+            )
+            is NuxieSyncApiError.CustomDataAccessDenied -> WebFunnelException(
+                code = "sdk_custom_record_access_denied",
+                message = error.detail,
+                statusCode = 403,
+                isRetryable = false,
+                cause = error,
+            )
+            is NuxieSyncApiError.DraftSnapshotUnavailable -> WebFunnelException(
+                code = "draft_snapshot_sdk_custom_data_unavailable",
+                message = error.detail,
+                statusCode = 503,
+                retryAfterMillis = error.retryAfterMillis,
+                isRetryable = true,
+                cause = error,
+            )
             is NuxieSyncApiError.BadRequest -> WebFunnelException(
                 code = "bad_request",
                 message = error.detail,

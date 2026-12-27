@@ -217,8 +217,20 @@ internal class NuxieCore(
     private val preparationStarted = AtomicBoolean(false)
     private val preparationCompletion = CompletableDeferred<Result<Unit>>()
     private val nuxAdmissionCounter = AtomicLong(0L)
-    private val identityMutationOrderCounter = AtomicLong(0L)
+    internal val identityAdmissionLock = Any()
+    internal var latestQueuedIdentitySlot: QueuedIdentitySlot? = null
     private val facadeClosed = AtomicBoolean(false)
+
+    internal class QueuedIdentitySlot(
+        val distinctId: String,
+        var proof: String? = null,
+        var hasProofOverride: Boolean = false,
+        val isReset: Boolean = false,
+        var postResetProof: String? = null,
+        var started: Boolean = false,
+        var proofUpdatedAfterStart: Boolean = false,
+        var applied: Boolean = false,
+    )
 
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default).also { construction?.scope = it }
     val producerScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
@@ -368,9 +380,11 @@ internal class NuxieCore(
         identityProofProvider = identity::distinctIdAndIdentityProof,
     ).also { coordinator -> construction?.onFailure { coordinator.close() } }
 
-    private var previewSyncCoordinator: SyncCoordinator? = previewSyncStore?.let { store ->
-        createPreviewSyncCoordinator(store).also { coordinator ->
-            construction?.onFailure { coordinator.close() }
+    private var previewSyncCoordinator: SyncCoordinator? = persistedPreview?.let { persisted ->
+        previewSyncStore?.let { store ->
+            createPreviewSyncCoordinator(persisted.session, store).also { coordinator ->
+                construction?.onFailure { coordinator.close() }
+            }
         }
     }
 
@@ -729,14 +743,12 @@ internal class NuxieCore(
 
     fun nextNuxAdmission(): Long = nuxAdmissionCounter.incrementAndGet()
 
-    fun nextIdentityMutationOrder(): Long = identityMutationOrderCounter.incrementAndGet()
-
     // MARK: - Custom Data (`W51`)
 
     fun getPublishedCustomData(): SdkPublicCustomData? {
         val snapshot = activeSyncStore.snapshotSync()
         if (snapshot.isTombstoned) return null
-        return snapshot.published?.sdkCustomData
+        return snapshot.published?.sdkCustomData?.frozen()
     }
 
     fun getPublicCustomRecords(filter: SdkCustomDataFilter? = null): List<SdkExposedCustomRecord> =
@@ -761,48 +773,33 @@ internal class NuxieCore(
 
         awaitPendingIdentityTransitions()
 
-        val (capturedScope, activeProof) = identity.captureScopeAndIdentityProof()
         val capturedCoordinator = activeSyncCoordinator
-        val capturedInstall = capturedCoordinator.installState()
-        if (capturedInstall.isTombstoned || !capturedCoordinator.isInstallLiveSync(capturedInstall.installId)) {
-            throw SdkCustomDataException.InstallDeleted()
-        }
-        val capturedState = capturedCoordinator.currentState()
-        if (!identity.isCurrentScope(capturedScope) || activeSyncCoordinator !== capturedCoordinator) {
+        val capturedScope = identity.captureScope()
+        if (activeSyncCoordinator !== capturedCoordinator) {
             throw SdkCustomDataException.IdentityChanged()
         }
-        val effectiveProof = explicitProof ?: activeProof
-        val proofOverride = if (effectiveProof != null) {
-            IdentityProofOverride.Explicit(effectiveProof)
-        } else {
-            IdentityProofOverride.Suppress
+
+        val isScopeStillCurrent: suspend () -> Boolean = {
+            awaitPendingIdentityTransitions()
+            identity.isCurrentScope(capturedScope) && activeSyncCoordinator === capturedCoordinator
         }
 
-        val response = try {
-            syncApi.fetchCustomData(
-                install = capturedInstall.installId,
+        return try {
+            capturedCoordinator.fetchCustomData(
                 filter = validatedFilter,
-                baseUrl = capturedState.home,
-                identityProof = proofOverride,
+                proofOverride = explicitProof,
+                expectedDistinctId = capturedScope.distinctId,
+                isHostScopeCurrent = isScopeStillCurrent,
             )
-        } catch (ended: NuxieSyncApiError.PreviewSessionEnded) {
-            handlePreviewSessionEnded(ended.reason, ended.rawReason)
-            throw SdkCustomDataException.HttpError(
-                statusCode = 410,
-                message = ended.detail,
-                errorCode = "preview_session_ended",
-            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            currentCoroutineContext().ensureActive()
+            if (!isScopeStillCurrent()) {
+                throw SdkCustomDataException.IdentityChanged()
+            }
+            throw error
         }
-
-        currentCoroutineContext().ensureActive()
-        awaitPendingIdentityTransitions()
-        val stillSameIdentity = identity.isCurrentScope(capturedScope) &&
-            activeSyncCoordinator === capturedCoordinator &&
-            capturedCoordinator.isInstallLiveSync(capturedInstall.installId)
-        if (!stillSameIdentity) {
-            throw SdkCustomDataException.IdentityChanged()
-        }
-        return response
     }
 
     // MARK: - Startup
@@ -1179,7 +1176,10 @@ internal class NuxieCore(
         defaultPublicationEnvironment = defaultPublicationEnv,
     )
 
-    private fun createPreviewSyncCoordinator(store: SyncStore): SyncCoordinator = SyncCoordinator(
+    private fun createPreviewSyncCoordinator(
+        session: PreviewSession,
+        store: SyncStore,
+    ): SyncCoordinator = SyncCoordinator(
         api = syncApi,
         store = store,
         config = syncCoordinatorConfig,
@@ -1187,7 +1187,14 @@ internal class NuxieCore(
         startupMetrics = startupMetrics,
         previewPushSeqProvider = ::currentPreviewPushSeq,
         onPreviewCommandMetadata = ::handlePreviewCommandMetadata,
-        onPreviewSessionEnded = ::handlePreviewSessionEnded,
+        onPreviewSessionEnded = { reason, rawReason ->
+            handlePreviewSessionEnded(
+                reason = reason,
+                rawReason = rawReason,
+                expectedSessionId = session.sessionId,
+                expectedStateGeneration = session.stateGeneration,
+            )
+        },
         identityProofProvider = identity::distinctIdAndIdentityProof,
     )
 
@@ -1701,10 +1708,12 @@ internal class NuxieCore(
 
             val baseInstall = baseSyncStore.installStateSync()
             val baseSnap = baseSyncStore.snapshotSync()
-            val idSnap = identity.applyPlaneSwitch(
-                initialDistinctId = baseInstall.initialDistinctId,
-                currentDistinctId = baseInstall.currentDistinctId,
-            )
+            val idSnap = synchronized(identityAdmissionLock) {
+                identity.applyPlaneSwitch(
+                    initialDistinctId = baseInstall.initialDistinctId,
+                    currentDistinctId = baseInstall.currentDistinctId,
+                )
+            }
             webFunnel.handleIdentityChanged()
             webFunnel.rebindSyncCoordinator(baseSyncCoordinator)
             features.rebind(
@@ -1742,7 +1751,7 @@ internal class NuxieCore(
         previewSyncStore = null
 
         val newStore = createPreviewSyncStore(record.session, installId = installId)
-        val newCoordinator = createPreviewSyncCoordinator(newStore)
+        val newCoordinator = createPreviewSyncCoordinator(record.session, newStore)
 
         runFacadeOperation {
             baseSyncCoordinator.stopForeground()
@@ -1778,10 +1787,12 @@ internal class NuxieCore(
 
             val previewInstall = newStore.installStateSync()
             val previewSnap = newStore.snapshotSync()
-            val idSnap = identity.applyPlaneSwitch(
-                initialDistinctId = previewInstall.initialDistinctId,
-                currentDistinctId = previewInstall.currentDistinctId,
-            )
+            val idSnap = synchronized(identityAdmissionLock) {
+                identity.applyPlaneSwitch(
+                    initialDistinctId = previewInstall.initialDistinctId,
+                    currentDistinctId = previewInstall.currentDistinctId,
+                )
+            }
             webFunnel.handleIdentityChanged()
             webFunnel.rebindSyncCoordinator(newCoordinator)
             features.rebind(
@@ -1970,11 +1981,19 @@ internal class NuxieCore(
     internal fun handlePreviewSessionEnded(
         reason: PreviewSessionEndedReason,
         rawReason: String?,
+        expectedSessionId: String? = null,
+        expectedStateGeneration: Int? = null,
     ) {
         val endedState: PreviewSessionState.Ended = synchronized(previewLock) {
             val current = persistedPreview
             val effectiveRaw = rawReason?.trim()?.takeIf { it.isNotEmpty() } ?: reason.wireValue
             if (current == null) {
+                return
+            }
+            if (expectedSessionId != null && current.session.sessionId != expectedSessionId) {
+                return
+            }
+            if (expectedStateGeneration != null && current.session.stateGeneration != expectedStateGeneration) {
                 return
             }
             if (current.endedReason != null) {

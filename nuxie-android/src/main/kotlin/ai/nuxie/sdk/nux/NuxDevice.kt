@@ -3529,6 +3529,7 @@ internal class NuxDevice(
             val retryAfter = when (error) {
                 is NuxieSyncApiError.RateLimited -> error.retryAfterMillis
                 is NuxieSyncApiError.ServiceUnavailable -> error.retryAfterMillis
+                is NuxieSyncApiError.DraftSnapshotUnavailable -> error.retryAfterMillis
                 else -> null
             }
             DeviceCallAttemptResult(
@@ -3565,6 +3566,16 @@ internal class NuxDevice(
             refusal.refuse("unauthorized")
             NuxServerCallReply.Refused("unauthorized")
         }
+        is NuxieSyncApiError.SignedInCustomerRequired ->
+            NuxServerCallReply.Faulted("signed_in_customer_required: ${error.detail}")
+        is NuxieSyncApiError.IdentityProofRequired ->
+            NuxServerCallReply.Later("identity_proof_required: ${error.detail}")
+        is NuxieSyncApiError.InvalidIdentityProof ->
+            NuxServerCallReply.Later("invalid_identity_proof: ${error.detail}")
+        is NuxieSyncApiError.CustomDataAccessDenied ->
+            NuxServerCallReply.Faulted("sdk_custom_record_access_denied: ${error.detail}")
+        is NuxieSyncApiError.DraftSnapshotUnavailable ->
+            NuxServerCallReply.Later("draft_snapshot_unavailable: ${error.detail}")
         is NuxieSyncApiError.Gone -> {
             refusal.refuse("gone")
             NuxServerCallReply.Refused("gone")
