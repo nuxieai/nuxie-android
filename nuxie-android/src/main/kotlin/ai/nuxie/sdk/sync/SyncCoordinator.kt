@@ -836,6 +836,7 @@ internal class SyncCoordinator(
         generation: ULong,
         expectedForegroundGeneration: ULong? = null,
         scopedSyncProofOverride: Pair<String, String>? = null,
+        preflightScopeCheck: (() -> Boolean)? = null,
     ): SyncRunResult {
         val loop = SyncLoopState(batchLimit = maxOf(1, config.maxSyncBatchSize))
         var attemptedBootstrapPublished = false
@@ -844,6 +845,9 @@ internal class SyncCoordinator(
         while (true) {
             currentCoroutineContext().ensureActive()
             checkGeneration(generation)
+            if (preflightScopeCheck != null && !preflightScopeCheck()) {
+                throw SyncCoordinatorError.IdentityChangedInFlight
+            }
             if (expectedForegroundGeneration != null && expectedForegroundGeneration != currentForegroundGeneration()) {
                 throw CancellationException("Foreground generation changed during sync")
             }
@@ -895,6 +899,9 @@ internal class SyncCoordinator(
                 }
                 currentCoroutineContext().ensureActive()
                 checkGeneration(generation)
+                if (preflightScopeCheck != null && !preflightScopeCheck()) {
+                    throw SyncCoordinatorError.IdentityChangedInFlight
+                }
                 if (expectedForegroundGeneration != null &&
                     expectedForegroundGeneration != currentForegroundGeneration()
                 ) {
@@ -944,6 +951,7 @@ internal class SyncCoordinator(
                         generation = generation,
                         loop = loop,
                         scopedSyncProofOverride = scopedSyncProofOverride,
+                        preflightScopeCheck = preflightScopeCheck,
                     )
                 ) {
                     is WireRoundOutcome.Done -> {
@@ -976,6 +984,9 @@ internal class SyncCoordinator(
                 }
                 currentCoroutineContext().ensureActive()
                 checkGeneration(generation)
+                if (preflightScopeCheck != null && !preflightScopeCheck()) {
+                    throw SyncCoordinatorError.IdentityChangedInFlight
+                }
                 if (expectedForegroundGeneration != null &&
                     expectedForegroundGeneration != currentForegroundGeneration()
                 ) {
@@ -1005,6 +1016,7 @@ internal class SyncCoordinator(
                         generation = generation,
                         loop = loop,
                         scopedSyncProofOverride = scopedSyncProofOverride,
+                        preflightScopeCheck = preflightScopeCheck,
                     )
                 ) {
                     is WireRoundOutcome.Done -> {
@@ -1036,6 +1048,7 @@ internal class SyncCoordinator(
         generation: ULong,
         loop: SyncLoopState,
         scopedSyncProofOverride: Pair<String, String>? = null,
+        preflightScopeCheck: (() -> Boolean)? = null,
     ): WireRoundOutcome {
         val dedupHave = deduplicateHeldCopies(scopedHave.copies)
         val haveInScope = !omitHave && scopedHave.matches(
@@ -1115,6 +1128,9 @@ internal class SyncCoordinator(
         )
 
         return try {
+            if (preflightScopeCheck != null && !preflightScopeCheck()) {
+                throw SyncCoordinatorError.IdentityChangedInFlight
+            }
             startupMetrics?.markSyncStarted()
             val syncIdentityProof = resolveIdentityProofForDistinctId(
                 targetDistinctId = batch.targetDistinctId,
@@ -1126,6 +1142,9 @@ internal class SyncCoordinator(
                 identityProof = syncIdentityProof,
             )
             checkGeneration(generation)
+            if (preflightScopeCheck != null && !preflightScopeCheck()) {
+                throw SyncCoordinatorError.IdentityChangedInFlight
+            }
             clearRetryNotBefore()
 
             // Once a response is ready to commit, execute SQLite commit + verified inline blob
@@ -1134,6 +1153,9 @@ internal class SyncCoordinator(
             // inlined plan/code blobs already on disk on Frame 0 before scheduling CDN fetches.
             val (applied, reconciled, publishedSnapshot) = withContext(NonCancellable) {
                 checkGeneration(generation)
+                if (preflightScopeCheck != null && !preflightScopeCheck()) {
+                    throw SyncCoordinatorError.IdentityChangedInFlight
+                }
                 val inlineBlobs = response.blobs
                 val blobHandler = if (!inlineBlobs.isNullOrEmpty()) currentInlineBlobHandler() else null
                 val ingestionFence = if (blobHandler != null && !inlineBlobs.isNullOrEmpty()) {
@@ -1209,6 +1231,9 @@ internal class SyncCoordinator(
             WireRoundOutcome.Done(publishedSnapshot)
         } catch (error: NuxieSyncApiError) {
             checkGeneration(generation)
+            if (preflightScopeCheck != null && !preflightScopeCheck()) {
+                throw SyncCoordinatorError.IdentityChangedInFlight
+            }
             recordRetryAfter(error)
             when (error) {
                 is NuxieSyncApiError.SyncGap -> {
@@ -1950,6 +1975,7 @@ internal class SyncCoordinator(
         proofOverride: String? = null,
         expectedDistinctId: String? = null,
         isHostScopeCurrent: (suspend () -> Boolean)? = null,
+        isHostScopeCurrentSync: (() -> Boolean)? = null,
     ): SdkCustomerCustomData {
         val validatedFilter = filter?.validateForRequest()
         val normalizedOverrideProof = IdentityService.normalizeIdentityProof(proofOverride)
@@ -1990,9 +2016,30 @@ internal class SyncCoordinator(
         if (hasPendingIdentity || hasIdentityDesync) {
             ranPreflightSync = true
             val scopedOverride = normalizedOverrideProof?.let { pinnedDistinctId to it }
+            val preflightFence: () -> Boolean = {
+                isHostScopeCurrentSync == null || isHostScopeCurrentSync()
+            }
             try {
                 runSerialized(entryGeneration = entryGeneration) {
                     ensureOperationAllowed()
+                    if (!preflightFence()) {
+                        throw SyncCoordinatorError.IdentityChangedInFlight
+                    }
+                    val liveInstall = store.installState()
+                    if (liveInstall.isTombstoned) {
+                        throw SyncCoordinatorError.Tombstoned
+                    }
+                    if (liveInstall.installId != pinnedInstallId ||
+                        liveInstall.currentDistinctId != pinnedDistinctId
+                    ) {
+                        throw SyncCoordinatorError.IdentityChangedInFlight
+                    }
+                    val liveState = store.snapshot()
+                    val stillNeedsPreflight = store.hasPendingIdentityMutation() ||
+                        liveState.distinctId != pinnedDistinctId
+                    if (!stillNeedsPreflight) {
+                        return@runSerialized
+                    }
                     val syncResult = runSyncLocked(
                         open = currentIsForeground(),
                         explicitHaveProvider = null,
@@ -2000,6 +2047,7 @@ internal class SyncCoordinator(
                         emptyBootstrapOnly = false,
                         generation = entryGeneration,
                         scopedSyncProofOverride = scopedOverride,
+                        preflightScopeCheck = preflightFence,
                     )
                     if (syncResult.wasDeferred &&
                         (store.hasPendingIdentityMutation() || syncResult.snapshot.distinctId != pinnedDistinctId)
@@ -2011,6 +2059,7 @@ internal class SyncCoordinator(
                             emptyBootstrapOnly = false,
                             generation = entryGeneration,
                             scopedSyncProofOverride = scopedOverride,
+                            preflightScopeCheck = preflightFence,
                         )
                     }
                 }
@@ -2030,7 +2079,8 @@ internal class SyncCoordinator(
                             expectedInstallId = pinnedInstallId,
                             expectedDistinctId = pinnedDistinctId,
                             requireNoPendingIdentity = false,
-                            requireAcknowledgedDistinctId = false,
+                            checkServerDistinctId = false,
+                            requireNonNullServerDistinctId = false,
                             isHostScopeCurrent = null,
                         )
                     }.exceptionOrNull()
@@ -2051,7 +2101,8 @@ internal class SyncCoordinator(
             expectedInstallId = pinnedInstallId,
             expectedDistinctId = pinnedDistinctId,
             requireNoPendingIdentity = true,
-            requireAcknowledgedDistinctId = ranPreflightSync,
+            checkServerDistinctId = true,
+            requireNonNullServerDistinctId = ranPreflightSync,
             isHostScopeCurrent = isHostScopeCurrent,
         )
 
@@ -2065,7 +2116,8 @@ internal class SyncCoordinator(
                 expectedInstallId = pinnedInstallId,
                 expectedDistinctId = pinnedDistinctId,
                 requireNoPendingIdentity = true,
-                requireAcknowledgedDistinctId = ranPreflightSync,
+                checkServerDistinctId = true,
+                requireNonNullServerDistinctId = ranPreflightSync,
                 isHostScopeCurrent = isHostScopeCurrent,
             )
 
@@ -2087,7 +2139,8 @@ internal class SyncCoordinator(
                     expectedInstallId = pinnedInstallId,
                     expectedDistinctId = pinnedDistinctId,
                     requireNoPendingIdentity = true,
-                    requireAcknowledgedDistinctId = ranPreflightSync,
+                    checkServerDistinctId = true,
+                    requireNonNullServerDistinctId = ranPreflightSync,
                     isHostScopeCurrent = isHostScopeCurrent,
                 )
                 return data
@@ -2104,7 +2157,8 @@ internal class SyncCoordinator(
                         expectedInstallId = pinnedInstallId,
                         expectedDistinctId = pinnedDistinctId,
                         requireNoPendingIdentity = true,
-                        requireAcknowledgedDistinctId = ranPreflightSync,
+                        checkServerDistinctId = true,
+                        requireNonNullServerDistinctId = ranPreflightSync,
                         isHostScopeCurrent = isHostScopeCurrent,
                     )
                 }.exceptionOrNull()
@@ -2121,9 +2175,14 @@ internal class SyncCoordinator(
                         val goneFailure = runCatching {
                             runSerialized(entryGeneration = entryGeneration) {
                                 val liveInstall = store.installState()
-                                if (liveInstall.installId == pinnedInstallId) {
-                                    handleGoneLocked(installId = pinnedInstallId, generation = entryGeneration)
+                                val scopeValid = liveInstall.installId == pinnedInstallId &&
+                                    liveInstall.currentDistinctId == pinnedDistinctId &&
+                                    !store.hasPendingIdentityMutation() &&
+                                    (isHostScopeCurrentSync == null || isHostScopeCurrentSync())
+                                if (!scopeValid) {
+                                    throw SyncCoordinatorError.IdentityChangedInFlight
                                 }
+                                handleGoneLocked(installId = pinnedInstallId, generation = entryGeneration)
                             }
                         }.exceptionOrNull()
                         if (goneFailure is CancellationException) throw goneFailure
@@ -2138,9 +2197,14 @@ internal class SyncCoordinator(
                         val goneFailure = runCatching {
                             runSerialized(entryGeneration = entryGeneration) {
                                 val liveInstall = store.installState()
-                                if (liveInstall.installId == pinnedInstallId) {
-                                    handleGoneLocked(installId = pinnedInstallId, generation = entryGeneration)
+                                val scopeValid = liveInstall.installId == pinnedInstallId &&
+                                    liveInstall.currentDistinctId == pinnedDistinctId &&
+                                    !store.hasPendingIdentityMutation() &&
+                                    (isHostScopeCurrentSync == null || isHostScopeCurrentSync())
+                                if (!scopeValid) {
+                                    throw SyncCoordinatorError.IdentityChangedInFlight
                                 }
+                                handleGoneLocked(installId = pinnedInstallId, generation = entryGeneration)
                             }
                         }.exceptionOrNull()
                         if (goneFailure is CancellationException) throw goneFailure
@@ -2169,21 +2233,30 @@ internal class SyncCoordinator(
                             ?.toExternalForm()
                             ?: activeOrigin.toExternalForm().trimEnd('/')
                         val targetNormalized = validatedHome.toExternalForm().trimEnd('/')
-                        runCatching {
+                        val homeFailure = runCatching {
                             runSerialized(entryGeneration = entryGeneration) {
                                 withContext(NonCancellable) {
                                     checkGeneration(entryGeneration)
                                     val liveInstall = store.installState()
-                                    if (liveInstall.installId == pinnedInstallId &&
-                                        liveInstall.currentDistinctId == pinnedDistinctId
-                                    ) {
-                                        val updated = store.setHome(validatedHome, installId = pinnedInstallId)
-                                        if (updated.didChange) {
-                                            publish(updated.snapshot)
-                                        }
+                                    val scopeValid = liveInstall.installId == pinnedInstallId &&
+                                        liveInstall.currentDistinctId == pinnedDistinctId &&
+                                        !store.hasPendingIdentityMutation() &&
+                                        (isHostScopeCurrentSync == null || isHostScopeCurrentSync())
+                                    if (!scopeValid) {
+                                        throw SyncCoordinatorError.IdentityChangedInFlight
+                                    }
+                                    val updated = store.setHome(validatedHome, installId = pinnedInstallId)
+                                    if (updated.didChange) {
+                                        publish(updated.snapshot)
                                     }
                                 }
                             }
+                        }.exceptionOrNull()
+                        if (homeFailure is CancellationException) throw homeFailure
+                        if (homeFailure == SyncCoordinatorError.InstallResetInFlight ||
+                            homeFailure == SyncCoordinatorError.IdentityChangedInFlight
+                        ) {
+                            throw SdkCustomDataException.IdentityChanged()
                         }
                         if (!redirected && targetNormalized != activeNormalized) {
                             redirected = true
@@ -2203,7 +2276,8 @@ internal class SyncCoordinator(
         expectedInstallId: UUID,
         expectedDistinctId: String,
         requireNoPendingIdentity: Boolean,
-        requireAcknowledgedDistinctId: Boolean,
+        checkServerDistinctId: Boolean,
+        requireNonNullServerDistinctId: Boolean,
         isHostScopeCurrent: (suspend () -> Boolean)?,
     ) {
         currentCoroutineContext().ensureActive()
@@ -2251,12 +2325,14 @@ internal class SyncCoordinator(
         if (requireNoPendingIdentity && store.hasPendingIdentityMutation()) {
             throw SdkCustomDataException.IdentityChanged()
         }
-        val currentState = store.snapshot()
-        if (currentState.distinctId != null && currentState.distinctId != expectedDistinctId) {
-            throw SdkCustomDataException.IdentityChanged()
-        }
-        if (requireAcknowledgedDistinctId && currentState.distinctId != expectedDistinctId) {
-            throw SdkCustomDataException.IdentityChanged()
+        if (checkServerDistinctId) {
+            val currentState = store.snapshot()
+            if (currentState.distinctId != null && currentState.distinctId != expectedDistinctId) {
+                throw SdkCustomDataException.IdentityChanged()
+            }
+            if (requireNonNullServerDistinctId && currentState.distinctId != expectedDistinctId) {
+                throw SdkCustomDataException.IdentityChanged()
+            }
         }
     }
 

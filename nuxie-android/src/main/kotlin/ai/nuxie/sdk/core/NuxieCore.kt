@@ -359,6 +359,16 @@ internal class NuxieCore(
         identityProofProvider = identity::getIdentityProof,
     )
 
+    private val baseSyncApi: NuxieSyncApiClient = overrides.syncApi ?: NuxieSyncApi(
+        apiKey = apiKey,
+        baseUrl = apiEndpoint,
+        transport = transport,
+        nowMillis = nowMillis,
+        previewHeaderProvider = { PreviewHeaderState.None },
+        detectedUrlSchemesHeader = detectedUrlSchemesHeader,
+        identityProofProvider = identity::getIdentityProof,
+    )
+
     val webFunnelApi: WebFunnelApiClient = overrides.webFunnelApi ?: WebFunnelApi(
         apiKey = apiKey,
         baseUrl = webApiEndpoint,
@@ -371,7 +381,7 @@ internal class NuxieCore(
     )
 
     private val baseSyncCoordinator: SyncCoordinator = SyncCoordinator(
-        api = syncApi,
+        api = baseSyncApi,
         store = baseSyncStore,
         config = syncCoordinatorConfig,
         nowMillis = nowMillis,
@@ -775,13 +785,26 @@ internal class NuxieCore(
 
         val capturedCoordinator = activeSyncCoordinator
         val capturedScope = identity.captureScope()
-        if (activeSyncCoordinator !== capturedCoordinator) {
+        val capturedPreview = synchronized(previewLock) { persistedPreview }
+        val capturedPreviewSessionId = capturedPreview?.session?.sessionId
+        val capturedPreviewStateGen = capturedPreview?.session?.stateGeneration
+        val capturedIsPreviewPlane = capturedCoordinator !== baseSyncCoordinator
+        if (activeSyncCoordinator !== capturedCoordinator ||
+            (capturedPreview != null) != capturedIsPreviewPlane
+        ) {
             throw SdkCustomDataException.IdentityChanged()
         }
 
+        val isScopeStillCurrentSync: () -> Boolean = {
+            val currentPreview = synchronized(previewLock) { persistedPreview }
+            identity.isCurrentScope(capturedScope) &&
+                activeSyncCoordinator === capturedCoordinator &&
+                currentPreview?.session?.sessionId == capturedPreviewSessionId &&
+                currentPreview?.session?.stateGeneration == capturedPreviewStateGen
+        }
         val isScopeStillCurrent: suspend () -> Boolean = {
             awaitPendingIdentityTransitions()
-            identity.isCurrentScope(capturedScope) && activeSyncCoordinator === capturedCoordinator
+            isScopeStillCurrentSync()
         }
 
         return try {
@@ -790,6 +813,7 @@ internal class NuxieCore(
                 proofOverride = explicitProof,
                 expectedDistinctId = capturedScope.distinctId,
                 isHostScopeCurrent = isScopeStillCurrent,
+                isHostScopeCurrentSync = isScopeStillCurrentSync,
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
