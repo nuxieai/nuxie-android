@@ -1,8 +1,9 @@
 # Changelog
 
-## 0.15.2
+## 0.16.0
 
 - **Breaking standalone bundle format change (`PRMP` v36 → v37, wire v7):** `NuxBundleManifest.MIN_SUPPORTED_PLAN_FORMAT` and `SUPPORTED_PLAN_FORMAT` enforce a strict `PRMP` v37 floor to match `nux-android-v0.18.0` (adding unified `needs` capabilities, `app.open` / `AppOpen`, and finite owed timed tasks `within <dur> [else <action>]`). Standalone `.nux` bundles built for `0.15.x` (`planFormat: 36`) or earlier pre-v37 plans are rejected by manifest and binary-header validation. Rebuild standalone bundles with a PRMP v37-compatible `nux` compiler (`0.18.0+`), re-sign signed bundles, and increment the bundle `version` when anti-rollback protection is enabled (since `NuxAntiRollbackStore` rejects modified manifests at the same version).
+- **SDK custom data (`sdk_public_read`, `GET /v1/custom-data`) and signed customer identity proofs:** adds cached public custom-data read APIs (`Nuxie.getPublishedCustomData`, `Nuxie.getPublicCustomRecords`, `Nuxie.getPublishedCustomTypeDefinitions` with `SdkCustomDataFilter`, `SdkPublicCustomData`, `SdkExposedCustomRecord`, and `SdkExposedCustomTypeDefinition`), authenticated no-store customer-scoped reads via `Nuxie.fetchCustomData` (`GET /v1/custom-data`, `SdkCustomerCustomData`, and `SdkCustomDataException`), and in-memory signed HMAC-SHA256 customer identity proof support via `Nuxie.identify(..., proof = ...)`, `Nuxie.setIdentityProof`, and `Nuxie.getIdentityProof`.
 
 Updates the embedded runtime to [nux-android-v0.18.0](https://github.com/nuxieai/nux/releases/tag/nux-android-v0.18.0).
 
