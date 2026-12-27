@@ -6,6 +6,7 @@ import ai.nuxie.sdk.NuxieConfiguration
 import ai.nuxie.sdk.NuxiePreviewMode
 import ai.nuxie.sdk.core.NuxieCore
 import ai.nuxie.sdk.network.HttpTransport
+import ai.nuxie.sdk.preview.PreviewHeaders
 import ai.nuxie.sdk.preview.PreviewSessionState
 import ai.nuxie.sdk.sync.NuxieSyncApi
 import ai.nuxie.sdk.sync.SyncCoordinatorError
@@ -1211,5 +1212,294 @@ class NuxieCustomDataAndIdentityProofIntegrationTest {
 
         assertTrue("Expected 0.15.1 3-arg identify\$default ABI to be preserved; found $methods", legacyDefault in methods)
         assertTrue("Expected 4-arg proof identify\$default ABI to be present; found $methods", proofDefault in methods)
+    }
+
+    @Test
+    fun fetchCustomDataPreservesProofErrorOnFailedAccountSwitchPreflight() = runBlocking {
+        val storageDir = temporary.newFolder("preflight-proof-error-preserved")
+        val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+        val customDataCalls = AtomicInteger(0)
+        var syncRejectCode: String? = null
+
+        val transport = FakeTransport { request ->
+            when (request.url.path) {
+                "/v1/sync" -> {
+                    val code = syncRejectCode
+                    if (code != null) {
+                        HttpTransport.Response(401, """{"error":"$code"}""".encodeToByteArray())
+                    } else {
+                        val personId = FakeTransport.requestPersonId(request)
+                        val taken = FakeTransport.requestTaken(request)
+                        HttpTransport.Response(
+                            200,
+                            """{"taken":$taken,"now":"$nowIso","id":"$personId","heard":null,"revision":1}""".encodeToByteArray(),
+                        )
+                    }
+                }
+                "/v1/custom-data" -> {
+                    customDataCalls.incrementAndGet()
+                    HttpTransport.Response(
+                        200,
+                        """{"customerId":"cust_bob","definitions":[],"records":[]}""".encodeToByteArray(),
+                    )
+                }
+                else -> FakeTransport.defaultSyncResponse(request)
+            }
+        }
+
+        setupSdk(storageDir, transport)
+        // Acknowledge Alice first so cached server distinctId == "alice".
+        Nuxie.identify("alice", proof = aliceProof)
+        Nuxie.syncForTesting()
+
+        // Switch locally to Bob with an expired proof; preflight 401 invalid_identity_proof must NOT be masked as IdentityChanged.
+        syncRejectCode = "invalid_identity_proof"
+        Nuxie.identify("bob", proof = bobProof)
+        try {
+            Nuxie.fetchCustomData()
+            fail("Expected InvalidIdentityProof from failed account-switch preflight")
+        } catch (_: SdkCustomDataException.InvalidIdentityProof) {
+            // expected
+        }
+        assertEquals(0, customDataCalls.get())
+
+        // Same for identity_proof_required.
+        syncRejectCode = "identity_proof_required"
+        try {
+            Nuxie.fetchCustomData()
+            fail("Expected IdentityProofRequired from failed account-switch preflight")
+        } catch (_: SdkCustomDataException.IdentityProofRequired) {
+            // expected
+        }
+        assertEquals(0, customDataCalls.get())
+    }
+
+    @Test
+    fun fetchCustomDataSkipsRedundantPreflightSyncWhenInFlightIdentifySyncCompletes() = runBlocking {
+        val storageDir = temporary.newFolder("skip-redundant-preflight")
+        val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+        val bobSyncStarted = CountDownLatch(1)
+        val allowBobSyncToFinish = CountDownLatch(1)
+        val bobSyncCount = AtomicInteger(0)
+
+        val transport = FakeTransport { request ->
+            when (request.url.path) {
+                "/v1/sync" -> {
+                    val personId = FakeTransport.requestPersonId(request)
+                    val taken = FakeTransport.requestTaken(request)
+                    if (personId == "bob") {
+                        bobSyncCount.incrementAndGet()
+                        bobSyncStarted.countDown()
+                        assertTrue(allowBobSyncToFinish.await(5, TimeUnit.SECONDS))
+                    }
+                    HttpTransport.Response(
+                        200,
+                        """{"taken":$taken,"now":"$nowIso","id":"$personId","heard":null,"revision":2}""".encodeToByteArray(),
+                    )
+                }
+                "/v1/custom-data" -> HttpTransport.Response(
+                    200,
+                    """{"customerId":"cust_bob","definitions":[],"records":[]}""".encodeToByteArray(),
+                )
+                else -> FakeTransport.defaultSyncResponse(request)
+            }
+        }
+
+        setupSdk(storageDir, transport)
+        Nuxie.identify("alice", proof = aliceProof)
+        Nuxie.syncForTesting()
+
+        Nuxie.identify("bob", proof = bobProof)
+        val core = requireNotNull(Nuxie.core)
+        core.awaitPendingIdentityTransitions()
+
+        // Simulate background sync already running for Bob on the serial lane.
+        val backgroundSync = async(Dispatchers.Default) { core.syncCoordinator.sync() }
+        assertTrue(bobSyncStarted.await(5, TimeUnit.SECONDS))
+
+        // Start fetchCustomData while Bob's identify is still pending (background sync holds the lane).
+        val fetchJob = async(Dispatchers.Default) { Nuxie.fetchCustomData() }
+        delay(50)
+        allowBobSyncToFinish.countDown()
+
+        backgroundSync.await()
+        val data = fetchJob.await()
+        assertEquals("cust_bob", data.customerId)
+        assertEquals("Expected fetchCustomData to skip redundant second /v1/sync", 1, bobSyncCount.get())
+    }
+
+    @Test
+    fun fetchCustomData410RechecksIdentityAfterAcquiringSyncLaneBeforeTombstoning() = runBlocking {
+        val storageDir = temporary.newFolder("custom-data-410-lane-race")
+        val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+        val blockerSyncStarted = CountDownLatch(1)
+        val releaseBlockerSync = CountDownLatch(1)
+        val customDataReturned410 = CountDownLatch(1)
+        var blockNextSync = false
+
+        val transport = FakeTransport { request ->
+            when (request.url.path) {
+                "/v1/sync" -> {
+                    val personId = FakeTransport.requestPersonId(request)
+                    val taken = FakeTransport.requestTaken(request)
+                    if (blockNextSync) {
+                        blockNextSync = false
+                        blockerSyncStarted.countDown()
+                        assertTrue(releaseBlockerSync.await(5, TimeUnit.SECONDS))
+                    }
+                    HttpTransport.Response(
+                        200,
+                        """{"taken":$taken,"now":"$nowIso","id":"$personId","heard":null,"revision":2}""".encodeToByteArray(),
+                    )
+                }
+                "/v1/custom-data" -> {
+                    customDataReturned410.countDown()
+                    HttpTransport.Response(410, """{"error":"this install was deleted"}""".encodeToByteArray())
+                }
+                else -> FakeTransport.defaultSyncResponse(request)
+            }
+        }
+
+        setupSdk(storageDir, transport)
+        Nuxie.identify("alice", proof = aliceProof)
+        Nuxie.syncForTesting()
+
+        // Hold SyncCoordinator's serial lane with an in-flight sync so custom-data 410 passes its
+        // initial scope check and then waits to acquire the lane before committing the tombstone.
+        val core = requireNotNull(Nuxie.core)
+        blockNextSync = true
+        val laneBlocker = async(Dispatchers.Default) { core.syncCoordinator.sync() }
+        assertTrue(blockerSyncStarted.await(5, TimeUnit.SECONDS))
+
+        val fetchJob = async(Dispatchers.Default) { runCatching { Nuxie.fetchCustomData() } }
+        assertTrue(customDataReturned410.await(5, TimeUnit.SECONDS))
+        // Give fetchJob a moment to pass its pre-lane scope check and park waiting for the sync lane.
+        delay(50)
+
+        // Switch to Bob while fetchJob is waiting to acquire the lane for handleGoneLocked.
+        Nuxie.identify("bob", proof = bobProof)
+        core.awaitPendingIdentityTransitions()
+        releaseBlockerSync.countDown()
+
+        laneBlocker.await()
+        val error = fetchJob.await().exceptionOrNull()
+        assertTrue("Expected IdentityChanged rather than tombstoning Bob, got $error", error is SdkCustomDataException.IdentityChanged)
+
+        // Bob's install must remain live (NOT tombstoned by Alice's stale 410).
+        Nuxie.syncForTesting()
+        assertEquals("bob", Nuxie.distinctId)
+    }
+
+    @Test
+    fun fetchCustomDataPreflightSyncAbortsWithoutCrossPlaneRequestWhenPreviewActivated() = runBlocking {
+        val storageDir = temporary.newFolder("preflight-preview-plane-fence")
+        val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+        val expiresIso = SyncTimestamp.format(System.currentTimeMillis() + 3_600_000L)
+        val blockerSyncStarted = CountDownLatch(1)
+        val releaseBlockerSync = CountDownLatch(1)
+        val customDataCalls = AtomicInteger(0)
+        val crossPlaneSyncs = CopyOnWriteArrayList<HttpTransport.Request>()
+        var blockNextSync = false
+        var baseInstallIdWire: String? = null
+
+        val transport = FakeTransport { request ->
+            when (request.url.path) {
+                "/v1/preview/redeem" -> HttpTransport.Response(
+                    200,
+                    """
+                    {
+                      "session_token": "pst_preview_fence_1",
+                      "session_id": "ps_fence_1",
+                      "draft_id": "draft_1",
+                      "draft_name": "Draft 1",
+                      "draft_slug": "draft-1",
+                      "target_release_id": null,
+                      "pin_mode": "follow_head",
+                      "build_id": "build_1",
+                      "state_generation": 1,
+                      "clock_offset_secs": 0,
+                      "expires_at": "$expiresIso",
+                      "initial_experience_id": null,
+                      "last_pushed_experience_id": null,
+                      "push_seq": 0,
+                      "device_name": "Test Device"
+                    }
+                    """.trimIndent().encodeToByteArray(),
+                )
+                "/v1/sync" -> {
+                    val body = SyncJsonCodec.parseObject(request.body)
+                    val reqInstall = body["install"]?.jsonPrimitive?.content
+                    if (reqInstall == baseInstallIdWire && request.headers.containsKey(PreviewHeaders.SESSION)) {
+                        crossPlaneSyncs.add(request)
+                    }
+                    val personId = FakeTransport.requestPersonId(request)
+                    val taken = FakeTransport.requestTaken(request)
+                    if (blockNextSync) {
+                        blockNextSync = false
+                        blockerSyncStarted.countDown()
+                        assertTrue(releaseBlockerSync.await(5, TimeUnit.SECONDS))
+                    }
+                    HttpTransport.Response(
+                        200,
+                        """{"taken":$taken,"now":"$nowIso","id":"$personId","heard":null,"revision":2,"published":{"tag":"t1","experiences":[],"counted_events":[]}}"""
+                            .encodeToByteArray(),
+                    )
+                }
+                "/v1/custom-data" -> {
+                    customDataCalls.incrementAndGet()
+                    HttpTransport.Response(
+                        200,
+                        """{"customerId":"cust_bob","definitions":[],"records":[]}""".encodeToByteArray(),
+                    )
+                }
+                else -> FakeTransport.defaultSyncResponse(request)
+            }
+        }
+
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            transport = transport,
+            registerLifecycle = false,
+            disableDefaultNuxRunner = true,
+            billingClientFactory = InertBillingClientAdapter.factory,
+            debugBuild = true,
+        )
+        Nuxie.setup(
+            RuntimeEnvironment.getApplication(),
+            NuxieConfiguration("pk_test_preview_fence").apply {
+                logLevel = LogLevel.NONE
+                previewMode = NuxiePreviewMode.ENABLED
+                testingOverrides.apiEndpoint = URL("https://device.nuxie.test")
+                testingOverrides.customStoragePath = storageDir
+                testingOverrides.suppressBackgroundWork = true
+            },
+        )
+
+        val core = requireNotNull(Nuxie.core)
+        baseInstallIdWire = ai.nuxie.sdk.sync.SyncUuid.wire(core.syncCoordinator.installState().installId)
+        Nuxie.identify("alice", proof = aliceProof)
+        Nuxie.syncForTesting()
+
+        // Hold baseSyncCoordinator's serial lane with a slow production sync.
+        blockNextSync = true
+        val laneBlocker = async(Dispatchers.Default) { core.syncCoordinator.sync() }
+        assertTrue(blockerSyncStarted.await(5, TimeUnit.SECONDS))
+
+        // Switch locally to Bob (pending identify -> fetchCustomData requires preflight sync)
+        // and start fetchCustomData, which parks waiting for baseSyncCoordinator's lane.
+        Nuxie.identify("bob", proof = bobProof)
+        core.awaitPendingIdentityTransitions()
+        val fetchJob = async(Dispatchers.Default) { runCatching { Nuxie.fetchCustomData() } }
+        delay(50)
+
+        // Activate a preview session while the production preflight is waiting on the base lane.
+        val preview = Nuxie.startPreviewSession("bootstrap_fence_token")
+        assertEquals("ps_fence_1", preview.sessionId)
+        releaseBlockerSync.countDown()
+
+        laneBlocker.await()
+        val error = fetchJob.await().exceptionOrNull()
+        assertTrue("Expected IdentityChanged when preview session activated mid-preflight, got $error", error is SdkCustomDataException.IdentityChanged)
+        assertTrue("Production install must NEVER send /v1/sync with preview session header", crossPlaneSyncs.isEmpty())
+        assertEquals("Aborted preflight must NEVER issue GET /v1/custom-data", 0, customDataCalls.get())
     }
 }
