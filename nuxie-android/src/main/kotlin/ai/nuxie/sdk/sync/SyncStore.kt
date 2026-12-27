@@ -1906,9 +1906,28 @@ internal class SyncStore(
         commitCachedStateLocked(next, catalogReplaced = true, preserveReconciliation = false)
     }
 
-    suspend fun setHome(home: URL, installId: UUID): HomeUpdateResult = onWriter { db ->
+    suspend fun setHome(
+        home: URL,
+        installId: UUID,
+        expectedDistinctId: String? = null,
+        requireNoPendingIdentityMutation: Boolean = false,
+        beforeCommitCheck: (() -> Boolean)? = null,
+    ): HomeUpdateResult = onWriter { db ->
         val result = db.immediateTransaction {
-            assertActiveLocked(expectedInstallId = installId, expectedDistinctIds = null)
+            assertActiveLocked(
+                expectedInstallId = installId,
+                expectedDistinctIds = expectedDistinctId?.let(::listOf),
+            )
+            if (requireNoPendingIdentityMutation &&
+                db.queryExists(
+                    "SELECT 1 FROM outbox_log WHERE needs_sync = 1 AND kind IN ('identify', 'reset') LIMIT 1;",
+                )
+            ) {
+                throw SyncStoreError.IdentityMismatch
+            }
+            if (beforeCommitCheck != null && !beforeCommitCheck()) {
+                throw SyncStoreError.IdentityMismatch
+            }
             val changed = cachedState.home?.toExternalForm() != home.toExternalForm()
             val next = if (changed) {
                 val updated = cachedState.copy(
@@ -1953,10 +1972,28 @@ internal class SyncStore(
 
     // MARK: - Atomic 410 Gone & Install Reset
 
-    suspend fun markTombstoned(expectedInstallId: UUID? = null): SyncStateSnapshot? = onWriter { db ->
+    suspend fun markTombstoned(
+        expectedInstallId: UUID? = null,
+        expectedDistinctId: String? = null,
+        requireNoPendingIdentityMutation: Boolean = false,
+        beforeCommitCheck: (() -> Boolean)? = null,
+    ): SyncStateSnapshot? = onWriter { db ->
         val committed = db.immediateTransaction {
             if (expectedInstallId != null && cachedInstall.installId != expectedInstallId) {
                 return@immediateTransaction null
+            }
+            if (expectedDistinctId != null && cachedInstall.currentDistinctId != expectedDistinctId) {
+                throw SyncStoreError.IdentityMismatch
+            }
+            if (requireNoPendingIdentityMutation &&
+                db.queryExists(
+                    "SELECT 1 FROM outbox_log WHERE needs_sync = 1 AND kind IN ('identify', 'reset') LIMIT 1;",
+                )
+            ) {
+                throw SyncStoreError.IdentityMismatch
+            }
+            if (beforeCommitCheck != null && !beforeCommitCheck()) {
+                throw SyncStoreError.IdentityMismatch
             }
             db.execute("DELETE FROM outbox_log;")
             db.execute("DELETE FROM nux_report_dedup;")

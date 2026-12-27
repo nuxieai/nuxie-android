@@ -881,7 +881,7 @@ internal class SyncCoordinator(
                     requireEmptyEdgeBeforeDrainSensitive = requireEdgeDrain,
                 )
                 if (peek.needsPreSyncEdgeDrain) {
-                    if (!attemptPreSyncEdgeDrainLocked(generation = generation)) {
+                    if (!attemptPreSyncEdgeDrainLocked(generation = generation, preflightScopeCheck = preflightScopeCheck)) {
                         skippedEdgeDrainForOutage = true
                     }
                     continue
@@ -918,7 +918,7 @@ internal class SyncCoordinator(
                 val batch = when (prepareResult) {
                     is PrepareSyncBatchResult.Ready -> prepareResult.batch
                     PrepareSyncBatchResult.NeedsPreSyncEdgeDrain -> {
-                        if (!attemptPreSyncEdgeDrainLocked(generation = generation)) {
+                        if (!attemptPreSyncEdgeDrainLocked(generation = generation, preflightScopeCheck = preflightScopeCheck)) {
                             skippedEdgeDrainForOutage = true
                         }
                         continue
@@ -1274,7 +1274,15 @@ internal class SyncCoordinator(
                 is NuxieSyncApiError.Moved -> {
                     withContext(NonCancellable) {
                         checkGeneration(generation)
-                        val result = store.setHome(error.home, installId = batch.install.installId)
+                        val result = mapStoreError {
+                            store.setHome(
+                                home = error.home,
+                                installId = batch.install.installId,
+                                beforeCommitCheck = preflightScopeCheck?.let { check ->
+                                    { currentInstallGeneration() == generation && check() }
+                                },
+                            )
+                        }
                         if (result.didChange) {
                             publish(result.snapshot)
                         }
@@ -1288,7 +1296,15 @@ internal class SyncCoordinator(
                     }
                 }
                 is NuxieSyncApiError.Gone -> {
-                    handleGoneLocked(installId = batch.install.installId, generation = generation)
+                    if (preflightScopeCheck != null) {
+                        handleScopedGoneLocked(
+                            installId = batch.install.installId,
+                            generation = generation,
+                            scopeCheck = preflightScopeCheck,
+                        )
+                    } else {
+                        handleGoneLocked(installId = batch.install.installId, generation = generation)
+                    }
                     throw error
                 }
                 is NuxieSyncApiError.PreviewSessionEnded -> {
@@ -1346,8 +1362,17 @@ internal class SyncCoordinator(
         val needsSync: Boolean,
     )
 
-    private suspend fun drainEdgeEventsLocked(generation: ULong): EdgeDrainOutcome {
+    private suspend fun drainEdgeEventsLocked(
+        generation: ULong,
+        preflightScopeCheck: (() -> Boolean)? = null,
+    ): EdgeDrainOutcome {
+        fun checkPreflightScope() {
+            if (preflightScopeCheck != null && !preflightScopeCheck()) {
+                throw SyncCoordinatorError.IdentityChangedInFlight
+            }
+        }
         checkGeneration(generation)
+        checkPreflightScope()
         if (isLocallyTombstoned()) {
             reconcilePendingTombstoneIfNeeded()
             throw SyncCoordinatorError.Tombstoned
@@ -1358,6 +1383,7 @@ internal class SyncCoordinator(
         }
 
         if (eventsEndpointUnsupported || store.isSingleLaneFallbackActive()) {
+            checkPreflightScope()
             val promoted = store.promoteAllEdgeEventsToSync(installId = install.installId)
             eventsEndpointUnsupported = true
             val pendingSync = store.pendingSyncItemCount()
@@ -1374,8 +1400,10 @@ internal class SyncCoordinator(
         if (initialSnapshot.published == null && store.hasUnclassifiedEdgeEvents()) {
             var classifiedViaEdge = false
             try {
+                checkPreflightScope()
                 val fetched = api.fetchPublished(ifNoneMatch = null)
                 checkGeneration(generation)
+                checkPreflightScope()
                 if (fetched is SyncPublishedFetchResult.Modified) {
                     val (updated, didApply) = store.applyPublishedIfEmpty(
                         published = fetched.published,
@@ -1391,23 +1419,30 @@ internal class SyncCoordinator(
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (coordError: SyncCoordinatorError) {
+                throw coordError
             } catch (ended: NuxieSyncApiError.PreviewSessionEnded) {
+                checkPreflightScope()
                 handlePreviewSessionEnded(ended)
                 throw ended
             } catch (_: Throwable) {
                 // `GET /v1/published` is not install-scoped; never tombstone on its errors.
                 // Fall through to the install-scoped empty bootstrap `/v1/sync`.
                 checkGeneration(generation)
+                checkPreflightScope()
             }
 
             if (!classifiedViaEdge && store.snapshot().published == null) {
+                checkPreflightScope()
                 runSyncLocked(
                     open = false,
                     explicitHaveProvider = null,
                     forceFullSync = false,
                     emptyBootstrapOnly = true,
                     generation = generation,
+                    preflightScopeCheck = preflightScopeCheck,
                 )
+                checkPreflightScope()
                 val promoted = store.reconcileEdgeEventsWithPublished()
                 if (promoted > 0) {
                     publish(store.snapshot())
@@ -1421,6 +1456,7 @@ internal class SyncCoordinator(
         while (true) {
             currentCoroutineContext().ensureActive()
             checkGeneration(generation)
+            checkPreflightScope()
             val pending = store.pendingEdgeEvents(
                 limit = batchLimit,
                 maxBytes = config.maxSyncBatchBytes,
@@ -1436,8 +1472,10 @@ internal class SyncCoordinator(
                 events = pending.map { it.event },
             )
             try {
+                checkPreflightScope()
                 val response = api.sendEvents(request)
                 checkGeneration(generation)
+                checkPreflightScope()
                 val ackCount = minOf(maxOf(0, response.accepted), pending.size)
                 if (ackCount > 0) {
                     store.acknowledgeEdgeEvents(
@@ -1452,6 +1490,7 @@ internal class SyncCoordinator(
                 }
             } catch (error: NuxieSyncApiError) {
                 checkGeneration(generation)
+                checkPreflightScope()
                 when (error) {
                     is NuxieSyncApiError.NotFound -> {
                         NuxieLog.i(
@@ -1482,7 +1521,15 @@ internal class SyncCoordinator(
                         continue
                     }
                     is NuxieSyncApiError.Gone -> {
-                        handleGoneLocked(installId = install.installId, generation = generation)
+                        if (preflightScopeCheck != null) {
+                            handleScopedGoneLocked(
+                                installId = install.installId,
+                                generation = generation,
+                                scopeCheck = preflightScopeCheck,
+                            )
+                        } else {
+                            handleGoneLocked(installId = install.installId, generation = generation)
+                        }
                         throw error
                     }
                     is NuxieSyncApiError.PreviewSessionEnded -> {
@@ -2017,7 +2064,10 @@ internal class SyncCoordinator(
             ranPreflightSync = true
             val scopedOverride = normalizedOverrideProof?.let { pinnedDistinctId to it }
             val preflightFence: () -> Boolean = {
-                isHostScopeCurrentSync == null || isHostScopeCurrentSync()
+                val live = store.installStateSync()
+                live.installId == pinnedInstallId &&
+                    live.currentDistinctId == pinnedDistinctId &&
+                    (isHostScopeCurrentSync == null || isHostScopeCurrentSync())
             }
             try {
                 runSerialized(entryGeneration = entryGeneration) {
@@ -2171,18 +2221,18 @@ internal class SyncCoordinator(
                 }
 
                 when (error) {
-                    is SdkCustomDataException.InstallDeleted -> {
+                    is SdkCustomDataException.InstallDeleted,
+                    is NuxieSyncApiError.Gone,
+                    -> {
                         val goneFailure = runCatching {
                             runSerialized(entryGeneration = entryGeneration) {
-                                val liveInstall = store.installState()
-                                val scopeValid = liveInstall.installId == pinnedInstallId &&
-                                    liveInstall.currentDistinctId == pinnedDistinctId &&
-                                    !store.hasPendingIdentityMutation() &&
-                                    (isHostScopeCurrentSync == null || isHostScopeCurrentSync())
-                                if (!scopeValid) {
-                                    throw SyncCoordinatorError.IdentityChangedInFlight
-                                }
-                                handleGoneLocked(installId = pinnedInstallId, generation = entryGeneration)
+                                handleScopedGoneLocked(
+                                    installId = pinnedInstallId,
+                                    generation = entryGeneration,
+                                    expectedDistinctId = pinnedDistinctId,
+                                    requireNoPendingIdentityMutation = true,
+                                    scopeCheck = isHostScopeCurrentSync,
+                                )
                             }
                         }.exceptionOrNull()
                         if (goneFailure is CancellationException) throw goneFailure
@@ -2191,29 +2241,11 @@ internal class SyncCoordinator(
                         ) {
                             throw SdkCustomDataException.IdentityChanged()
                         }
-                        throw error
-                    }
-                    is NuxieSyncApiError.Gone -> {
-                        val goneFailure = runCatching {
-                            runSerialized(entryGeneration = entryGeneration) {
-                                val liveInstall = store.installState()
-                                val scopeValid = liveInstall.installId == pinnedInstallId &&
-                                    liveInstall.currentDistinctId == pinnedDistinctId &&
-                                    !store.hasPendingIdentityMutation() &&
-                                    (isHostScopeCurrentSync == null || isHostScopeCurrentSync())
-                                if (!scopeValid) {
-                                    throw SyncCoordinatorError.IdentityChangedInFlight
-                                }
-                                handleGoneLocked(installId = pinnedInstallId, generation = entryGeneration)
-                            }
-                        }.exceptionOrNull()
-                        if (goneFailure is CancellationException) throw goneFailure
-                        if (goneFailure == SyncCoordinatorError.InstallResetInFlight ||
-                            goneFailure == SyncCoordinatorError.IdentityChangedInFlight
-                        ) {
-                            throw SdkCustomDataException.IdentityChanged()
+                        throw if (error is SdkCustomDataException.InstallDeleted) {
+                            error
+                        } else {
+                            SdkCustomDataException.InstallDeleted((error as NuxieSyncApiError.Gone).detail)
                         }
-                        throw SdkCustomDataException.InstallDeleted(error.detail)
                     }
                     is NuxieSyncApiError.PreviewSessionEnded -> {
                         handlePreviewSessionEnded(error)
@@ -2237,15 +2269,21 @@ internal class SyncCoordinator(
                             runSerialized(entryGeneration = entryGeneration) {
                                 withContext(NonCancellable) {
                                     checkGeneration(entryGeneration)
-                                    val liveInstall = store.installState()
-                                    val scopeValid = liveInstall.installId == pinnedInstallId &&
-                                        liveInstall.currentDistinctId == pinnedDistinctId &&
-                                        !store.hasPendingIdentityMutation() &&
-                                        (isHostScopeCurrentSync == null || isHostScopeCurrentSync())
-                                    if (!scopeValid) {
+                                    if (isHostScopeCurrentSync != null && !isHostScopeCurrentSync()) {
                                         throw SyncCoordinatorError.IdentityChangedInFlight
                                     }
-                                    val updated = store.setHome(validatedHome, installId = pinnedInstallId)
+                                    val updated = mapStoreError {
+                                        store.setHome(
+                                            home = validatedHome,
+                                            installId = pinnedInstallId,
+                                            expectedDistinctId = pinnedDistinctId,
+                                            requireNoPendingIdentityMutation = true,
+                                            beforeCommitCheck = {
+                                                currentInstallGeneration() == entryGeneration &&
+                                                    (isHostScopeCurrentSync == null || isHostScopeCurrentSync())
+                                            },
+                                        )
+                                    }
                                     if (updated.didChange) {
                                         publish(updated.snapshot)
                                     }
@@ -2767,6 +2805,51 @@ internal class SyncCoordinator(
         onPreviewSessionEnded?.invoke(error.reason, error.rawReason)
     }
 
+    private suspend fun handleScopedGoneLocked(
+        installId: UUID,
+        generation: ULong,
+        expectedDistinctId: String? = null,
+        requireNoPendingIdentityMutation: Boolean = false,
+        scopeCheck: (() -> Boolean)? = null,
+    ) {
+        if (currentInstallGeneration() != generation || (scopeCheck != null && !scopeCheck())) {
+            throw SyncCoordinatorError.IdentityChangedInFlight
+        }
+        val wiped = withContext(NonCancellable) {
+            mapStoreError {
+                store.markTombstoned(
+                    expectedInstallId = installId,
+                    expectedDistinctId = expectedDistinctId,
+                    requireNoPendingIdentityMutation = requireNoPendingIdentityMutation,
+                    beforeCommitCheck = {
+                        currentInstallGeneration() == generation && (scopeCheck == null || scopeCheck())
+                    },
+                )
+            }
+        } ?: throw SyncCoordinatorError.InstallResetInFlight
+
+        val jobsToCancel: Pair<Job?, Job?> = synchronized(stateLock) {
+            if (installGeneration != generation) {
+                return
+            }
+            locallyTombstoned = true
+            pendingTombstoneInstallId = null
+            installGeneration += 1uL
+            syncRetryNotBeforeMillis = null
+            pendingSerializedPreviewMetadata = null
+            pendingSerializedPreviewReady = false
+            isForeground = false
+            foregroundGeneration += 1uL
+            val jobs = waitJob to heartbeatJob
+            waitJob = null
+            heartbeatJob = null
+            jobs
+        }
+        publish(wiped)
+        jobsToCancel.first?.cancel()
+        jobsToCancel.second?.cancel()
+    }
+
     private suspend fun handleGoneLocked(installId: UUID, generation: ULong) {
         val jobsToCancel: Pair<Job?, Job?>
         val shouldCommit = synchronized(stateLock) {
@@ -3128,10 +3211,16 @@ internal class SyncCoordinator(
         }
     }
 
-    private suspend fun attemptPreSyncEdgeDrainLocked(generation: ULong): Boolean = try {
-        drainEdgeEventsLocked(generation = generation)
+    private suspend fun attemptPreSyncEdgeDrainLocked(
+        generation: ULong,
+        preflightScopeCheck: (() -> Boolean)? = null,
+    ): Boolean = try {
+        drainEdgeEventsLocked(generation = generation, preflightScopeCheck = preflightScopeCheck)
         true
     } catch (error: NuxieSyncApiError) {
+        if (preflightScopeCheck != null && !preflightScopeCheck()) {
+            throw SyncCoordinatorError.IdentityChangedInFlight
+        }
         if (error is NuxieSyncApiError.Gone || error is NuxieSyncApiError.PreviewSessionEnded) throw error
         if (eventsEndpointUnsupported || store.isSingleLaneFallbackActive()) throw error
         NuxieLog.d("NuxieSync", "Pre-sync Edge drain failed transiently; proceeding with /v1/sync", error)
@@ -3141,6 +3230,9 @@ internal class SyncCoordinator(
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (error: Throwable) {
+        if (preflightScopeCheck != null && !preflightScopeCheck()) {
+            throw SyncCoordinatorError.IdentityChangedInFlight
+        }
         if (eventsEndpointUnsupported || store.isSingleLaneFallbackActive()) throw error
         NuxieLog.d("NuxieSync", "Pre-sync Edge drain failed transiently; proceeding with /v1/sync", error)
         false

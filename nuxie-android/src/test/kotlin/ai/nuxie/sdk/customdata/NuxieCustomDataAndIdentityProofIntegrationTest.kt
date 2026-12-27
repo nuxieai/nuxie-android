@@ -1502,4 +1502,218 @@ class NuxieCustomDataAndIdentityProofIntegrationTest {
         assertTrue("Production install must NEVER send /v1/sync with preview session header", crossPlaneSyncs.isEmpty())
         assertEquals("Aborted preflight must NEVER issue GET /v1/custom-data", 0, customDataCalls.get())
     }
+
+    @Test
+    fun fetchCustomData410And421AbortAtomicallyWhenIdentifyCommitsBeforeHostIdentityUpdates() = runBlocking {
+        // Case 1: 410 Gone races with SyncStore.enqueueSyncItem(Identify("bob")) BEFORE host identity updates.
+        run {
+            val storageDir = temporary.newFolder("atomic-410-identity-write")
+            val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+            val customDataStarted = CountDownLatch(1)
+            val allowCustomData410 = CountDownLatch(1)
+
+            val transport = FakeTransport { request ->
+                when (request.url.path) {
+                    "/v1/sync" -> {
+                        val personId = FakeTransport.requestPersonId(request)
+                        val taken = FakeTransport.requestTaken(request)
+                        HttpTransport.Response(
+                            200,
+                            """{"taken":$taken,"now":"$nowIso","id":"$personId","heard":null,"revision":1}""".encodeToByteArray(),
+                        )
+                    }
+                    "/v1/custom-data" -> {
+                        customDataStarted.countDown()
+                        assertTrue(allowCustomData410.await(5, TimeUnit.SECONDS))
+                        HttpTransport.Response(410, """{"error":"this install was deleted"}""".encodeToByteArray())
+                    }
+                    else -> FakeTransport.defaultSyncResponse(request)
+                }
+            }
+
+            setupSdk(storageDir, transport)
+            Nuxie.identify("alice", proof = aliceProof)
+            Nuxie.syncForTesting()
+
+            val core = requireNotNull(Nuxie.core)
+            val coord = core.syncCoordinator
+            val installId = coord.installState().installId
+
+            // Simulate host identity still reporting Alice while SyncStore receives Bob's identify directly.
+            val fetchJob = async(Dispatchers.Default) {
+                runCatching {
+                    coord.fetchCustomData(
+                        expectedDistinctId = "alice",
+                        isHostScopeCurrent = { true },
+                        isHostScopeCurrentSync = { true },
+                    )
+                }
+            }
+            assertTrue(customDataStarted.await(5, TimeUnit.SECONDS))
+
+            // Commit Bob's identify straight into SyncCoordinator/SyncStore while host scope still sees Alice.
+            coord.identify("bob", proof = bobProof)
+            allowCustomData410.countDown()
+
+            val error = fetchJob.await().exceptionOrNull()
+            assertTrue("Expected IdentityChanged, got $error", error is SdkCustomDataException.IdentityChanged)
+            assertTrue("Install must stay live in memory", coord.isInstallLiveSync(installId))
+            assertFalse("Install must stay untombstoned in SQLite", coord.installState().isTombstoned)
+            assertEquals("bob", coord.installState().currentDistinctId)
+            assertTrue("Bob's pending identify must NOT be wiped", core.syncStore.hasPendingIdentityMutation())
+            Nuxie.resetForTesting()
+        }
+
+        // Case 2: 421 RegionMoved races with SyncStore.enqueueSyncItem(Identify("bob")) BEFORE host identity updates.
+        run {
+            val storageDir = temporary.newFolder("atomic-421-identity-write")
+            val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+            val customDataStarted = CountDownLatch(1)
+            val allowCustomData421 = CountDownLatch(1)
+            val customDataCalls = AtomicInteger(0)
+
+            val transport = FakeTransport { request ->
+                when (request.url.path) {
+                    "/v1/sync" -> {
+                        val personId = FakeTransport.requestPersonId(request)
+                        val taken = FakeTransport.requestTaken(request)
+                        HttpTransport.Response(
+                            200,
+                            """{"taken":$taken,"now":"$nowIso","id":"$personId","heard":null,"revision":1}""".encodeToByteArray(),
+                        )
+                    }
+                    "/v1/custom-data" -> {
+                        customDataCalls.incrementAndGet()
+                        customDataStarted.countDown()
+                        assertTrue(allowCustomData421.await(5, TimeUnit.SECONDS))
+                        HttpTransport.Response(
+                            421,
+                            """{"error":"moved","region":2,"home":"https://eu.device.nuxie.test"}""".encodeToByteArray(),
+                        )
+                    }
+                    else -> FakeTransport.defaultSyncResponse(request)
+                }
+            }
+
+            setupSdk(storageDir, transport)
+            Nuxie.identify("alice", proof = aliceProof)
+            Nuxie.syncForTesting()
+
+            val core = requireNotNull(Nuxie.core)
+            val coord = core.syncCoordinator
+
+            val fetchJob = async(Dispatchers.Default) {
+                runCatching {
+                    coord.fetchCustomData(
+                        expectedDistinctId = "alice",
+                        isHostScopeCurrent = { true },
+                        isHostScopeCurrentSync = { true },
+                    )
+                }
+            }
+            assertTrue(customDataStarted.await(5, TimeUnit.SECONDS))
+
+            coord.identify("bob", proof = bobProof)
+            allowCustomData421.countDown()
+
+            val error = fetchJob.await().exceptionOrNull()
+            assertTrue("Expected IdentityChanged, got $error", error is SdkCustomDataException.IdentityChanged)
+            assertNull("Alice's stale 421 must NOT persist home onto Bob's install", coord.currentState().home)
+            assertEquals("Must NOT retry GET after atomic home update detects identity change", 1, customDataCalls.get())
+        }
+    }
+
+    @Test
+    fun fetchCustomDataPreflightEdgeDrain410AfterPreviewActivationDoesNotTombstoneBaseInstall() = runBlocking {
+        val storageDir = temporary.newFolder("preflight-edge-drain-preview-fence")
+        val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+        val expiresIso = SyncTimestamp.format(System.currentTimeMillis() + 3_600_000L)
+        val edgeEventsStarted = CountDownLatch(1)
+        val allowEdgeEvents410 = CountDownLatch(1)
+
+        val transport = FakeTransport { request ->
+            when (request.url.path) {
+                "/v1/preview/redeem" -> HttpTransport.Response(
+                    200,
+                    """
+                    {
+                      "session_token": "pst_edge_fence_1",
+                      "session_id": "ps_edge_fence_1",
+                      "draft_id": "draft_1",
+                      "draft_name": "Draft 1",
+                      "draft_slug": "draft-1",
+                      "target_release_id": null,
+                      "pin_mode": "follow_head",
+                      "build_id": "build_1",
+                      "state_generation": 1,
+                      "clock_offset_secs": 0,
+                      "expires_at": "$expiresIso",
+                      "initial_experience_id": null,
+                      "last_pushed_experience_id": null,
+                      "push_seq": 0,
+                      "device_name": "Test Device"
+                    }
+                    """.trimIndent().encodeToByteArray(),
+                )
+                "/v1/events" -> {
+                    edgeEventsStarted.countDown()
+                    assertTrue(allowEdgeEvents410.await(5, TimeUnit.SECONDS))
+                    HttpTransport.Response(410, """{"error":"this install was deleted"}""".encodeToByteArray())
+                }
+                "/v1/sync" -> {
+                    val personId = FakeTransport.requestPersonId(request)
+                    val taken = FakeTransport.requestTaken(request)
+                    HttpTransport.Response(
+                        200,
+                        """{"taken":$taken,"now":"$nowIso","id":"$personId","heard":null,"revision":2,"published":{"tag":"t1","experiences":[],"counted_events":[]}}"""
+                            .encodeToByteArray(),
+                    )
+                }
+                else -> FakeTransport.defaultSyncResponse(request)
+            }
+        }
+
+        Nuxie.overridesForTesting = NuxieCore.Overrides(
+            transport = transport,
+            registerLifecycle = false,
+            disableDefaultNuxRunner = true,
+            billingClientFactory = InertBillingClientAdapter.factory,
+            debugBuild = true,
+        )
+        Nuxie.setup(
+            RuntimeEnvironment.getApplication(),
+            NuxieConfiguration("pk_test_edge_fence").apply {
+                logLevel = LogLevel.NONE
+                previewMode = NuxiePreviewMode.ENABLED
+                testingOverrides.apiEndpoint = URL("https://device.nuxie.test")
+                testingOverrides.customStoragePath = storageDir
+                testingOverrides.suppressBackgroundWork = true
+            },
+        )
+
+        // First sync so `published` is cached, then enqueue an edge event AND a pending identify("bob").
+        // When fetchCustomData runs preflight sync, the drain-sensitive identify triggers pre-sync edge drain!
+        Nuxie.identify("alice", proof = aliceProof)
+        Nuxie.syncForTesting()
+        Nuxie.trigger("edge_event_before_switch")
+        Nuxie.identify("bob", proof = bobProof)
+        requireNotNull(Nuxie.core).runFacadeOperation {}
+
+        val fetchJob = async(Dispatchers.Default) { runCatching { Nuxie.fetchCustomData() } }
+        assertTrue("Expected preflight to enter edge drain /v1/events", edgeEventsStarted.await(5, TimeUnit.SECONDS))
+
+        // Activate preview session while production preflight edge drain is in flight!
+        val preview = Nuxie.startPreviewSession("bootstrap_edge_fence_token")
+        assertEquals("ps_edge_fence_1", preview.sessionId)
+        allowEdgeEvents410.countDown()
+
+        val error = fetchJob.await().exceptionOrNull()
+        assertTrue("Expected IdentityChanged, got $error", error is SdkCustomDataException.IdentityChanged)
+
+        // Exit preview and verify the production base install was NOT tombstoned by the stale edge 410!
+        Nuxie.exitPreviewSession()
+        val baseInstall = requireNotNull(Nuxie.core).syncCoordinator.installState()
+        assertFalse("Production base install must NOT be tombstoned after preview activation", baseInstall.isTombstoned)
+        assertTrue(requireNotNull(Nuxie.core).syncCoordinator.isInstallLiveSync(baseInstall.installId))
+    }
 }
