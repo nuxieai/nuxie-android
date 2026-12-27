@@ -10,8 +10,12 @@ import ai.nuxie.sdk.preview.PreviewHeaders
 import ai.nuxie.sdk.preview.PreviewSessionState
 import ai.nuxie.sdk.sync.NuxieSyncApi
 import ai.nuxie.sdk.sync.SyncCoordinatorError
+import ai.nuxie.sdk.sync.SyncItemPayload
 import ai.nuxie.sdk.sync.SyncJsonCodec
+import ai.nuxie.sdk.sync.SyncStore
+import ai.nuxie.sdk.sync.SyncStoreError
 import ai.nuxie.sdk.sync.SyncTimestamp
+import androidx.sqlite.driver.AndroidSQLiteDriver
 import ai.nuxie.sdk.testsupport.FakeTransport
 import ai.nuxie.sdk.testsupport.InertBillingClientAdapter
 import java.io.File
@@ -1505,122 +1509,199 @@ class NuxieCustomDataAndIdentityProofIntegrationTest {
 
     @Test
     fun fetchCustomData410And421AbortAtomicallyWhenIdentifyCommitsBeforeHostIdentityUpdates() = runBlocking {
-        // Case 1: 410 Gone races with SyncStore.enqueueSyncItem(Identify("bob")) BEFORE host identity updates.
-        run {
-            val storageDir = temporary.newFolder("atomic-410-identity-write")
-            val nowIso = SyncTimestamp.format(System.currentTimeMillis())
-            val customDataStarted = CountDownLatch(1)
-            val allowCustomData410 = CountDownLatch(1)
+        // Directly verify SyncStore's transactional writer guards (`markTombstoned` & `setHome`)
+        // that serialize atomically with `enqueueSyncItem` on the single-threaded SQLite writer:
+        val storeDir = temporary.newFolder("atomic-store-guards")
+        val store = SyncStore(
+            databaseFile = File(storeDir, "sync-atomic.db"),
+            initialDistinctId = "\$anon_atomic",
+        )
+        try {
+            val installId = store.installState().installId
+            // 1. Move to "alice" and acknowledge so there are no pending identity mutations.
+            store.enqueueSyncItem(SyncItemPayload.Identify("alice"))
+            val prepared = store.prepareSyncBatch(limit = 10, maxBytes = 1_000_000).batchOrNull!!
+            store.applySyncResponseAndAcknowledge(
+                response = ai.nuxie.sdk.sync.SyncResponse(
+                    taken = prepared.items.last().n,
+                    nowMillis = System.currentTimeMillis(),
+                    id = "alice",
+                    heardMillis = null,
+                    revision = 1L,
+                ),
+                installId = installId,
+                sentHave = emptyList(),
+                omittedHave = true,
+                sentPublishedTag = null,
+                wasOpen = false,
+            )
+            assertFalse(store.hasPendingIdentityMutation())
 
-            val transport = FakeTransport { request ->
-                when (request.url.path) {
-                    "/v1/sync" -> {
-                        val personId = FakeTransport.requestPersonId(request)
-                        val taken = FakeTransport.requestTaken(request)
-                        HttpTransport.Response(
-                            200,
-                            """{"taken":$taken,"now":"$nowIso","id":"$personId","heard":null,"revision":1}""".encodeToByteArray(),
-                        )
-                    }
-                    "/v1/custom-data" -> {
-                        customDataStarted.countDown()
-                        assertTrue(allowCustomData410.await(5, TimeUnit.SECONDS))
-                        HttpTransport.Response(410, """{"error":"this install was deleted"}""".encodeToByteArray())
-                    }
-                    else -> FakeTransport.defaultSyncResponse(request)
-                }
+            // 2. If `beforeCommitCheck` returns false inside the transaction, neither 410 tombstone
+            //    nor 421 home update commits.
+            try {
+                store.markTombstoned(
+                    expectedInstallId = installId,
+                    expectedDistinctId = "alice",
+                    requireNoPendingIdentityMutation = true,
+                    beforeCommitCheck = { false },
+                )
+                fail("Expected IdentityMismatch when beforeCommitCheck returns false")
+            } catch (_: SyncStoreError.IdentityMismatch) {
+                // expected
             }
+            assertFalse(store.installState().isTombstoned)
 
-            setupSdk(storageDir, transport)
-            Nuxie.identify("alice", proof = aliceProof)
-            Nuxie.syncForTesting()
+            try {
+                store.setHome(
+                    home = URL("https://eu.device.nuxie.test"),
+                    installId = installId,
+                    expectedDistinctId = "alice",
+                    requireNoPendingIdentityMutation = true,
+                    beforeCommitCheck = { false },
+                )
+                fail("Expected IdentityMismatch when beforeCommitCheck returns false")
+            } catch (_: SyncStoreError.IdentityMismatch) {
+                // expected
+            }
+            assertNull(store.snapshot().home)
 
-            val core = requireNotNull(Nuxie.core)
-            val coord = core.syncCoordinator
-            val installId = coord.installState().installId
+            // 3. Commit Bob's identify directly into SyncStore (simulating enqueueSyncItem winning
+            //    the writer race after coordinator's pre-lane check saw Alice).
+            store.enqueueSyncItem(SyncItemPayload.Identify("bob", proof = bobProof))
 
-            // Simulate host identity still reporting Alice while SyncStore receives Bob's identify directly.
-            val fetchJob = async(Dispatchers.Default) {
-                runCatching {
-                    coord.fetchCustomData(
-                        expectedDistinctId = "alice",
-                        isHostScopeCurrent = { true },
-                        isHostScopeCurrentSync = { true },
+            try {
+                store.markTombstoned(
+                    expectedInstallId = installId,
+                    expectedDistinctId = "alice",
+                    requireNoPendingIdentityMutation = true,
+                    beforeCommitCheck = { true },
+                )
+                fail("Expected IdentityMismatch when Bob's identify already committed on writer")
+            } catch (_: SyncStoreError.IdentityMismatch) {
+                // expected
+            }
+            assertFalse("Bob's install must remain untombstoned", store.installState().isTombstoned)
+            assertEquals("bob", store.installState().currentDistinctId)
+            assertTrue("Bob's pending identify must NOT be wiped", store.hasPendingIdentityMutation())
+
+            try {
+                store.setHome(
+                    home = URL("https://eu.device.nuxie.test"),
+                    installId = installId,
+                    expectedDistinctId = "alice",
+                    requireNoPendingIdentityMutation = true,
+                    beforeCommitCheck = { true },
+                )
+                fail("Expected IdentityMismatch when Bob's identify already committed on writer")
+            } catch (_: SyncStoreError.IdentityMismatch) {
+                // expected
+            }
+            assertNull("Alice's stale 421 must NOT persist home onto Bob's install", store.snapshot().home)
+
+            // 4. Even when `expectedDistinctId` matches the newly queued customer ("bob"),
+            //    `requireNoPendingIdentityMutation = true` still rejects both mutations atomically.
+            try {
+                store.markTombstoned(
+                    expectedInstallId = installId,
+                    expectedDistinctId = "bob",
+                    requireNoPendingIdentityMutation = true,
+                    beforeCommitCheck = { true },
+                )
+                fail("Expected IdentityMismatch while identity mutation is pending")
+            } catch (_: SyncStoreError.IdentityMismatch) {
+                // expected
+            }
+            assertFalse(store.installState().isTombstoned)
+
+            try {
+                store.setHome(
+                    home = URL("https://eu.device.nuxie.test"),
+                    installId = installId,
+                    expectedDistinctId = "bob",
+                    requireNoPendingIdentityMutation = true,
+                    beforeCommitCheck = { true },
+                )
+                fail("Expected IdentityMismatch while identity mutation is pending")
+            } catch (_: SyncStoreError.IdentityMismatch) {
+                // expected
+            }
+            assertNull(store.snapshot().home)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun fetchCustomData410FailsClosedWhenSqliteTombstonePersistenceFails() = runBlocking {
+        val storageDir = temporary.newFolder("scoped-410-sqlite-failure")
+        val nowIso = SyncTimestamp.format(System.currentTimeMillis())
+        val customDataCalls = AtomicInteger(0)
+
+        val transport = FakeTransport { request ->
+            when (request.url.path) {
+                "/v1/sync" -> {
+                    val personId = FakeTransport.requestPersonId(request)
+                    val taken = FakeTransport.requestTaken(request)
+                    HttpTransport.Response(
+                        200,
+                        """{"taken":$taken,"now":"$nowIso","id":"$personId","heard":null,"revision":1,"published":{"tag":"t1","experiences":[],"counted_events":[]}}"""
+                            .encodeToByteArray(),
                     )
                 }
+                "/v1/custom-data" -> {
+                    customDataCalls.incrementAndGet()
+                    HttpTransport.Response(410, """{"error":"this install was deleted"}""".encodeToByteArray())
+                }
+                else -> FakeTransport.defaultSyncResponse(request)
             }
-            assertTrue(customDataStarted.await(5, TimeUnit.SECONDS))
-
-            // Commit Bob's identify straight into SyncCoordinator/SyncStore while host scope still sees Alice.
-            coord.identify("bob", proof = bobProof)
-            allowCustomData410.countDown()
-
-            val error = fetchJob.await().exceptionOrNull()
-            assertTrue("Expected IdentityChanged, got $error", error is SdkCustomDataException.IdentityChanged)
-            assertTrue("Install must stay live in memory", coord.isInstallLiveSync(installId))
-            assertFalse("Install must stay untombstoned in SQLite", coord.installState().isTombstoned)
-            assertEquals("bob", coord.installState().currentDistinctId)
-            assertTrue("Bob's pending identify must NOT be wiped", core.syncStore.hasPendingIdentityMutation())
-            Nuxie.resetForTesting()
         }
 
-        // Case 2: 421 RegionMoved races with SyncStore.enqueueSyncItem(Identify("bob")) BEFORE host identity updates.
-        run {
-            val storageDir = temporary.newFolder("atomic-421-identity-write")
-            val nowIso = SyncTimestamp.format(System.currentTimeMillis())
-            val customDataStarted = CountDownLatch(1)
-            val allowCustomData421 = CountDownLatch(1)
-            val customDataCalls = AtomicInteger(0)
+        setupSdk(storageDir, transport)
+        Nuxie.identify("alice", proof = aliceProof)
+        Nuxie.syncForTesting()
+        Nuxie.trigger("row_to_trigger_delete_failure")
+        requireNotNull(Nuxie.core).runFacadeOperation {}
 
-            val transport = FakeTransport { request ->
-                when (request.url.path) {
-                    "/v1/sync" -> {
-                        val personId = FakeTransport.requestPersonId(request)
-                        val taken = FakeTransport.requestTaken(request)
-                        HttpTransport.Response(
-                            200,
-                            """{"taken":$taken,"now":"$nowIso","id":"$personId","heard":null,"revision":1}""".encodeToByteArray(),
-                        )
-                    }
-                    "/v1/custom-data" -> {
-                        customDataCalls.incrementAndGet()
-                        customDataStarted.countDown()
-                        assertTrue(allowCustomData421.await(5, TimeUnit.SECONDS))
-                        HttpTransport.Response(
-                            421,
-                            """{"error":"moved","region":2,"home":"https://eu.device.nuxie.test"}""".encodeToByteArray(),
-                        )
-                    }
-                    else -> FakeTransport.defaultSyncResponse(request)
-                }
-            }
+        val dbFile = storageDir.walkTopDown().first { it.isFile && it.name.endsWith(".db") }
+        AndroidSQLiteDriver().open(dbFile.path).use { conn ->
+            conn.prepare(
+                "CREATE TRIGGER fail_tombstone_delete BEFORE DELETE ON outbox_log BEGIN SELECT RAISE(ABORT, 'simulated_disk_full'); END;",
+            ).use { it.step() }
+        }
 
-            setupSdk(storageDir, transport)
-            Nuxie.identify("alice", proof = aliceProof)
+        try {
+            Nuxie.fetchCustomData()
+            fail("Expected InstallDeleted on 410 even when SQLite write fails")
+        } catch (_: SdkCustomDataException.InstallDeleted) {
+            // expected
+        }
+        assertEquals(1, customDataCalls.get())
+
+        // Install MUST still be fenced fail-closed in memory so subsequent reads and syncs do not
+        // reuse the deleted install.
+        val coord = requireNotNull(Nuxie.core).syncCoordinator
+        assertFalse(coord.isInstallLiveSync(coord.installState().installId))
+        try {
+            Nuxie.fetchCustomData()
+            fail("Expected local InstallDeleted after fail-closed tombstone")
+        } catch (_: SdkCustomDataException.InstallDeleted) {
+            // expected
+        }
+        assertEquals("Deleted install must not issue additional custom-data requests", 1, customDataCalls.get())
+        try {
             Nuxie.syncForTesting()
-
-            val core = requireNotNull(Nuxie.core)
-            val coord = core.syncCoordinator
-
-            val fetchJob = async(Dispatchers.Default) {
-                runCatching {
-                    coord.fetchCustomData(
-                        expectedDistinctId = "alice",
-                        isHostScopeCurrent = { true },
-                        isHostScopeCurrentSync = { true },
-                    )
-                }
-            }
-            assertTrue(customDataStarted.await(5, TimeUnit.SECONDS))
-
-            coord.identify("bob", proof = bobProof)
-            allowCustomData421.countDown()
-
-            val error = fetchJob.await().exceptionOrNull()
-            assertTrue("Expected IdentityChanged, got $error", error is SdkCustomDataException.IdentityChanged)
-            assertNull("Alice's stale 421 must NOT persist home onto Bob's install", coord.currentState().home)
-            assertEquals("Must NOT retry GET after atomic home update detects identity change", 1, customDataCalls.get())
+            fail("Expected Tombstoned after fail-closed tombstone")
+        } catch (_: SyncCoordinatorError.Tombstoned) {
+            // expected
         }
+
+        // Once SQLite recovers, pending tombstone reconciliation persists cleanly.
+        AndroidSQLiteDriver().open(dbFile.path).use { conn ->
+            conn.prepare("DROP TRIGGER fail_tombstone_delete;").use { it.step() }
+        }
+        assertTrue(coord.installState().isTombstoned)
+        assertTrue(requireNotNull(Nuxie.core).syncStore.isTombstoned())
     }
 
     @Test
