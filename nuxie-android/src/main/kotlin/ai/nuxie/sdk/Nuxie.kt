@@ -9,6 +9,11 @@ import ai.nuxie.sdk.billing.SubscriptionReplacement
 import ai.nuxie.sdk.core.CoreConstruction
 import ai.nuxie.sdk.core.NuxieCore
 import ai.nuxie.sdk.core.SdkLifecycle
+import ai.nuxie.sdk.customdata.SdkCustomDataFilter
+import ai.nuxie.sdk.customdata.SdkCustomerCustomData
+import ai.nuxie.sdk.customdata.SdkExposedCustomRecord
+import ai.nuxie.sdk.customdata.SdkExposedCustomTypeDefinition
+import ai.nuxie.sdk.customdata.SdkPublicCustomData
 import ai.nuxie.sdk.events.EventSanitizer
 import ai.nuxie.sdk.events.JsonValueConverter
 import ai.nuxie.sdk.features.FeatureAccess
@@ -349,18 +354,26 @@ object Nuxie {
     // MARK: - Identity
 
     /**
-     * Associates this install with a known user ID and optional properties.
+     * Associates this install with a known user ID, optional properties, and an optional
+     * signed HMAC-SHA256 customer identity proof (`v1.<expires_unix_secs>.<64_hex>`).
+     *
+     * The [proof] is stored strictly in memory (never persisted to disk). Switching to a
+     * different [distinctId] without supplying a new [proof] clears any stale previous user's proof.
      */
+    @JvmOverloads
     fun identify(
         distinctId: String,
         userProperties: Map<String, Any?>? = null,
         userPropertiesSetOnce: Map<String, Any?>? = null,
+        proof: String? = null,
     ) {
         val operation = lifecycle.admit() ?: return
         val core = operation.graph
         try {
             val trimmed = distinctId.trim()
             require(trimmed.isNotEmpty()) { "distinctId must not be blank." }
+            val normalizedProof = IdentityService.normalizeIdentityProof(proof)
+            val mutationOrder = core.nextIdentityMutationOrder()
 
             val sanitizedSet = JsonValueConverter.fromMap(
                 EventSanitizer.sanitizeDataTypes(userProperties.orEmpty()),
@@ -376,14 +389,22 @@ object Nuxie {
                 }
                 if (!alreadyCurrent) {
                     try {
-                        core.syncCoordinator.identify(trimmed)
+                        core.syncCoordinator.identify(trimmed, proof = normalizedProof)
                     } catch (error: Throwable) {
                         Log.w(LOG_TAG, "Failed to persist identify transition", error)
                         return@enqueueIdentityOperation
                     }
+                } else if (normalizedProof != null && core.identity.isProofMutationCurrent(mutationOrder)) {
+                    runCatching {
+                        core.syncCoordinator.updatePendingIdentifyProof(trimmed, normalizedProof)
+                    }
                 }
                 val result = synchronized(identityAdmissionLock) {
-                    core.identity.applyIdentify(trimmed)
+                    core.identity.applyIdentify(
+                        newDistinctId = trimmed,
+                        proof = normalizedProof,
+                        mutationOrder = mutationOrder,
+                    )
                 }
                 if (result.changed) {
                     core.webFunnel.handleIdentityChanged()
@@ -433,8 +454,49 @@ object Nuxie {
     }
 
     /**
-     * Resets the current install, minting a fresh install UUID and fresh anonymous ID
-     * and wiping cached state.
+     * Sets or clears the active in-memory HMAC-SHA256 customer identity proof
+     * (`X-Nuxie-Identity-Proof`) for the currently active customer.
+     *
+     * Proofs are held strictly in memory and are never persisted to disk. Pass `null` or a blank
+     * string to clear the active proof.
+     */
+    fun setIdentityProof(proof: String?) {
+        val operation = lifecycle.admit() ?: return
+        val core = operation.graph
+        try {
+            val normalized = IdentityService.normalizeIdentityProof(proof)
+            val mutationOrder = core.nextIdentityMutationOrder()
+            synchronized(identityAdmissionLock) {
+                core.identity.setIdentityProof(normalized, mutationOrder = mutationOrder)
+            }
+            core.enqueueIdentityOperation {
+                val target = synchronized(identityAdmissionLock) {
+                    if (core.identity.isProofMutationCurrent(mutationOrder)) {
+                        core.identity.distinctId() to core.identity.getIdentityProof()
+                    } else {
+                        null
+                    }
+                }
+                if (target != null) {
+                    runCatching {
+                        core.syncCoordinator.updatePendingIdentifyProof(
+                            distinctId = target.first,
+                            proof = target.second,
+                        )
+                    }
+                }
+            }
+        } finally {
+            operation.finish()
+        }
+    }
+
+    /** Returns the active in-memory customer identity proof, or `null` when unset. */
+    fun getIdentityProof(): String? = core?.identity?.getIdentityProof()
+
+    /**
+     * Resets the current install, minting a fresh install UUID and fresh anonymous ID,
+     * clearing any in-memory identity proof, and wiping cached state.
      */
     suspend fun reset() {
         val operation = lifecycle.admit() ?: return
@@ -448,7 +510,10 @@ object Nuxie {
                     core.syncCoordinator.resetInstall(newDistinctId = freshAnon)
                     core.webFunnel.handleIdentityChanged()
                     val snap = synchronized(identityAdmissionLock) {
-                        core.identity.applyReset(freshAnon)
+                        core.identity.applyReset(
+                            newAnonymousId = freshAnon,
+                            mutationOrder = core.nextIdentityMutationOrder(),
+                        )
                     }
                     core.clearNuxOwnershipCache()
                     core.featureInfo.reset(
@@ -491,6 +556,48 @@ object Nuxie {
 
     val isIdentified: Boolean
         get() = core?.identity?.isIdentified ?: false
+
+    // MARK: - Custom Data (`W51`)
+
+    /**
+     * Returns the latest cached public SDK custom-data projection (`sdk_public_read` records and
+     * SDK-exposed type definitions) delivered via `GET /v1/published` or `POST /v1/sync`, or
+     * `null` when none is cached.
+     */
+    fun getPublishedCustomData(): SdkPublicCustomData? = core?.getPublishedCustomData()
+
+    /**
+     * Returns cached public custom records (`sdk_public_read` only), optionally filtered by [filter].
+     */
+    @JvmOverloads
+    fun getPublicCustomRecords(filter: SdkCustomDataFilter? = null): List<SdkExposedCustomRecord> =
+        core?.getPublicCustomRecords(filter).orEmpty()
+
+    /**
+     * Returns cached SDK-exposed custom type definitions (`sdk_public_read` and `sdk_customer_read`
+     * metadata only), optionally filtered by [filter].
+     */
+    @JvmOverloads
+    fun getPublishedCustomTypeDefinitions(
+        filter: SdkCustomDataFilter? = null,
+    ): List<SdkExposedCustomTypeDefinition> =
+        core?.getPublishedCustomTypeDefinitions(filter).orEmpty()
+
+    /**
+     * Fetches authenticated customer-scoped custom data (`sdk_customer_read` only) from
+     * `GET /v1/custom-data` for the currently signed-in customer.
+     *
+     * Responses are never cached locally or in HTTP caches (`Cache-Control: no-store`).
+     * Throws [ai.nuxie.sdk.customdata.SdkCustomDataException.BadRequest] when [filter] sets
+     * `handle` without `namespace`, and [ai.nuxie.sdk.customdata.SdkCustomDataException.IdentityChanged]
+     * if `reset()` or `identify()` switches customers while the request is in flight.
+     */
+    suspend fun fetchCustomData(
+        filter: SdkCustomDataFilter? = null,
+        proof: String? = null,
+    ): SdkCustomerCustomData = lifecycle.withOperation { core ->
+        core.fetchCustomData(filter = filter, proof = proof)
+    }
 
     // MARK: - Presentation
 

@@ -1,6 +1,9 @@
 package ai.nuxie.sdk.sync
 
 import ai.nuxie.sdk.SdkVersion
+import ai.nuxie.sdk.customdata.SdkCustomDataException
+import ai.nuxie.sdk.customdata.SdkCustomDataFilter
+import ai.nuxie.sdk.customdata.SdkCustomerCustomData
 import ai.nuxie.sdk.logging.NuxieLog
 import ai.nuxie.sdk.network.HttpCancellation
 import ai.nuxie.sdk.network.HttpTransport
@@ -106,22 +109,70 @@ internal sealed class NuxieSyncApiError(
 
 // MARK: - Client Protocol
 
+/** Controls how `X-Nuxie-Identity-Proof` is attached to an authenticated device HTTP request. */
+internal sealed class IdentityProofOverride {
+    /** Read the active in-memory proof from `NuxieSyncApi`'s default `identityProofProvider`. */
+    data object UseDefault : IdentityProofOverride()
+
+    /** Suppress `X-Nuxie-Identity-Proof` for this request (for example, an older user's outbox batch). */
+    data object Suppress : IdentityProofOverride()
+
+    /** Attach [proof] verbatim on this request without mutating stored in-memory state. */
+    data class Explicit(val proof: String) : IdentityProofOverride()
+}
+
 internal interface NuxieSyncApiClient {
     val apiKey: String
     val baseUrl: URL
 
     suspend fun sync(request: SyncRequest, baseUrl: URL? = null): SyncResponse
+    suspend fun sync(
+        request: SyncRequest,
+        baseUrl: URL? = null,
+        identityProof: IdentityProofOverride,
+    ): SyncResponse = sync(request = request, baseUrl = baseUrl)
+
     suspend fun playStorePurchase(request: SyncPlayStorePurchaseRequest, baseUrl: URL? = null): SyncPurchaseResponse
     suspend fun testStorePurchase(request: SyncTestStorePurchaseRequest, baseUrl: URL? = null): SyncPurchaseResponse {
         throw NuxieSyncApiError.NotFound("Test Store purchase endpoint not implemented")
     }
     suspend fun spend(request: SyncSpendRequest, baseUrl: URL? = null): SyncSpendResponse
+    suspend fun spend(
+        request: SyncSpendRequest,
+        baseUrl: URL? = null,
+        identityProof: IdentityProofOverride,
+    ): SyncSpendResponse = spend(request = request, baseUrl = baseUrl)
     suspend fun call(request: SyncCallRequest, baseUrl: URL? = null): SyncCallResponse
+    suspend fun call(
+        request: SyncCallRequest,
+        baseUrl: URL? = null,
+        identityProof: IdentityProofOverride,
+    ): SyncCallResponse = call(request = request, baseUrl = baseUrl)
     suspend fun wait(install: UUID, revision: Long, baseUrl: URL? = null): SyncWaitResponse
     suspend fun wait(install: UUID, revision: Long, baseUrl: URL?, pushSeq: Int?): SyncWaitResponse =
         wait(install = install, revision = revision, baseUrl = baseUrl)
+    suspend fun wait(
+        install: UUID,
+        revision: Long,
+        baseUrl: URL?,
+        pushSeq: Int?,
+        identityProof: IdentityProofOverride,
+    ): SyncWaitResponse = wait(install = install, revision = revision, baseUrl = baseUrl, pushSeq = pushSeq)
+
     suspend fun sendEvents(request: SyncEventsBatchRequest): SyncEventsBatchResponse
     suspend fun fetchPublished(ifNoneMatch: String? = null): SyncPublishedFetchResult
+
+    suspend fun fetchCustomData(
+        install: UUID,
+        filter: SdkCustomDataFilter? = null,
+        baseUrl: URL? = null,
+        identityProof: IdentityProofOverride = IdentityProofOverride.UseDefault,
+    ): SdkCustomerCustomData {
+        throw SdkCustomDataException.HttpError(
+            statusCode = 404,
+            message = "Custom data endpoint not implemented",
+        )
+    }
 
     suspend fun redeemPreviewSession(request: PreviewRedeemRequest): PreviewRedeemResponse {
         throw NuxieSyncApiError.NotFound("Preview redeem endpoint not implemented")
@@ -169,11 +220,19 @@ internal class NuxieSyncApi(
     private val compressSyncRequests: Boolean = false,
     private val previewHeaderProvider: () -> PreviewHeaderState = { PreviewHeaderState.None },
     private val detectedUrlSchemesHeader: String? = null,
+    private val identityProofProvider: () -> String? = { null },
 ) : NuxieSyncApiClient {
 
     // MARK: - Stateful Routes
 
-    override suspend fun sync(request: SyncRequest, baseUrl: URL?): SyncResponse {
+    override suspend fun sync(request: SyncRequest, baseUrl: URL?): SyncResponse =
+        sync(request = request, baseUrl = baseUrl, identityProof = IdentityProofOverride.UseDefault)
+
+    override suspend fun sync(
+        request: SyncRequest,
+        baseUrl: URL?,
+        identityProof: IdentityProofOverride,
+    ): SyncResponse {
         val response = performPost(
             path = "/v1/sync",
             body = request.toJsonObject(),
@@ -182,6 +241,8 @@ internal class NuxieSyncApi(
             timeoutMillis = requestTimeoutMillis,
             exactWireResponse = true,
             includeDetectedUrlSchemes = true,
+            attachIdentityProof = true,
+            identityProof = identityProof,
         )
         validateStatus(response, RouteKind.SYNC)
         val decoded = decodeStrictCatalogJson(response.body, insidePublishedObject = true, SyncResponse::fromJson)
@@ -222,7 +283,14 @@ internal class NuxieSyncApi(
         return decodeJson(response.body, SyncPurchaseResponse::fromJson)
     }
 
-    override suspend fun spend(request: SyncSpendRequest, baseUrl: URL?): SyncSpendResponse {
+    override suspend fun spend(request: SyncSpendRequest, baseUrl: URL?): SyncSpendResponse =
+        spend(request = request, baseUrl = baseUrl, identityProof = IdentityProofOverride.UseDefault)
+
+    override suspend fun spend(
+        request: SyncSpendRequest,
+        baseUrl: URL?,
+        identityProof: IdentityProofOverride,
+    ): SyncSpendResponse {
         val response = performPost(
             path = "/v1/spend",
             body = request.toJsonObject(),
@@ -230,12 +298,21 @@ internal class NuxieSyncApi(
             compressGzip = false,
             timeoutMillis = requestTimeoutMillis,
             exactWireResponse = true,
+            attachIdentityProof = true,
+            identityProof = identityProof,
         )
         validateStatus(response, RouteKind.SPEND)
         return decodeJson(response.body, SyncSpendResponse::fromJson)
     }
 
-    override suspend fun call(request: SyncCallRequest, baseUrl: URL?): SyncCallResponse {
+    override suspend fun call(request: SyncCallRequest, baseUrl: URL?): SyncCallResponse =
+        call(request = request, baseUrl = baseUrl, identityProof = IdentityProofOverride.UseDefault)
+
+    override suspend fun call(
+        request: SyncCallRequest,
+        baseUrl: URL?,
+        identityProof: IdentityProofOverride,
+    ): SyncCallResponse {
         val response = performPost(
             path = "/v1/call",
             body = request.toJsonObject(),
@@ -243,6 +320,8 @@ internal class NuxieSyncApi(
             compressGzip = false,
             timeoutMillis = requestTimeoutMillis,
             exactWireResponse = true,
+            attachIdentityProof = true,
+            identityProof = identityProof,
         )
         if (response.statusCode != 200 && response.statusCode != 202) {
             throw mapHttpError(response, RouteKind.CALL)
@@ -271,6 +350,20 @@ internal class NuxieSyncApi(
         revision: Long,
         baseUrl: URL?,
         pushSeq: Int?,
+    ): SyncWaitResponse = wait(
+        install = install,
+        revision = revision,
+        baseUrl = baseUrl,
+        pushSeq = pushSeq,
+        identityProof = IdentityProofOverride.UseDefault,
+    )
+
+    override suspend fun wait(
+        install: UUID,
+        revision: Long,
+        baseUrl: URL?,
+        pushSeq: Int?,
+        identityProof: IdentityProofOverride,
     ): SyncWaitResponse {
         val queryParams = buildList {
             add("key" to apiKey)
@@ -285,7 +378,10 @@ internal class NuxieSyncApi(
             path = "/v1/wait",
             queryParams = queryParams,
         )
-        val headers = baseHeaders().apply {
+        val headers = baseHeaders(
+            attachIdentityProof = true,
+            identityProof = identityProof,
+        ).apply {
             put("Accept", "application/json")
         }
         val response = executeRequest(
@@ -305,6 +401,82 @@ internal class NuxieSyncApi(
         val headerMetadata = SyncPreviewCommandMetadata.fromHeadersOrNull(response::header)
         val merged = SyncPreviewCommandMetadata.merge(decoded.previewMetadata, headerMetadata)
         return if (merged != decoded.previewMetadata) decoded.copy(previewMetadata = merged) else decoded
+    }
+
+    override suspend fun fetchCustomData(
+        install: UUID,
+        filter: SdkCustomDataFilter?,
+        baseUrl: URL?,
+        identityProof: IdentityProofOverride,
+    ): SdkCustomerCustomData {
+        val validatedFilter = filter?.validateForRequest()
+        if (identityProof is IdentityProofOverride.Explicit && hasIllegalHeaderChars(identityProof.proof)) {
+            throw SdkCustomDataException.InvalidIdentityProof(
+                "The supplied customer identity proof contains invalid characters.",
+            )
+        }
+        val queryParams = buildList {
+            add("install" to SyncUuid.wire(install))
+            validatedFilter?.definitionId?.let { add("definition_id" to it) }
+            validatedFilter?.namespace?.let { add("namespace" to it) }
+            validatedFilter?.handle?.let { add("handle" to it) }
+        }
+        val url = try {
+            buildUrl(
+                base = baseUrl ?: this.baseUrl,
+                path = "/v1/custom-data",
+                queryParams = queryParams,
+            )
+        } catch (error: NuxieSyncApiError) {
+            throw SdkCustomDataException.NetworkError(error.message, cause = error)
+        }
+        val headers = baseHeaders(
+            attachPreviewSession = true,
+            attachIdentityProof = true,
+            identityProof = identityProof,
+        ).apply {
+            put("Accept", "application/json")
+            put("Cache-Control", "no-store")
+            put("Pragma", "no-cache")
+        }
+        val response = try {
+            executeRequest(
+                HttpTransport.Request(
+                    url = url,
+                    headers = headers,
+                    body = ByteArray(0),
+                    method = "GET",
+                    followRedirects = false,
+                    exactWireResponse = true,
+                    useCaches = false,
+                    connectTimeoutMillis = requestTimeoutMillis,
+                    readTimeoutMillis = requestTimeoutMillis,
+                ),
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: NuxieSyncApiError) {
+            throw SdkCustomDataException.NetworkError(error.message, cause = error)
+        }
+
+        if (response.statusCode !in 200..299) {
+            throw mapCustomDataHttpError(response)
+        }
+
+        return try {
+            val text = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(response.body))
+                .toString()
+            val validatedJson = StrictJsonValidator.validateUtf8Json(text)
+            SdkCustomerCustomData.fromJson(SyncJsonCodec.parseObject(validatedJson))
+        } catch (error: Exception) {
+            throw SdkCustomDataException.NetworkError(
+                "Failed to decode custom data response: ${error.message ?: error.javaClass.simpleName}",
+                cause = error,
+            )
+        }
     }
 
     // MARK: - Edge Routes
@@ -466,12 +638,16 @@ internal class NuxieSyncApi(
         exactWireResponse: Boolean = false,
         attachPreviewSession: Boolean = true,
         includeDetectedUrlSchemes: Boolean = false,
+        attachIdentityProof: Boolean = false,
+        identityProof: IdentityProofOverride = IdentityProofOverride.UseDefault,
     ): HttpTransport.Response {
         val url = buildUrl(base = targetBaseUrl, path = path, queryParams = emptyList())
         val jsonBytes = SyncJsonCodec.encodeToBytes(body)
         val headers = baseHeaders(
             attachPreviewSession = attachPreviewSession,
             includeDetectedUrlSchemes = includeDetectedUrlSchemes,
+            attachIdentityProof = attachIdentityProof,
+            identityProof = identityProof,
         ).apply {
             put("Content-Type", "application/json")
             put("Accept", "application/json")
@@ -504,6 +680,8 @@ internal class NuxieSyncApi(
     private fun baseHeaders(
         attachPreviewSession: Boolean = true,
         includeDetectedUrlSchemes: Boolean = false,
+        attachIdentityProof: Boolean = false,
+        identityProof: IdentityProofOverride = IdentityProofOverride.UseDefault,
     ): MutableMap<String, String> {
         val headers = linkedMapOf(
             "Authorization" to "Bearer $apiKey",
@@ -525,8 +703,21 @@ internal class NuxieSyncApi(
                 )
             }
         }
+        if (attachIdentityProof) {
+            val resolvedProof = when (identityProof) {
+                IdentityProofOverride.UseDefault -> identityProofProvider()?.trim()?.takeIf { it.isNotEmpty() }
+                IdentityProofOverride.Suppress -> null
+                is IdentityProofOverride.Explicit -> identityProof.proof.trim().takeIf { it.isNotEmpty() }
+            }
+            if (resolvedProof != null && !hasIllegalHeaderChars(resolvedProof)) {
+                headers[HEADER_IDENTITY_PROOF] = resolvedProof
+            }
+        }
         return headers
     }
+
+    private fun hasIllegalHeaderChars(value: String): Boolean =
+        '\r' in value || '\n' in value || '\u0000' in value
 
     private fun buildUrl(
         base: URL,
@@ -562,6 +753,7 @@ internal class NuxieSyncApi(
                 method = request.method,
                 followRedirects = request.followRedirects,
                 exactWireResponse = request.exactWireResponse,
+                useCaches = request.useCaches,
                 cancellation = cancellation,
                 connectTimeoutMillis = request.connectTimeoutMillis,
                 readTimeoutMillis = request.readTimeoutMillis,
@@ -710,6 +902,106 @@ internal class NuxieSyncApi(
         }
     }
 
+    private fun mapCustomDataHttpError(response: HttpTransport.Response): Exception {
+        val status = response.statusCode
+        val wire = parseWireErrorBody(response.body)
+        val errorCode = wire?.error?.trim()?.takeIf { it.isNotEmpty() }
+        val detail = wire?.bestMessage ?: "HTTP $status"
+        val retryAfterSeconds = parseRetryAfterSeconds(response.header("retry-after"), nowMillis())
+
+        if (status >= 500 || status == 410 || status == 421) {
+            NuxieLog.w(
+                "NuxieCustomData",
+                "Custom data API HTTP error",
+                null,
+                NuxieLog.status("status", status),
+                NuxieLog.sensitive("detail", detail),
+            )
+        } else {
+            NuxieLog.d(
+                "NuxieCustomData",
+                "Custom data API HTTP response",
+                null,
+                NuxieLog.status("status", status),
+                NuxieLog.sensitive("detail", detail),
+            )
+        }
+
+        return when (status) {
+            400 -> SdkCustomDataException.BadRequest(detail)
+            401 -> when (errorCode) {
+                "signed_in_customer_required" -> SdkCustomDataException.SignedInCustomerRequired(detail)
+                "identity_proof_required" -> SdkCustomDataException.IdentityProofRequired(detail)
+                "invalid_identity_proof" -> SdkCustomDataException.InvalidIdentityProof(detail)
+                else -> SdkCustomDataException.HttpError(
+                    statusCode = status,
+                    message = detail,
+                    errorCode = errorCode,
+                    retryAfterSeconds = retryAfterSeconds,
+                )
+            }
+            403 -> if (errorCode == "preview_override_disabled") {
+                val msg = wire?.message?.takeIf { it.isNotEmpty() } ?: detail
+                SdkCustomDataException.HttpError(
+                    statusCode = status,
+                    message = msg,
+                    errorCode = errorCode,
+                    retryAfterSeconds = retryAfterSeconds,
+                )
+            } else {
+                SdkCustomDataException.AccessDenied(detail)
+            }
+            410 -> if (errorCode == "preview_session_ended") {
+                val rawReason = wire?.reason?.trim()?.takeIf { it.isNotEmpty() }
+                val parsedReason = PreviewSessionEndedReason.fromWire(rawReason)
+                val msg = wire?.message?.takeIf { it.isNotEmpty() } ?: parsedReason.humanSummary
+                NuxieSyncApiError.PreviewSessionEnded(
+                    reason = parsedReason,
+                    rawReason = rawReason,
+                    detail = msg,
+                )
+            } else {
+                SdkCustomDataException.InstallDeleted(detail)
+            }
+            421 -> {
+                val homeUrl = wire?.home?.let(SyncEndpoints::validatedOrigin)
+                if (homeUrl != null) {
+                    SdkCustomDataException.RegionMoved(
+                        region = wire.region ?: 0,
+                        home = homeUrl.toExternalForm(),
+                        message = detail,
+                    )
+                } else {
+                    SdkCustomDataException.HttpError(
+                        statusCode = status,
+                        message = detail,
+                        errorCode = errorCode,
+                        retryAfterSeconds = retryAfterSeconds,
+                    )
+                }
+            }
+            503 -> if (errorCode == "draft_snapshot_sdk_custom_data_unavailable") {
+                SdkCustomDataException.DraftSnapshotUnavailable(
+                    retryAfterSeconds = retryAfterSeconds,
+                    message = detail,
+                )
+            } else {
+                SdkCustomDataException.HttpError(
+                    statusCode = status,
+                    message = detail,
+                    errorCode = errorCode,
+                    retryAfterSeconds = retryAfterSeconds,
+                )
+            }
+            else -> SdkCustomDataException.HttpError(
+                statusCode = status,
+                message = detail,
+                errorCode = errorCode,
+                retryAfterSeconds = retryAfterSeconds,
+            )
+        }
+    }
+
     private fun parseWireErrorBody(bytes: ByteArray): SyncWireErrorBody? {
         if (bytes.isEmpty()) return null
         return runCatching {
@@ -753,6 +1045,7 @@ internal class NuxieSyncApi(
     }
 
     companion object {
+        const val HEADER_IDENTITY_PROOF: String = "X-Nuxie-Identity-Proof"
         const val DEFAULT_REQUEST_TIMEOUT_MILLIS: Int = 15_000
         const val DEFAULT_WAIT_TIMEOUT_MILLIS: Int = 35_000
 
@@ -788,6 +1081,11 @@ internal class NuxieSyncApi(
                 }
             }
             return null
+        }
+
+        internal fun parseRetryAfterSeconds(header: String?, nowMillis: Long = System.currentTimeMillis()): Long? {
+            val millis = parseRetryAfterMillis(header, nowMillis) ?: return null
+            return if (millis == 0L) 0L else (millis + 999L) / 1_000L
         }
 
         private fun urlEncode(value: String): String =
