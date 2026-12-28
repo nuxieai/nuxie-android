@@ -75,6 +75,7 @@ internal class NuxMachineDrawnField(
             val applyResult: (Int?) -> Unit,
             var resolved: Boolean = false,
             var resolvedOffset: Int? = null,
+            var applyAfterBlur: Boolean = false,
         ) : PendingInputEntry()
 
         class Edit(val run: () -> Unit) : PendingInputEntry()
@@ -601,7 +602,9 @@ internal class NuxMachineDrawnField(
                 val range = NuxMachineIslandField.wordRangeAt(mirrorText, resolved)
                 if (range != null) {
                     applySelection(range.first, range.second, dispatch = true)
-                    showSelectionActionMode()
+                    if (isFocused) {
+                        showSelectionActionMode()
+                    }
                 }
             },
         )
@@ -630,8 +633,19 @@ internal class NuxMachineDrawnField(
     override fun blurWithoutDispatch() {
         // Resign Android focus synchronously with dispatch suppressed so an
         // incoming transfer's `requestFocus()` never triggers a user `Blur`
-        // edit from `onFocusChanged(false)`, while preserving any already-queued
-        // text edits in `pendingInputQueue` without scheduling a late hideSoftInput().
+        // edit from `onFocusChanged(false)`. If typed edits are already queued
+        // behind a pending async caret hit-test, preserve that hit-test so the
+        // queued edits land at the resolved caret offset; otherwise clear stale
+        // hit-tests so nothing runs after focus has moved away.
+        if (hasQueuedEdits()) {
+            for (entry in pendingInputQueue) {
+                if (entry is PendingInputEntry.HitTest) {
+                    entry.applyAfterBlur = true
+                }
+            }
+        } else {
+            pendingInputQueue.clear()
+        }
         performBlurNow(dispatchEdit = false)
     }
 
@@ -1500,9 +1514,11 @@ internal class NuxMachineDrawnField(
                     is PendingInputEntry.HitTest -> {
                         if (!head.resolved) break
                         pendingInputQueue.removeFirst()
-                        if (isFocused && isEnabled &&
-                            focusGeneration == head.expectedFocusGen &&
-                            fieldSceneObject == head.expectedTarget
+                        val matchesActiveFocus = isFocused && focusGeneration == head.expectedFocusGen
+                        val preservedForQueuedEdits = head.applyAfterBlur && hasQueuedEdits()
+                        if (isEnabled &&
+                            fieldSceneObject == head.expectedTarget &&
+                            (matchesActiveFocus || preservedForQueuedEdits)
                         ) {
                             head.applyResult(head.resolvedOffset)
                         }

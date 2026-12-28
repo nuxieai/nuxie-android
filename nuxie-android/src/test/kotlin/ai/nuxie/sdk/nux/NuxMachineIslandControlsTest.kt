@@ -23,6 +23,7 @@ import android.graphics.RectF
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.widget.FrameLayout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1334,7 +1335,101 @@ class NuxMachineIslandControlsTest {
         assertNull("Remounted field with focusDesired=false must clear owedFocus", page.owedFocusIslandId)
         assertFalse(page.fieldFor(islandId)!!.isFocused)
 
+        // Manually focus an unbound input, then disable it while declaratively focusing a second input -> no spurious Blur.
+        val box2 = NuxieSceneObject(NUX_SCENE_COMMAND_OBJECT_ID, 0L, 502L)
+        val islandId2 = NuxMachineIslandId(shown, box2.islandObjectKey())
+        fun inputReadFor(targetBox: NuxieSceneObject, focusDesired: Boolean?, disabled: Boolean = false): NuxMachineIslandRead =
+            inputRead(focusDesired = focusDesired, disabled = disabled).let { base ->
+                base.copy(
+                    island = base.island.copy(box = targetBox, field = targetBox),
+                )
+            }
+        controls.clear()
+        page.placeFields(
+            listOf(
+                inputReadFor(box, focusDesired = null, disabled = false),
+                inputReadFor(box2, focusDesired = false, disabled = false),
+            ),
+        )
+        assertTrue(page.fieldFor(islandId)!!.focusAt())
+        controls.clear()
+        page.placeFields(
+            listOf(
+                inputReadFor(box, focusDesired = null, disabled = true),
+                inputReadFor(box2, focusDesired = true, disabled = false),
+            ),
+        )
+        assertFalse(page.fieldFor(islandId)!!.isFocused)
+        assertTrue(page.fieldFor(islandId2)!!.isFocused)
+        assertTrue("Disabling a manually focused field during declarative transfer must not emit spurious Blur", controls.isEmpty())
+
         page.dispose()
+        controller.destroy()
+    }
+
+    @Test
+    fun drawnFieldPreservesPendingAsyncCaretForQueuedEditsAcrossBlurWithoutDispatch() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val root = FrameLayout(activity).apply {
+            isFocusable = true
+            isFocusableInTouchMode = true
+            descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
+        }
+        val fieldObj = NuxieSceneObject(NUX_SCENE_COMMAND_OBJECT_ID, 0L, 902L)
+        val dispatched = mutableListOf<List<NuxiePlayerTextEdit>>()
+        var resolveHitTest: ((Int?) -> Unit)? = null
+        val drawn = NuxMachineDrawnField(
+            context = activity,
+            islandId = NuxMachineIslandId(shown, "drawn-caret-preserve"),
+            onTextEdits = { edits, _, done ->
+                dispatched.add(edits)
+                done()
+            },
+            onOffsetAtAsync = { _, _, cb ->
+                resolveHitTest = cb
+            },
+        ).apply {
+            fieldSceneObject = fieldObj
+            applyConfig(
+                kind = NuxMachineFieldKind.TEXT,
+                obscured = false,
+                disabled = false,
+                maxCharacters = 0,
+                semanticNodeId = null,
+                semanticLabel = null,
+            )
+            reconcile(inputState = null, sceneText = "hello", caretRect = null, selectionRects = emptyList())
+        }
+        root.addView(drawn, FrameLayout.LayoutParams(200, 60))
+        activity.setContentView(root)
+        root.requestFocus()
+        ShadowLooper.idleMainLooper()
+
+        // Tap-focus starts async caret hit-test; user types "X" before hit-test returns.
+        assertTrue(drawn.focusAtPoint(10f, 10f))
+        assertNotNull(resolveHitTest)
+        val ic = drawn.onCreateInputConnection(EditorInfo())!!
+        ic.commitText("X", 1)
+
+        // Declarative transfer blurs synchronously before the async hit-test completes.
+        dispatched.clear()
+        drawn.blurWithoutDispatch()
+        assertFalse(drawn.isFocused)
+
+        // When hit-test resolves to offset 2 ("he|llo"), queued "X" must land at offset 2 -> "heXllo".
+        resolveHitTest!!.invoke(2)
+        val flat = dispatched.flatten()
+        assertTrue(
+            "Expected Select(2, 2) before Replace for queued edit; got $flat",
+            flat.any { it == NuxiePlayerTextEdit.Select(fieldObj, 2, 2) },
+        )
+        assertTrue(
+            "Expected Replace(2, 2, \"X\") at resolved caret offset; got $flat",
+            flat.any { it == NuxiePlayerTextEdit.Replace(fieldObj, 2, 2, "X") },
+        )
+        assertFalse("blurWithoutDispatch must not emit Blur", flat.any { it is NuxiePlayerTextEdit.Blur })
+
         controller.destroy()
     }
 }
