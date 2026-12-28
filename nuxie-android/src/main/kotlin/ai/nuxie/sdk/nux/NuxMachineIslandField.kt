@@ -55,6 +55,7 @@ internal sealed class NuxMachineControl {
     data class Toggle(val checked: Boolean) : NuxMachineControl()
     data class Slide(val value: Double) : NuxMachineControl()
     data class Select(val value: String) : NuxMachineControl()
+    data object Blur : NuxMachineControl()
 }
 
 /** Stable identifier of one `input` island on a Nux machine presentation. */
@@ -159,6 +160,9 @@ internal class NuxMachineIslandField(
     private var maxCharacters: Int = 0
     private var appliedStyle: AppliedStyle? = null
     private var suppressWatcher: Boolean = false
+    private var suppressBlurDispatch: Boolean = false
+    private var lastDesiredFocus: Boolean? = null
+    private var pendingDeclarativeFocus: Boolean = false
     private var lastAppliedInsets: IntArray = intArrayOf(0, 0, 0, 0)
 
     init {
@@ -206,6 +210,9 @@ internal class NuxMachineIslandField(
 
         setOnFocusChangeListener { _, hasFocus ->
             onEditingChanged?.invoke(hasFocus)
+            if (!hasFocus && !suppressBlurDispatch) {
+                dispatchControl(NuxMachineControl.Blur)
+            }
         }
 
         accessibilityDelegate = object : AccessibilityDelegate() {
@@ -345,6 +352,90 @@ internal class NuxMachineIslandField(
         if (contentDescription?.toString() != nextDescription) {
             contentDescription = nextDescription
         }
+    }
+
+    override fun blurWithoutDispatch() {
+        suppressBlurDispatch = true
+        try {
+            blur()
+        } finally {
+            suppressBlurDispatch = false
+        }
+    }
+
+    /**
+     * Phase 1 of declarative focus reconciliation: handle falling (`true -> false`)
+     * and unbound (`null`) transitions before rising focus acquisitions run.
+     * Returns `true` if a `true -> false` declarative blur occurred.
+     */
+    fun applyDeclarativeBlur(desired: Boolean?): Boolean = when (desired) {
+        false -> {
+            val wasTrue = lastDesiredFocus == true
+            lastDesiredFocus = false
+            pendingDeclarativeFocus = false
+            if (wasTrue && isFocused) {
+                blurWithoutDispatch()
+            }
+            wasTrue
+        }
+        null -> {
+            lastDesiredFocus = null
+            pendingDeclarativeFocus = false
+            false
+        }
+        true -> false
+    }
+
+    /**
+     * Phase 2 of declarative focus reconciliation: acquire Android focus on
+     * `null/false -> true` after outgoing blurs settle, deferring while blocked by
+     * presentation transitions (`KEPT`), detachment, or unreachable/unplaced screens.
+     * Returns `true` when declarative focus was applied.
+     */
+    fun applyDeclarativeFocusAcquisition(
+        desired: Boolean?,
+        coveredByOverlay: Boolean = false,
+        canAcquireFocus: Boolean = true,
+        beforeRequestFocus: (() -> Unit)? = null,
+    ): Boolean {
+        if (desired != true) return false
+        if (lastDesiredFocus != true) {
+            lastDesiredFocus = true
+            pendingDeclarativeFocus = true
+        }
+        if (!pendingDeclarativeFocus) return false
+        if ((parent == null && !isAttachedToWindow) ||
+            presentationFocus != NuxMachineFieldFocus.OPEN ||
+            !canAcquireFocus
+        ) {
+            return false
+        }
+        pendingDeclarativeFocus = false
+        if (!isEnabled || coveredByOverlay) return false
+        if (!isFocused) {
+            beforeRequestFocus?.invoke()
+            focusAt()
+        }
+        return isFocused
+    }
+
+    /**
+     * Synchronizes Android view focus with declarative `focus=<boolean>`:
+     * - `null/false -> true`: focuses the field when attached, enabled,
+     *   uncovered by overlays, reachable/placed, and allowed by [presentationFocus].
+     * - `true -> false`: clears focus programmatically without emitting [NuxMachineControl.Blur].
+     */
+    fun applyDeclarativeFocus(
+        desired: Boolean?,
+        coveredByOverlay: Boolean = false,
+        canAcquireFocus: Boolean = true,
+    ) {
+        applyDeclarativeBlur(desired)
+        applyDeclarativeFocusAcquisition(
+            desired = desired,
+            coveredByOverlay = coveredByOverlay,
+            canAcquireFocus = canAcquireFocus,
+        )
     }
 
     override fun blur() {

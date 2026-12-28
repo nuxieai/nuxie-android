@@ -42,6 +42,7 @@ internal enum class NuxMachineControlEvent {
     TOGGLE,
     SLIDE,
     SELECT,
+    BLUR,
 }
 
 /** Result of delivering a native control edit to a [NuxMachinePresenterEdge]. */
@@ -918,6 +919,7 @@ internal class NuxMachineSheetPresenter(
                         is NuxMachineControl.Slide ->
                             NuxMachineControlEvent.SLIDE to formatFiniteSlideNumber(control.value)
                         is NuxMachineControl.Select -> NuxMachineControlEvent.SELECT to control.value
+                        NuxMachineControl.Blur -> NuxMachineControlEvent.BLUR to null
                     }
                     currentEdge.control(shown, field, event, payload, now)
                 }

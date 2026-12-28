@@ -2188,6 +2188,7 @@ internal class NuxMachineNativeSession internal constructor(
             NuxMachineControlEvent.TOGGLE -> NUX_MACHINE_CONTROL_TOGGLE
             NuxMachineControlEvent.SLIDE -> NUX_MACHINE_CONTROL_SLIDE
             NuxMachineControlEvent.SELECT -> NUX_MACHINE_CONTROL_SELECT
+            NuxMachineControlEvent.BLUR -> NUX_MACHINE_CONTROL_BLUR
         }
         val textBytes = when (event) {
             NuxMachineControlEvent.CHANGE,
@@ -2197,6 +2198,7 @@ internal class NuxMachineNativeSession internal constructor(
             -> (text ?: "").encodeToByteArray()
             NuxMachineControlEvent.SUBMIT,
             NuxMachineControlEvent.PRESS,
+            NuxMachineControlEvent.BLUR,
             -> ByteArray(0)
         }
         val status = api.sceneControl(
@@ -2215,7 +2217,10 @@ internal class NuxMachineNativeSession internal constructor(
             textUtf8 = textBytes,
             nowMillis = nowMillis,
         )
-        if (status == NUX_MACHINE_UNKNOWN_INSTANCE || status == NUX_MACHINE_NOT_AN_ISLAND) {
+        if (status == NUX_MACHINE_UNKNOWN_INSTANCE ||
+            status == NUX_MACHINE_NOT_AN_ISLAND ||
+            (event == NuxMachineControlEvent.BLUR && status == NUX_MACHINE_CONTROL_DOES_NOT_FIT)
+        ) {
             return null
         }
         return finishDeliveryStatus(status, "sceneControl")

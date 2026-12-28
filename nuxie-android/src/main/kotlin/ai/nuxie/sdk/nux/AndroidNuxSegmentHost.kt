@@ -453,7 +453,7 @@ internal class AndroidNuxPageView(
                         val owner = fieldOwners[focusId] ?: focusId.shown
                         owedFocus = focusId to owner
                     }
-                    focused.blur()
+                    focused.blurWithoutDispatch()
                 }
             } else {
                 payOwedFocus()
@@ -526,7 +526,11 @@ internal class AndroidNuxPageView(
                 LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
             )
             if (contentView is AndroidNuxPageSurfaceView) {
+                contentView.isCoveredAt = { x, y -> islandsView.hasCoveredIsland(x, y) }
                 contentView.takesTap = { x, y -> islandsView.takesTap(x, y) }
+                contentView.onTapWithCoverage = { pointerId, x, y, startedCovered ->
+                    islandsView.tapped(pointerId, x, y, startedCovered = startedCovered)
+                }
                 contentView.onTap = { pointerId, x, y -> islandsView.tapped(pointerId, x, y) }
             }
         }
@@ -733,6 +737,74 @@ internal class AndroidNuxPageView(
             placed.add(NuxMachinePlacedIsland(islandId = islandId, islandView = drawnView, frame = pxFrame))
         }
         islandsView.place(placed)
+        // Phase 1: process outgoing declarative blurs first (suppressing user Blur
+        // and canceling any owed keyboard restoration on covered pages).
+        for (read in reads) {
+            if (read.island.controlKind != NuxMachineIslandControlKind.INPUT) continue
+            val islandId = NuxMachineIslandId(
+                shown = read.shown,
+                objectKey = read.island.box.islandObjectKey(),
+            )
+            val field = fields[islandId] ?: continue
+            if (field.applyDeclarativeBlur(read.state?.focusDesired) && owedFocus?.first == islandId) {
+                owedFocus = null
+            }
+        }
+        for (drawn in drawnReads) {
+            val engineFocused = drawn.inputState?.focused ?: continue
+            val islandId = NuxMachineIslandId(
+                shown = drawn.shown,
+                objectKey = drawn.drawnField.box.islandObjectKey(),
+            )
+            val drawnView = drawnFields[islandId] ?: continue
+            if (drawnView.applyEngineBlur(engineFocused) && owedFocus?.first == islandId) {
+                owedFocus = null
+            }
+        }
+        // Phase 2: acquire rising declarative focus only when reachable, uncovered
+        // by loading/recovery overlays, and visible/placeable; suppress outgoing blur.
+        val screenInteractive = reachable && !isLoadingVisible && !isRecoveryVisible
+        val resignOutgoingWithoutBlur: () -> Unit = {
+            islandsView.focusedIsland?.blurWithoutDispatch()
+        }
+        for (read in reads) {
+            if (read.island.controlKind != NuxMachineIslandControlKind.INPUT) continue
+            val islandId = NuxMachineIslandId(
+                shown = read.shown,
+                objectKey = read.island.box.islandObjectKey(),
+            )
+            val field = fields[islandId] ?: continue
+            val frame = islandFrames[islandId]
+            val canAcquire = screenInteractive && frame != null && frame.visible && frame.placeable
+            if (field.applyDeclarativeFocusAcquisition(
+                    desired = read.state?.focusDesired,
+                    coveredByOverlay = frame?.coveredByOverlay == true,
+                    canAcquireFocus = canAcquire,
+                    beforeRequestFocus = resignOutgoingWithoutBlur,
+                )
+            ) {
+                islandsView.noteDeclarativeFocusApplied()
+            }
+        }
+        for (drawn in drawnReads) {
+            val engineFocused = drawn.inputState?.focused ?: continue
+            val islandId = NuxMachineIslandId(
+                shown = drawn.shown,
+                objectKey = drawn.drawnField.box.islandObjectKey(),
+            )
+            val drawnView = drawnFields[islandId] ?: continue
+            val frame = islandFrames[islandId]
+            val canAcquire = screenInteractive && frame != null && frame.visible && frame.placeable
+            if (drawnView.applyEngineFocusAcquisition(
+                    focused = engineFocused,
+                    coveredByOverlay = frame?.coveredByOverlay == true,
+                    canAcquireFocus = canAcquire,
+                    beforeRequestFocus = resignOutgoingWithoutBlur,
+                )
+            ) {
+                islandsView.noteDeclarativeFocusApplied()
+            }
+        }
         updateKeyboardRise()
         payOwedFocus()
     }
@@ -1050,7 +1122,7 @@ internal class AndroidNuxPageView(
         focusedIslandId = null
         imeBottomInsetPx = 0
         contentContainer.translationY = 0f
-        islandsView.focusedIsland?.blur()
+        islandsView.focusedIsland?.blurWithoutDispatch()
         for ((_, control) in controls.values) {
             (control as? NuxMachineIslandSelect)?.dismissOptionsMenu()
         }
@@ -1195,6 +1267,7 @@ internal class AndroidNuxPageView(
                         cornerRadii = FloatArray(8) { idx -> clip.radii[idx] * s },
                     )
                 },
+                coveredByOverlay = coveredByOverlay,
             )
         }
 

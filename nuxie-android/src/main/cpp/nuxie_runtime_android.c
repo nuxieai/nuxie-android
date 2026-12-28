@@ -4326,7 +4326,7 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerIslandFrames(
   jmethodID clip_ctor = (*env)->GetMethodID(env, clip_class, "<init>", "([FZZFFFF[F)V");
   jmethodID frame_ctor = (*env)->GetMethodID(
       env, frame_class, "<init>",
-      "(J[F" "FFFF" "FFFF" "ZFZ" "[Lai/nuxie/sdk/runtime/NativeIslandClip;)V");
+      "(J[F" "FFFF" "FFFF" "ZFZ" "[Lai/nuxie/sdk/runtime/NativeIslandClip;Z)V");
   if (!resolve_scene_object_fields(env, obj_class, &obj_fields) ||
       clear_jni_exception(env) || clip_ctor == NULL || frame_ctor == NULL) {
     (*env)->DeleteLocalRef(env, obj_class);
@@ -4440,6 +4440,11 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerIslandFrames(
       }
     }
     jfloatArray f_world = new_float_values(env, f->world_transform, 6);
+#if defined(NUX_PLAYER_PRESS_DISMISS)
+    const jboolean covered_by_overlay = f->covered_by_overlay != 0 ? JNI_TRUE : JNI_FALSE;
+#else
+    const jboolean covered_by_overlay = JNI_FALSE;
+#endif
     jobject jframe = f_world != NULL
                          ? (*env)->NewObject(
                                env, frame_class, frame_ctor, (jlong)f->render_revision, f_world,
@@ -4448,7 +4453,8 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerIslandFrames(
                                (jfloat)f->content_min_x, (jfloat)f->content_min_y,
                                (jfloat)f->content_max_x, (jfloat)f->content_max_y,
                                f->visible != 0 ? JNI_TRUE : JNI_FALSE, (jfloat)f->opacity,
-                               f->placeable != 0 ? JNI_TRUE : JNI_FALSE, jclips)
+                               f->placeable != 0 ? JNI_TRUE : JNI_FALSE, jclips,
+                               covered_by_overlay)
                          : NULL;
     if (f_world != NULL) (*env)->DeleteLocalRef(env, f_world);
     (*env)->DeleteLocalRef(env, jclips);

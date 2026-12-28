@@ -187,6 +187,8 @@ internal class NuxMachineDrawnField(
     private var inputConnection: DrawnFieldInputConnection? = null
     private var batchDepth: Int = 0
     private var suppressFocusDispatch: Boolean = false
+    private var lastEngineFocused: Boolean? = null
+    private var pendingEngineFocus: Boolean = false
 
     init {
         setWillNotDraw(true)
@@ -622,18 +624,101 @@ internal class NuxMachineDrawnField(
         return if (resolvedSync) syncMatched else true
     }
 
-    override fun blur() {
+    override fun blurWithoutDispatch() {
         if (hasPendingInput) {
             if (hasQueuedEdits()) {
-                pendingInputQueue.addLast(PendingInputEntry.Edit { performBlurNow() })
+                pendingInputQueue.addLast(PendingInputEntry.Edit { performBlurNow(dispatchEdit = false) })
                 return
             }
             pendingInputQueue.clear()
         }
-        performBlurNow()
+        performBlurNow(dispatchEdit = false)
     }
 
-    private fun performBlurNow() {
+    /**
+     * Phase 1 of engine-focus reconciliation: resign on `true -> false` before
+     * any rising focus acquisition runs. Returns `true` on a falling edge.
+     */
+    fun applyEngineBlur(focused: Boolean): Boolean {
+        if (hasPendingInput || focused) return false
+        val wasFocused = lastEngineFocused == true
+        lastEngineFocused = false
+        pendingEngineFocus = false
+        if (wasFocused && isFocused) {
+            blurWithoutDispatch()
+        }
+        return wasFocused
+    }
+
+    /**
+     * Phase 2 of engine-focus reconciliation: acquire Android focus on
+     * `null/false -> true` without echoing `.Focus`, deferring while blocked by
+     * presentation transitions or unreachable/unplaced screens.
+     */
+    fun applyEngineFocusAcquisition(
+        focused: Boolean,
+        coveredByOverlay: Boolean = false,
+        canAcquireFocus: Boolean = true,
+        beforeRequestFocus: (() -> Unit)? = null,
+    ): Boolean {
+        if (hasPendingInput || !focused) return false
+        if (lastEngineFocused != true) {
+            lastEngineFocused = true
+            pendingEngineFocus = true
+        }
+        if (!pendingEngineFocus) return false
+        if ((parent == null && !isAttachedToWindow) ||
+            presentationFocus != NuxMachineFieldFocus.OPEN ||
+            !canAcquireFocus
+        ) {
+            return false
+        }
+        pendingEngineFocus = false
+        if (!isEnabled || coveredByOverlay) return false
+        if (!isFocused) {
+            beforeRequestFocus?.invoke()
+            suppressFocusDispatch = true
+            try {
+                isFocusable = true
+                isFocusableInTouchMode = true
+                requestFocus()
+            } finally {
+                suppressFocusDispatch = false
+            }
+            showSoftInput()
+        }
+        return isFocused
+    }
+
+    /**
+     * Synchronizes Android focus with engine-side declarative focus on edge
+     * transitions without echoing duplicate `.Focus`/`.Blur` edits.
+     */
+    fun applyEngineFocus(
+        focused: Boolean,
+        coveredByOverlay: Boolean = false,
+        canAcquireFocus: Boolean = true,
+    ) {
+        applyEngineBlur(focused)
+        applyEngineFocusAcquisition(
+            focused = focused,
+            coveredByOverlay = coveredByOverlay,
+            canAcquireFocus = canAcquireFocus,
+        )
+    }
+
+    override fun blur() {
+        if (hasPendingInput) {
+            if (hasQueuedEdits()) {
+                pendingInputQueue.addLast(PendingInputEntry.Edit { performBlurNow(dispatchEdit = true) })
+                return
+            }
+            pendingInputQueue.clear()
+        }
+        performBlurNow(dispatchEdit = true)
+    }
+
+    private fun performBlurNow(dispatchEdit: Boolean = true) {
         finishActionMode()
         cancelLongPressRunnable()
         val wasFocused = isFocused
@@ -641,7 +726,9 @@ internal class NuxMachineDrawnField(
             finishComposingInternal()
         }
         if (wasFocused) {
-            dispatchTargetEdit(NuxiePlayerTextEdit::Blur)
+            if (dispatchEdit) {
+                dispatchTargetEdit(NuxiePlayerTextEdit::Blur)
+            }
             suppressFocusDispatch = true
             try {
                 clearFocus()
