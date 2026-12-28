@@ -726,6 +726,8 @@ uint32_t nux_machine_presentation_begin_native_interactive(NuxMachineSession *se
                                                            uint64_t journey, uint64_t instance);
 uint32_t nux_machine_presentation_end_native_interactive(NuxMachineSession *session,
                                                          uint64_t journey, uint64_t instance);
+uint32_t nux_machine_presentation_settled(NuxMachineSession *session, uint64_t journey,
+                                          uint64_t instance, int64_t now);
 typedef struct NuxMachinePinnedKey {
   NuxMachineStr key_id;
   uint8_t public_key[32];

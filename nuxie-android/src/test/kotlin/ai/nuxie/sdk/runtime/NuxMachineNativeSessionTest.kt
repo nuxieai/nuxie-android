@@ -1260,6 +1260,158 @@ class NuxMachineNativeSessionTest {
         )
     }
 
+    @Test
+    fun presentationSettledContractAndCapabilities() {
+        val api = RecordingMachineNativeApi().apply {
+            presentationSettledStatus = NUX_MACHINE_JNI_UNAVAILABLE
+        }
+        NuxMachineNativeSession.open(byteArrayOf(1), api).use { session ->
+            // 1. Pinned nux-android-v0.18.0 (symbol absent): returns null cleanly without invoking JNI.
+            assertFalse(session.supportsPresentationSettled)
+            assertNull(session.presentationSettled(NuxMachineShown(1L, 10L), 1_000L))
+            assertTrue(api.presentationSettledCalls.isEmpty())
+
+            // 2. Symbol exported + OK with empty effects (e.presented-only): returns emptyList() (not null).
+            api.presentationSettledStatus = NUX_MACHINE_OK
+            api.effectsResult = emptyArray()
+            assertTrue(session.supportsPresentationSettled)
+            val emptyRows = session.presentationSettled(NuxMachineShown(1L, 10L), 1_500L)
+            assertEquals(emptyList<NuxieMachineEffectRow>(), emptyRows)
+            assertEquals(listOf(Triple(1L, 10L, 1_500L)), api.presentationSettledCalls)
+
+            // 3. Symbol exported + OK with effect rows from presentationend= action.
+            api.effectsResult = arrayOf(
+                NativeMachineEffect(
+                    kind = NUX_MACHINE_ROW_WAKE_AT,
+                    route = null,
+                    instance = 0L,
+                    presentation = 0,
+                    hasReason = false,
+                    reason = null,
+                    callRecord = 0L,
+                    callGeneration = 0,
+                    callCounter = 0L,
+                    externName = null,
+                    awaited = false,
+                    place = 0,
+                    hasMoment = true,
+                    momentMillis = 9_000L,
+                    endOrNoteCode = 0,
+                    arguments = emptyArray(),
+                ),
+            )
+            val wakeRows = session.presentationSettled(NuxMachineShown(1L, 11L), 2_000L)
+            assertEquals(listOf(NuxieMachineEffectRow.WakeAt(9_000L)), wakeRows)
+
+            // 4. Stale / no-record / unavailable return null cleanly.
+            api.presentationSettledStatus = NUX_MACHINE_UNKNOWN_INSTANCE
+            assertNull(session.presentationSettled(NuxMachineShown(1L, 99L), 2_100L))
+            api.presentationSettledStatus = NUX_MACHINE_NO_RECORD
+            assertNull(session.presentationSettled(NuxMachineShown(1L, 99L), 2_200L))
+            api.supportsPresentationSettledOverride = true
+            api.presentationSettledStatus = NUX_MACHINE_JNI_UNAVAILABLE
+            assertNull(session.presentationSettled(NuxMachineShown(1L, 99L), 2_300L))
+
+            // 5. ENDED throws NuxMachineError.Ended.
+            api.presentationSettledStatus = NUX_MACHINE_ENDED
+            assertTrue(
+                runCatching { session.presentationSettled(NuxMachineShown(1L, 10L), 2_400L) }
+                    .exceptionOrNull() is NuxMachineError.Ended,
+            )
+
+            // 6. FAULTED throws NuxMachineError.Fault preserving leftover rows.
+            api.presentationSettledStatus = NUX_MACHINE_FAULTED
+            api.effectsResult = arrayOf(
+                NativeMachineEffect(
+                    kind = NUX_MACHINE_ROW_END,
+                    route = null,
+                    instance = 0L,
+                    presentation = 0,
+                    hasReason = true,
+                    reason = "boom",
+                    callRecord = 0L,
+                    callGeneration = 0,
+                    callCounter = 0L,
+                    externName = null,
+                    awaited = false,
+                    place = 0,
+                    hasMoment = false,
+                    momentMillis = 0L,
+                    endOrNoteCode = 2, // NUX_MACHINE_END_FAULT
+                    arguments = emptyArray(),
+                ),
+            )
+            val fault = runCatching {
+                session.presentationSettled(NuxMachineShown(1L, 10L), 2_500L)
+            }.exceptionOrNull() as? NuxMachineError.Fault
+            assertNotNull("Expected Fault on NUX_MACHINE_FAULTED", fault)
+            assertEquals(1, fault!!.rows.size)
+        }
+
+        // 7. Closed session throws NuxMachineError.Ended when capability is enabled.
+        val closedApi = RecordingMachineNativeApi().apply {
+            presentationSettledStatus = NUX_MACHINE_OK
+        }
+        val closedSession = NuxMachineNativeSession.open(byteArrayOf(1), closedApi)
+        closedSession.close()
+        assertTrue(
+            runCatching { closedSession.presentationSettled(NuxMachineShown(1L, 10L), 3_000L) }
+                .exceptionOrNull() is NuxMachineError.Ended,
+        )
+    }
+
+    @Test
+    fun jniPresentationSettledAbiAlignmentAndResolveOptContract() {
+        val abiHeader = locateCppSource("nux_machine_abi.h").readText()
+        val jniSource = locateCppSource("nux_machine_jni.c").readText()
+
+        // Exact 1-to-1 C ABI signature matching nux@92824652dc52 (PRMP v40) nux_machine.h:
+        // uint32_t nux_machine_presentation_settled(NuxMachineSession *session, uint64_t journey,
+        //                                           uint64_t instance, int64_t now);
+        val normalizedAbi = abiHeader.replace(Regex("\\s+"), " ")
+        assertTrue(
+            "nux_machine_abi.h must declare exact nux_machine_presentation_settled signature",
+            normalizedAbi.contains(
+                "uint32_t nux_machine_presentation_settled(NuxMachineSession *session, uint64_t journey, uint64_t instance, int64_t now);",
+            ),
+        )
+
+        // Must be resolved via RESOLVE_OPT (never RESOLVE_REQ) while pinned nux-android-v0.18.0 predates it.
+        val normalizedJni = jniSource.replace(Regex("\\s+"), " ")
+        assertTrue(
+            "nux_machine_jni.c must declare presentation_settled function pointer matching ABI",
+            normalizedJni.contains(
+                "uint32_t (*presentation_settled)(NuxMachineSession *session, uint64_t journey, uint64_t instance, int64_t now);",
+            ),
+        )
+        assertTrue(
+            "nux_machine_jni.c must resolve nux_machine_presentation_settled via RESOLVE_OPT",
+            normalizedJni.contains(
+                "RESOLVE_OPT(handle, api.presentation_settled, \"nux_machine_presentation_settled\");",
+            ),
+        )
+        assertFalse(
+            "nux_machine_jni.c must NOT require nux_machine_presentation_settled via RESOLVE_REQ",
+            normalizedJni.contains(
+                "RESOLVE_REQ(handle, api.presentation_settled, \"nux_machine_presentation_settled\");",
+            ),
+        )
+        assertTrue(
+            "JNI bridge must expose capability probe nativeSupportsPresentationSettled",
+            normalizedJni.contains(
+                "Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSupportsPresentationSettled",
+            ),
+        )
+        assertTrue(
+            "JNI bridge must expose nativePresentationSettled with unavailable and null-handle guards",
+            normalizedJni.contains(
+                "Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativePresentationSettled",
+            ) && normalizedJni.contains(
+                "if (api == NULL || api->presentation_settled == NULL) { return NUX_MACHINE_JNI_UNAVAILABLE; }",
+            ),
+        )
+    }
+
     private fun locateCppSource(fileName: String): java.io.File {
         var directory: java.nio.file.Path? = java.nio.file.Path.of("").toAbsolutePath()
         while (directory != null) {
@@ -1284,6 +1436,10 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
     override val supportsStartEntryServerReadsReady: Boolean
         get() = supportsStartEntryServerReadsReadyOverride
             ?: (startEntryServerReadsReadyStatus != NUX_MACHINE_JNI_UNAVAILABLE)
+    var supportsPresentationSettledOverride: Boolean? = null
+    override val supportsPresentationSettled: Boolean
+        get() = supportsPresentationSettledOverride
+            ?: (presentationSettledStatus != NUX_MACHINE_JNI_UNAVAILABLE)
 
     var nextOpenStatus: Int = NUX_MACHINE_OK
     var nextOpenRefusal: String? = null
@@ -1398,6 +1554,9 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
     var presentationBeginStarted: Boolean = true
     var presentationScrubStatus: Int = NUX_MACHINE_OK
     var presentationReleaseStatus: Int = NUX_MACHINE_OK
+    var presentationSettledStatus: Int = NUX_MACHINE_JNI_UNAVAILABLE
+    val presentationSettledCalls = mutableListOf<Triple<Long, Long, Long>>()
+    var onPresentationSettled: ((journey: Long, instance: Long, nowMillis: Long) -> Int)? = null
     var freeCount: Int = 0
 
     override fun planOpen(
@@ -1691,6 +1850,17 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
     override fun presentationEndNativeInteractive(handle: Long, journey: Long, instance: Long): Int {
         callLog.add("presentationEndNativeInteractive:$instance")
         return NUX_MACHINE_OK
+    }
+
+    override fun presentationSettled(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        nowMillis: Long,
+    ): Int {
+        presentationSettledCalls.add(Triple(journey, instance, nowMillis))
+        callLog.add("presentationSettled:$journey.$instance@$nowMillis")
+        return onPresentationSettled?.invoke(journey, instance, nowMillis) ?: presentationSettledStatus
     }
 
     override fun reply(

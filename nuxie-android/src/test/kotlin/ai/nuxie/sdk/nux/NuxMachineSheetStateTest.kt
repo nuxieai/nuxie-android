@@ -62,15 +62,30 @@ class NuxMachineSheetStateTest {
             ).isEmpty(),
         )
 
-        // Presented(1) -> SetPages(1, [p1, p2]) first!
+        // Presented(1) -> PresentationSettled([1]) first, then SetPages(1, [p1, p2])!
         val e2 = state.handle(NuxMachineSheetState.Event.Presented(shown(1)))
-        assertEquals(listOf(NuxMachineSheetState.Effect.SetPages(shown(1), listOf(p1, p2))), e2)
+        assertEquals(
+            listOf(
+                NuxMachineSheetState.Effect.PresentationSettled(listOf(shown(1))),
+                NuxMachineSheetState.Effect.SetPages(shown(1), listOf(p1, p2)),
+            ),
+            e2,
+        )
 
-        // PagesChanged(1) -> now Present([sheet], over = 1)!
+        // PagesChanged(1) -> PresentationSettled([2]) first, then Present([sheet], over = 1)!
         val e3 = state.handle(NuxMachineSheetState.Event.PagesChanged(shown(1)))
-        assertEquals(listOf(NuxMachineSheetState.Effect.Present(listOf(sheet), over = shown(1))), e3)
+        assertEquals(
+            listOf(
+                NuxMachineSheetState.Effect.PresentationSettled(listOf(shown(2))),
+                NuxMachineSheetState.Effect.Present(listOf(sheet), over = shown(1)),
+            ),
+            e3,
+        )
         assertEquals(shown(3), state.reachable)
-        assertTrue(state.handle(NuxMachineSheetState.Event.Presented(shown(3))).isEmpty())
+        assertEquals(
+            listOf(NuxMachineSheetState.Effect.PresentationSettled(listOf(shown(3)))),
+            state.handle(NuxMachineSheetState.Event.Presented(shown(3))),
+        )
 
         // Replace first segment's push root [p1, p2] with [p4] and drop sheet -> Dismiss(3) first, then SetPages(1, [p4])!
         val p4 = page(4, NuxMachinePresentation.PUSH)
@@ -83,7 +98,10 @@ class NuxMachineSheetStateTest {
 
         val e5 = state.handle(NuxMachineSheetState.Event.Dismissed(shown(3)))
         assertEquals(listOf(NuxMachineSheetState.Effect.SetPages(shown(1), listOf(p4))), e5)
-        assertTrue(state.handle(NuxMachineSheetState.Event.PagesChanged(shown(1))).isEmpty())
+        assertEquals(
+            listOf(NuxMachineSheetState.Effect.PresentationSettled(listOf(shown(4)))),
+            state.handle(NuxMachineSheetState.Event.PagesChanged(shown(1))),
+        )
         assertEquals(shown(4), state.reachable)
     }
 
@@ -280,5 +298,196 @@ class NuxMachineSheetStateTest {
         assertTrue(effects.any { it is NuxMachineSheetState.Effect.Stop && it.fault?.code == "edge.unsupported-presentation" })
         assertTrue(effects.contains(NuxMachineSheetState.Effect.Dismiss(shown(1))))
         assertEquals(listOf(NuxMachineSheetState.Effect.Release), state.handle(NuxMachineSheetState.Event.Dismissed(shown(1))))
+    }
+
+    @Test
+    fun presentationSettledFiresOnceForAllEntryZeroModes() {
+        val modes = listOf(
+            NuxMachinePresentation.COVER,
+            NuxMachinePresentation.SHEET,
+            NuxMachinePresentation.PUSH,
+            NuxMachinePresentation.CUSTOM,
+            NuxMachinePresentation.FADE,
+            NuxMachinePresentation.NONE,
+        )
+        for ((index, mode) in modes.withIndex()) {
+            val state = NuxMachineSheetState()
+            state.handle(NuxMachineSheetState.Event.Started)
+            val entry = page((index + 1).toLong(), mode)
+            assertEquals(
+                listOf(NuxMachineSheetState.Effect.Present(listOf(entry), over = null)),
+                state.handle(NuxMachineSheetState.Event.Report(NuxMachineEdgeReport.Delivered(listOf(entry), emptyList()))),
+            )
+            assertEquals(listOf(entry.shown), state.segments.single().arrivingPages)
+            assertEquals(
+                listOf(NuxMachineSheetState.Effect.PresentationSettled(listOf(entry.shown))),
+                state.handle(NuxMachineSheetState.Event.Presented(entry.shown)),
+            )
+            assertTrue(state.segments.single().arrivingPages.isEmpty())
+            // Duplicate / late Presented must be a no-op.
+            assertTrue(state.handle(NuxMachineSheetState.Event.Presented(entry.shown)).isEmpty())
+        }
+    }
+
+    @Test
+    fun presentationSettledNeverRefiresOnPopDetentUpdateOrSwipeKeptRepresentation() {
+        val state = NuxMachineSheetState()
+        state.handle(NuxMachineSheetState.Event.Started)
+
+        val root = page(1, NuxMachinePresentation.COVER)
+        val pushed = page(2, NuxMachinePresentation.PUSH)
+        val sheet = page(3, NuxMachinePresentation.SHEET)
+
+        // Multi-page initial open settles [root, pushed] bottom-to-top once.
+        assertEquals(
+            listOf(NuxMachineSheetState.Effect.Present(listOf(root, pushed), over = null)),
+            state.handle(NuxMachineSheetState.Event.Report(NuxMachineEdgeReport.Delivered(listOf(root, pushed), emptyList()))),
+        )
+        assertEquals(
+            listOf(NuxMachineSheetState.Effect.PresentationSettled(listOf(root.shown, pushed.shown))),
+            state.handle(NuxMachineSheetState.Event.Presented(root.shown)),
+        )
+
+        // Pop back to [root] -> arrivingPages is empty and PagesChanged emits NO PresentationSettled.
+        assertEquals(
+            listOf(NuxMachineSheetState.Effect.SetPages(root.shown, listOf(root))),
+            state.handle(NuxMachineSheetState.Event.Report(NuxMachineEdgeReport.Delivered(listOf(root), emptyList()))),
+        )
+        assertTrue(state.segments.single().arrivingPages.isEmpty())
+        assertTrue(state.handle(NuxMachineSheetState.Event.PagesChanged(root.shown)).isEmpty())
+
+        // Present sheet, settle once, then change sheet detents -> NO SetPages, NO PresentationSettled.
+        assertEquals(
+            listOf(NuxMachineSheetState.Effect.Present(listOf(sheet), over = root.shown)),
+            state.handle(NuxMachineSheetState.Event.Report(NuxMachineEdgeReport.Delivered(listOf(root, sheet), emptyList()))),
+        )
+        assertEquals(
+            listOf(NuxMachineSheetState.Effect.PresentationSettled(listOf(sheet.shown))),
+            state.handle(NuxMachineSheetState.Event.Presented(sheet.shown)),
+        )
+        val resizedSheet = sheet.copy(detents = listOf(NuxMachineDetent.Large))
+        assertTrue(
+            state.handle(NuxMachineSheetState.Event.Report(NuxMachineEdgeReport.Delivered(listOf(root, resizedSheet), emptyList()))).isEmpty(),
+        )
+
+        // Completed swipe-down that the machine keeps on stack re-presents sheet WITHOUT re-firing PresentationSettled.
+        assertTrue(state.handle(NuxMachineSheetState.Event.SwipeBegan(sheet.shown)).isEmpty())
+        assertEquals(
+            listOf(NuxMachineSheetState.Effect.Swipe(sheet.shown, NuxMachineSwipeGesture.DOWN)),
+            state.handle(NuxMachineSheetState.Event.SwipeEnded(sheet.shown, completed = true)),
+        )
+        assertEquals(
+            listOf(NuxMachineSheetState.Effect.Present(listOf(resizedSheet), over = root.shown)),
+            state.handle(NuxMachineSheetState.Event.SwipeDelivered(sheet.shown)),
+        )
+        assertTrue(state.segments.last().arrivingPages.isEmpty())
+        assertTrue(state.handle(NuxMachineSheetState.Event.Presented(sheet.shown)).isEmpty())
+
+        // Completed edge-swipe pop kept by machine re-pushes page WITHOUT re-firing PresentationSettled.
+        val pushed2 = page(4, NuxMachinePresentation.PUSH)
+        state.handle(NuxMachineSheetState.Event.Report(NuxMachineEdgeReport.Delivered(listOf(root, pushed2), emptyList())))
+        state.handle(NuxMachineSheetState.Event.Dismissed(sheet.shown))
+        assertEquals(
+            listOf(NuxMachineSheetState.Effect.PresentationSettled(listOf(pushed2.shown))),
+            state.handle(NuxMachineSheetState.Event.PagesChanged(root.shown)),
+        )
+        state.handle(NuxMachineSheetState.Event.EdgeSwipeBegan(pushed2.shown))
+        state.handle(NuxMachineSheetState.Event.EdgeSwipeEnded(pushed2.shown, completed = true))
+        assertEquals(
+            listOf(NuxMachineSheetState.Effect.SetPages(root.shown, listOf(root, pushed2))),
+            state.handle(NuxMachineSheetState.Event.SwipeDelivered(pushed2.shown)),
+        )
+        assertTrue(state.segments.single().arrivingPages.isEmpty())
+        assertTrue(state.handle(NuxMachineSheetState.Event.PagesChanged(root.shown)).isEmpty())
+    }
+
+    @Test
+    fun cancelledPagesChangedRestoresPreviousPagesWithoutSettlingAndReconciles() {
+        val state = NuxMachineSheetState()
+        state.handle(NuxMachineSheetState.Event.Started)
+
+        val root = page(1, NuxMachinePresentation.COVER)
+        val child = page(2, NuxMachinePresentation.PUSH)
+        state.handle(NuxMachineSheetState.Event.Report(NuxMachineEdgeReport.Delivered(listOf(root), emptyList())))
+        assertEquals(
+            listOf(NuxMachineSheetState.Effect.PresentationSettled(listOf(root.shown))),
+            state.handle(NuxMachineSheetState.Event.Presented(root.shown)),
+        )
+
+        // Start push to [root, child].
+        assertEquals(
+            listOf(NuxMachineSheetState.Effect.SetPages(root.shown, listOf(root, child))),
+            state.handle(NuxMachineSheetState.Event.Report(NuxMachineEdgeReport.Delivered(listOf(root, child), emptyList()))),
+        )
+
+        // Cancelled transition must NOT settle child and must immediately re-issue SetPages to reconcile!
+        val cancelledEffects = state.handle(NuxMachineSheetState.Event.PagesChanged(root.shown, cancelled = true))
+        assertEquals(
+            listOf(NuxMachineSheetState.Effect.SetPages(root.shown, listOf(root, child))),
+            cancelledEffects,
+        )
+        assertEquals(listOf(child.shown), state.segments.single().arrivingPages)
+
+        // Non-cancelled retry settles child once.
+        assertEquals(
+            listOf(NuxMachineSheetState.Effect.PresentationSettled(listOf(child.shown))),
+            state.handle(NuxMachineSheetState.Event.PagesChanged(root.shown, cancelled = false)),
+        )
+    }
+
+    @Test
+    fun dismissedOrEndedBeforePresentOrPagesChangedNeverEmitsPresentationSettled() {
+        // Case 1: Removed from wanted while ARRIVING.
+        run {
+            val state = NuxMachineSheetState()
+            state.handle(NuxMachineSheetState.Event.Started)
+            val root = page(1, NuxMachinePresentation.COVER)
+            state.handle(NuxMachineSheetState.Event.Report(NuxMachineEdgeReport.Delivered(listOf(root), emptyList())))
+            // Removed from wanted before Presented arrives.
+            state.handle(NuxMachineSheetState.Event.Report(NuxMachineEdgeReport.Delivered(emptyList(), emptyList())))
+            val effects = state.handle(NuxMachineSheetState.Event.Presented(root.shown))
+            assertEquals(listOf(NuxMachineSheetState.Effect.Dismiss(root.shown)), effects)
+        }
+
+        // Case 2: Record ended while ARRIVING.
+        run {
+            val state = NuxMachineSheetState()
+            state.handle(NuxMachineSheetState.Event.Started)
+            val root = page(1, NuxMachinePresentation.COVER)
+            state.handle(NuxMachineSheetState.Event.Report(NuxMachineEdgeReport.Delivered(listOf(root), emptyList())))
+            state.handle(
+                NuxMachineSheetState.Event.Report(
+                    NuxMachineEdgeReport.Delivered(emptyList(), listOf(NuxMachineHostRow.End(NuxMachineEnding.EXITED))),
+                ),
+            )
+            val effects = state.handle(NuxMachineSheetState.Event.Presented(root.shown))
+            assertEquals(listOf(NuxMachineSheetState.Effect.Dismiss(root.shown)), effects)
+        }
+
+        // Case 3: Child popped before PagesChanged completes.
+        run {
+            val state = NuxMachineSheetState()
+            state.handle(NuxMachineSheetState.Event.Started)
+            val root = page(1, NuxMachinePresentation.COVER)
+            val child = page(2, NuxMachinePresentation.PUSH)
+            state.handle(NuxMachineSheetState.Event.Report(NuxMachineEdgeReport.Delivered(listOf(root), emptyList())))
+            state.handle(NuxMachineSheetState.Event.Presented(root.shown))
+            state.handle(NuxMachineSheetState.Event.Report(NuxMachineEdgeReport.Delivered(listOf(root, child), emptyList())))
+            // Machine pops child back to [root] while SetPages is still in flight.
+            state.handle(NuxMachineSheetState.Event.Report(NuxMachineEdgeReport.Delivered(listOf(root), emptyList())))
+            val effects = state.handle(NuxMachineSheetState.Event.PagesChanged(root.shown))
+            assertEquals(listOf(NuxMachineSheetState.Effect.SetPages(root.shown, listOf(root))), effects)
+        }
+
+        // Case 4: PresentFailed never settles.
+        run {
+            val state = NuxMachineSheetState()
+            state.handle(NuxMachineSheetState.Event.Started)
+            val root = page(1, NuxMachinePresentation.COVER)
+            state.handle(NuxMachineSheetState.Event.Report(NuxMachineEdgeReport.Delivered(listOf(root), emptyList())))
+            val fault = NuxMachineEdgeFault("edge.no-host", "gone")
+            val effects = state.handle(NuxMachineSheetState.Event.PresentFailed(root.shown, fault))
+            assertFalse(effects.any { it is NuxMachineSheetState.Effect.PresentationSettled })
+        }
     }
 }

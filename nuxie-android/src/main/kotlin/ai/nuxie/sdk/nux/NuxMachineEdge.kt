@@ -1024,6 +1024,22 @@ internal class NuxMachineEdge(
         }
     }
 
+    override suspend fun presentationSettled(shown: NuxMachineShown, nowMillis: Long) {
+        inTurn {
+            if (!session.supportsPresentationSettled) return@inTurn
+            try {
+                val rows = session.presentationSettled(shown, nowMillis) ?: return@inTurn
+                finishDelivery(rows, nowMillis)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: NuxMachineError.Ended) {
+                return@inTurn
+            } catch (error: Throwable) {
+                handleDeliveryError(error, "presentationSettled(${shown.instance})", nowMillis)
+            }
+        }
+    }
+
     override fun isWaitingWebSurface(): Boolean = synchronized(sessionLock) {
         if (closed || faulted != null) return false
         runCatching { session.isWaitingWebSurface() }.getOrDefault(false)

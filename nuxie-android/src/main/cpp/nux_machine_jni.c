@@ -238,6 +238,8 @@ typedef struct {
                                                     uint64_t instance);
   uint32_t (*presentation_end_native_interactive)(NuxMachineSession *session, uint64_t journey,
                                                   uint64_t instance);
+  uint32_t (*presentation_settled)(NuxMachineSession *session, uint64_t journey,
+                                   uint64_t instance, int64_t now);
   uint32_t (*verify_ed25519_strict)(const uint8_t *message, size_t message_len,
                                     const uint8_t *signature, size_t signature_len,
                                     const uint8_t *public_key, size_t public_key_len);
@@ -415,6 +417,7 @@ static bool populate_machine_api_locked(void *handle) {
               "nux_machine_presentation_begin_native_interactive");
   RESOLVE_OPT(handle, api.presentation_end_native_interactive,
               "nux_machine_presentation_end_native_interactive");
+  RESOLVE_OPT(handle, api.presentation_settled, "nux_machine_presentation_settled");
   RESOLVE_OPT(handle, api.verify_ed25519_strict, "nux_machine_verify_ed25519_strict");
   RESOLVE_OPT(handle, api.verify_manifest_signature, "nux_machine_verify_manifest_signature");
   api.ready = true;
@@ -921,6 +924,15 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSupportsStartEntryServerR
   (void)self;
   const MachineApi *api = ensure_machine_api();
   return (api != NULL && api->start_entry_server_reads_ready != NULL) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSupportsPresentationSettled(
+    JNIEnv *env, jobject self) {
+  (void)env;
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  return (api != NULL && api->presentation_settled != NULL) ? JNI_TRUE : JNI_FALSE;
 }
 
 // ============================================================================
@@ -4004,6 +4016,21 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativePresentationEndNativeInte
   if (handle == 0) return NUX_MACHINE_NOT_A_SESSION;
   return (jint)api->presentation_end_native_interactive(
       from_box_handle(handle)->session, (uint64_t)journey, (uint64_t)instance);
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativePresentationSettled(
+    JNIEnv *env, jobject self, jlong handle, jlong journey, jlong instance, jlong now_millis) {
+  (void)env;
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->presentation_settled == NULL) {
+    return NUX_MACHINE_JNI_UNAVAILABLE;
+  }
+  if (handle == 0) return NUX_MACHINE_NOT_A_SESSION;
+  return (jint)api->presentation_settled(
+      from_box_handle(handle)->session, (uint64_t)journey, (uint64_t)instance,
+      (int64_t)now_millis);
 }
 
 // ============================================================================

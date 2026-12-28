@@ -153,6 +153,8 @@ internal interface NuxMachinePresenterEdge : NuxRecordEdge {
 
     suspend fun presentationEndNativeInteractive(shown: NuxMachineShown) {}
 
+    suspend fun presentationSettled(shown: NuxMachineShown, nowMillis: Long) {}
+
     fun isWaitingWebSurface(): Boolean = false
 
     suspend fun webSurfaceResume(
@@ -182,6 +184,20 @@ internal interface NuxMachineSegmentHost {
         pages: List<NuxMachinePresented>,
         onComplete: () -> Unit,
     )
+
+    /**
+     * Updates the pages in [segmentId], invoking [onComplete] with `cancelled = true`
+     * if the host cancelled or could not apply the transition, or `cancelled = false`
+     * once the new pages are displayed and settled.
+     */
+    fun setPagesWithCancellation(
+        segmentId: NuxMachineShown,
+        pages: List<NuxMachinePresented>,
+        allowAnimation: Boolean = true,
+        onComplete: (cancelled: Boolean) -> Unit,
+    ) {
+        setPages(segmentId, pages) { onComplete(false) }
+    }
 
     fun dismiss(
         segmentId: NuxMachineShown,
@@ -334,6 +350,14 @@ internal class NuxMachineSheetPresenter(
     private var fillsAddressSlot = false
     private var canTakeAddresses = false
     private var pagesGoing = 0
+    private val nonAnimatedRetrySegmentIds = HashSet<NuxMachineShown>()
+
+    /** Optional hook invoked whenever native page settlements are emitted, for tests. */
+    internal var onPresentationSettledForTesting: ((List<NuxMachineShown>) -> Unit)? = null
+
+    /** Whether any mounted segment still has a presentation, page change, or dismissal in flight. */
+    internal val hasInFlightSegmentTransitionForTesting: Boolean
+        get() = state.segments.any { it.phase != NuxMachineSheetState.Phase.UP }
 
     private val scope = CoroutineScope(SupervisorJob() + mainDispatcher)
     private val laneChannel = Channel<LaneItem>(Channel.UNLIMITED)
@@ -615,6 +639,7 @@ internal class NuxMachineSheetPresenter(
         cancelWakeJob()
         scope.launch {
             pendingEvents.clear()
+            nonAnimatedRetrySegmentIds.clear()
             val lowest = state.segments.firstOrNull()
             pagesGoing = if (lowest != null) 1 else 0
             claim(NuxScreenClaim(wants = false, showing = lowest != null))
@@ -1197,10 +1222,29 @@ internal class NuxMachineSheetPresenter(
                 }
             }
             is NuxMachineSheetState.Effect.SetPages -> {
-                segmentHost.setPages(effect.id, effect.pages) {
-                    scope.launch { send(NuxMachineSheetState.Event.PagesChanged(effect.id)) }
+                val allowAnimation = !nonAnimatedRetrySegmentIds.remove(effect.id)
+                segmentHost.setPagesWithCancellation(
+                    segmentId = effect.id,
+                    pages = effect.pages,
+                    allowAnimation = allowAnimation,
+                ) { cancelled ->
+                    scope.launch {
+                        if (cancelled) {
+                            nonAnimatedRetrySegmentIds.add(effect.id)
+                        }
+                        try {
+                            send(NuxMachineSheetState.Event.PagesChanged(effect.id, cancelled = cancelled))
+                        } finally {
+                            if (cancelled) {
+                                nonAnimatedRetrySegmentIds.remove(effect.id)
+                            }
+                        }
+                    }
                 }
                 segmentHost.requestFrame()
+            }
+            is NuxMachineSheetState.Effect.PresentationSettled -> {
+                deliverPresentationSettled(effect.pages)
             }
             is NuxMachineSheetState.Effect.Swipe -> {
                 val nativeDismissed = effect.shown in state.closing
@@ -1267,6 +1311,39 @@ internal class NuxMachineSheetPresenter(
                 NuxieLog.i(LOG_TAG, "Releasing Nux machine sheet presenter resources")
                 releaseResources()
                 clearAddressSlot()
+            }
+        }
+    }
+
+    private fun deliverPresentationSettled(pages: List<NuxMachineShown>) {
+        if (isEnded() || isLaneStopped() || pages.isEmpty()) return
+        val expectedEdge = activeEdge() ?: return
+        onPresentationSettledForTesting?.invoke(pages)
+        for (shown in pages) {
+            postToLane {
+                if (isEnded() ||
+                    isLaneStopped() ||
+                    activeEdge() !== expectedEdge ||
+                    state.record !is NuxMachineSheetState.Record.Open ||
+                    state.wanted.none { it.shown == shown }
+                ) {
+                    return@postToLane
+                }
+                val delivered = runDelivery { currentEdge, now ->
+                    if (isEnded() ||
+                        isLaneStopped() ||
+                        currentEdge !== expectedEdge ||
+                        state.record !is NuxMachineSheetState.Record.Open ||
+                        state.wanted.none { it.shown == shown }
+                    ) {
+                        return@runDelivery false
+                    }
+                    currentEdge.presentationSettled(shown, now)
+                    true
+                }
+                if (delivered == true && !isEnded() && !isLaneStopped() && activeEdge() === expectedEdge) {
+                    segmentHost.requestFrame()
+                }
             }
         }
     }
@@ -1477,6 +1554,7 @@ internal class NuxMachineSheetPresenter(
             true
         }
         if (!firstRelease) return
+        nonAnimatedRetrySegmentIds.clear()
         toldPlaces = NuxMachineToldPlaces()
         segmentHost.onReleased()
     }
