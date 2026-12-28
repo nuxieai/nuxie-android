@@ -1347,7 +1347,7 @@ internal class AndroidNuxSegmentDialog(
 
         override fun onWindowVisibilityChanged(visibility: Int) {
             super.onWindowVisibilityChanged(visibility)
-            this@AndroidNuxSegmentDialog.onVisibilityStateChanged?.invoke()
+            this@AndroidNuxSegmentDialog.onWindowVisibilityStateChanged?.invoke(visibility)
         }
 
         private fun recycleVelocityTracker() {
@@ -1631,6 +1631,7 @@ internal class AndroidNuxSegmentDialog(
 
     private val pageContainer = SheetDragContainer(hostActivity)
     internal var onVisibilityStateChanged: (() -> Unit)? = null
+    internal var onWindowVisibilityStateChanged: ((Int) -> Unit)? = null
     private var backInvokedCallback: Any? = null
     private var measuredContentHeightPx: Int? = null
     private val typingHandler = Handler(Looper.getMainLooper())
@@ -2206,6 +2207,7 @@ internal class AndroidNuxSegmentHost(
     private class SettlementObservableFrameLayout(
         context: Context,
         private val onVisibilityStateChanged: () -> Unit,
+        private val onWindowVisibilityStateChanged: (Int) -> Unit,
     ) : FrameLayout(context) {
         override fun onVisibilityChanged(changedView: View, visibility: Int) {
             super.onVisibilityChanged(changedView, visibility)
@@ -2214,7 +2216,7 @@ internal class AndroidNuxSegmentHost(
 
         override fun onWindowVisibilityChanged(visibility: Int) {
             super.onWindowVisibilityChanged(visibility)
-            onVisibilityStateChanged()
+            onWindowVisibilityStateChanged(visibility)
         }
     }
 
@@ -2223,8 +2225,9 @@ internal class AndroidNuxSegmentHost(
         private val onReady: () -> Unit,
     ) {
         private var observedView: View? = null
-        private var preDrawObserver: ViewTreeObserver? = null
-        private var pendingPreDrawListener: ViewTreeObserver.OnPreDrawListener? = null
+        private var observedWindowVisibility: Int? = null
+        private var drawObserver: ViewTreeObserver? = null
+        private var pendingDrawListener: ViewTreeObserver.OnDrawListener? = null
         private var pendingPostDrawRunnable: Runnable? = null
         private var disposed: Boolean = false
         private var ready: Boolean = false
@@ -2243,6 +2246,7 @@ internal class AndroidNuxSegmentHost(
 
             override fun onViewDetachedFromWindow(v: View) {
                 if (v !== observedView) return
+                observedWindowVisibility = null
                 cancelPendingDrawReadiness(v)
                 ready = false
             }
@@ -2258,6 +2262,11 @@ internal class AndroidNuxSegmentHost(
             resetAndScheduleReadiness()
         }
 
+        fun onWindowVisibilityChanged(visibility: Int) {
+            observedWindowVisibility = visibility
+            onVisibilityStateChanged()
+        }
+
         fun onVisibilityStateChanged() {
             val view = observedView ?: return
             if (disposed) return
@@ -2266,7 +2275,7 @@ internal class AndroidNuxSegmentHost(
                 ready = false
                 return
             }
-            if (ready || pendingPreDrawListener != null || pendingPostDrawRunnable != null) {
+            if (ready || pendingDrawListener != null || pendingPostDrawRunnable != null) {
                 return
             }
             scheduleDrawReadiness(view)
@@ -2286,38 +2295,48 @@ internal class AndroidNuxSegmentHost(
             if (disposed) return
             disposed = true
             ready = false
+            observedWindowVisibility = null
             detachFromObservedView()
         }
 
-        private fun isVisiblyPresented(view: View): Boolean =
-            view.isAttachedToWindow && view.isShown
+        private fun isVisiblyPresented(view: View): Boolean {
+            if (!view.isAttachedToWindow || !view.isShown) return false
+            if (view.windowVisibility != View.VISIBLE) return false
+            val reportedWindowVis = observedWindowVisibility
+            return reportedWindowVis == null || reportedWindowVis == View.VISIBLE
+        }
 
         private fun scheduleDrawReadiness(view: View) {
             cancelPendingDrawReadiness(view)
             val vto = view.viewTreeObserver
             if (vto.isAlive) {
-                lateinit var listener: ViewTreeObserver.OnPreDrawListener
-                listener = ViewTreeObserver.OnPreDrawListener {
-                    removePreDrawListener(view, listener)
-                    if (!disposed && view === observedView && isHostAlive() && isVisiblyPresented(view)) {
-                        schedulePostDrawReady(view)
-                    }
-                    true
+                var drawFired = false
+                lateinit var listener: ViewTreeObserver.OnDrawListener
+                listener = ViewTreeObserver.OnDrawListener {
+                    if (drawFired) return@OnDrawListener
+                    drawFired = true
+                    // Android forbids calling removeOnDrawListener synchronously inside onDraw;
+                    // detach the listener and finalize readiness on the post-draw UI turn.
+                    schedulePostDrawReady(view, listenerToRemove = listener)
                 }
-                preDrawObserver = vto
-                pendingPreDrawListener = listener
-                vto.addOnPreDrawListener(listener)
+                drawObserver = vto
+                pendingDrawListener = listener
+                vto.addOnDrawListener(listener)
                 view.requestLayout()
                 view.invalidate()
             } else {
-                schedulePostDrawReady(view)
+                schedulePostDrawReady(view, listenerToRemove = null)
             }
         }
 
-        private fun schedulePostDrawReady(view: View) {
+        private fun schedulePostDrawReady(
+            view: View,
+            listenerToRemove: ViewTreeObserver.OnDrawListener?,
+        ) {
             cancelPendingPostDraw(view)
             val runnable = Runnable {
                 pendingPostDrawRunnable = null
+                listenerToRemove?.let { removeDrawListener(view, it) }
                 if (disposed || view !== observedView || !isHostAlive() || !isVisiblyPresented(view)) {
                     return@Runnable
                 }
@@ -2328,18 +2347,18 @@ internal class AndroidNuxSegmentHost(
             view.post(runnable)
         }
 
-        private fun removePreDrawListener(view: View, listener: ViewTreeObserver.OnPreDrawListener) {
-            val recordedVto = preDrawObserver
+        private fun removeDrawListener(view: View, listener: ViewTreeObserver.OnDrawListener) {
+            val recordedVto = drawObserver
             if (recordedVto != null && recordedVto.isAlive) {
-                recordedVto.removeOnPreDrawListener(listener)
+                recordedVto.removeOnDrawListener(listener)
             }
             val currentVto = view.viewTreeObserver
             if (currentVto.isAlive) {
-                currentVto.removeOnPreDrawListener(listener)
+                currentVto.removeOnDrawListener(listener)
             }
-            if (pendingPreDrawListener === listener) {
-                pendingPreDrawListener = null
-                preDrawObserver = null
+            if (pendingDrawListener === listener) {
+                pendingDrawListener = null
+                drawObserver = null
             }
         }
 
@@ -2349,7 +2368,7 @@ internal class AndroidNuxSegmentHost(
         }
 
         private fun cancelPendingDrawReadiness(view: View) {
-            pendingPreDrawListener?.let { removePreDrawListener(view, it) }
+            pendingDrawListener?.let { removeDrawListener(view, it) }
             cancelPendingPostDraw(view)
         }
 
@@ -2396,6 +2415,7 @@ internal class AndroidNuxSegmentHost(
 
         fun observeWindowAttachment() {
             dialog.onVisibilityStateChanged = { settlementObserver.onVisibilityStateChanged() }
+            dialog.onWindowVisibilityStateChanged = { vis -> settlementObserver.onWindowVisibilityChanged(vis) }
             settlementObserver.attachTo(dialog.sheetContentContainer)
         }
 
@@ -2422,6 +2442,7 @@ internal class AndroidNuxSegmentHost(
         }
         override fun dismissProgrammatically() {
             dialog.onVisibilityStateChanged = null
+            dialog.onWindowVisibilityStateChanged = null
             settlementObserver.dispose()
             dialog.dismissProgrammatically()
         }
@@ -2455,9 +2476,11 @@ internal class AndroidNuxSegmentHost(
             isHostAlive = { rootView.parent != null },
             onReady = onWindowReady,
         )
-        val rootView: FrameLayout = SettlementObservableFrameLayout(pageContext) {
-            settlementObserver.onVisibilityStateChanged()
-        }
+        val rootView: FrameLayout = SettlementObservableFrameLayout(
+            context = pageContext,
+            onVisibilityStateChanged = { settlementObserver.onVisibilityStateChanged() },
+            onWindowVisibilityStateChanged = { vis -> settlementObserver.onWindowVisibilityChanged(vis) },
+        )
 
         override val isSettledInWindow: Boolean
             get() = settlementObserver.isSettledInWindow
