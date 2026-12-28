@@ -17,6 +17,7 @@ import ai.nuxie.sdk.runtime.RecordingMachineNativeApi
 import android.app.Activity
 import android.os.Looper
 import android.view.View
+import android.view.ViewTreeObserver
 import android.widget.FrameLayout
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
@@ -800,9 +801,26 @@ class PrimerPresentationSettledTest {
         presenter.closeScope()
     }
 
+    private inline fun withVisibleRobolectricWindows(block: () -> Unit) {
+        // Opt into Robolectric's visible-window mode so ViewRootImpl executes full window-visibility
+        // and draw traversals (including ViewTreeObserver.OnDrawListener) matching real Android.
+        val previous = System.getProperty("robolectric.areWindowsMarkedVisible")
+        System.setProperty("robolectric.areWindowsMarkedVisible", "true")
+        try {
+            block()
+        } finally {
+            if (previous == null) {
+                System.clearProperty("robolectric.areWindowsMarkedVisible")
+            } else {
+                System.setProperty("robolectric.areWindowsMarkedVisible", previous)
+            }
+        }
+    }
+
     @Test
-    fun androidNuxSegmentHostModalAndInlineDeliverSettlementAndGuardReleasedSetPages() = runTest {
-        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+    fun androidNuxSegmentHostModalAndInlineDeliverSettlementAndGuardReleasedSetPages() = withVisibleRobolectricWindows {
+        runTest {
+            val controller = Robolectric.buildActivity(Activity::class.java).setup()
         val activity = controller.get()
         val dispatcher = StandardTestDispatcher(testScheduler)
         val root = page(1, 1, "root", NuxMachinePresentation.COVER)
@@ -1118,6 +1136,89 @@ class PrimerPresentationSettledTest {
             presenter.closeScope()
         }
 
-        controller.destroy()
+        // 6. Backgrounded window (windowVisibility == GONE) and cancelled pre-draw (splash gate returning false)
+        //    both defer settlement until the window is visible and an actual draw completes.
+        run {
+            val inlineContainer = FrameLayout(activity)
+            activity.setContentView(inlineContainer)
+            shadowOf(Looper.getMainLooper()).idle()
+
+            // Pause Choreographer so a cancelling OnPreDrawListener runs bounded frames instead of
+            // looping indefinitely on idle().
+            org.robolectric.shadows.ShadowChoreographer.setPaused(true)
+            try {
+                // Simulate an app splash-screen readiness gate blocking draw via OnPreDrawListener returning false.
+                var allowDraw = false
+                var cancelledPreDraws = 0
+                val gateListener = ViewTreeObserver.OnPreDrawListener {
+                    if (!allowDraw) cancelledPreDraws++
+                    allowDraw
+                }
+                inlineContainer.viewTreeObserver.addOnPreDrawListener(gateListener)
+
+                val host = AndroidNuxSegmentHost(
+                    activity = activity,
+                    inlineContainer = inlineContainer,
+                    presentationMode = NuxMachinePresentationMode.INLINE_ONLY,
+                    recoveryAffordanceDelayMillis = 0L,
+                )
+                val session = FakeNuxMachineSession()
+                lateinit var edge: SettledRecordingEdge
+                val presenter = NuxMachineSheetPresenter(
+                    segmentHost = host,
+                    edgeBuilder = { s, report ->
+                        SettledRecordingEdge(s, report).also { created ->
+                            edge = created
+                            created.onStart = { _, _, _ ->
+                                report(NuxMachineEdgeReport.Delivered(listOf(root), emptyList()))
+                            }
+                        }
+                    },
+                    mainDispatcher = dispatcher,
+                    clockMillis = { 6_000L },
+                )
+                host.attach(presenter)
+                presenter.start(NuxRecordStart.Event("launch_draw_gated", emptyMap())) { makeEdge -> makeEdge(session) }
+                advanceUntilIdle()
+                shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(48))
+                advanceUntilIdle()
+
+                // While OnPreDrawListener cancels draws, OnDrawListener has NOT fired -> settlement stays deferred!
+                assertTrue("Expected splash-screen OnPreDrawListener to cancel at least one traversal", cancelledPreDraws > 0)
+                assertTrue(
+                    "Cancelled pre-draw traversal must not settle before an actual draw completes",
+                    edge.settled.isEmpty(),
+                )
+
+                // Hide window (backgrounded Activity -> dispatchWindowVisibilityChanged(GONE)), then lift draw gate:
+                // window is still hidden so settlement MUST stay deferred!
+                val segmentRoot = host.inlineSegmentView(root.shown)!!
+                segmentRoot.dispatchWindowVisibilityChanged(View.GONE)
+                allowDraw = true
+                inlineContainer.viewTreeObserver.removeOnPreDrawListener(gateListener)
+                inlineContainer.requestLayout()
+                shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(48))
+                advanceUntilIdle()
+                assertTrue(
+                    "Hidden window (windowVisibility == GONE) must not settle while backgrounded",
+                    edge.settled.isEmpty(),
+                )
+
+                // Foreground window -> dispatchWindowVisibilityChanged(VISIBLE) -> actual draw runs -> settles once!
+                segmentRoot.dispatchWindowVisibilityChanged(View.VISIBLE)
+                shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(48))
+                advanceUntilIdle()
+                assertEquals(listOf(root.shown to 6_000L), edge.settled)
+
+                presenter.end()
+                advanceUntilIdle()
+                presenter.closeScope()
+            } finally {
+                org.robolectric.shadows.ShadowChoreographer.setPaused(false)
+            }
+        }
+
+            controller.destroy()
+        }
     }
 }
