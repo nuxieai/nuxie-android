@@ -630,6 +630,36 @@ internal class AndroidNuxPageView(
         // BEFORE applyLook()/applyConfig()/islandsView.place() can clear focus due
         // to disabled/hidden transitions, suppressing spurious user Blur events and
         // canceling owed focus when the engine explicitly blurred the field.
+        val screenInteractive = reachable && !isLoadingVisible && !isRecoveryVisible
+        val incomingTransfer = screenInteractive && (
+            reads.any { read ->
+                read.island.controlKind == NuxMachineIslandControlKind.INPUT &&
+                    read.state?.focusDesired == true &&
+                    read.look?.disabled != true &&
+                    read.focus == NuxMachineFieldFocus.OPEN &&
+                    read.frame.visible && read.frame.placeable && !read.frame.coveredByOverlay &&
+                    run {
+                        val id = NuxMachineIslandId(read.shown, read.island.box.islandObjectKey())
+                        val existing = fields[id]
+                        existing == null ||
+                            (!existing.isFocused && (existing.hasPendingDeclarativeFocus || !existing.hadDeclarativeFocus))
+                    }
+            } || drawnReads.any { drawn ->
+                drawn.inputState?.focused == true &&
+                    !drawn.look.disabled &&
+                    drawn.focus == NuxMachineFieldFocus.OPEN &&
+                    drawn.frame.visible && drawn.frame.placeable && !drawn.frame.coveredByOverlay &&
+                    run {
+                        val id = NuxMachineIslandId(drawn.shown, drawn.drawnField.box.islandObjectKey())
+                        val existing = drawnFields[id]
+                        existing == null ||
+                            (!existing.isFocused && (existing.hasPendingEngineFocus || !existing.hadEngineFocus))
+                    }
+            }
+        )
+        if (incomingTransfer) {
+            islandsView.focusedIsland?.blurWithoutDispatch()
+        }
         for (read in reads) {
             if (read.island.controlKind != NuxMachineIslandControlKind.INPUT) continue
             val islandId = NuxMachineIslandId(
@@ -804,7 +834,6 @@ internal class AndroidNuxPageView(
         }
         // Phase 2: acquire rising declarative focus only when reachable, uncovered
         // by loading/recovery overlays, and visible/placeable; suppress outgoing blur.
-        val screenInteractive = reachable && !isLoadingVisible && !isRecoveryVisible
         val resignOutgoingWithoutBlur: () -> Unit = {
             islandsView.focusedIsland?.blurWithoutDispatch()
         }

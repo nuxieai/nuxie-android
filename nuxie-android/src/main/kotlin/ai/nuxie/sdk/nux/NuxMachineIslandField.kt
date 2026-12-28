@@ -164,6 +164,8 @@ internal class NuxMachineIslandField(
     private var lastDesiredFocus: Boolean? = null
     internal var hasPendingDeclarativeFocus: Boolean = false
         private set
+    internal val hadDeclarativeFocus: Boolean
+        get() = lastDesiredFocus == true
     private var lastAppliedInsets: IntArray = intArrayOf(0, 0, 0, 0)
 
     init {
