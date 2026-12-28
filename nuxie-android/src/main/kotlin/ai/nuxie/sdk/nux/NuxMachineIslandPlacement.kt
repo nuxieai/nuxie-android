@@ -437,6 +437,13 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
             get() = holders.firstOrNull() ?: transformWrapper
     }
 
+    /** Snapshot of overlay coverage and focus state captured when a surface touch begins. */
+    internal data class TapDownSnapshot(
+        val startedCovered: Boolean,
+        val focusedAtDown: NuxMachineIslandView?,
+        val focusEpochAtDown: Long,
+    )
+
     private data class HeldTap(
         val pointerId: Int,
         val x: Float,
@@ -754,6 +761,7 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
 
     internal fun hasCoveredIsland(x: Float, y: Float): Boolean {
         if (!reach()) return false
+        if (focusTargetIsland(x, y) != null) return false
         if (x < 0f || y < 0f || x > width.toFloat() || y > height.toFloat()) return false
         for (idx in zOrder.lastIndex downTo 0) {
             val entry = placed[zOrder[idx]] ?: continue
@@ -772,19 +780,45 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
         return false
     }
 
+    /** Captures coverage, focused island, and declarative focus epoch at gesture start (`ACTION_DOWN`). */
+    internal fun captureTapDownSnapshot(x: Float, y: Float): TapDownSnapshot = TapDownSnapshot(
+        startedCovered = hasCoveredIsland(x, y),
+        focusedAtDown = focusedIsland,
+        focusEpochAtDown = declarativeFocusEpoch,
+    )
+
     /** Whether a touch at `(x, y)` could focus an island or blur the currently focused one. */
     fun takesTap(x: Float, y: Float): Boolean =
         focusTargetIsland(x, y) != null || focusedIsland != null
 
     /** Records a recognized surface tap waiting for the engine frame that carries its lift. */
-    fun tapped(pointerId: Int, x: Float, y: Float, startedCovered: Boolean? = null) {
+    fun tapped(
+        pointerId: Int,
+        x: Float,
+        y: Float,
+        startedCovered: Boolean? = null,
+        focusedAtTap: NuxMachineIslandView? = null,
+        focusEpochAtTap: Long? = null,
+    ) {
         heldTap = HeldTap(
             pointerId = pointerId,
             x = x,
             y = y,
             startedCovered = startedCovered ?: hasCoveredIsland(x, y),
-            focusedAtTap = focusedIsland,
-            focusEpochAtTap = declarativeFocusEpoch,
+            focusedAtTap = focusedAtTap ?: focusedIsland,
+            focusEpochAtTap = focusEpochAtTap ?: declarativeFocusEpoch,
+        )
+    }
+
+    /** Records a recognized surface tap using the state snapshotted at `ACTION_DOWN`. */
+    internal fun tapped(pointerId: Int, x: Float, y: Float, snapshot: TapDownSnapshot) {
+        heldTap = HeldTap(
+            pointerId = pointerId,
+            x = x,
+            y = y,
+            startedCovered = snapshot.startedCovered,
+            focusedAtTap = snapshot.focusedAtDown,
+            focusEpochAtTap = snapshot.focusEpochAtDown,
         )
     }
 
@@ -884,10 +918,7 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
         while (iterator.hasNext()) {
             val (id, gone) = iterator.next()
             if (id !in incomingIds) {
-                if (touchCapturedIsland === gone.islandView) {
-                    touchCapturedIsland = null
-                    touchCapturedRoot = null
-                }
+                cancelTouchCaptureIfOwned(gone.islandView)
                 clearFocusTapHistory(id)
                 if (gone.islandView.isFocusedIsland) gone.islandView.blurWithoutDispatch()
                 val goneView = gone.islandView.view
@@ -916,10 +947,7 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
     private fun placeOne(island: NuxMachinePlacedIsland, surfaceExtent: RectF) {
         val existing = placed[island.islandId]
         if (existing != null && existing.islandView !== island.islandView) {
-            if (touchCapturedIsland === existing.islandView) {
-                touchCapturedIsland = null
-                touchCapturedRoot = null
-            }
+            cancelTouchCaptureIfOwned(existing.islandView)
             if (existing.islandView.isFocusedIsland) existing.islandView.blurWithoutDispatch()
             val oldView = existing.islandView.view
             (oldView.parent as? ViewGroup)?.removeView(oldView)
@@ -1085,10 +1113,8 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
         childView.visibility = View.VISIBLE
 
         entry.coveredByOverlay = frame.coveredByOverlay
-        if (frame.coveredByOverlay && touchCapturedIsland === entry.islandView) {
-            touchCapturedIsland = null
-            touchCapturedRoot = null
-            pendingDirectTap = null
+        if (frame.coveredByOverlay) {
+            cancelTouchCaptureIfOwned(entry.islandView)
         }
         entry.fieldToWorld = fieldToWorld
         entry.worldToField = fieldToWorld.inverted()
@@ -1097,12 +1123,29 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
         entry.boxHeight = box.height().coerceAtLeast(0f)
     }
 
-    private fun hideField(entry: PlacedEntry) {
-        if (touchCapturedIsland === entry.islandView) {
-            touchCapturedIsland = null
-            touchCapturedRoot = null
+    private fun cancelTouchCaptureIfOwned(islandView: NuxMachineIslandView) {
+        if (touchCapturedIsland !== islandView) return
+        val capturedRoot = touchCapturedRoot
+        touchCapturedIsland = null
+        touchCapturedRoot = null
+        pendingDirectTap = null
+        if (capturedRoot != null && capturedRoot.parent === this) {
+            val now = uptimeMillisProvider()
+            val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+            try {
+                dispatchToChild(capturedRoot, cancel)
+            } finally {
+                cancel.recycle()
+            }
         }
+    }
+
+    private fun hideField(entry: PlacedEntry) {
+        cancelTouchCaptureIfOwned(entry.islandView)
         clearFocusTapHistory(entry.islandId)
+        if (entry.islandView.isFocusedIsland) {
+            entry.islandView.blurWithoutDispatch()
+        }
         if (entry.transformWrapper.parent == null) {
             addView(entry.transformWrapper)
         }

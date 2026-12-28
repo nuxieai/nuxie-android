@@ -8,7 +8,9 @@ import ai.nuxie.sdk.runtime.NativeIslandFrame
 import ai.nuxie.sdk.runtime.NativeMachineIslandState
 import ai.nuxie.sdk.runtime.NuxieIslandFrame
 import ai.nuxie.sdk.runtime.NuxiePlayerPressKind
+import ai.nuxie.sdk.runtime.NuxiePlayerTextEdit
 import ai.nuxie.sdk.runtime.NuxieSceneObject
+import ai.nuxie.sdk.runtime.NuxieTextFieldLook
 import ai.nuxie.sdk.runtime.NuxMachineIsland
 import ai.nuxie.sdk.runtime.NuxMachineIslandControlKind
 import ai.nuxie.sdk.runtime.NuxMachineIslandOption
@@ -16,6 +18,7 @@ import ai.nuxie.sdk.runtime.NuxMachineIslandState
 import ai.nuxie.sdk.runtime.toIslandFrame
 import ai.nuxie.sdk.runtime.toMachineIslandState
 import android.app.Activity
+import android.graphics.Color
 import android.graphics.RectF
 import android.view.MotionEvent
 import android.view.View
@@ -1013,6 +1016,325 @@ class NuxMachineIslandControlsTest {
         assertTrue("Off-field tap whose action moved declarative focus must preserve new focus", fieldB.isFocused)
         assertTrue(events.isEmpty())
 
+        controller.destroy()
+    }
+
+    @Test
+    fun uncoveredOverlayInputAboveCoveredIslandRemainsTappableAndCancelsCoveredDrag() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val overlay = NuxMachineIslandsView(activity)
+        activity.setContentView(overlay, ViewGroup.LayoutParams(400, 400))
+        overlay.measure(
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+        )
+        overlay.layout(0, 0, 400, 400)
+
+        val bgField = NuxMachineIslandField(activity, NuxMachineIslandId(shown, "bg-cov")) { _, done -> done() }
+        val overlayInput = NuxMachineIslandField(activity, NuxMachineIslandId(shown, "ov-input")) { _, done -> done() }
+        val slider = NuxMachineIslandSlider(activity, NuxMachineIslandId(shown, "bg-slider")) { _, done -> done() }.apply {
+            applyState(
+                NuxMachineIslandState(
+                    controlKind = NuxMachineIslandControlKind.SLIDER,
+                    sliderValue = 0.5,
+                    sliderMin = 0.0,
+                    sliderMax = 1.0,
+                ),
+                null,
+                null,
+            )
+        }
+
+        fun place(sliderCovered: Boolean) {
+            overlay.place(
+                listOf(
+                    NuxMachinePlacedIsland(
+                        islandId = bgField.islandId,
+                        islandView = bgField,
+                        frame = NuxMachineIslandFrame(
+                            visible = true, placeable = true,
+                            frame = RectF(10f, 10f, 200f, 80f),
+                            content = RectF(10f, 10f, 200f, 80f),
+                            coveredByOverlay = true,
+                        ),
+                    ),
+                    NuxMachinePlacedIsland(
+                        islandId = overlayInput.islandId,
+                        islandView = overlayInput,
+                        frame = NuxMachineIslandFrame(
+                            visible = true, placeable = true,
+                            frame = RectF(10f, 10f, 200f, 80f),
+                            content = RectF(10f, 10f, 200f, 80f),
+                            coveredByOverlay = false,
+                        ),
+                    ),
+                    NuxMachinePlacedIsland(
+                        islandId = slider.islandId,
+                        islandView = slider,
+                        frame = NuxMachineIslandFrame(
+                            visible = true, placeable = true,
+                            frame = RectF(10f, 120f, 200f, 180f),
+                            content = RectF(10f, 120f, 200f, 180f),
+                            coveredByOverlay = sliderCovered,
+                        ),
+                    ),
+                ),
+            )
+            overlay.measure(
+                View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            )
+            overlay.layout(0, 0, 400, 400)
+        }
+
+        place(sliderCovered = false)
+        // Uncovered overlay input sits on top of covered background field at (50, 40):
+        // hasCoveredIsland MUST be false so tapping the overlay input is NOT treated as overlay dismissal.
+        assertFalse(overlay.hasCoveredIsland(50f, 40f))
+        assertEquals(overlayInput, overlay.focusTarget(50f, 40f))
+
+        // Begin direct drag on slider, then cover slider by overlay -> ACTION_CANCEL ends tracking cleanly.
+        val down = MotionEvent.obtain(10L, 10L, MotionEvent.ACTION_DOWN, 60f, 150f, 0)
+        assertTrue(overlay.dispatchTouchEvent(down))
+        down.recycle()
+        assertTrue(slider.isTrackingTouch)
+
+        place(sliderCovered = true)
+        assertFalse("Covering a touch-captured slider must dispatch ACTION_CANCEL and clear tracking", slider.isTrackingTouch)
+
+        controller.destroy()
+    }
+
+    @Test
+    fun tapDownSnapshotPreservesDeclarativeFocusMovedDuringPointerDown() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val overlay = NuxMachineIslandsView(activity)
+        activity.setContentView(overlay, ViewGroup.LayoutParams(400, 400))
+        overlay.measure(
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+        )
+        overlay.layout(0, 0, 400, 400)
+
+        val fieldA = NuxMachineIslandField(activity, NuxMachineIslandId(shown, "snap-a")) { _, done -> done() }
+        val fieldB = NuxMachineIslandField(activity, NuxMachineIslandId(shown, "snap-b")) { _, done -> done() }
+        overlay.place(
+            listOf(
+                NuxMachinePlacedIsland(
+                    islandId = fieldA.islandId,
+                    islandView = fieldA,
+                    frame = NuxMachineIslandFrame(
+                        visible = true, placeable = true,
+                        frame = RectF(10f, 10f, 200f, 60f),
+                        content = RectF(10f, 10f, 200f, 60f),
+                    ),
+                ),
+                NuxMachinePlacedIsland(
+                    islandId = fieldB.islandId,
+                    islandView = fieldB,
+                    frame = NuxMachineIslandFrame(
+                        visible = true, placeable = true,
+                        frame = RectF(10f, 100f, 200f, 160f),
+                        content = RectF(10f, 100f, 200f, 160f),
+                    ),
+                ),
+            ),
+        )
+        overlay.measure(
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+        )
+        overlay.layout(0, 0, 400, 400)
+
+        assertTrue(fieldA.focusAt())
+        val downSnapshot = overlay.captureTapDownSnapshot(50f, 300f)
+
+        // Simulate pointer-down action declaratively moving focus from fieldA -> fieldB BEFORE ACTION_UP.
+        fieldA.blurWithoutDispatch()
+        fieldB.applyDeclarativeFocus(true, coveredByOverlay = false, canAcquireFocus = true)
+        overlay.noteDeclarativeFocusApplied()
+        assertTrue(fieldB.isFocused)
+
+        // On ACTION_UP, tapped() receives the ACTION_DOWN snapshot rather than post-down focus state.
+        overlay.tapped(pointerId = 9, x = 50f, y = 300f, snapshot = downSnapshot)
+        overlay.heard(
+            pointers = listOf(NuxMachinePointerEvent(9, NuxMachinePointerKind.UP)),
+            takenByScroll = emptyList(),
+            placed = true,
+            forwarded = true,
+        )
+        assertTrue("Pointer-down declarative focus transfer must survive ACTION_UP", fieldB.isFocused)
+
+        controller.destroy()
+    }
+
+    @Test
+    fun drawnFieldIgnoresEngineFocusWhileEditsInFlightAndBlursSynchronouslyWithoutDispatch() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val root = FrameLayout(activity).apply {
+            isFocusable = true
+            isFocusableInTouchMode = true
+            descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
+        }
+        val fieldObj = NuxieSceneObject(NUX_SCENE_COMMAND_OBJECT_ID, 0L, 901L)
+        val pendingCallbacks = mutableListOf<() -> Unit>()
+        val dispatched = mutableListOf<List<NuxiePlayerTextEdit>>()
+        val drawn = NuxMachineDrawnField(
+            context = activity,
+            islandId = NuxMachineIslandId(shown, "drawn-flight"),
+            onTextEdits = { edits, _, done ->
+                dispatched.add(edits)
+                pendingCallbacks.add(done)
+            },
+        ).apply {
+            fieldSceneObject = fieldObj
+            applyConfig(
+                kind = NuxMachineFieldKind.TEXT,
+                obscured = false,
+                disabled = false,
+                maxCharacters = 0,
+                semanticNodeId = null,
+                semanticLabel = null,
+            )
+        }
+        root.addView(drawn, FrameLayout.LayoutParams(200, 60))
+        activity.setContentView(root)
+        root.requestFocus()
+        ShadowLooper.idleMainLooper()
+
+        // Focus field; leave the Focus edit in flight (`editsWaiting > 0`).
+        assertTrue(drawn.focusAt(0))
+        assertTrue(drawn.isFocused)
+        assertEquals(1, pendingCallbacks.size)
+
+        // While edits are still in flight, stale engine `focused=false` must be ignored.
+        assertFalse(drawn.applyEngineBlur(false))
+        assertTrue(drawn.isFocused)
+
+        // Even with edits in flight, blurWithoutDispatch() resigns focus synchronously without emitting Blur.
+        dispatched.clear()
+        drawn.blurWithoutDispatch()
+        assertFalse(drawn.isFocused)
+        assertTrue(dispatched.isEmpty())
+
+        // Drain pending callback cleanly.
+        pendingCallbacks.forEach { it() }
+        controller.destroy()
+    }
+
+    @Test
+    fun pageViewSuppressesBlurBeforeDisableAndRetriesDeferredFocusOnRevealAndClearsRemountedOwedFocus() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val controls = mutableListOf<NuxMachineControl>()
+        val page = AndroidNuxPageView(
+            context = activity,
+            presented = NuxMachinePresented(
+                shown = shown,
+                route = "home",
+                presentation = NuxMachinePresentation.SHEET,
+                detents = emptyList(),
+                swipeDown = null,
+                swipeBack = null,
+                page = shown,
+            ),
+            initialAssets = NuxMachineAssets.Waiting(paths = emptyList()),
+            onIslandControl = { _, _, control, done ->
+                controls.add(control)
+                done()
+            },
+        )
+        activity.setContentView(page, ViewGroup.LayoutParams(400, 600))
+        page.measure(
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY),
+        )
+        page.layout(0, 0, 400, 600)
+        page.reachable = true
+        ShadowLooper.idleMainLooper()
+
+        val box = NuxieSceneObject(NUX_SCENE_COMMAND_OBJECT_ID, 0L, 501L)
+        val islandId = NuxMachineIslandId(shown, box.islandObjectKey())
+        fun inputRead(focusDesired: Boolean?, disabled: Boolean = false, visible: Boolean = true): NuxMachineIslandRead =
+            NuxMachineIslandRead(
+                shown = shown,
+                focus = NuxMachineFieldFocus.OPEN,
+                island = NuxMachineIsland(
+                    box = box,
+                    field = box,
+                    placeholder = null,
+                    kind = NuxMachineFieldKind.TEXT,
+                    controlKind = NuxMachineIslandControlKind.INPUT,
+                ),
+                frame = NuxieIslandFrame(
+                    renderRevision = 1L,
+                    worldTransform = floatArrayOf(1f, 0f, 0f, 1f, 0f, 0f),
+                    frameMinX = 10f,
+                    frameMinY = 10f,
+                    frameMaxX = 200f,
+                    frameMaxY = 60f,
+                    contentMinX = 10f,
+                    contentMinY = 10f,
+                    contentMaxX = 200f,
+                    contentMaxY = 60f,
+                    visible = visible,
+                    opacity = 1f,
+                    placeable = true,
+                ),
+                look = NuxieTextFieldLook(
+                    renderRevision = 1L,
+                    fontAsset = null,
+                    fontFromHost = false,
+                    fontSize = 16f,
+                    weight = 400f,
+                    letterSpacing = 0f,
+                    color = Color.BLACK,
+                    placeholderColor = Color.GRAY,
+                    align = 0,
+                    obscured = false,
+                    maxCharacters = 0,
+                    disabled = disabled,
+                    valueLength = 0L,
+                    placeholderLength = 0L,
+                ),
+                state = NuxMachineIslandState(
+                    controlKind = NuxMachineIslandControlKind.INPUT,
+                    disabled = disabled,
+                    focusDesired = focusDesired,
+                ),
+            )
+
+        // While loading overlay is visible (`Waiting`), declarative focus=true is deferred.
+        page.placeFields(listOf(inputRead(focusDesired = true)))
+        val field = page.fieldFor(islandId)!!
+        assertFalse(field.isFocused)
+        assertTrue(field.hasPendingDeclarativeFocus)
+
+        // When assets transition to Ready without another engine frame, pending focus retries immediately.
+        page.applyAssets(NuxMachineAssets.Ready)
+        assertTrue("Deferred declarative focus must apply when loading overlay clears", field.isFocused)
+        assertTrue(controls.isEmpty())
+
+        // Simultaneous declarative focus=false + disabled=true suppresses user Blur BEFORE applyLook disables the field.
+        page.placeFields(listOf(inputRead(focusDesired = false, disabled = true)))
+        assertFalse(field.isFocused)
+        assertFalse(field.isEnabled)
+        assertTrue("Declarative blur + disable must not emit spurious Blur", controls.isEmpty())
+
+        // Re-enable and focus; cover page so field unmounts and records owedFocus; remount with focusDesired=false -> owedFocus cleared.
+        page.placeFields(listOf(inputRead(focusDesired = true, disabled = false)))
+        assertTrue(page.fieldFor(islandId)!!.isFocused)
+        page.placeFields(reads = emptyList(), covered = setOf(shown))
+        assertEquals(islandId, page.owedFocusIslandId)
+
+        page.placeFields(listOf(inputRead(focusDesired = false, disabled = false)))
+        assertNull("Remounted field with focusDesired=false must clear owedFocus", page.owedFocusIslandId)
+        assertFalse(page.fieldFor(islandId)!!.isFocused)
+
+        page.dispose()
         controller.destroy()
     }
 }

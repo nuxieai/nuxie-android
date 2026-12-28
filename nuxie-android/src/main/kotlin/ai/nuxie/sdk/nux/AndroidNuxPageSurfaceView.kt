@@ -78,7 +78,7 @@ internal class AndroidNuxPageSurfaceView(
         val enginePointerId: Int,
         val downXPx: Float,
         val downYPx: Float,
-        val startedCovered: Boolean = false,
+        val downSnapshot: NuxMachineIslandsView.TapDownSnapshot? = null,
         var invalidated: Boolean = false,
     )
 
@@ -86,11 +86,11 @@ internal class AndroidNuxPageSurfaceView(
         val pointerId: Int,
         val xPx: Float,
         val yPx: Float,
-        val startedCovered: Boolean,
+        val downSnapshot: NuxMachineIslandsView.TapDownSnapshot?,
     )
 
-    /** Queried on ACTION_DOWN in view px to preserve overlay coverage across pointer-down dismissal. */
-    var isCoveredAt: (xPx: Float, yPx: Float) -> Boolean = { _, _ -> false }
+    /** Optional hook queried on ACTION_DOWN to snapshot overlay coverage, focused island, and focus epoch. */
+    var captureTapDownState: ((xPx: Float, yPx: Float) -> NuxMachineIslandsView.TapDownSnapshot)? = null
 
     /** Queried on tap lift in view px to decide whether to hold the tap for island focus/blur. */
     var takesTap: (xPx: Float, yPx: Float) -> Boolean = { _, _ -> false }
@@ -98,8 +98,8 @@ internal class AndroidNuxPageSurfaceView(
     /** Called on tap lift (before forwarding pointers) when [takesTap] returns `true`. */
     var onTap: (pointerId: Int, xPx: Float, yPx: Float) -> Unit = { _, _, _ -> }
 
-    /** Optional coverage-aware tap callback (preferred over [onTap] when set). */
-    var onTapWithCoverage: ((pointerId: Int, xPx: Float, yPx: Float, startedCovered: Boolean) -> Unit)? = null
+    /** Optional snapshot-aware tap callback (preferred over [onTap] when set). */
+    var onTapWithSnapshot: ((pointerId: Int, xPx: Float, yPx: Float, snapshot: NuxMachineIslandsView.TapDownSnapshot) -> Unit)? = null
 
     private var activeSurface: Surface? = null
     private var activeSurfaceTexture: SurfaceTexture? = null
@@ -182,7 +182,7 @@ internal class AndroidNuxPageSurfaceView(
                         enginePointerId = engineId,
                         downXPx = downX,
                         downYPx = downY,
-                        startedCovered = isCoveredAt(downX, downY),
+                        downSnapshot = captureTapDownState?.invoke(downX, downY),
                     )
                 } else {
                     null
@@ -261,7 +261,7 @@ internal class AndroidNuxPageSurfaceView(
                         ) <= touchSlopPx &&
                         takesTap(upX, upY)
                     ) {
-                        recognizedTap = RecognizedTap(engineId, upX, upY, candidate.startedCovered)
+                        recognizedTap = RecognizedTap(engineId, upX, upY, candidate.downSnapshot)
                     }
                 }
                 if (activePointerIds.isEmpty()) gestureStartMillis = null
@@ -282,9 +282,10 @@ internal class AndroidNuxPageSurfaceView(
         }
 
         recognizedTap?.let { tap ->
-            val withCoverage = onTapWithCoverage
-            if (withCoverage != null) {
-                withCoverage(tap.pointerId, tap.xPx, tap.yPx, tap.startedCovered)
+            val withSnapshot = onTapWithSnapshot
+            val snapshot = tap.downSnapshot
+            if (withSnapshot != null && snapshot != null) {
+                withSnapshot(tap.pointerId, tap.xPx, tap.yPx, snapshot)
             } else {
                 onTap(tap.pointerId, tap.xPx, tap.yPx)
             }
