@@ -619,6 +619,17 @@ internal class NuxMachineSheetState {
     private fun indexOf(id: NuxMachineShown): Int = _segments.indexOfFirst { it.id == id }
 
     /**
+     * Clears settled marks for [pages] whose deferred [Effect.PresentationSettled]
+     * was discarded before delivery (for example when a segment or pushed page was
+     * swiped away while awaiting window readiness and later remounted because the
+     * machine kept it).
+     */
+    internal fun markSettlementUndelivered(pages: Collection<NuxMachineShown>) {
+        if (pages.isEmpty()) return
+        settled.removeAll(pages.toSet())
+    }
+
+    /**
      * Emits [Effect.PresentationSettled] for any [arriving] pages that are still
      * live in [_wanted] while [record] is open and have not already settled.
      */

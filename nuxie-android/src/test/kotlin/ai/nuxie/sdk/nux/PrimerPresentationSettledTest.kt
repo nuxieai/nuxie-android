@@ -16,6 +16,7 @@ import ai.nuxie.sdk.runtime.NuxieRuntime
 import ai.nuxie.sdk.runtime.RecordingMachineNativeApi
 import android.app.Activity
 import android.os.Looper
+import android.view.View
 import android.widget.FrameLayout
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
@@ -147,7 +148,11 @@ class PrimerPresentationSettledTest {
             gesture: NuxMachineSwipeGesture,
             shown: NuxMachineShown,
             nowMillis: Long,
-        ): NuxMachineSwipeDid = NuxMachineSwipeDid.Delivered(NuxMachineSwipeWould.CLOSES)
+        ): NuxMachineSwipeDid = onSwipe(gesture, shown, nowMillis)
+
+        var onSwipe: (NuxMachineSwipeGesture, NuxMachineShown, Long) -> NuxMachineSwipeDid = { _, _, _ ->
+            NuxMachineSwipeDid.Delivered(NuxMachineSwipeWould.CLOSES)
+        }
 
         override suspend fun navigate(address: String, nowMillis: Long): Boolean = false
         override suspend fun refreshAssets() = Unit
@@ -978,6 +983,138 @@ class PrimerPresentationSettledTest {
             shadowOf(Looper.getMainLooper()).idle()
             advanceUntilIdle()
             assertTrue(edge.settled.isEmpty())
+            presenter.closeScope()
+        }
+
+        // 4. Attached inline container whose ancestor is GONE/INVISIBLE defers settlement until ancestor becomes VISIBLE.
+        run {
+            val hiddenAncestor = FrameLayout(activity).apply { visibility = View.GONE }
+            val inlineContainer = FrameLayout(activity)
+            hiddenAncestor.addView(inlineContainer)
+            activity.setContentView(hiddenAncestor)
+            shadowOf(Looper.getMainLooper()).idle()
+
+            val host = AndroidNuxSegmentHost(
+                activity = activity,
+                inlineContainer = inlineContainer,
+                presentationMode = NuxMachinePresentationMode.INLINE_ONLY,
+                recoveryAffordanceDelayMillis = 0L,
+            )
+            val session = FakeNuxMachineSession()
+            lateinit var edge: SettledRecordingEdge
+            val presenter = NuxMachineSheetPresenter(
+                segmentHost = host,
+                edgeBuilder = { s, report ->
+                    SettledRecordingEdge(s, report).also { created ->
+                        edge = created
+                        created.onStart = { _, _, _ ->
+                            report(NuxMachineEdgeReport.Delivered(listOf(root), emptyList()))
+                        }
+                    }
+                },
+                mainDispatcher = dispatcher,
+                clockMillis = { 4_000L },
+            )
+            host.attach(presenter)
+            presenter.start(NuxRecordStart.Event("launch_hidden_ancestor", emptyMap())) { makeEdge -> makeEdge(session) }
+            advanceUntilIdle()
+            shadowOf(Looper.getMainLooper()).idle()
+            advanceUntilIdle()
+
+            assertTrue(
+                "Attached inline container inside GONE ancestor must defer settlement",
+                edge.settled.isEmpty(),
+            )
+
+            // Transitioning GONE -> INVISIBLE still keeps settlement deferred.
+            hiddenAncestor.visibility = View.INVISIBLE
+            shadowOf(Looper.getMainLooper()).idle()
+            advanceUntilIdle()
+            assertTrue(
+                "Attached inline container inside INVISIBLE ancestor must still defer settlement",
+                edge.settled.isEmpty(),
+            )
+
+            // Making ancestor VISIBLE triggers onVisibilityChanged -> pre-draw -> post-draw settlement once!
+            hiddenAncestor.visibility = View.VISIBLE
+            shadowOf(Looper.getMainLooper()).idle()
+            advanceUntilIdle()
+            assertEquals(listOf(root.shown to 4_000L), edge.settled)
+
+            presenter.end()
+            advanceUntilIdle()
+            presenter.closeScope()
+        }
+
+        // 5. Undelivered settlement pruned during a swipe-kept sheet/push remount is preserved and fires once upon remount.
+        run {
+            val host = object : NuxMachineSegmentHost {
+                var readyInWindow = false
+                override fun isSegmentSettledInWindow(segmentId: NuxMachineShown): Boolean = readyInWindow
+                override fun present(
+                    pages: List<NuxMachinePresented>,
+                    over: NuxMachineShown?,
+                    onResult: (NuxMachineSegmentPresentResult) -> Unit,
+                ) = onResult(NuxMachineSegmentPresentResult.Presented)
+
+                override fun setPages(
+                    segmentId: NuxMachineShown,
+                    pages: List<NuxMachinePresented>,
+                    onComplete: () -> Unit,
+                ) = onComplete()
+
+                override fun dismiss(
+                    segmentId: NuxMachineShown,
+                    animated: Boolean,
+                    onComplete: () -> Unit,
+                ) = onComplete()
+            }
+            val session = FakeNuxMachineSession()
+            lateinit var edge: SettledRecordingEdge
+            val presenter = NuxMachineSheetPresenter(
+                segmentHost = host,
+                edgeBuilder = { s, report ->
+                    SettledRecordingEdge(s, report).also { created ->
+                        edge = created
+                        created.onStart = { _, _, _ ->
+                            report(NuxMachineEdgeReport.Delivered(listOf(root, sheet), emptyList()))
+                        }
+                        created.onSwipe = { _, _, _ ->
+                            // Machine rejects swipe and keeps sheet on stack!
+                            report(NuxMachineEdgeReport.Delivered(listOf(root, sheet), emptyList()))
+                            NuxMachineSwipeDid.Delivered(NuxMachineSwipeWould.STAYS)
+                        }
+                    }
+                },
+                mainDispatcher = dispatcher,
+                clockMillis = { 5_000L },
+            )
+            presenter.start(NuxRecordStart.Event("launch_swipe_kept", emptyMap())) { makeEdge -> makeEdge(session) }
+            advanceUntilIdle()
+            // Neither root nor sheet has settled yet because window is not ready.
+            assertTrue(edge.settled.isEmpty())
+
+            // Sheet is swiped down while still awaiting window readiness -> pending settlement pruned,
+            // then machine keeps sheet and remounts it!
+            presenter.onSwipeBegan(sheet.shown)
+            presenter.onSwipeEnded(sheet.shown, completed = true)
+            advanceUntilIdle()
+            assertTrue(edge.settled.isEmpty())
+
+            // Now window becomes ready -> BOTH root and the remounted sheet must settle once bottom-to-top!
+            host.readyInWindow = true
+            presenter.onSegmentWindowAttached()
+            advanceUntilIdle()
+            assertEquals(listOf(root.shown to 5_000L, sheet.shown to 5_000L), edge.settled)
+
+            // A second swipe-kept remount AFTER delivery must NOT re-fire settlement.
+            presenter.onSwipeBegan(sheet.shown)
+            presenter.onSwipeEnded(sheet.shown, completed = true)
+            advanceUntilIdle()
+            assertEquals(listOf(root.shown to 5_000L, sheet.shown to 5_000L), edge.settled)
+
+            presenter.end()
+            advanceUntilIdle()
             presenter.closeScope()
         }
 

@@ -1428,8 +1428,11 @@ internal class NuxMachineSheetPresenter(
             val (segmentId, pages) = iterator.next()
             val live = liveWantedSettlementPages(pages, segmentId)
             if (live.isEmpty()) {
+                state.markSettlementUndelivered(pages)
                 iterator.remove()
             } else if (live.size != pages.size) {
+                val liveSet = live.toHashSet()
+                state.markSettlementUndelivered(pages.filter { it !in liveSet })
                 iterator.set(segmentId to live)
             }
         }
