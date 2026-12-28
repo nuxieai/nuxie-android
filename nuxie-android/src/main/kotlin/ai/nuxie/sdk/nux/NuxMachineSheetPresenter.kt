@@ -57,6 +57,13 @@ internal sealed class NuxMachineSegmentPresentResult {
     data class Failed(val fault: NuxMachineEdgeFault) : NuxMachineSegmentPresentResult()
 }
 
+/** Result reported by [NuxMachineSegmentHost.setPagesWithResult] once a page update finishes, cancels, or fails. */
+internal sealed class NuxMachineSegmentPagesResult {
+    data object Completed : NuxMachineSegmentPagesResult()
+    data object Cancelled : NuxMachineSegmentPagesResult()
+    data class Failed(val fault: NuxMachineEdgeFault) : NuxMachineSegmentPagesResult()
+}
+
 /**
  * Presenter-facing edge interface extending [NuxRecordEdge].
  * Implemented by the native JNI-backed `NuxMachineEdge` once the C-ABI library
@@ -153,6 +160,8 @@ internal interface NuxMachinePresenterEdge : NuxRecordEdge {
 
     suspend fun presentationEndNativeInteractive(shown: NuxMachineShown) {}
 
+    val supportsPresentationSettled: Boolean get() = true
+
     suspend fun presentationSettled(shown: NuxMachineShown, nowMillis: Long) {}
 
     fun isWaitingWebSurface(): Boolean = false
@@ -186,18 +195,25 @@ internal interface NuxMachineSegmentHost {
     )
 
     /**
-     * Updates the pages in [segmentId], invoking [onComplete] with `cancelled = true`
-     * if the host cancelled or could not apply the transition, or `cancelled = false`
-     * once the new pages are displayed and settled.
+     * Updates the pages in [segmentId], reporting explicit completion, transient
+     * cancellation (for a single non-animated retry), or terminal failure when
+     * the segment or host is no longer available.
      */
-    fun setPagesWithCancellation(
+    fun setPagesWithResult(
         segmentId: NuxMachineShown,
         pages: List<NuxMachinePresented>,
         allowAnimation: Boolean = true,
-        onComplete: (cancelled: Boolean) -> Unit,
+        onResult: (NuxMachineSegmentPagesResult) -> Unit,
     ) {
-        setPages(segmentId, pages) { onComplete(false) }
+        setPages(segmentId, pages) { onResult(NuxMachineSegmentPagesResult.Completed) }
     }
+
+    /**
+     * Whether [segmentId] is attached to a live window and ready for native
+     * presentation settlement (`e.presented` / `presentationend=`).
+     * Non-View test doubles default to `true`.
+     */
+    fun isSegmentSettledInWindow(segmentId: NuxMachineShown): Boolean = true
 
     fun dismiss(
         segmentId: NuxMachineShown,
@@ -351,6 +367,13 @@ internal class NuxMachineSheetPresenter(
     private var canTakeAddresses = false
     private var pagesGoing = 0
     private val nonAnimatedRetrySegmentIds = HashSet<NuxMachineShown>()
+    /**
+     * Deferred `presentationSettled` pages for segments whose view is not yet
+     * attached/ready in a live window (for example a detached inline container
+     * or a dialog awaiting its first post-attach traversal), flushed in strict
+     * bottom-to-top segment order once ready and pruned if removed/ended first.
+     */
+    private val pendingWindowSettlements = mutableListOf<Pair<NuxMachineShown, List<NuxMachineShown>>>()
 
     /** Optional hook invoked whenever native page settlements are emitted, for tests. */
     internal var onPresentationSettledForTesting: ((List<NuxMachineShown>) -> Unit)? = null
@@ -640,6 +663,7 @@ internal class NuxMachineSheetPresenter(
         scope.launch {
             pendingEvents.clear()
             nonAnimatedRetrySegmentIds.clear()
+            pendingWindowSettlements.clear()
             val lowest = state.segments.firstOrNull()
             pagesGoing = if (lowest != null) 1 else 0
             claim(NuxScreenClaim(wants = false, showing = lowest != null))
@@ -829,6 +853,15 @@ internal class NuxMachineSheetPresenter(
                 segmentHost.requestFrame()
             }
         }
+    }
+
+    /**
+     * Notifies the presenter that a segment's view attached to a live window and
+     * finished its post-attach readiness pass, flushing any deferred settlements
+     * in bottom-to-top segment order.
+     */
+    fun onSegmentWindowAttached() {
+        scope.launch { flushPendingWindowSettlements() }
     }
 
     /**
@@ -1191,6 +1224,7 @@ internal class NuxMachineSheetPresenter(
             sendingEvents = false
         }
         if (isEnded()) return
+        prunePendingWindowSettlements()
         val held = state.segments.flatMap { segment -> segment.pages.map { it.shown } }
         toldPlaces.keep(held)
         segmentHost.updatePresented(state.wanted)
@@ -1223,20 +1257,38 @@ internal class NuxMachineSheetPresenter(
             }
             is NuxMachineSheetState.Effect.SetPages -> {
                 val allowAnimation = !nonAnimatedRetrySegmentIds.remove(effect.id)
-                segmentHost.setPagesWithCancellation(
+                segmentHost.setPagesWithResult(
                     segmentId = effect.id,
                     pages = effect.pages,
                     allowAnimation = allowAnimation,
-                ) { cancelled ->
+                ) { result ->
                     scope.launch {
-                        if (cancelled) {
-                            nonAnimatedRetrySegmentIds.add(effect.id)
-                        }
-                        try {
-                            send(NuxMachineSheetState.Event.PagesChanged(effect.id, cancelled = cancelled))
-                        } finally {
-                            if (cancelled) {
-                                nonAnimatedRetrySegmentIds.remove(effect.id)
+                        when (result) {
+                            NuxMachineSegmentPagesResult.Completed -> {
+                                send(NuxMachineSheetState.Event.PagesChanged(effect.id, cancelled = false))
+                            }
+                            NuxMachineSegmentPagesResult.Cancelled -> {
+                                if (allowAnimation) {
+                                    nonAnimatedRetrySegmentIds.add(effect.id)
+                                    try {
+                                        send(NuxMachineSheetState.Event.PagesChanged(effect.id, cancelled = true))
+                                    } finally {
+                                        nonAnimatedRetrySegmentIds.remove(effect.id)
+                                    }
+                                } else {
+                                    send(
+                                        NuxMachineSheetState.Event.PagesFailed(
+                                            id = effect.id,
+                                            fault = NuxMachineEdgeFault(
+                                                code = "edge.no-host",
+                                                detail = "Non-animated page update retry cancelled for segment ${effect.id.instance}",
+                                            ),
+                                        ),
+                                    )
+                                }
+                            }
+                            is NuxMachineSegmentPagesResult.Failed -> {
+                                send(NuxMachineSheetState.Event.PagesFailed(effect.id, result.fault))
                             }
                         }
                     }
@@ -1244,7 +1296,13 @@ internal class NuxMachineSheetPresenter(
                 segmentHost.requestFrame()
             }
             is NuxMachineSheetState.Effect.PresentationSettled -> {
-                deliverPresentationSettled(effect.pages)
+                val ownerId = owningSegmentId(effect.pages)
+                val blockedByLower = ownerId != null && hasPendingSettlementBelow(ownerId)
+                if (ownerId != null && (blockedByLower || !segmentHost.isSegmentSettledInWindow(ownerId))) {
+                    enqueuePendingWindowSettlement(ownerId, effect.pages)
+                } else {
+                    deliverPresentationSettled(effect.pages)
+                }
             }
             is NuxMachineSheetState.Effect.Swipe -> {
                 val nativeDismissed = effect.shown in state.closing
@@ -1315,10 +1373,105 @@ internal class NuxMachineSheetPresenter(
         }
     }
 
+    private fun owningSegmentId(pages: List<NuxMachineShown>): NuxMachineShown? {
+        if (pages.isEmpty()) return null
+        return state.segments.firstOrNull { segment ->
+            pages.all { shown -> segment.pages.any { it.shown == shown } }
+        }?.id
+    }
+
+    private fun hasPendingSettlementBelow(segmentId: NuxMachineShown): Boolean {
+        if (pendingWindowSettlements.isEmpty()) return false
+        val targetIdx = state.segments.indexOfFirst { it.id == segmentId }
+        if (targetIdx <= 0) return false
+        for (i in 0 until targetIdx) {
+            val lowerId = state.segments[i].id
+            if (pendingWindowSettlements.any { it.first == lowerId }) return true
+        }
+        return false
+    }
+
+    private fun enqueuePendingWindowSettlement(
+        segmentId: NuxMachineShown,
+        pages: List<NuxMachineShown>,
+    ) {
+        if (pages.isEmpty()) return
+        val existingIdx = pendingWindowSettlements.indexOfFirst { it.first == segmentId }
+        if (existingIdx >= 0) {
+            val existing = pendingWindowSettlements[existingIdx].second
+            val appended = pages.filter { it !in existing }
+            if (appended.isNotEmpty()) {
+                pendingWindowSettlements[existingIdx] = segmentId to (existing + appended)
+            }
+        } else {
+            pendingWindowSettlements.add(segmentId to pages)
+        }
+    }
+
+    private fun liveWantedSettlementPages(
+        pages: List<NuxMachineShown>,
+        segmentId: NuxMachineShown,
+    ): List<NuxMachineShown> {
+        if (isEnded() || state.record !is NuxMachineSheetState.Record.Open) return emptyList()
+        val segment = state.segments.firstOrNull { it.id == segmentId } ?: return emptyList()
+        if (segment.phase == NuxMachineSheetState.Phase.LEAVING) return emptyList()
+        val wantedShown = state.wanted.mapTo(HashSet()) { it.shown }
+        return pages.filter { shown ->
+            shown in wantedShown && segment.pages.any { it.shown == shown }
+        }
+    }
+
+    private fun prunePendingWindowSettlements() {
+        if (pendingWindowSettlements.isEmpty()) return
+        val iterator = pendingWindowSettlements.listIterator()
+        while (iterator.hasNext()) {
+            val (segmentId, pages) = iterator.next()
+            val live = liveWantedSettlementPages(pages, segmentId)
+            if (live.isEmpty()) {
+                iterator.remove()
+            } else if (live.size != pages.size) {
+                iterator.set(segmentId to live)
+            }
+        }
+    }
+
+    private fun flushPendingWindowSettlements() {
+        if (isEnded() || pendingWindowSettlements.isEmpty()) return
+        prunePendingWindowSettlements()
+        if (pendingWindowSettlements.isEmpty()) return
+        val pendingBySegmentId = LinkedHashMap<NuxMachineShown, List<NuxMachineShown>>()
+        for ((segmentId, pages) in pendingWindowSettlements) {
+            val existing = pendingBySegmentId[segmentId]
+            pendingBySegmentId[segmentId] = if (existing == null) {
+                pages
+            } else {
+                existing + pages.filter { it !in existing }
+            }
+        }
+        val toDeliver = mutableListOf<List<NuxMachineShown>>()
+        val remaining = mutableListOf<Pair<NuxMachineShown, List<NuxMachineShown>>>()
+        var blockedByLowerSegment = false
+        for (segment in state.segments) {
+            val pages = pendingBySegmentId.remove(segment.id) ?: continue
+            if (!blockedByLowerSegment && segmentHost.isSegmentSettledInWindow(segment.id)) {
+                toDeliver.add(pages)
+            } else {
+                blockedByLowerSegment = true
+                remaining.add(segment.id to pages)
+            }
+        }
+        pendingWindowSettlements.clear()
+        pendingWindowSettlements.addAll(remaining)
+        for (pages in toDeliver) {
+            deliverPresentationSettled(pages)
+        }
+    }
+
     private fun deliverPresentationSettled(pages: List<NuxMachineShown>) {
         if (isEnded() || isLaneStopped() || pages.isEmpty()) return
         val expectedEdge = activeEdge() ?: return
         onPresentationSettledForTesting?.invoke(pages)
+        if (!expectedEdge.supportsPresentationSettled) return
         for (shown in pages) {
             postToLane {
                 if (isEnded() ||
@@ -1555,6 +1708,7 @@ internal class NuxMachineSheetPresenter(
         }
         if (!firstRelease) return
         nonAnimatedRetrySegmentIds.clear()
+        pendingWindowSettlements.clear()
         toldPlaces = NuxMachineToldPlaces()
         segmentHost.onReleased()
     }

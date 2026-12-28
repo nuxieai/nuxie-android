@@ -234,6 +234,10 @@ internal class NuxMachineSheetState {
             val id: NuxMachineShown,
             val cancelled: Boolean = false,
         ) : Event()
+        data class PagesFailed(
+            val id: NuxMachineShown,
+            val fault: NuxMachineEdgeFault,
+        ) : Event()
         data class SwipeBegan(val id: NuxMachineShown) : Event()
         data class SwipeEnded(val id: NuxMachineShown, val completed: Boolean) : Event()
         data class SwipeRefused(val id: NuxMachineShown) : Event()
@@ -485,6 +489,21 @@ internal class NuxMachineSheetState {
                 }
             } else {
                 emptyList()
+            }
+        }
+        is Event.PagesFailed -> {
+            val idx = indexOf(event.id)
+            if (idx < 0 || _segments[idx].phase != Phase.CHANGING) {
+                emptyList()
+            } else {
+                val previous = previousPagesBySegment.remove(event.id)
+                val restoredPages = if (!previous.isNullOrEmpty()) previous else _segments[idx].pages
+                _segments[idx] = _segments[idx].copy(
+                    pages = restoredPages,
+                    phase = Phase.UP,
+                    arrivingPages = emptyList(),
+                )
+                fail(event.fault)
             }
         }
         is Event.SwipeBegan -> {

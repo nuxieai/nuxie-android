@@ -168,6 +168,8 @@ typedef struct {
                              size_t length, bool *out_takes);
   uint32_t (*navigate)(NuxMachineSession *session, const uint8_t *address, size_t length,
                        int64_t now, bool *out_taken);
+  uint32_t (*slot)(const NuxMachineSession *session, NuxMachineStr name,
+                   NuxMachineValue *out_value);
   uint32_t (*scene_records)(const NuxMachineSession *session, const uint8_t **out_bytes,
                             size_t *out_len);
   uint32_t (*scene_artboard)(const NuxMachineSession *session, uint64_t journey, uint64_t instance,
@@ -379,6 +381,7 @@ static bool populate_machine_api_locked(void *handle) {
   RESOLVE_REQ(handle, api.swipe, "nux_machine_swipe");
   RESOLVE_REQ(handle, api.navigate_would, "nux_machine_navigate_would");
   RESOLVE_REQ(handle, api.navigate, "nux_machine_navigate");
+  RESOLVE_OPT(handle, api.slot, "nux_machine_slot");
   RESOLVE_REQ(handle, api.scene_records, "nux_machine_scene_records");
   RESOLVE_REQ(handle, api.scene_artboard, "nux_machine_scene_artboard");
   RESOLVE_REQ(handle, api.scene_canvas, "nux_machine_scene_canvas");
@@ -4031,6 +4034,76 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativePresentationSettled(
   return (jint)api->presentation_settled(
       from_box_handle(handle)->session, (uint64_t)journey, (uint64_t)instance,
       (int64_t)now_millis);
+}
+
+JNIEXPORT jobject JNICALL
+Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSlot(
+    JNIEnv *env, jobject self, jlong handle, jbyteArray name_utf8, jintArray status_out) {
+  (void)self;
+  const MachineApi *api = ensure_machine_api();
+  if (api == NULL || api->slot == NULL) {
+    set_status_out(env, status_out, NUX_MACHINE_JNI_UNAVAILABLE);
+    return NULL;
+  }
+  if (handle == 0) {
+    set_status_out(env, status_out, NUX_MACHINE_NOT_A_SESSION);
+    return NULL;
+  }
+  if (name_utf8 == NULL) {
+    set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
+  jsize name_len = (*env)->GetArrayLength(env, name_utf8);
+  jbyte *name_ptr = name_len > 0 ? (*env)->GetByteArrayElements(env, name_utf8, NULL) : NULL;
+  if (name_len > 0 && name_ptr == NULL) {
+    clear_jni_exception(env);
+    set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
+  NuxMachineStr cname = {(const uint8_t *)name_ptr, (size_t)name_len};
+  NuxMachineValue cval;
+  memset(&cval, 0, sizeof(cval));
+  uint32_t status = api->slot(from_box_handle(handle)->session, cname, &cval);
+  if (name_ptr != NULL) {
+    (*env)->ReleaseByteArrayElements(env, name_utf8, name_ptr, JNI_ABORT);
+  }
+  if (status != NUX_MACHINE_OK) {
+    set_status_out(env, status_out, status);
+    return NULL;
+  }
+  jclass cls = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativeMachineSlotValue");
+  if (clear_jni_exception(env) || cls == NULL) {
+    set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
+  jmethodID ctor = (*env)->GetMethodID(env, cls, "<init>", "(IZDLjava/lang/String;)V");
+  if (clear_jni_exception(env) || ctor == NULL) {
+    (*env)->DeleteLocalRef(env, cls);
+    set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
+  jstring jtext = NULL;
+  bool wants_text = (cval.kind == NUX_MACHINE_VALUE_TEXT || cval.kind == NUX_MACHINE_VALUE_ENUM);
+  if (wants_text) {
+    jtext = copy_utf8_string(env, cval.text);
+    if (jtext == NULL) {
+      (*env)->DeleteLocalRef(env, cls);
+      set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+      return NULL;
+    }
+  }
+  jobject out = (*env)->NewObject(
+      env, cls, ctor, (jint)cval.kind, cval.boolean ? JNI_TRUE : JNI_FALSE,
+      (jdouble)cval.number, jtext);
+  if (jtext != NULL) (*env)->DeleteLocalRef(env, jtext);
+  (*env)->DeleteLocalRef(env, cls);
+  if (clear_jni_exception(env) || out == NULL) {
+    if (out != NULL) (*env)->DeleteLocalRef(env, out);
+    set_status_out(env, status_out, NUX_MACHINE_NULL_ARGUMENT);
+    return NULL;
+  }
+  set_status_out(env, status_out, NUX_MACHINE_OK);
+  return out;
 }
 
 // ============================================================================

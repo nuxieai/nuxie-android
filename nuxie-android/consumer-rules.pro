@@ -90,6 +90,7 @@
 -keep class ai.nuxie.sdk.runtime.NativeMachineTrack { *; }
 -keep class ai.nuxie.sdk.runtime.NativeMachineEffect { *; }
 -keep class ai.nuxie.sdk.runtime.NativeMachineArgument { *; }
+-keep class ai.nuxie.sdk.runtime.NativeMachineSlotValue { *; }
 -keep class ai.nuxie.sdk.runtime.NativeMachinePresented { *; }
 -keep class ai.nuxie.sdk.runtime.NativeMachineDetent { *; }
 -keep class ai.nuxie.sdk.runtime.NativeMachineSceneAsset { *; }

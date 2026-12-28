@@ -440,6 +440,15 @@ internal interface NuxMachineNativeApi {
         instance: Long,
         nowMillis: Long,
     ): Int = NUX_MACHINE_JNI_UNAVAILABLE
+
+    fun slot(
+        handle: Long,
+        nameUtf8: ByteArray,
+        statusOut: IntArray,
+    ): NativeMachineSlotValue? {
+        statusOut[0] = NUX_MACHINE_JNI_UNAVAILABLE
+        return null
+    }
 }
 
 internal object JniNuxMachineNativeApi : NuxMachineNativeApi {
@@ -980,6 +989,12 @@ internal object JniNuxMachineNativeApi : NuxMachineNativeApi {
         instance: Long,
         nowMillis: Long,
     ): Int = NuxMachineNativeBridge.nativePresentationSettled(handle, journey, instance, nowMillis)
+
+    override fun slot(
+        handle: Long,
+        nameUtf8: ByteArray,
+        statusOut: IntArray,
+    ): NativeMachineSlotValue? = NuxMachineNativeBridge.nativeSlot(handle, nameUtf8, statusOut)
 }
 
 /** Boundary-safe availability probe usable from `ai.nuxie.sdk.nux` / `ai.nuxie.sdk.core`. */
@@ -2363,6 +2378,24 @@ internal class NuxMachineNativeSession internal constructor(
         shown: NuxMachineShown,
         nowMillis: Long,
     ): List<NuxieMachineEffectRow>? = presentationSettled(shown.journey, shown.instance, nowMillis)
+
+    /** Reads a root scalar slot or derive by name (`nux_machine_slot`). */
+    fun slot(name: String): NuxMachineValue {
+        val statusOut = intArrayOf(NUX_MACHINE_OK)
+        val raw = api.slot(requireHandle(), name.encodeToByteArray(), statusOut)
+        checkStatus(statusOut[0], "slot($name)")
+        if (raw == null) {
+            throw NuxMachineError.Fault("slot($name) returned null value")
+        }
+        return when (raw.kind) {
+            NUX_MACHINE_VALUE_BOOLEAN -> NuxMachineValue.BoolValue(raw.booleanValue)
+            NUX_MACHINE_VALUE_NUMBER -> NuxMachineValue.NumberValue(raw.numberValue)
+            NUX_MACHINE_VALUE_TEXT -> NuxMachineValue.TextValue(raw.textValue.orEmpty())
+            NUX_MACHINE_VALUE_ENUM -> NuxMachineValue.EnumValue(raw.textValue.orEmpty())
+            NUX_MACHINE_VALUE_NONE -> NuxMachineValue.NothingValue
+            else -> throw NuxMachineError.Fault("Unsupported slot($name) kind=${raw.kind}")
+        }
+    }
 
     override fun close() {
         val current = handle

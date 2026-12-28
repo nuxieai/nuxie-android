@@ -353,6 +353,7 @@ internal interface AndroidNuxSegmentCallbacks {
     fun onRefreshTapped()
     fun onExitTapped()
     fun onEnvironmentChanged()
+    fun onSegmentWindowAttached() {}
     fun onHostDestroyed() {}
     fun onIslandControl(
         shown: NuxMachineShown,
@@ -2191,10 +2192,93 @@ internal class AndroidNuxSegmentHost(
     private val onShimmerDrawn: (() -> Unit)? = null,
 ) : NuxMachineSegmentHost {
 
+    private class SegmentSettlementWindowObserver(
+        private val isHostAlive: () -> Boolean,
+        private val onReady: () -> Unit,
+    ) {
+        private var observedView: View? = null
+        private var pendingRunnable: Runnable? = null
+        private var disposed: Boolean = false
+        private var ready: Boolean = false
+
+        val isSettledInWindow: Boolean
+            get() {
+                val view = observedView ?: return false
+                return !disposed && ready && isHostAlive() && view.isAttachedToWindow
+            }
+
+        private val attachListener = object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                if (disposed || v !== observedView) return
+                schedulePostAttachReady(v)
+            }
+
+            override fun onViewDetachedFromWindow(v: View) {
+                if (v !== observedView) return
+                cancelPendingReady(v)
+                ready = false
+            }
+        }
+
+        fun attachTo(view: View?) {
+            if (disposed || view == null) return
+            if (observedView !== view) {
+                detachFromObservedView()
+                observedView = view
+                view.addOnAttachStateChangeListener(attachListener)
+            }
+            resetAndScheduleReadiness()
+        }
+
+        fun resetAndScheduleReadiness() {
+            val view = observedView ?: return
+            if (disposed) return
+            cancelPendingReady(view)
+            ready = false
+            if (view.isAttachedToWindow && isHostAlive()) {
+                schedulePostAttachReady(view)
+            }
+        }
+
+        fun dispose() {
+            if (disposed) return
+            disposed = true
+            ready = false
+            detachFromObservedView()
+        }
+
+        private fun schedulePostAttachReady(view: View) {
+            cancelPendingReady(view)
+            val runnable = Runnable {
+                pendingRunnable = null
+                if (disposed || view !== observedView || !isHostAlive() || !view.isAttachedToWindow) {
+                    return@Runnable
+                }
+                ready = true
+                onReady()
+            }
+            pendingRunnable = runnable
+            view.post(runnable)
+        }
+
+        private fun cancelPendingReady(view: View) {
+            pendingRunnable?.let { view.removeCallbacks(it) }
+            pendingRunnable = null
+        }
+
+        private fun detachFromObservedView() {
+            val previous = observedView ?: return
+            cancelPendingReady(previous)
+            previous.removeOnAttachStateChangeListener(attachListener)
+            observedView = null
+        }
+    }
+
     private sealed interface SegmentSlot {
         val segmentId: NuxMachineShown
         val pages: List<AndroidNuxPageView>
         val isInline: Boolean
+        val isSettledInWindow: Boolean
 
         fun follow(presented: NuxMachinePresented)
         fun setPages(nextPages: List<AndroidNuxPageView>)
@@ -2208,15 +2292,34 @@ internal class AndroidNuxSegmentHost(
 
     private class DialogSegmentSlot(
         val dialog: AndroidNuxSegmentDialog,
+        private val onWindowReady: () -> Unit,
     ) : SegmentSlot {
+        private val settlementObserver = SegmentSettlementWindowObserver(
+            isHostAlive = { dialog.isShowing },
+            onReady = onWindowReady,
+        )
+
         override val segmentId: NuxMachineShown
             get() = dialog.segmentId
         override val pages: List<AndroidNuxPageView>
             get() = dialog.pages
         override val isInline: Boolean = false
+        override val isSettledInWindow: Boolean
+            get() = settlementObserver.isSettledInWindow
+
+        fun observeWindowAttachment() {
+            settlementObserver.attachTo(dialog.window?.decorView)
+        }
 
         override fun follow(presented: NuxMachinePresented) = dialog.follow(presented)
-        override fun setPages(nextPages: List<AndroidNuxPageView>) = dialog.setPages(nextPages)
+        override fun setPages(nextPages: List<AndroidNuxPageView>) {
+            val previousIds = dialog.pages.mapTo(HashSet()) { it.shown }
+            val hasNewPage = nextPages.any { it.shown !in previousIds }
+            dialog.setPages(nextPages)
+            if (hasNewPage) {
+                settlementObserver.resetAndScheduleReadiness()
+            }
+        }
         override fun updateAssets(assets: NuxMachineAssets) = dialog.updateAssets(assets)
         override fun syncSystemBars(sheetVisibilityOverride: NuxMachineSystemBars?) =
             dialog.syncSystemBars(sheetVisibilityOverride)
@@ -2225,7 +2328,10 @@ internal class AndroidNuxSegmentHost(
             dialog.handleBackPress()
             return true
         }
-        override fun dismissProgrammatically() = dialog.dismissProgrammatically()
+        override fun dismissProgrammatically() {
+            settlementObserver.dispose()
+            dialog.dismissProgrammatically()
+        }
     }
 
     private class InlineSegmentSlot(
@@ -2237,6 +2343,7 @@ internal class AndroidNuxSegmentHost(
         private val callbacks: AndroidNuxSegmentCallbacks,
         private val onUserDismissed: (NuxMachineShown) -> Unit,
         private val onUserPopped: () -> Unit,
+        onWindowReady: () -> Unit,
     ) : SegmentSlot {
         var bottom: NuxMachinePresented = initialPages.first().presented
             private set
@@ -2252,6 +2359,13 @@ internal class AndroidNuxSegmentHost(
 
         val rootView: FrameLayout = FrameLayout(pageContext)
         private val pageHost: FrameLayout
+        private val settlementObserver = SegmentSettlementWindowObserver(
+            isHostAlive = { rootView.parent != null },
+            onReady = onWindowReady,
+        )
+
+        override val isSettledInWindow: Boolean
+            get() = settlementObserver.isSettledInWindow
 
         init {
             if (isChildSheet) {
@@ -2284,6 +2398,7 @@ internal class AndroidNuxSegmentHost(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                 ),
             )
+            settlementObserver.attachTo(rootView)
         }
 
         override fun follow(presented: NuxMachinePresented) {
@@ -2294,12 +2409,17 @@ internal class AndroidNuxSegmentHost(
 
         override fun setPages(nextPages: List<AndroidNuxPageView>) {
             if (nextPages.isEmpty()) return
+            val previousIds = _pages.mapTo(HashSet()) { it.shown }
+            val hasNewPage = nextPages.any { it.shown !in previousIds }
             bottom = nextPages.first().presented
             _pages.clear()
             _pages.addAll(nextPages)
             syncPageContainer()
             recomputeLoading()
             applyInlineSheetLayout(parentContainer.height)
+            if (hasNewPage) {
+                settlementObserver.resetAndScheduleReadiness()
+            }
         }
 
         override fun updateAssets(assets: NuxMachineAssets) {
@@ -2376,6 +2496,7 @@ internal class AndroidNuxSegmentHost(
         }
 
         override fun dismissProgrammatically() {
+            settlementObserver.dispose()
             pageHost.removeAllViews()
             (rootView.parent as? ViewGroup)?.removeView(rootView)
         }
@@ -2548,6 +2669,7 @@ internal class AndroidNuxSegmentHost(
             override fun onRefreshTapped() = presenter.onRefreshTapped()
             override fun onExitTapped() = presenter.onExitTapped()
             override fun onEnvironmentChanged() = presenter.onEnvironmentChanged()
+            override fun onSegmentWindowAttached() = presenter.onSegmentWindowAttached()
             override fun onHostDestroyed() = presenter.onHostDestroyed()
             override fun onIslandControl(
                 shown: NuxMachineShown,
@@ -2680,6 +2802,9 @@ internal class AndroidNuxSegmentHost(
                 callbacks = callbacks,
                 onUserDismissed = { dismissedId -> removeSegmentsFrom(dismissedId) },
                 onUserPopped = { pruneUnreferencedPages() },
+                onWindowReady = {
+                    if (!released) callbacks.onSegmentWindowAttached()
+                },
             )
             segments[segmentId] = slot
             syncInlineAccessibility()
@@ -2709,13 +2834,21 @@ internal class AndroidNuxSegmentHost(
             onUserDismissed = { dismissedId -> removeSegmentsFrom(dismissedId) },
             onUserPopped = { pruneUnreferencedPages() },
         )
-        segments[segmentId] = DialogSegmentSlot(dialog)
+        val dialogSlot = DialogSegmentSlot(
+            dialog = dialog,
+            onWindowReady = {
+                if (!released) callbacks.onSegmentWindowAttached()
+            },
+        )
+        segments[segmentId] = dialogSlot
         try {
             dialog.show()
+            dialogSlot.observeWindowAttachment()
             syncSystemBars()
             onResult(NuxMachineSegmentPresentResult.Presented)
         } catch (error: Throwable) {
             segments.remove(segmentId)
+            dialogSlot.dismissProgrammatically()
             onResult(
                 NuxMachineSegmentPresentResult.Failed(
                     NuxMachineEdgeFault(
@@ -2727,32 +2860,62 @@ internal class AndroidNuxSegmentHost(
         }
     }
 
+    override fun isSegmentSettledInWindow(segmentId: NuxMachineShown): Boolean {
+        if (released) return false
+        return segments[segmentId]?.isSettledInWindow == true
+    }
+
     override fun setPages(
         segmentId: NuxMachineShown,
         pages: List<NuxMachinePresented>,
         onComplete: () -> Unit,
     ) {
-        setPagesWithCancellation(segmentId, pages) { cancelled ->
-            if (!cancelled) onComplete()
+        setPagesWithResult(segmentId, pages) { result ->
+            if (result is NuxMachineSegmentPagesResult.Completed) onComplete()
         }
     }
 
-    override fun setPagesWithCancellation(
+    override fun setPagesWithResult(
         segmentId: NuxMachineShown,
         pages: List<NuxMachinePresented>,
         allowAnimation: Boolean,
-        onComplete: (cancelled: Boolean) -> Unit,
+        onResult: (NuxMachineSegmentPagesResult) -> Unit,
     ) {
         if (released) {
-            onComplete(true)
+            onResult(
+                NuxMachineSegmentPagesResult.Failed(
+                    NuxMachineEdgeFault(
+                        code = "edge.no-host",
+                        detail = "Segment host is released for page update on ${segmentId.instance}",
+                    ),
+                ),
+            )
             return
         }
-        val slot = segments[segmentId] ?: return
+        val slot = segments[segmentId]
+        if (slot == null) {
+            onResult(
+                NuxMachineSegmentPagesResult.Failed(
+                    NuxMachineEdgeFault(
+                        code = "edge.no-host",
+                        detail = "Segment ${segmentId.instance} is no longer mounted on host",
+                    ),
+                ),
+            )
+            return
+        }
         val targetContext = if (slot.isInline) {
             pageContextRef ?: appContext
         } else {
             activityRef ?: run {
-                onComplete(true)
+                onResult(
+                    NuxMachineSegmentPagesResult.Failed(
+                        NuxMachineEdgeFault(
+                            code = "edge.no-host",
+                            detail = "Host activity is unavailable for page update on ${segmentId.instance}",
+                        ),
+                    ),
+                )
                 return
             }
         }
@@ -2760,7 +2923,7 @@ internal class AndroidNuxSegmentHost(
         slot.setPages(nextViews)
         pruneUnreferencedPages()
         syncSystemBars()
-        onComplete(false)
+        onResult(NuxMachineSegmentPagesResult.Completed)
     }
 
     override fun dismiss(
