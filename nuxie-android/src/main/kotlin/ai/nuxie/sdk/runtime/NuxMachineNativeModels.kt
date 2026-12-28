@@ -122,6 +122,8 @@ internal const val NUX_PLAYER_PRESS_TAP = 0
 internal const val NUX_PLAYER_PRESS_CHANGE = 1
 internal const val NUX_PLAYER_PRESS_SUBMIT = 2
 internal const val NUX_PLAYER_PRESS_SLIDE = 4
+internal const val NUX_PLAYER_PRESS_BLUR = 5
+internal const val NUX_PLAYER_PRESS_DISMISS = 6
 
 // Island control kinds matching NUX_MACHINE_ISLAND_CONTROL_*.
 internal const val NUX_MACHINE_ISLAND_CONTROL_INPUT = 0
@@ -137,6 +139,7 @@ internal const val NUX_MACHINE_CONTROL_PRESS = 3
 internal const val NUX_MACHINE_CONTROL_TOGGLE = 4
 internal const val NUX_MACHINE_CONTROL_SLIDE = 5
 internal const val NUX_MACHINE_CONTROL_SELECT = 6
+internal const val NUX_MACHINE_CONTROL_BLUR = 7
 
 // Scene command object kinds matching NUX_SCENE_COMMAND_OBJECT_*.
 internal const val NUX_SCENE_COMMAND_OBJECT_NONE = 0
@@ -326,6 +329,7 @@ internal class NativeMachineIslandState(
     val placeholder: String?,
     val selectValue: String?,
     val options: Array<NativeMachineIslandOption>,
+    val focusDesired: Int = 0,
 )
 
 internal data class NativePlayerPress(
@@ -451,6 +455,7 @@ internal data class NuxMachineIslandState(
     val placeholder: String? = null,
     val selectValue: String? = null,
     val options: List<NuxMachineIslandOption> = emptyList(),
+    val focusDesired: Boolean? = null,
 )
 
 /** Decoded platform island returned by [NuxMachineNativeSession.sceneIslands]. */
@@ -480,6 +485,11 @@ internal fun NativeMachineIslandOption.toMachineIslandOption(): NuxMachineIsland
 internal fun NativeMachineIslandState.toMachineIslandState(): NuxMachineIslandState {
     val decodedKind = NuxMachineIslandControlKind.fromNativeValue(controlKind)
         ?: throw NuxMachineError.Fault("Unknown Nux machine island state control kind: $controlKind")
+    val decodedFocusDesired: Boolean? = when (focusDesired) {
+        1 -> false
+        2 -> true
+        else -> null
+    }
     return NuxMachineIslandState(
         controlKind = decodedKind,
         disabled = disabled,
@@ -492,6 +502,7 @@ internal fun NativeMachineIslandState.toMachineIslandState(): NuxMachineIslandSt
         placeholder = placeholder,
         selectValue = selectValue,
         options = options.map(NativeMachineIslandOption::toMachineIslandOption),
+        focusDesired = decodedFocusDesired,
     )
 }
 
@@ -675,7 +686,9 @@ internal enum class NuxiePlayerPressKind(val nativeValue: Int) {
     TAP(NUX_PLAYER_PRESS_TAP),
     CHANGE(NUX_PLAYER_PRESS_CHANGE),
     SUBMIT(NUX_PLAYER_PRESS_SUBMIT),
-    SLIDE(NUX_PLAYER_PRESS_SLIDE);
+    SLIDE(NUX_PLAYER_PRESS_SLIDE),
+    BLUR(NUX_PLAYER_PRESS_BLUR),
+    DISMISS(NUX_PLAYER_PRESS_DISMISS);
 
     companion object {
         fun fromNativeValue(value: Int): NuxiePlayerPressKind? =

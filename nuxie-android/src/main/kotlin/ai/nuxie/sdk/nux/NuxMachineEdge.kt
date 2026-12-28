@@ -2094,6 +2094,7 @@ internal class NuxMachineEdge(
             val allowed = when (event) {
                 NuxMachineControlEvent.CHANGE,
                 NuxMachineControlEvent.SUBMIT,
+                NuxMachineControlEvent.BLUR,
                 -> takesEdits(shown)
                 NuxMachineControlEvent.PRESS,
                 NuxMachineControlEvent.TOGGLE,
@@ -3379,6 +3380,8 @@ internal class NuxMachineEdge(
                 }
                 NuxiePlayerPressKind.CHANGE,
                 NuxiePlayerPressKind.SUBMIT,
+                NuxiePlayerPressKind.BLUR,
+                NuxiePlayerPressKind.DISMISS,
                 -> Unit
             }
         }
@@ -4680,6 +4683,7 @@ internal class NuxMachineEdge(
                         val face = look.fontAsset?.let { ordinal ->
                             page.typefaceFor(ordinal, ::resolveAssetTypeface)
                         }
+                        val state = session.sceneIslandState(member, index)
                         reads.add(
                             NuxMachineIslandRead(
                                 shown = member,
@@ -4692,7 +4696,7 @@ internal class NuxMachineEdge(
                                 semanticNodeId = semanticNode?.id,
                                 semanticLabel = semanticNode?.label?.takeIf { it.isNotBlank() },
                                 typeface = face,
-                                state = null,
+                                state = state,
                             ),
                         )
                     } else {

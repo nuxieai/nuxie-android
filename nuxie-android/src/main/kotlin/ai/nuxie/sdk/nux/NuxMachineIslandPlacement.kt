@@ -188,7 +188,7 @@ internal class NuxMachineIslandClip(
     }
 }
 
-/** Geometry, visibility, opacity, and ancestor clip chain for one `input` island on a frame. */
+/** Geometry, visibility, opacity, ancestor clip chain, and overlay coverage for one island on a frame. */
 internal data class NuxMachineIslandFrame(
     val visible: Boolean,
     val placeable: Boolean,
@@ -197,6 +197,7 @@ internal data class NuxMachineIslandFrame(
     val worldTransform: NuxMachineAffine2D = NuxMachineAffine2D.IDENTITY,
     val opacity: Float = 1f,
     val clips: List<NuxMachineIslandClip> = emptyList(),
+    val coveredByOverlay: Boolean = false,
 )
 
 /**
@@ -218,6 +219,8 @@ internal interface NuxMachineIslandView {
     fun focusAt(caretOffset: Int? = null): Boolean
     fun focusAtPoint(localX: Float, localY: Float): Boolean
     fun blur()
+    /** Clears focus programmatically (declarative `focus=false`, host cover, unmount) without emitting a user blur event. */
+    fun blurWithoutDispatch() = blur()
     fun selectWordAtPoint(localX: Float, localY: Float): Boolean = false
 }
 
@@ -428,6 +431,7 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
         var holderTransforms: List<Pair<NuxMachineIslandHolder, NuxMachineAffine2D>> = emptyList(),
         var boxWidth: Float = 0f,
         var boxHeight: Float = 0f,
+        var coveredByOverlay: Boolean = false,
     ) {
         val outermostView: View
             get() = holders.firstOrNull() ?: transformWrapper
@@ -437,6 +441,9 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
         val pointerId: Int,
         val x: Float,
         val y: Float,
+        val startedCovered: Boolean,
+        val focusedAtTap: NuxMachineIslandView?,
+        val focusEpochAtTap: Long,
     )
 
     private data class RecentFocusTap(
@@ -480,6 +487,12 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
     private var touchCapturedRoot: View? = null
     private var recentFocusTap: RecentFocusTap? = null
     private var pendingDirectTap: PendingDirectTap? = null
+    private var declarativeFocusEpoch: Long = 0L
+
+    /** Records that declarative focus acquired or retained a field during the latest placement pass. */
+    fun noteDeclarativeFocusApplied() {
+        declarativeFocusEpoch += 1L
+    }
 
     /** Clears pending double-tap focus history for [islandId], or for all islands when `null`. */
     fun clearFocusTapHistory(islandId: NuxMachineIslandId? = null) {
@@ -723,6 +736,7 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
         if (x < 0f || y < 0f || x > width.toFloat() || y > height.toFloat()) return null
         for (idx in zOrder.lastIndex downTo 0) {
             val entry = placed[zOrder[idx]] ?: continue
+            if (entry.coveredByOverlay) continue
             val islandView = entry.islandView
             val view = islandView.view
             if (view.visibility != View.VISIBLE || !islandView.isInteractiveIsland || view.alpha < 0.01f) continue
@@ -738,13 +752,40 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
         return null
     }
 
+    internal fun hasCoveredIsland(x: Float, y: Float): Boolean {
+        if (!reach()) return false
+        if (x < 0f || y < 0f || x > width.toFloat() || y > height.toFloat()) return false
+        for (idx in zOrder.lastIndex downTo 0) {
+            val entry = placed[zOrder[idx]] ?: continue
+            if (!entry.coveredByOverlay) continue
+            val view = entry.islandView.view
+            if (view.visibility != View.VISIBLE || view.alpha < 0.01f) continue
+            val invWorld = entry.worldToField ?: continue
+            val (localX, localY) = invWorld.mapPoint(x, y)
+            if (localX < 0f || localY < 0f || localX > entry.boxWidth || localY > entry.boxHeight) continue
+            val insideAllClips = entry.holderTransforms.all { (holder, worldToHolderLocal) ->
+                val (hx, hy) = worldToHolderLocal.mapPoint(x, y)
+                holder.containsLocalPoint(hx, hy)
+            }
+            if (insideAllClips) return true
+        }
+        return false
+    }
+
     /** Whether a touch at `(x, y)` could focus an island or blur the currently focused one. */
     fun takesTap(x: Float, y: Float): Boolean =
         focusTargetIsland(x, y) != null || focusedIsland != null
 
     /** Records a recognized surface tap waiting for the engine frame that carries its lift. */
-    fun tapped(pointerId: Int, x: Float, y: Float) {
-        heldTap = HeldTap(pointerId, x, y)
+    fun tapped(pointerId: Int, x: Float, y: Float, startedCovered: Boolean? = null) {
+        heldTap = HeldTap(
+            pointerId = pointerId,
+            x = x,
+            y = y,
+            startedCovered = startedCovered ?: hasCoveredIsland(x, y),
+            focusedAtTap = focusedIsland,
+            focusEpochAtTap = declarativeFocusEpoch,
+        )
     }
 
     /**
@@ -773,7 +814,7 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
                     if (placed && forwarded && event.kind == NuxMachinePointerKind.UP &&
                         event.pointerId !in takenPointers
                     ) {
-                        val targetEntry = focusTargetEntry(hold.x, hold.y)
+                        val targetEntry = if (hold.startedCovered) null else focusTargetEntry(hold.x, hold.y)
                         if (targetEntry != null && targetEntry.islandView.requiresFirstResponderForHitTest) {
                             val target = targetEntry.islandView
                             val invWorld = targetEntry.worldToField
@@ -806,7 +847,13 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
                             }
                         } else {
                             recentFocusTap = null
-                            focusedIsland?.blur()
+                            val currentFocused = focusedIsland
+                            if (declarativeFocusEpoch == hold.focusEpochAtTap &&
+                                currentFocused != null &&
+                                currentFocused === hold.focusedAtTap
+                            ) {
+                                currentFocused.blur()
+                            }
                         }
                     }
                 }
@@ -842,7 +889,7 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
                     touchCapturedRoot = null
                 }
                 clearFocusTapHistory(id)
-                if (gone.islandView.isFocusedIsland) gone.islandView.blur()
+                if (gone.islandView.isFocusedIsland) gone.islandView.blurWithoutDispatch()
                 val goneView = gone.islandView.view
                 (goneView.parent as? ViewGroup)?.removeView(goneView)
                 (gone.transformWrapper.parent as? ViewGroup)?.removeView(gone.transformWrapper)
@@ -873,7 +920,7 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
                 touchCapturedIsland = null
                 touchCapturedRoot = null
             }
-            if (existing.islandView.isFocusedIsland) existing.islandView.blur()
+            if (existing.islandView.isFocusedIsland) existing.islandView.blurWithoutDispatch()
             val oldView = existing.islandView.view
             (oldView.parent as? ViewGroup)?.removeView(oldView)
             (existing.transformWrapper.parent as? ViewGroup)?.removeView(existing.transformWrapper)
@@ -1037,6 +1084,12 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
         childView.alpha = frame.opacity.coerceIn(0f, 1f)
         childView.visibility = View.VISIBLE
 
+        entry.coveredByOverlay = frame.coveredByOverlay
+        if (frame.coveredByOverlay && touchCapturedIsland === entry.islandView) {
+            touchCapturedIsland = null
+            touchCapturedRoot = null
+            pendingDirectTap = null
+        }
         entry.fieldToWorld = fieldToWorld
         entry.worldToField = fieldToWorld.inverted()
         entry.holderTransforms = holderInvList
@@ -1053,6 +1106,7 @@ internal class NuxMachineIslandsView(context: Context) : FrameLayout(context) {
         if (entry.transformWrapper.parent == null) {
             addView(entry.transformWrapper)
         }
+        entry.coveredByOverlay = false
         entry.islandView.view.visibility = View.GONE
         entry.fieldToWorld = null
         entry.worldToField = null

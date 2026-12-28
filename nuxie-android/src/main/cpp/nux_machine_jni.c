@@ -3740,7 +3740,7 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSceneIslandState(
   jmethodID state_ctor = (*env)->GetMethodID(
       env, state_cls, "<init>",
       "(IZZZDDDDLjava/lang/String;Ljava/lang/String;Ljava/lang/String;"
-      "[Lai/nuxie/sdk/runtime/NativeMachineIslandOption;)V");
+      "[Lai/nuxie/sdk/runtime/NativeMachineIslandOption;I)V");
   jmethodID opt_ctor =
       (*env)->GetMethodID(env, opt_cls, "<init>", "(Ljava/lang/String;Ljava/lang/String;Z)V");
   if (clear_jni_exception(env) || state_ctor == NULL || opt_ctor == NULL) {
@@ -3804,12 +3804,16 @@ Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSceneIslandState(
 
   jobject out = NULL;
   if (ok) {
+    const size_t focus_desired_end =
+        offsetof(NuxMachineIslandState, focus_desired) + sizeof(state.focus_desired);
+    const jint focus_desired =
+        ((size_t)state.struct_size >= focus_desired_end) ? (jint)state.focus_desired : 0;
     out = (*env)->NewObject(
         env, state_cls, state_ctor, (jint)state.control_kind,
         state.disabled ? JNI_TRUE : JNI_FALSE, state.checked ? JNI_TRUE : JNI_FALSE,
         state.has_slider_step ? JNI_TRUE : JNI_FALSE, (jdouble)state.slider_value,
         (jdouble)state.slider_min, (jdouble)state.slider_max, (jdouble)state.slider_step, jlabel,
-        jph, jsel, joptions);
+        jph, jsel, joptions, focus_desired);
     if (clear_jni_exception(env) || out == NULL) {
       if (out != NULL) (*env)->DeleteLocalRef(env, out);
       out = NULL;

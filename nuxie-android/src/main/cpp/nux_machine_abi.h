@@ -606,6 +606,7 @@ enum {
   NUX_MACHINE_CONTROL_TOGGLE = 4,
   NUX_MACHINE_CONTROL_SLIDE = 5,
   NUX_MACHINE_CONTROL_SELECT = 6,
+  NUX_MACHINE_CONTROL_BLUR = 7,
 };
 typedef struct NuxMachineIsland {
   uint32_t struct_size;
@@ -652,6 +653,7 @@ typedef struct NuxMachineIslandState {
   const uint8_t *select_value;
   size_t select_value_len;
   size_t option_count;
+  uint8_t focus_desired;
 } NuxMachineIslandState;
 typedef struct NuxMachineIslandOption {
   uint32_t struct_size;
@@ -753,6 +755,8 @@ enum {
   NUX_EXT_PLAYER_PRESS_CHANGE = 1,
   NUX_EXT_PLAYER_PRESS_SUBMIT = 2,
   NUX_EXT_PLAYER_PRESS_SLIDE = 4,
+  NUX_EXT_PLAYER_PRESS_BLUR = 5,
+  NUX_EXT_PLAYER_PRESS_DISMISS = 6,
 };
 
 enum {
@@ -861,6 +865,7 @@ typedef struct NuxExtIslandFrame {
   uint32_t clip_first;
   uint32_t clip_count;
   uint32_t placeable;
+  uint32_t covered_by_overlay;
 } NuxExtIslandFrame;
 
 typedef struct NuxExtIslandClip {

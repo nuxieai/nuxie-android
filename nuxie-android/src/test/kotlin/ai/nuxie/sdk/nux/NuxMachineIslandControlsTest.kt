@@ -1,12 +1,20 @@
 package ai.nuxie.sdk.nux
 
+import ai.nuxie.sdk.runtime.NUX_MACHINE_CONTROL_BLUR
+import ai.nuxie.sdk.runtime.NUX_PLAYER_PRESS_BLUR
+import ai.nuxie.sdk.runtime.NUX_PLAYER_PRESS_DISMISS
 import ai.nuxie.sdk.runtime.NUX_SCENE_COMMAND_OBJECT_ID
+import ai.nuxie.sdk.runtime.NativeIslandFrame
+import ai.nuxie.sdk.runtime.NativeMachineIslandState
 import ai.nuxie.sdk.runtime.NuxieIslandFrame
+import ai.nuxie.sdk.runtime.NuxiePlayerPressKind
 import ai.nuxie.sdk.runtime.NuxieSceneObject
 import ai.nuxie.sdk.runtime.NuxMachineIsland
 import ai.nuxie.sdk.runtime.NuxMachineIslandControlKind
 import ai.nuxie.sdk.runtime.NuxMachineIslandOption
 import ai.nuxie.sdk.runtime.NuxMachineIslandState
+import ai.nuxie.sdk.runtime.toIslandFrame
+import ai.nuxie.sdk.runtime.toMachineIslandState
 import android.app.Activity
 import android.graphics.RectF
 import android.view.MotionEvent
@@ -691,6 +699,320 @@ class NuxMachineIslandControlsTest {
             semanticLabel = null,
         )
         assertNull(select.activePopupMenu)
+        controller.destroy()
+    }
+
+    @Test
+    fun coveredByOverlayYieldsHitTestingAndRestoresWhenUncovered() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val overlay = NuxMachineIslandsView(activity)
+        activity.setContentView(overlay, ViewGroup.LayoutParams(400, 400))
+        overlay.measure(
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+        )
+        overlay.layout(0, 0, 400, 400)
+
+        val fieldEvents = mutableListOf<NuxMachineControl>()
+        val buttonEvents = mutableListOf<NuxMachineControl>()
+        val field = NuxMachineIslandField(activity, NuxMachineIslandId(shown, "cov-f1")) { act, done ->
+            fieldEvents.add(act); done()
+        }
+        val button = NuxMachineIslandButton(activity, NuxMachineIslandId(shown, "cov-b1")) { act, done ->
+            buttonEvents.add(act); done()
+        }.apply {
+            applyState(
+                NuxMachineIslandState(NuxMachineIslandControlKind.BUTTON, label = "Go", disabled = false),
+                null,
+                null,
+            )
+        }
+
+        fun placeWithCoverage(covered: Boolean) {
+            overlay.place(
+                listOf(
+                    NuxMachinePlacedIsland(
+                        islandId = field.islandId,
+                        islandView = field,
+                        frame = NuxMachineIslandFrame(
+                            visible = true,
+                            placeable = true,
+                            frame = RectF(10f, 10f, 200f, 60f),
+                            content = RectF(10f, 10f, 200f, 60f),
+                            coveredByOverlay = covered,
+                        ),
+                    ),
+                    NuxMachinePlacedIsland(
+                        islandId = button.islandId,
+                        islandView = button,
+                        frame = NuxMachineIslandFrame(
+                            visible = true,
+                            placeable = true,
+                            frame = RectF(10f, 100f, 200f, 160f),
+                            content = RectF(10f, 100f, 200f, 160f),
+                            coveredByOverlay = covered,
+                        ),
+                    ),
+                ),
+            )
+            overlay.measure(
+                View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            )
+            overlay.layout(0, 0, 400, 400)
+        }
+
+        // Uncovered: field is focus target and button takes direct touches.
+        placeWithCoverage(covered = false)
+        assertEquals(field, overlay.focusTarget(50f, 30f))
+        assertEquals(button, overlay.focusTargetIsland(50f, 130f))
+
+        // Covered by top-layer overlay: both islands yield hit testing and focus target lookup.
+        placeWithCoverage(covered = true)
+        assertNull(overlay.focusTarget(50f, 30f))
+        assertNull(overlay.focusTargetIsland(50f, 130f))
+        val coveredDown = MotionEvent.obtain(10L, 10L, MotionEvent.ACTION_DOWN, 50f, 130f, 0)
+        assertFalse(overlay.dispatchTouchEvent(coveredDown))
+        coveredDown.recycle()
+        assertTrue(buttonEvents.isEmpty())
+
+        // Overlay dismissed: interaction restores cleanly.
+        placeWithCoverage(covered = false)
+        assertEquals(field, overlay.focusTarget(50f, 30f))
+        val down = MotionEvent.obtain(20L, 20L, MotionEvent.ACTION_DOWN, 50f, 130f, 0)
+        val up = MotionEvent.obtain(20L, 30L, MotionEvent.ACTION_UP, 50f, 130f, 0)
+        assertTrue(overlay.dispatchTouchEvent(down))
+        assertTrue(overlay.dispatchTouchEvent(up))
+        down.recycle(); up.recycle()
+        ShadowLooper.idleMainLooper()
+        assertEquals(listOf<NuxMachineControl>(NuxMachineControl.Press), buttonEvents)
+
+        controller.destroy()
+    }
+
+    @Test
+    fun declarativeFocusSuppressesProgrammaticBlurAndUserBlurEmitsBlurControl() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val root = FrameLayout(activity).apply {
+            isFocusable = true
+            isFocusableInTouchMode = true
+        }
+        val events = mutableListOf<NuxMachineControl>()
+        val field = NuxMachineIslandField(activity, NuxMachineIslandId(shown, "decl-f1")) { act, done ->
+            events.add(act); done()
+        }
+        root.addView(field, FrameLayout.LayoutParams(200, 60))
+        activity.setContentView(root)
+        ShadowLooper.idleMainLooper()
+
+        // null -> true focuses field without emitting blur.
+        field.applyDeclarativeFocus(true, coveredByOverlay = false)
+        assertTrue(field.isFocused)
+        assertTrue(events.isEmpty())
+
+        // true -> false clears focus programmatically WITHOUT emitting Blur.
+        field.applyDeclarativeFocus(false, coveredByOverlay = false)
+        assertFalse(field.isFocused)
+        assertTrue(events.isEmpty())
+
+        // Covered by overlay blocks declarative focus on false -> true.
+        field.applyDeclarativeFocus(true, coveredByOverlay = true)
+        assertFalse(field.isFocused)
+
+        // Reset edge and focus when uncovered.
+        field.applyDeclarativeFocus(false, coveredByOverlay = false)
+        field.applyDeclarativeFocus(true, coveredByOverlay = false)
+        assertTrue(field.isFocused)
+
+        // User/OS blur emits NuxMachineControl.Blur.
+        field.blur()
+        assertFalse(field.isFocused)
+        assertEquals(listOf<NuxMachineControl>(NuxMachineControl.Blur), events)
+
+        // Same focus=true does not steal focus back after user blur.
+        field.applyDeclarativeFocus(true, coveredByOverlay = false)
+        assertFalse(field.isFocused)
+
+        // Host cover/unmount blurWithoutDispatch does NOT emit an extra Blur.
+        assertTrue(field.focusAt())
+        field.blurWithoutDispatch()
+        assertFalse(field.isFocused)
+        assertEquals(listOf<NuxMachineControl>(NuxMachineControl.Blur), events)
+
+        controller.destroy()
+    }
+
+    @Test
+    fun nativeModelsDecodeFocusDesiredCoveredByOverlayAndOverlayPressKinds() {
+        assertEquals(7, NUX_MACHINE_CONTROL_BLUR)
+        assertEquals(NuxiePlayerPressKind.BLUR, NuxiePlayerPressKind.fromNativeValue(NUX_PLAYER_PRESS_BLUR))
+        assertEquals(NuxiePlayerPressKind.DISMISS, NuxiePlayerPressKind.fromNativeValue(NUX_PLAYER_PRESS_DISMISS))
+
+        val unbound = NativeMachineIslandState(
+            controlKind = 0, disabled = false, checked = false, hasSliderStep = false,
+            sliderValue = 0.0, sliderMin = 0.0, sliderMax = 1.0, sliderStep = 0.0,
+            label = "", placeholder = null, selectValue = null, options = emptyArray(), focusDesired = 0,
+        ).toMachineIslandState()
+        assertNull(unbound.focusDesired)
+
+        val desiredFalse = NativeMachineIslandState(
+            controlKind = 0, disabled = false, checked = false, hasSliderStep = false,
+            sliderValue = 0.0, sliderMin = 0.0, sliderMax = 1.0, sliderStep = 0.0,
+            label = "", placeholder = null, selectValue = null, options = emptyArray(), focusDesired = 1,
+        ).toMachineIslandState()
+        assertEquals(false, desiredFalse.focusDesired)
+
+        val desiredTrue = NativeMachineIslandState(
+            controlKind = 0, disabled = false, checked = false, hasSliderStep = false,
+            sliderValue = 0.0, sliderMin = 0.0, sliderMax = 1.0, sliderStep = 0.0,
+            label = "", placeholder = null, selectValue = null, options = emptyArray(), focusDesired = 2,
+        ).toMachineIslandState()
+        assertEquals(true, desiredTrue.focusDesired)
+
+        val coveredFrame = NativeIslandFrame(
+            renderRevision = 1L, worldTransform = floatArrayOf(1f, 0f, 0f, 1f, 0f, 0f),
+            frameMinX = 0f, frameMinY = 0f, frameMaxX = 100f, frameMaxY = 40f,
+            contentMinX = 0f, contentMinY = 0f, contentMaxX = 100f, contentMaxY = 40f,
+            visible = true, opacity = 1f, placeable = true, clips = emptyArray(), coveredByOverlay = true,
+        ).toIslandFrame()
+        assertTrue(coveredFrame.coveredByOverlay)
+    }
+
+    @Test
+    fun declarativeFocusDefersDuringKeptAndUnreachableAndSuppressesOutgoingBlurOnTransfer() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val root = FrameLayout(activity).apply {
+            isFocusable = true
+            isFocusableInTouchMode = true
+            descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
+        }
+        val events = mutableListOf<NuxMachineControl>()
+        val first = NuxMachineIslandField(activity, NuxMachineIslandId(shown, "xfer-1")) { act, done ->
+            events.add(act); done()
+        }
+        val second = NuxMachineIslandField(activity, NuxMachineIslandId(shown, "xfer-2")) { act, done ->
+            events.add(act); done()
+        }
+        root.addView(first, FrameLayout.LayoutParams(200, 60))
+        root.addView(second, FrameLayout.LayoutParams(200, 60))
+        activity.setContentView(root)
+        root.requestFocus()
+        ShadowLooper.idleMainLooper()
+
+        // Deferred while KEPT or unreachable/unplaced, lands once OPEN and reachable.
+        second.takeFocusPolicy(NuxMachineFieldFocus.KEPT)
+        second.applyDeclarativeFocus(true, coveredByOverlay = false, canAcquireFocus = true)
+        assertFalse(second.isFocused)
+        second.takeFocusPolicy(NuxMachineFieldFocus.OPEN)
+        second.applyDeclarativeFocus(true, coveredByOverlay = false, canAcquireFocus = false)
+        assertFalse(second.isFocused)
+        second.applyDeclarativeFocus(true, coveredByOverlay = false, canAcquireFocus = true)
+        assertTrue(second.isFocused)
+
+        // Two-phase move from second -> first suppresses outgoing Blur.
+        assertTrue(second.applyDeclarativeBlur(false))
+        assertFalse(second.isFocused)
+        assertTrue(
+            first.applyDeclarativeFocusAcquisition(
+                desired = true,
+                coveredByOverlay = false,
+                canAcquireFocus = true,
+                beforeRequestFocus = { second.blurWithoutDispatch() },
+            ),
+        )
+        assertTrue(first.isFocused)
+        assertTrue(events.isEmpty())
+
+        controller.destroy()
+    }
+
+    @Test
+    fun overlayDismissalTapAndActionDrivenDeclarativeFocusCoordinateWithHeldTap() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val overlay = NuxMachineIslandsView(activity)
+        activity.setContentView(overlay, ViewGroup.LayoutParams(400, 400))
+        overlay.measure(
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+        )
+        overlay.layout(0, 0, 400, 400)
+
+        val events = mutableListOf<NuxMachineControl>()
+        val fieldA = NuxMachineIslandField(activity, NuxMachineIslandId(shown, "tap-a")) { act, done ->
+            events.add(act); done()
+        }
+        val fieldB = NuxMachineIslandField(activity, NuxMachineIslandId(shown, "tap-b")) { act, done ->
+            events.add(act); done()
+        }
+
+        fun place(bCovered: Boolean) {
+            overlay.place(
+                listOf(
+                    NuxMachinePlacedIsland(
+                        islandId = fieldA.islandId,
+                        islandView = fieldA,
+                        frame = NuxMachineIslandFrame(
+                            visible = true, placeable = true,
+                            frame = RectF(10f, 10f, 200f, 60f),
+                            content = RectF(10f, 10f, 200f, 60f),
+                            coveredByOverlay = false,
+                        ),
+                    ),
+                    NuxMachinePlacedIsland(
+                        islandId = fieldB.islandId,
+                        islandView = fieldB,
+                        frame = NuxMachineIslandFrame(
+                            visible = true, placeable = true,
+                            frame = RectF(10f, 100f, 200f, 160f),
+                            content = RectF(10f, 100f, 200f, 160f),
+                            coveredByOverlay = bCovered,
+                        ),
+                    ),
+                ),
+            )
+            overlay.measure(
+                View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            )
+            overlay.layout(0, 0, 400, 400)
+        }
+
+        place(bCovered = true)
+        assertTrue(fieldA.focusAt())
+
+        // Tap starts over covered fieldB; overlay dismisses before lift uncovering fieldB.
+        overlay.tapped(pointerId = 1, x = 50f, y = 130f)
+        place(bCovered = false)
+        overlay.heard(
+            pointers = listOf(NuxMachinePointerEvent(1, NuxMachinePointerKind.UP)),
+            takenByScroll = emptyList(),
+            placed = true,
+            forwarded = true,
+        )
+        assertFalse("Overlay dismissal tap must not focus underlying input", fieldB.isFocused)
+        assertFalse(fieldA.isFocused)
+
+        // Off-field tap whose action declaratively focuses fieldB preserves focus on fieldB.
+        assertTrue(fieldA.focusAt())
+        events.clear()
+        overlay.tapped(pointerId = 2, x = 50f, y = 300f)
+        fieldA.blurWithoutDispatch()
+        fieldB.applyDeclarativeFocus(true, coveredByOverlay = false, canAcquireFocus = true)
+        overlay.noteDeclarativeFocusApplied()
+        assertTrue(fieldB.isFocused)
+        overlay.heard(
+            pointers = listOf(NuxMachinePointerEvent(2, NuxMachinePointerKind.UP)),
+            takenByScroll = emptyList(),
+            placed = true,
+            forwarded = true,
+        )
+        assertTrue("Off-field tap whose action moved declarative focus must preserve new focus", fieldB.isFocused)
+        assertTrue(events.isEmpty())
+
         controller.destroy()
     }
 }

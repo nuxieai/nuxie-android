@@ -376,6 +376,7 @@ internal class NativeIslandFrame(
     val opacity: Float,
     val placeable: Boolean,
     val clips: Array<NativeIslandClip>,
+    val coveredByOverlay: Boolean = false,
 )
 
 internal class NativeTextFieldLook(
@@ -453,6 +454,7 @@ internal class NuxieIslandFrame(
     val opacity: Float,
     val placeable: Boolean,
     val clips: List<NuxieIslandClip> = emptyList(),
+    val coveredByOverlay: Boolean = false,
 ) {
     val worldTransform: FloatArray = FloatArray(6) { idx ->
         if (idx < worldTransform.size) worldTransform[idx] else if (idx == 0 || idx == 3) 1f else 0f
@@ -473,7 +475,8 @@ internal class NuxieIslandFrame(
             visible == other.visible &&
             opacity == other.opacity &&
             placeable == other.placeable &&
-            clips == other.clips)
+            clips == other.clips &&
+            coveredByOverlay == other.coveredByOverlay)
 
     override fun hashCode(): Int {
         var result = renderRevision.hashCode()
@@ -490,6 +493,7 @@ internal class NuxieIslandFrame(
         result = 31 * result + opacity.hashCode()
         result = 31 * result + placeable.hashCode()
         result = 31 * result + clips.hashCode()
+        result = 31 * result + coveredByOverlay.hashCode()
         return result
     }
 }
@@ -542,6 +546,7 @@ internal fun NativeIslandFrame.toIslandFrame(): NuxieIslandFrame = NuxieIslandFr
     opacity = opacity,
     placeable = placeable,
     clips = clips.map(NativeIslandClip::toIslandClip),
+    coveredByOverlay = coveredByOverlay,
 )
 
 internal fun NativeTextFieldLook.toTextFieldLook(): NuxieTextFieldLook = NuxieTextFieldLook(
