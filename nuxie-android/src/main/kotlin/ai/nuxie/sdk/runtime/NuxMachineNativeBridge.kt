@@ -41,6 +41,9 @@ internal object NuxMachineNativeBridge {
     val supportsStartEntryServerReadsReady: Boolean
         get() = isAvailable && runCatching { nativeSupportsStartEntryServerReadsReady() }.getOrDefault(false)
 
+    val supportsPresentationSettled: Boolean
+        get() = isAvailable && runCatching { nativeSupportsPresentationSettled() }.getOrDefault(false)
+
     private fun isAndroidRuntime(): Boolean =
         System.getProperty("java.runtime.name") == "Android Runtime" ||
             System.getProperty("java.vm.name") == "Dalvik"
@@ -97,6 +100,7 @@ internal object NuxMachineNativeBridge {
     external fun nativeSupportsScenePress(): Boolean
     external fun nativeSupportsSceneScreenAssets(): Boolean
     external fun nativeSupportsStartEntryServerReadsReady(): Boolean
+    external fun nativeSupportsPresentationSettled(): Boolean
 
     external fun nativePlanOpen(
         plan: ByteArray,
@@ -464,6 +468,13 @@ internal object NuxMachineNativeBridge {
         handle: Long,
         journey: Long,
         instance: Long,
+    ): Int
+
+    external fun nativePresentationSettled(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        nowMillis: Long,
     ): Int
 
     external fun nativeResourceInfos(

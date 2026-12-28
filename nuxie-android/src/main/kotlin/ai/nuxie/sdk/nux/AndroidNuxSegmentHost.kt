@@ -2732,16 +2732,27 @@ internal class AndroidNuxSegmentHost(
         pages: List<NuxMachinePresented>,
         onComplete: () -> Unit,
     ) {
-        val slot = segments[segmentId]
-        if (slot == null || released) {
-            onComplete()
+        setPagesWithCancellation(segmentId, pages) { cancelled ->
+            if (!cancelled) onComplete()
+        }
+    }
+
+    override fun setPagesWithCancellation(
+        segmentId: NuxMachineShown,
+        pages: List<NuxMachinePresented>,
+        allowAnimation: Boolean,
+        onComplete: (cancelled: Boolean) -> Unit,
+    ) {
+        if (released) {
+            onComplete(true)
             return
         }
+        val slot = segments[segmentId] ?: return
         val targetContext = if (slot.isInline) {
             pageContextRef ?: appContext
         } else {
             activityRef ?: run {
-                onComplete()
+                onComplete(true)
                 return
             }
         }
@@ -2749,7 +2760,7 @@ internal class AndroidNuxSegmentHost(
         slot.setPages(nextViews)
         pruneUnreferencedPages()
         syncSystemBars()
-        onComplete()
+        onComplete(false)
     }
 
     override fun dismiss(

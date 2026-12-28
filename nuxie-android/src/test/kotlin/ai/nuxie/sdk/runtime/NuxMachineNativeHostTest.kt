@@ -74,6 +74,13 @@ class NuxMachineNativeHostTest {
                 "Expected modern assigned-experiment plan to support screen asset scoping",
                 session.supportsScreenAssetScoping(),
             )
+            // On pinned nux-android-v0.18.0 the RESOLVE_OPT symbol is absent -> returns null cleanly;
+            // on runtimes with nuxieai/nux#1964 it is a clean no-op for an unknown/unopened instance.
+            val settledRows = session.presentationSettled(journey = 1L, instance = 1L, nowMillis = 1_000L)
+            assertTrue(
+                "Expected null or empty list for unopened presentationSettled, got: $settledRows",
+                settledRows == null || settledRows.isEmpty(),
+            )
         }
     }
 }

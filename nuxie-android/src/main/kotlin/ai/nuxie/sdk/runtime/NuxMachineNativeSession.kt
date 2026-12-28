@@ -42,6 +42,7 @@ internal interface NuxMachineNativeApi {
     val supportsScenePress: Boolean
     val supportsSceneScreenAssets: Boolean get() = false
     val supportsStartEntryServerReadsReady: Boolean get() = true
+    val supportsPresentationSettled: Boolean get() = false
 
     fun planOpen(
         plan: ByteArray,
@@ -432,6 +433,13 @@ internal interface NuxMachineNativeApi {
         journey: Long,
         instance: Long,
     ): Int = NUX_MACHINE_JNI_UNAVAILABLE
+
+    fun presentationSettled(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        nowMillis: Long,
+    ): Int = NUX_MACHINE_JNI_UNAVAILABLE
 }
 
 internal object JniNuxMachineNativeApi : NuxMachineNativeApi {
@@ -441,6 +449,8 @@ internal object JniNuxMachineNativeApi : NuxMachineNativeApi {
     override val supportsSceneScreenAssets: Boolean get() = NuxMachineNativeBridge.supportsSceneScreenAssets
     override val supportsStartEntryServerReadsReady: Boolean
         get() = NuxMachineNativeBridge.supportsStartEntryServerReadsReady
+    override val supportsPresentationSettled: Boolean
+        get() = NuxMachineNativeBridge.supportsPresentationSettled
 
     override fun planOpen(
         plan: ByteArray,
@@ -963,6 +973,13 @@ internal object JniNuxMachineNativeApi : NuxMachineNativeApi {
         journey: Long,
         instance: Long,
     ): Int = NuxMachineNativeBridge.nativePresentationEndNativeInteractive(handle, journey, instance)
+
+    override fun presentationSettled(
+        handle: Long,
+        journey: Long,
+        instance: Long,
+        nowMillis: Long,
+    ): Int = NuxMachineNativeBridge.nativePresentationSettled(handle, journey, instance, nowMillis)
 }
 
 /** Boundary-safe availability probe usable from `ai.nuxie.sdk.nux` / `ai.nuxie.sdk.core`. */
@@ -971,6 +988,7 @@ internal object NuxMachineNativeAvailability {
     val isSceneWriterTableComplete: Boolean get() = NuxMachineNativeBridge.isSceneWriterTableComplete
     val supportsScenePress: Boolean get() = NuxMachineNativeBridge.supportsScenePress
     val supportsSceneScreenAssets: Boolean get() = NuxMachineNativeBridge.supportsSceneScreenAssets
+    val supportsPresentationSettled: Boolean get() = NuxMachineNativeBridge.supportsPresentationSettled
     val isRuntimeReady: Boolean
         get() = isAvailable && isSceneWriterTableComplete && NuxieRuntime.shared.isAvailable
 }
@@ -2310,6 +2328,41 @@ internal class NuxMachineNativeSession internal constructor(
         if (status == NUX_MACHINE_UNKNOWN_INSTANCE || status == NUX_MACHINE_JNI_UNAVAILABLE) return
         checkStatus(status, "presentationEndNativeInteractive")
     }
+
+    /** Whether the linked `nux-machine-capi` binary exports `nux_machine_presentation_settled`. */
+    val supportsPresentationSettled: Boolean
+        get() = api.supportsPresentationSettled
+
+    /**
+     * Reports that the native presentation for `(journey, instance)` has settled on screen
+     * (`nux_machine_presentation_settled`), flipping `e.presented` to `true` and dispatching
+     * the route's `presentationend=` action at most once per mounted instance; stale,
+     * non-native, or duplicate calls are no-ops.
+     *
+     * Returns any effect rows produced by `presentationend=` (and any drained descendants),
+     * or `null` when the linked runtime predates `nux_machine_presentation_settled` or the
+     * target instance / open record is no longer live.
+     */
+    fun presentationSettled(
+        journey: Long,
+        instance: Long,
+        nowMillis: Long,
+    ): List<NuxieMachineEffectRow>? {
+        if (!api.supportsPresentationSettled) return null
+        val status = api.presentationSettled(requireHandle(), journey, instance, nowMillis)
+        if (status == NUX_MACHINE_JNI_UNAVAILABLE ||
+            status == NUX_MACHINE_UNKNOWN_INSTANCE ||
+            status == NUX_MACHINE_NO_RECORD
+        ) {
+            return null
+        }
+        return finishDeliveryStatus(status, "presentationSettled")
+    }
+
+    fun presentationSettled(
+        shown: NuxMachineShown,
+        nowMillis: Long,
+    ): List<NuxieMachineEffectRow>? = presentationSettled(shown.journey, shown.instance, nowMillis)
 
     override fun close() {
         val current = handle

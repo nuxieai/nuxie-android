@@ -195,15 +195,26 @@ internal class NuxMachineSheetState {
         val id: NuxMachineShown,
         val pages: List<NuxMachinePresented>,
         val phase: Phase,
+        /**
+         * Newly arriving pages in the in-flight [Effect.Present] or [Effect.SetPages]
+         * transition, bottom first, awaiting settlement once the native host completes
+         * the transition without cancellation.
+         */
+        val arrivingPages: List<NuxMachineShown> = emptyList(),
     ) {
         init {
             require(pages.isNotEmpty()) { "A segment must hold at least one page" }
         }
 
-        constructor(pages: List<NuxMachinePresented>, phase: Phase) : this(
+        constructor(
+            pages: List<NuxMachinePresented>,
+            phase: Phase,
+            arrivingPages: List<NuxMachineShown> = emptyList(),
+        ) : this(
             id = pages.first().shown,
             pages = pages,
             phase = phase,
+            arrivingPages = arrivingPages,
         )
 
         val bottom: NuxMachinePresented
@@ -219,7 +230,10 @@ internal class NuxMachineSheetState {
         data class Presented(val id: NuxMachineShown) : Event()
         data class PresentFailed(val id: NuxMachineShown, val fault: NuxMachineEdgeFault) : Event()
         data class Dismissed(val id: NuxMachineShown) : Event()
-        data class PagesChanged(val id: NuxMachineShown) : Event()
+        data class PagesChanged(
+            val id: NuxMachineShown,
+            val cancelled: Boolean = false,
+        ) : Event()
         data class SwipeBegan(val id: NuxMachineShown) : Event()
         data class SwipeEnded(val id: NuxMachineShown, val completed: Boolean) : Event()
         data class SwipeRefused(val id: NuxMachineShown) : Event()
@@ -248,6 +262,14 @@ internal class NuxMachineSheetState {
         data class SetPages(
             val id: NuxMachineShown,
             val pages: List<NuxMachinePresented>,
+        ) : Effect()
+
+        /**
+         * Report to the edge that these newly arrived native pages have settled
+         * on screen, bottom first.
+         */
+        data class PresentationSettled(
+            val pages: List<NuxMachineShown>,
         ) : Effect()
 
         data class Swipe(
@@ -304,6 +326,20 @@ internal class NuxMachineSheetState {
      */
     private var explicitDismiss: Boolean = false
 
+    /**
+     * Live native page instances whose presentation settlement has already been
+     * emitted, ensuring at-most-once settlement per mounted instance across
+     * swipe-kept re-presentations and late callbacks.
+     */
+    private val settled = HashSet<NuxMachineShown>()
+
+    /**
+     * Each segment's page stack immediately before an in-flight [Effect.SetPages]
+     * transition began, so a cancelled transition restores the pre-transition
+     * stack and lets [sync] reconcile against [_wanted].
+     */
+    private val previousPagesBySegment = HashMap<NuxMachineShown, List<NuxMachinePresented>>()
+
     val wantsPage: Boolean
         get() = record is Record.Open && cut(_wanted).isNotEmpty()
 
@@ -340,10 +376,14 @@ internal class NuxMachineSheetState {
                 when (val current = record) {
                     Record.NotStarted -> {
                         record = Record.Declined
+                        settled.clear()
+                        previousPagesBySegment.clear()
                         listOf(Effect.Stop(null, NuxMachineCloseReason.CANCELLED))
                     }
                     is Record.Open -> if (current.wakeAtMillis == null && _wanted.isEmpty() && _segments.isEmpty()) {
                         record = Record.Declined
+                        settled.clear()
+                        previousPagesBySegment.clear()
                         listOf(Effect.Stop(null, NuxMachineCloseReason.CANCELLED))
                     } else {
                         emptyList()
@@ -357,7 +397,9 @@ internal class NuxMachineSheetState {
                 } else {
                     val wasWantedEmpty = _wanted.isEmpty()
                     _wanted = report.shown.toList()
-                    _closing.removeAll { gone -> report.shown.none { it.shown == gone } }
+                    val liveShown = report.shown.mapTo(HashSet()) { it.shown }
+                    settled.retainAll(liveShown)
+                    _closing.removeAll { gone -> gone !in liveShown }
                     val deliveryEnding = report.rows.firstNotNullOfOrNull {
                         (it as? NuxMachineHostRow.End)?.ending
                     }
@@ -404,13 +446,19 @@ internal class NuxMachineSheetState {
         is Event.Presented -> {
             val idx = indexOf(event.id)
             if (idx >= 0 && _segments[idx].phase == Phase.ARRIVING) {
-                _segments[idx] = _segments[idx].copy(phase = Phase.UP)
+                val arriving = _segments[idx].arrivingPages
+                _segments[idx] = _segments[idx].copy(phase = Phase.UP, arrivingPages = emptyList())
+                settle(arriving)
+            } else {
+                emptyList()
             }
-            emptyList()
         }
         is Event.Dismissed -> {
             val idx = indexOf(event.id)
             if (idx >= 0 && _segments[idx].phase == Phase.LEAVING) {
+                for (i in idx until _segments.size) {
+                    previousPagesBySegment.remove(_segments[i].id)
+                }
                 _segments.subList(idx, _segments.size).clear()
             }
             emptyList()
@@ -418,9 +466,26 @@ internal class NuxMachineSheetState {
         is Event.PagesChanged -> {
             val idx = indexOf(event.id)
             if (idx >= 0 && _segments[idx].phase == Phase.CHANGING) {
-                _segments[idx] = _segments[idx].copy(phase = Phase.UP)
+                val previous = previousPagesBySegment.remove(event.id)
+                val arriving = _segments[idx].arrivingPages
+                if (event.cancelled) {
+                    val restoredPages = if (!previous.isNullOrEmpty()) previous else _segments[idx].pages
+                    _segments[idx] = _segments[idx].copy(
+                        pages = restoredPages,
+                        phase = Phase.UP,
+                        arrivingPages = emptyList(),
+                    )
+                    emptyList()
+                } else {
+                    _segments[idx] = _segments[idx].copy(
+                        phase = Phase.UP,
+                        arrivingPages = emptyList(),
+                    )
+                    settle(arriving)
+                }
+            } else {
+                emptyList()
             }
-            emptyList()
         }
         is Event.SwipeBegan -> {
             val idx = indexOf(event.id)
@@ -440,6 +505,9 @@ internal class NuxMachineSheetState {
                 val sheet = _segments[idx].bottom.shown
                 if (idx == 0) {
                     explicitDismiss = true
+                }
+                for (i in idx until _segments.size) {
+                    previousPagesBySegment.remove(_segments[i].id)
                 }
                 _segments.subList(idx, _segments.size).clear()
                 took(sheet, NuxMachineSwipeGesture.DOWN)
@@ -531,6 +599,22 @@ internal class NuxMachineSheetState {
 
     private fun indexOf(id: NuxMachineShown): Int = _segments.indexOfFirst { it.id == id }
 
+    /**
+     * Emits [Effect.PresentationSettled] for any [arriving] pages that are still
+     * live in [_wanted] while [record] is open and have not already settled.
+     */
+    private fun settle(arriving: List<NuxMachineShown>): List<Effect> {
+        if (record !is Record.Open || arriving.isEmpty()) return emptyList()
+        val wantedShown = _wanted.mapTo(HashSet()) { it.shown }
+        val live = ArrayList<NuxMachineShown>(arriving.size)
+        for (shown in arriving) {
+            if (shown in wantedShown && settled.add(shown)) {
+                live.add(shown)
+            }
+        }
+        return if (live.isEmpty()) emptyList() else listOf(Effect.PresentationSettled(live))
+    }
+
     private fun took(shown: NuxMachineShown, gesture: NuxMachineSwipeGesture): List<Effect> {
         if (record !is Record.Open || _wanted.none { it.shown == shown }) return emptyList()
         _closing.add(shown)
@@ -566,7 +650,13 @@ internal class NuxMachineSheetState {
             if (pages.any { it.shown !in had && it.shown in _closing }) {
                 return emptyList()
             }
-            _segments[idx] = _segments[idx].copy(pages = pages, phase = Phase.CHANGING)
+            val arriving = pages.map { it.shown }.filter { it !in had && it !in settled }
+            previousPagesBySegment[_segments[idx].id] = _segments[idx].pages
+            _segments[idx] = _segments[idx].copy(
+                pages = pages,
+                phase = Phase.CHANGING,
+                arrivingPages = arriving,
+            )
             return listOf(Effect.SetPages(_segments[idx].id, pages))
         }
         if (keep >= cut.size) return emptyList()
@@ -582,7 +672,8 @@ internal class NuxMachineSheetState {
             return fail(fault) + sync()
         }
         val over = if (keep > 0) _segments[keep - 1].id else null
-        _segments.add(Segment(pages = next, phase = Phase.ARRIVING))
+        val arriving = next.map { it.shown }.filter { it !in settled }
+        _segments.add(Segment(pages = next, phase = Phase.ARRIVING, arrivingPages = arriving))
         return listOf(Effect.Present(pages = next, over = over))
     }
 
@@ -602,6 +693,8 @@ internal class NuxMachineSheetState {
         is NuxMachineHostRow.End -> {
             record = Record.Ended
             _wanted = emptyList()
+            settled.clear()
+            previousPagesBySegment.clear()
             val closeReason = if (explicitDismiss || receivedDismiss) {
                 NuxMachineCloseReason.DISMISSED
             } else {
@@ -620,6 +713,8 @@ internal class NuxMachineSheetState {
         Record.NotStarted, is Record.Open -> {
             record = Record.Faulted(fault)
             _wanted = emptyList()
+            settled.clear()
+            previousPagesBySegment.clear()
             listOf(Effect.Schedule(null), Effect.Stop(fault, NuxMachineCloseReason.FAULT))
         }
     }
