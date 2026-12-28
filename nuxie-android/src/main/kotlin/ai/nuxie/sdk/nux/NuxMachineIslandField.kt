@@ -162,7 +162,8 @@ internal class NuxMachineIslandField(
     private var suppressWatcher: Boolean = false
     private var suppressBlurDispatch: Boolean = false
     private var lastDesiredFocus: Boolean? = null
-    private var pendingDeclarativeFocus: Boolean = false
+    internal var hasPendingDeclarativeFocus: Boolean = false
+        private set
     private var lastAppliedInsets: IntArray = intArrayOf(0, 0, 0, 0)
 
     init {
@@ -372,7 +373,7 @@ internal class NuxMachineIslandField(
         false -> {
             val wasTrue = lastDesiredFocus == true
             lastDesiredFocus = false
-            pendingDeclarativeFocus = false
+            hasPendingDeclarativeFocus = false
             if (wasTrue && isFocused) {
                 blurWithoutDispatch()
             }
@@ -380,7 +381,7 @@ internal class NuxMachineIslandField(
         }
         null -> {
             lastDesiredFocus = null
-            pendingDeclarativeFocus = false
+            hasPendingDeclarativeFocus = false
             false
         }
         true -> false
@@ -401,16 +402,16 @@ internal class NuxMachineIslandField(
         if (desired != true) return false
         if (lastDesiredFocus != true) {
             lastDesiredFocus = true
-            pendingDeclarativeFocus = true
+            hasPendingDeclarativeFocus = true
         }
-        if (!pendingDeclarativeFocus) return false
+        if (!hasPendingDeclarativeFocus) return false
         if ((parent == null && !isAttachedToWindow) ||
             presentationFocus != NuxMachineFieldFocus.OPEN ||
             !canAcquireFocus
         ) {
             return false
         }
-        pendingDeclarativeFocus = false
+        hasPendingDeclarativeFocus = false
         if (!isEnabled || coveredByOverlay) return false
         if (!isFocused) {
             beforeRequestFocus?.invoke()

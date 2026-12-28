@@ -188,7 +188,10 @@ internal class NuxMachineDrawnField(
     private var batchDepth: Int = 0
     private var suppressFocusDispatch: Boolean = false
     private var lastEngineFocused: Boolean? = null
-    private var pendingEngineFocus: Boolean = false
+    internal var hasPendingEngineFocus: Boolean = false
+        private set
+    internal val hadEngineFocus: Boolean
+        get() = lastEngineFocused == true
 
     init {
         setWillNotDraw(true)
@@ -625,13 +628,10 @@ internal class NuxMachineDrawnField(
     }
 
     override fun blurWithoutDispatch() {
-        if (hasPendingInput) {
-            if (hasQueuedEdits()) {
-                pendingInputQueue.addLast(PendingInputEntry.Edit { performBlurNow(dispatchEdit = false) })
-                return
-            }
-            pendingInputQueue.clear()
-        }
+        // Resign Android focus synchronously with dispatch suppressed so an
+        // incoming transfer's `requestFocus()` never triggers a user `Blur`
+        // edit from `onFocusChanged(false)`, while preserving any already-queued
+        // text edits in `pendingInputQueue` without scheduling a late hideSoftInput().
         performBlurNow(dispatchEdit = false)
     }
 
@@ -640,10 +640,10 @@ internal class NuxMachineDrawnField(
      * any rising focus acquisition runs. Returns `true` on a falling edge.
      */
     fun applyEngineBlur(focused: Boolean): Boolean {
-        if (hasPendingInput || focused) return false
+        if (hasPendingInput || editsWaiting > 0 || focused) return false
         val wasFocused = lastEngineFocused == true
         lastEngineFocused = false
-        pendingEngineFocus = false
+        hasPendingEngineFocus = false
         if (wasFocused && isFocused) {
             blurWithoutDispatch()
         }
@@ -661,19 +661,19 @@ internal class NuxMachineDrawnField(
         canAcquireFocus: Boolean = true,
         beforeRequestFocus: (() -> Unit)? = null,
     ): Boolean {
-        if (hasPendingInput || !focused) return false
+        if (hasPendingInput || editsWaiting > 0 || !focused) return false
         if (lastEngineFocused != true) {
             lastEngineFocused = true
-            pendingEngineFocus = true
+            hasPendingEngineFocus = true
         }
-        if (!pendingEngineFocus) return false
+        if (!hasPendingEngineFocus) return false
         if ((parent == null && !isAttachedToWindow) ||
             presentationFocus != NuxMachineFieldFocus.OPEN ||
             !canAcquireFocus
         ) {
             return false
         }
-        pendingEngineFocus = false
+        hasPendingEngineFocus = false
         if (!isEnabled || coveredByOverlay) return false
         if (!isFocused) {
             beforeRequestFocus?.invoke()

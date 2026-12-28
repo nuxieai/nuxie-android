@@ -451,11 +451,13 @@ internal class AndroidNuxPageView(
                     }
                     if (focusId != null) {
                         val owner = fieldOwners[focusId] ?: focusId.shown
-                        owedFocus = focusId to owner
+                        val hadEngineFocus = (focused as? NuxMachineDrawnField)?.hadEngineFocus == true
+                        owedFocus = OwedFocus(focusId, owner, hadEngineFocus)
                     }
                     focused.blurWithoutDispatch()
                 }
             } else {
+                retryPendingDeclarativeFocus()
                 payOwedFocus()
             }
         }
@@ -497,8 +499,14 @@ internal class AndroidNuxPageView(
     private val fieldOwners = LinkedHashMap<NuxMachineIslandId, NuxMachineShown>()
     private val islandFrames = LinkedHashMap<NuxMachineIslandId, NuxMachineIslandFrame>()
     private val lastNaturalSizesDp = LinkedHashMap<NuxMachineIslandId, Pair<Float, Float>>()
+    private data class OwedFocus(
+        val islandId: NuxMachineIslandId,
+        val owner: NuxMachineShown,
+        val hadEngineFocus: Boolean,
+    )
+
     private var focusedIslandId: NuxMachineIslandId? = null
-    private var owedFocus: Pair<NuxMachineIslandId, NuxMachineShown>? = null
+    private var owedFocus: OwedFocus? = null
     private var imeBottomInsetPx: Int = 0
     private var lastReportedSafeInsetsPx: IntArray? = null
 
@@ -506,7 +514,7 @@ internal class AndroidNuxPageView(
         get() = (-contentContainer.translationY).coerceAtLeast(0f)
 
     internal val owedFocusIslandId: NuxMachineIslandId?
-        get() = owedFocus?.first
+        get() = owedFocus?.islandId
 
     val isLoadingVisible: Boolean
         get() = loadingView.visibility == View.VISIBLE
@@ -526,10 +534,10 @@ internal class AndroidNuxPageView(
                 LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
             )
             if (contentView is AndroidNuxPageSurfaceView) {
-                contentView.isCoveredAt = { x, y -> islandsView.hasCoveredIsland(x, y) }
+                contentView.captureTapDownState = { x, y -> islandsView.captureTapDownSnapshot(x, y) }
                 contentView.takesTap = { x, y -> islandsView.takesTap(x, y) }
-                contentView.onTapWithCoverage = { pointerId, x, y, startedCovered ->
-                    islandsView.tapped(pointerId, x, y, startedCovered = startedCovered)
+                contentView.onTapWithSnapshot = { pointerId, x, y, snapshot ->
+                    islandsView.tapped(pointerId, x, y, snapshot = snapshot)
                 }
                 contentView.onTap = { pointerId, x, y -> islandsView.tapped(pointerId, x, y) }
             }
@@ -608,13 +616,46 @@ internal class AndroidNuxPageView(
             val focusedView: NuxMachineIslandView? = fields[activeFocusId] ?: drawnFields[activeFocusId]
             val owner = fieldOwners[activeFocusId]
             if (focusedView != null && focusedView.isFocusedIsland && owner != null && owner in covered) {
-                owedFocus = activeFocusId to owner
+                val hadEngineFocus = (focusedView as? NuxMachineDrawnField)?.hadEngineFocus == true
+                owedFocus = OwedFocus(activeFocusId, owner, hadEngineFocus)
             }
         }
         // Discard owed focus if its presentation is uncovered yet the island is gone.
         val claim = owedFocus
-        if (claim != null && claim.first !in incomingFocusableIds && claim.second !in covered) {
+        if (claim != null && claim.islandId !in incomingFocusableIds && claim.owner !in covered) {
             owedFocus = null
+        }
+
+        // Phase 1 (pre-layout): process outgoing declarative blurs on existing views
+        // BEFORE applyLook()/applyConfig()/islandsView.place() can clear focus due
+        // to disabled/hidden transitions, suppressing spurious user Blur events and
+        // canceling owed focus when the engine explicitly blurred the field.
+        for (read in reads) {
+            if (read.island.controlKind != NuxMachineIslandControlKind.INPUT) continue
+            val islandId = NuxMachineIslandId(
+                shown = read.shown,
+                objectKey = read.island.box.islandObjectKey(),
+            )
+            val existingField = fields[islandId]
+            val blurred = existingField?.applyDeclarativeBlur(read.state?.focusDesired) == true
+            if ((blurred || read.state?.focusDesired == false) && owedFocus?.islandId == islandId) {
+                owedFocus = null
+            }
+        }
+        for (drawn in drawnReads) {
+            val engineFocused = drawn.inputState?.focused ?: continue
+            val islandId = NuxMachineIslandId(
+                shown = drawn.shown,
+                objectKey = drawn.drawnField.box.islandObjectKey(),
+            )
+            val existingDrawn = drawnFields[islandId]
+            val blurred = existingDrawn?.applyEngineBlur(engineFocused) == true
+            val owedClearedAfterRemount = !engineFocused &&
+                owedFocus?.islandId == islandId &&
+                owedFocus?.hadEngineFocus == true
+            if ((blurred || owedClearedAfterRemount) && owedFocus?.islandId == islandId) {
+                owedFocus = null
+            }
         }
 
         val staleInputIds = fields.keys.filter { it !in incomingInputIds }
@@ -737,8 +778,8 @@ internal class AndroidNuxPageView(
             placed.add(NuxMachinePlacedIsland(islandId = islandId, islandView = drawnView, frame = pxFrame))
         }
         islandsView.place(placed)
-        // Phase 1: process outgoing declarative blurs first (suppressing user Blur
-        // and canceling any owed keyboard restoration on covered pages).
+        // Phase 1 (post-layout): initialize false/unbound declarative focus state on
+        // newly created fields that did not exist during the pre-layout blur pass.
         for (read in reads) {
             if (read.island.controlKind != NuxMachineIslandControlKind.INPUT) continue
             val islandId = NuxMachineIslandId(
@@ -746,7 +787,7 @@ internal class AndroidNuxPageView(
                 objectKey = read.island.box.islandObjectKey(),
             )
             val field = fields[islandId] ?: continue
-            if (field.applyDeclarativeBlur(read.state?.focusDesired) && owedFocus?.first == islandId) {
+            if (field.applyDeclarativeBlur(read.state?.focusDesired) && owedFocus?.islandId == islandId) {
                 owedFocus = null
             }
         }
@@ -757,7 +798,7 @@ internal class AndroidNuxPageView(
                 objectKey = drawn.drawnField.box.islandObjectKey(),
             )
             val drawnView = drawnFields[islandId] ?: continue
-            if (drawnView.applyEngineBlur(engineFocused) && owedFocus?.first == islandId) {
+            if (drawnView.applyEngineBlur(engineFocused) && owedFocus?.islandId == islandId) {
                 owedFocus = null
             }
         }
@@ -920,13 +961,48 @@ internal class AndroidNuxPageView(
         onEditingChanged?.invoke(began)
     }
 
+    private fun retryPendingDeclarativeFocus() {
+        if (!reachable || isLoadingVisible || isRecoveryVisible) return
+        val resignOutgoingWithoutBlur: () -> Unit = {
+            islandsView.focusedIsland?.blurWithoutDispatch()
+        }
+        for ((islandId, field) in fields) {
+            if (!field.hasPendingDeclarativeFocus) continue
+            val frame = islandFrames[islandId] ?: continue
+            if (!frame.visible || !frame.placeable) continue
+            if (field.applyDeclarativeFocusAcquisition(
+                    desired = true,
+                    coveredByOverlay = frame.coveredByOverlay,
+                    canAcquireFocus = true,
+                    beforeRequestFocus = resignOutgoingWithoutBlur,
+                )
+            ) {
+                islandsView.noteDeclarativeFocusApplied()
+            }
+        }
+        for ((islandId, drawnView) in drawnFields) {
+            if (!drawnView.hasPendingEngineFocus) continue
+            val frame = islandFrames[islandId] ?: continue
+            if (!frame.visible || !frame.placeable) continue
+            if (drawnView.applyEngineFocusAcquisition(
+                    focused = true,
+                    coveredByOverlay = frame.coveredByOverlay,
+                    canAcquireFocus = true,
+                    beforeRequestFocus = resignOutgoingWithoutBlur,
+                )
+            ) {
+                islandsView.noteDeclarativeFocusApplied()
+            }
+        }
+    }
+
     private fun payOwedFocus() {
         val claim = owedFocus ?: return
-        if (!reachable) return
-        val focusable: NuxMachineIslandView = fields[claim.first] ?: drawnFields[claim.first] ?: return
-        if (fieldOwners[claim.first] != claim.second) return
-        val frame = islandFrames[claim.first]
-        if (frame == null || !frame.visible || !frame.placeable) return
+        if (!reachable || isLoadingVisible || isRecoveryVisible) return
+        val focusable: NuxMachineIslandView = fields[claim.islandId] ?: drawnFields[claim.islandId] ?: return
+        if (fieldOwners[claim.islandId] != claim.owner) return
+        val frame = islandFrames[claim.islandId]
+        if (frame == null || !frame.visible || !frame.placeable || frame.coveredByOverlay) return
         if (islandsView.focusedIsland != null) {
             owedFocus = null
             return
@@ -1062,6 +1138,8 @@ internal class AndroidNuxPageView(
                 loadingView.setActive(false)
                 loadingView.visibility = View.GONE
                 removeRecovery()
+                retryPendingDeclarativeFocus()
+                payOwedFocus()
             }
             is NuxMachineAssets.Waiting -> {
                 removeRecovery()
