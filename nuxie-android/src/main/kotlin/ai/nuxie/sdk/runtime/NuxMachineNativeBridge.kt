@@ -477,6 +477,12 @@ internal object NuxMachineNativeBridge {
         nowMillis: Long,
     ): Int
 
+    external fun nativeSlot(
+        handle: Long,
+        nameUtf8: ByteArray,
+        statusOut: IntArray,
+    ): NativeMachineSlotValue?
+
     external fun nativeResourceInfos(
         handle: Long,
         statusOut: IntArray,

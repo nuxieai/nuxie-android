@@ -51,12 +51,13 @@ class PrimerPresentationSettledTest {
         var autoCompletePresent: Boolean = false,
         var autoCompleteSetPages: Boolean = false,
         var cancelNextSetPages: Boolean = false,
+        var alwaysCancelSetPages: Boolean = false,
     ) : NuxMachineSegmentHost {
         val presents = mutableListOf<Pair<List<NuxMachinePresented>, NuxMachineShown?>>()
         val pageUpdates = mutableListOf<Triple<NuxMachineShown, List<NuxMachinePresented>, Boolean>>()
         val dismissals = mutableListOf<Pair<NuxMachineShown, Boolean>>()
         val pendingPresents = ArrayDeque<(NuxMachineSegmentPresentResult) -> Unit>()
-        val pendingSetPages = ArrayDeque<(Boolean) -> Unit>()
+        val pendingSetPages = ArrayDeque<(NuxMachineSegmentPagesResult) -> Unit>()
         var frameRequests = 0
 
         override fun present(
@@ -77,27 +78,31 @@ class PrimerPresentationSettledTest {
             pages: List<NuxMachinePresented>,
             onComplete: () -> Unit,
         ) {
-            setPagesWithCancellation(segmentId, pages, allowAnimation = true) { cancelled ->
-                if (!cancelled) onComplete()
+            setPagesWithResult(segmentId, pages, allowAnimation = true) { result ->
+                if (result is NuxMachineSegmentPagesResult.Completed) onComplete()
             }
         }
 
-        override fun setPagesWithCancellation(
+        override fun setPagesWithResult(
             segmentId: NuxMachineShown,
             pages: List<NuxMachinePresented>,
             allowAnimation: Boolean,
-            onComplete: (cancelled: Boolean) -> Unit,
+            onResult: (NuxMachineSegmentPagesResult) -> Unit,
         ) {
             pageUpdates.add(Triple(segmentId, pages, allowAnimation))
+            if (alwaysCancelSetPages) {
+                onResult(NuxMachineSegmentPagesResult.Cancelled)
+                return
+            }
             if (cancelNextSetPages) {
                 cancelNextSetPages = false
-                onComplete(true)
+                onResult(NuxMachineSegmentPagesResult.Cancelled)
                 return
             }
             if (autoCompleteSetPages) {
-                onComplete(false)
+                onResult(NuxMachineSegmentPagesResult.Completed)
             } else {
-                pendingSetPages.addLast(onComplete)
+                pendingSetPages.addLast(onResult)
             }
         }
 
@@ -118,8 +123,10 @@ class PrimerPresentationSettledTest {
     private class SettledRecordingEdge(
         private val session: NuxMachineSession,
         private val onReport: (NuxMachineEdgeReport) -> Unit,
+        override val supportsPresentationSettled: Boolean = true,
     ) : NuxMachinePresenterEdge {
         val settled = CopyOnWriteArrayList<Pair<NuxMachineShown, Long>>()
+        val places = CopyOnWriteArrayList<Pair<NuxMachineShown, NuxMachineScreenPlace>>()
         var onStart: (String, Map<String, NuxEventValue>, Long) -> Unit = { _, _, _ -> }
         var onPresentationSettled: (NuxMachineShown, Long) -> Unit = { _, _ -> }
         var onServer: (suspend (NuxMachineSession) -> Any?)? = null
@@ -133,7 +140,9 @@ class PrimerPresentationSettledTest {
         override suspend fun presence(here: Boolean, nowMillis: Long) = Unit
         override suspend fun world(word: NuxMachineWorldWord, nowMillis: Long) = Unit
         override suspend fun environment(environment: NuxMachineEnvironment, nowMillis: Long) = Unit
-        override suspend fun place(place: NuxMachineScreenPlace, shown: NuxMachineShown, nowMillis: Long) = Unit
+        override suspend fun place(place: NuxMachineScreenPlace, shown: NuxMachineShown, nowMillis: Long) {
+            places.add(shown to place)
+        }
         override suspend fun swipe(
             gesture: NuxMachineSwipeGesture,
             shown: NuxMachineShown,
@@ -456,7 +465,7 @@ class PrimerPresentationSettledTest {
         assertEquals(1, edge.settled.size)
 
         clock.set(2_350L)
-        host.pendingSetPages.removeFirst().invoke(false)
+        host.pendingSetPages.removeFirst().invoke(NuxMachineSegmentPagesResult.Completed)
         advanceUntilIdle()
         assertEquals(listOf(cover.shown to 1_400L, pushed.shown to 2_350L), edge.settled)
         assertEquals(listOf(listOf(cover.shown), listOf(pushed.shown)), recordedPresenterEmissions)
@@ -466,7 +475,7 @@ class PrimerPresentationSettledTest {
         emitReport(NuxMachineEdgeReport.Delivered(listOf(cover), emptyList()))
         presenter.onFrameTick()
         runCurrent()
-        host.pendingSetPages.removeFirst().invoke(false)
+        host.pendingSetPages.removeFirst().invoke(NuxMachineSegmentPagesResult.Completed)
         advanceUntilIdle()
         assertEquals(listOf(cover.shown to 1_400L, pushed.shown to 2_350L), edge.settled)
         assertEquals(2, recordedPresenterEmissions.size)
@@ -561,6 +570,118 @@ class PrimerPresentationSettledTest {
         assertTrue("Initial setPages should request animation", host.pageUpdates[0].third)
         assertFalse("Retry after cancelled setPages must run non-animated", host.pageUpdates[1].third)
         assertEquals(listOf(cover.shown to 1_000L, child.shown to 1_000L), edge.settled)
+
+        presenter.end()
+        advanceUntilIdle()
+        presenter.closeScope()
+    }
+
+    @Test
+    fun presenterBoundsPersistentSetPagesCancellationToSingleNonAnimatedRetryAndFaults() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val host = GatedSegmentHost(
+            autoCompletePresent = true,
+            autoCompleteSetPages = false,
+            alwaysCancelSetPages = true,
+        )
+        val session = FakeNuxMachineSession()
+        val cover = page(1, 1, "pack", NuxMachinePresentation.COVER)
+        val child = page(1, 2, "step", NuxMachinePresentation.PUSH)
+        lateinit var edge: SettledRecordingEdge
+        lateinit var emitReport: (NuxMachineEdgeReport) -> Unit
+
+        val presenter = NuxMachineSheetPresenter(
+            segmentHost = host,
+            edgeBuilder = { s, report ->
+                emitReport = report
+                SettledRecordingEdge(s, report).also { created ->
+                    edge = created
+                    created.onStart = { _, _, _ ->
+                        report(NuxMachineEdgeReport.Delivered(listOf(cover), emptyList()))
+                    }
+                }
+            },
+            mainDispatcher = dispatcher,
+            clockMillis = { 1_000L },
+        )
+
+        presenter.start(NuxRecordStart.Event("opened", emptyMap())) { makeEdge -> makeEdge(session) }
+        advanceUntilIdle()
+        assertEquals(listOf(cover.shown to 1_000L), edge.settled)
+
+        // Persistent cancellation: animated attempt + 1 non-animated retry -> terminal FAULT (never loops!).
+        emitReport(NuxMachineEdgeReport.Delivered(listOf(cover, child), emptyList()))
+        presenter.onFrameTick()
+        advanceUntilIdle()
+
+        assertEquals(2, host.pageUpdates.size)
+        assertTrue(host.pageUpdates[0].third)
+        assertFalse(host.pageUpdates[1].third)
+        assertEquals(NuxRecordStatus.FAULT, presenter.status)
+        assertEquals(listOf(cover.shown to 1_000L), edge.settled)
+        assertFalse(presenter.hasInFlightSegmentTransitionForTesting)
+        presenter.closeScope()
+    }
+
+    @Test
+    fun presenterSkipsLanePostingAndCatchUpWhenRuntimeDoesNotSupportPresentationSettled() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val host = object : NuxMachineSegmentHost {
+            var frameRequests = 0
+            override fun present(
+                pages: List<NuxMachinePresented>,
+                over: NuxMachineShown?,
+                onResult: (NuxMachineSegmentPresentResult) -> Unit,
+            ) = onResult(NuxMachineSegmentPresentResult.Presented)
+
+            override fun setPages(
+                segmentId: NuxMachineShown,
+                pages: List<NuxMachinePresented>,
+                onComplete: () -> Unit,
+            ) = onComplete()
+
+            override fun dismiss(
+                segmentId: NuxMachineShown,
+                animated: Boolean,
+                onComplete: () -> Unit,
+            ) = onComplete()
+
+            override fun currentPlaces(
+                shown: List<NuxMachineShown>,
+            ): List<Pair<NuxMachineShown, NuxMachineScreenPlace?>> =
+                shown.map { it to NuxMachineScreenPlace(390f, 844f, 0f, 0f, 0f, 0f) }
+
+            override fun requestFrame() {
+                frameRequests += 1
+            }
+        }
+        val session = FakeNuxMachineSession()
+        val cover = page(1, 1, "pack", NuxMachinePresentation.COVER)
+        val emitted = mutableListOf<List<NuxMachineShown>>()
+        lateinit var edge: SettledRecordingEdge
+
+        val presenter = NuxMachineSheetPresenter(
+            segmentHost = host,
+            edgeBuilder = { s, report ->
+                SettledRecordingEdge(s, report, supportsPresentationSettled = false).also { created ->
+                    edge = created
+                    created.onStart = { _, _, _ ->
+                        report(NuxMachineEdgeReport.Delivered(listOf(cover), emptyList()))
+                    }
+                }
+            },
+            mainDispatcher = dispatcher,
+            clockMillis = { 1_000L },
+        )
+        presenter.onPresentationSettledForTesting = { emitted.add(it) }
+
+        presenter.start(NuxRecordStart.Event("opened", emptyMap())) { makeEdge -> makeEdge(session) }
+        advanceUntilIdle()
+
+        assertEquals(listOf(listOf(cover.shown)), emitted)
+        assertTrue("Unsupported runtime must skip edge.presentationSettled", edge.settled.isEmpty())
+        assertTrue("Unsupported runtime must skip lane catchUp place deliveries", edge.places.isEmpty())
+        assertEquals("Only initial Present should request a frame", 1, host.frameRequests)
 
         presenter.end()
         advanceUntilIdle()
@@ -683,7 +804,8 @@ class PrimerPresentationSettledTest {
         val pushed = page(1, 2, "detail", NuxMachinePresentation.PUSH)
         val sheet = page(1, 3, "sheet", NuxMachinePresentation.SHEET)
 
-        // 1. NATIVE_MODALS: cover -> push -> sheet -> pop settles each arriving page once.
+        // 1. NATIVE_MODALS: defers settlement until post-attach window pass, settles each arriving page once,
+        //    never re-fires on pop.
         run {
             val host = AndroidNuxSegmentHost(activity = activity, recoveryAffordanceDelayMillis = 0L)
             val session = FakeNuxMachineSession()
@@ -706,15 +828,23 @@ class PrimerPresentationSettledTest {
             host.attach(presenter)
             presenter.start(NuxRecordStart.Event("launch", emptyMap())) { makeEdge -> makeEdge(session) }
             advanceUntilIdle()
+            // Before the dialog window's post-attach pass runs, settlement is deferred (frame 0 safe).
+            assertTrue(
+                "Settlement must wait for dialog post-attach window readiness",
+                edge.settled.isEmpty(),
+            )
             shadowOf(Looper.getMainLooper()).idle()
+            advanceUntilIdle()
 
             assertEquals(listOf(root.shown to 1_000L, sheet.shown to 1_000L), edge.settled)
 
-            // Replace sheet with pushed page inside root segment -> settles pushed once.
+            // Replace sheet with pushed page inside root segment -> settles pushed once after post-swap pass.
             emitReport(NuxMachineEdgeReport.Delivered(listOf(root, pushed), emptyList()))
             presenter.onFrameTick()
             advanceUntilIdle()
+            assertEquals(2, edge.settled.size)
             shadowOf(Looper.getMainLooper()).idle()
+            advanceUntilIdle()
             assertEquals(
                 listOf(root.shown to 1_000L, sheet.shown to 1_000L, pushed.shown to 1_000L),
                 edge.settled,
@@ -725,6 +855,7 @@ class PrimerPresentationSettledTest {
             presenter.onFrameTick()
             advanceUntilIdle()
             shadowOf(Looper.getMainLooper()).idle()
+            advanceUntilIdle()
             assertEquals(3, edge.settled.size)
 
             presenter.end()
@@ -732,12 +863,13 @@ class PrimerPresentationSettledTest {
             presenter.closeScope()
         }
 
-        // 2. INLINE_ONLY: settles inline cover and child sheet once; released host reports cancelled setPages.
+        // 2. Detached INLINE_ONLY container defers settlement until window attachment, flushes bottom-to-top once attached,
+        //    and explicitly fails setPagesWithResult on unknown/released segments.
         run {
-            val container = FrameLayout(activity)
+            val detachedContainer = FrameLayout(activity)
             val host = AndroidNuxSegmentHost(
                 activity = activity,
-                inlineContainer = container,
+                inlineContainer = detachedContainer,
                 presentationMode = NuxMachinePresentationMode.INLINE_ONLY,
                 recoveryAffordanceDelayMillis = 0L,
             )
@@ -760,26 +892,93 @@ class PrimerPresentationSettledTest {
             presenter.start(NuxRecordStart.Event("launch_inline", emptyMap())) { makeEdge -> makeEdge(session) }
             advanceUntilIdle()
             shadowOf(Looper.getMainLooper()).idle()
+            advanceUntilIdle()
 
+            // Detached inline container MUST NOT settle even after idling the main looper!
+            assertTrue(
+                "Detached inline container must defer presentationSettled until attached to a window",
+                edge.settled.isEmpty(),
+            )
+
+            // Attaching container to Activity window flushes [root, sheet] in bottom-to-top order!
+            activity.setContentView(detachedContainer)
+            shadowOf(Looper.getMainLooper()).idle()
+            advanceUntilIdle()
             assertEquals(listOf(root.shown to 2_000L, sheet.shown to 2_000L), edge.settled)
 
-            // Unknown segment setPages must not falsely claim completion.
-            var unknownCalled = false
-            host.setPagesWithCancellation(NuxMachineShown(99L, 99L), listOf(root)) {
-                unknownCalled = true
+            // Unknown segment setPagesWithResult reports explicit Failed (never stalls or falsely settles).
+            var unknownResult: NuxMachineSegmentPagesResult? = null
+            host.setPagesWithResult(NuxMachineShown(99L, 99L), listOf(root)) {
+                unknownResult = it
             }
-            assertFalse("Unknown segment setPages must not emit completion", unknownCalled)
+            assertTrue(
+                "Unknown segment setPagesWithResult must report Failed, got: $unknownResult",
+                unknownResult is NuxMachineSegmentPagesResult.Failed,
+            )
 
             presenter.end()
             advanceUntilIdle()
             presenter.closeScope()
 
-            // Released host setPagesWithCancellation must report cancelled = true (never false).
-            var releasedCancelled: Boolean? = null
-            host.setPagesWithCancellation(root.shown, listOf(root, pushed)) { cancelled ->
-                releasedCancelled = cancelled
+            // Released host setPagesWithResult reports explicit Failed (never loops or falsely settles).
+            var releasedResult: NuxMachineSegmentPagesResult? = null
+            host.setPagesWithResult(root.shown, listOf(root, pushed)) {
+                releasedResult = it
             }
-            assertEquals(true, releasedCancelled)
+            assertTrue(
+                "Released host setPagesWithResult must report Failed, got: $releasedResult",
+                releasedResult is NuxMachineSegmentPagesResult.Failed,
+            )
+        }
+
+        // 3. Detached inline segment dismissed BEFORE window attachment discards pending settlement permanently.
+        run {
+            val detachedContainer = FrameLayout(activity)
+            val host = AndroidNuxSegmentHost(
+                activity = activity,
+                inlineContainer = detachedContainer,
+                presentationMode = NuxMachinePresentationMode.INLINE_ONLY,
+                recoveryAffordanceDelayMillis = 0L,
+            )
+            val session = FakeNuxMachineSession()
+            lateinit var edge: SettledRecordingEdge
+            lateinit var emitReport: (NuxMachineEdgeReport) -> Unit
+            val presenter = NuxMachineSheetPresenter(
+                segmentHost = host,
+                edgeBuilder = { s, report ->
+                    emitReport = report
+                    SettledRecordingEdge(s, report).also { created ->
+                        edge = created
+                        created.onStart = { _, _, _ ->
+                            report(NuxMachineEdgeReport.Delivered(listOf(root), emptyList()))
+                        }
+                    }
+                },
+                mainDispatcher = dispatcher,
+                clockMillis = { 3_000L },
+            )
+            host.attach(presenter)
+            presenter.start(NuxRecordStart.Event("launch_detached", emptyMap())) { makeEdge -> makeEdge(session) }
+            advanceUntilIdle()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(edge.settled.isEmpty())
+
+            // Dismiss/end BEFORE container ever attaches to a window.
+            emitReport(
+                NuxMachineEdgeReport.Delivered(
+                    emptyList(),
+                    listOf(NuxMachineHostRow.End(NuxMachineEnding.EXITED)),
+                ),
+            )
+            presenter.onFrameTick()
+            advanceUntilIdle()
+
+            // Even if the host later attaches the empty container, settlement MUST NEVER fire.
+            activity.setContentView(detachedContainer)
+            shadowOf(Looper.getMainLooper()).idle()
+            advanceUntilIdle()
+            assertTrue(edge.settled.isEmpty())
+            presenter.closeScope()
         }
 
         controller.destroy()

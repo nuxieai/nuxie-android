@@ -1024,6 +1024,9 @@ internal class NuxMachineEdge(
         }
     }
 
+    override val supportsPresentationSettled: Boolean
+        get() = session.supportsPresentationSettled
+
     override suspend fun presentationSettled(shown: NuxMachineShown, nowMillis: Long) {
         inTurn {
             if (!session.supportsPresentationSettled) return@inTurn

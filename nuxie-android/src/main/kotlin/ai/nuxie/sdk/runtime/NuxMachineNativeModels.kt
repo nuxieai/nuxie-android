@@ -206,6 +206,13 @@ internal data class NativeMachineArgument(
     val childrenCount: Int,
 )
 
+internal data class NativeMachineSlotValue(
+    val kind: Int,
+    val booleanValue: Boolean,
+    val numberValue: Double,
+    val textValue: String?,
+)
+
 internal class NativeMachineEffect(
     val kind: Int,
     val route: String?,

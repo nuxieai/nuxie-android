@@ -489,5 +489,31 @@ class NuxMachineSheetStateTest {
             val effects = state.handle(NuxMachineSheetState.Event.PresentFailed(root.shown, fault))
             assertFalse(effects.any { it is NuxMachineSheetState.Effect.PresentationSettled })
         }
+
+        // Case 5: PagesFailed exits Phase.CHANGING, faults without settling, dismisses, and ignores stale callbacks.
+        run {
+            val state = NuxMachineSheetState()
+            state.handle(NuxMachineSheetState.Event.Started)
+            val root = page(1, NuxMachinePresentation.COVER)
+            val child = page(2, NuxMachinePresentation.PUSH)
+            state.handle(NuxMachineSheetState.Event.Report(NuxMachineEdgeReport.Delivered(listOf(root), emptyList())))
+            state.handle(NuxMachineSheetState.Event.Presented(root.shown))
+            // Stale PagesFailed while segment is UP must be ignored.
+            assertTrue(
+                state.handle(
+                    NuxMachineSheetState.Event.PagesFailed(root.shown, NuxMachineEdgeFault("edge.no-host", "stale")),
+                ).isEmpty(),
+            )
+            assertTrue(state.record is NuxMachineSheetState.Record.Open)
+
+            // Active SetPages failing faults, dismisses segment, and never settles child.
+            state.handle(NuxMachineSheetState.Event.Report(NuxMachineEdgeReport.Delivered(listOf(root, child), emptyList())))
+            val fault = NuxMachineEdgeFault("edge.no-host", "missing segment")
+            val effects = state.handle(NuxMachineSheetState.Event.PagesFailed(root.shown, fault))
+            assertFalse(effects.any { it is NuxMachineSheetState.Effect.PresentationSettled })
+            assertTrue(effects.any { it is NuxMachineSheetState.Effect.Stop && it.fault == fault })
+            assertTrue(effects.contains(NuxMachineSheetState.Effect.Dismiss(root.shown)))
+            assertEquals(listOf(NuxMachineSheetState.Effect.Release), state.handle(NuxMachineSheetState.Event.Dismissed(root.shown)))
+        }
     }
 }

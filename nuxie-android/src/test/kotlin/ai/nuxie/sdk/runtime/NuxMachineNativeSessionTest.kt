@@ -1410,6 +1410,32 @@ class NuxMachineNativeSessionTest {
                 "if (api == NULL || api->presentation_settled == NULL) { return NUX_MACHINE_JNI_UNAVAILABLE; }",
             ),
         )
+        assertTrue(
+            "nux_machine_jni.c must resolve nux_machine_slot via RESOLVE_OPT and expose nativeSlot",
+            normalizedJni.contains("RESOLVE_OPT(handle, api.slot, \"nux_machine_slot\");") &&
+                normalizedJni.contains("Java_ai_nuxie_sdk_runtime_NuxMachineNativeBridge_nativeSlot"),
+        )
+    }
+
+    @Test
+    fun slotDecodesScalarValuesAndPropagatesErrors() {
+        val api = RecordingMachineNativeApi().apply {
+            slotsByName["top_presented"] = NativeMachineSlotValue(NUX_MACHINE_VALUE_BOOLEAN, true, 0.0, null)
+            slotsByName["pack_settled_count"] = NativeMachineSlotValue(NUX_MACHINE_VALUE_NUMBER, false, 2.0, null)
+            slotsByName["label"] = NativeMachineSlotValue(NUX_MACHINE_VALUE_TEXT, false, 0.0, "live")
+            slotsByName["mode"] = NativeMachineSlotValue(NUX_MACHINE_VALUE_ENUM, false, 0.0, "ready")
+            slotsByName["empty"] = NativeMachineSlotValue(NUX_MACHINE_VALUE_NONE, false, 0.0, null)
+        }
+        NuxMachineNativeSession.open(byteArrayOf(1), api).use { session ->
+            assertEquals(NuxMachineValue.BoolValue(true), session.slot("top_presented"))
+            assertEquals(NuxMachineValue.NumberValue(2.0), session.slot("pack_settled_count"))
+            assertEquals(NuxMachineValue.TextValue("live"), session.slot("label"))
+            assertEquals(NuxMachineValue.EnumValue("ready"), session.slot("mode"))
+            assertEquals(NuxMachineValue.NothingValue, session.slot("empty"))
+            assertTrue(
+                runCatching { session.slot("missing") }.exceptionOrNull() is NuxMachineError.Fault,
+            )
+        }
     }
 
     private fun locateCppSource(fileName: String): java.io.File {
@@ -1557,6 +1583,7 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
     var presentationSettledStatus: Int = NUX_MACHINE_JNI_UNAVAILABLE
     val presentationSettledCalls = mutableListOf<Triple<Long, Long, Long>>()
     var onPresentationSettled: ((journey: Long, instance: Long, nowMillis: Long) -> Int)? = null
+    val slotsByName = LinkedHashMap<String, NativeMachineSlotValue>()
     var freeCount: Int = 0
 
     override fun planOpen(
@@ -1861,6 +1888,21 @@ internal class RecordingMachineNativeApi : NuxMachineNativeApi {
         presentationSettledCalls.add(Triple(journey, instance, nowMillis))
         callLog.add("presentationSettled:$journey.$instance@$nowMillis")
         return onPresentationSettled?.invoke(journey, instance, nowMillis) ?: presentationSettledStatus
+    }
+
+    override fun slot(
+        handle: Long,
+        nameUtf8: ByteArray,
+        statusOut: IntArray,
+    ): NativeMachineSlotValue? {
+        val name = nameUtf8.decodeToString()
+        val found = slotsByName[name]
+        if (found == null) {
+            statusOut[0] = NUX_MACHINE_UNKNOWN_SLOT
+            return null
+        }
+        statusOut[0] = NUX_MACHINE_OK
+        return found
     }
 
     override fun reply(
