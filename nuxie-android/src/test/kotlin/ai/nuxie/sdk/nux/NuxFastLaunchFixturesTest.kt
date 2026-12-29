@@ -135,13 +135,13 @@ class NuxFastLaunchFixturesTest {
     }
 
     @Test
-    fun sharedFastLaunchFixtureVectorsIntegrityAndPrmpV37Headers() {
+    fun sharedFastLaunchFixtureVectorsIntegrityAndPrmpV44Headers() {
         val vectors = loadVectors()
         assertEquals("sdk/fast-launch", vectors["suite"]?.jsonPrimitive?.content)
         assertEquals("UNIV-8801", vectors["issue"]?.jsonPrimitive?.content)
         val fixturePlanVersion = vectors["planFormatVersion"]?.jsonPrimitive?.int
-        assertEquals(37, fixturePlanVersion)
-        assertEquals(37, NuxBundleManifest.MIN_SUPPORTED_PLAN_FORMAT)
+        assertEquals(44, fixturePlanVersion)
+        assertEquals(44, NuxBundleManifest.MIN_SUPPORTED_PLAN_FORMAT)
         assertTrue(
             "Expected fixture planFormatVersion ($fixturePlanVersion) in ${NuxBundleManifest.MIN_SUPPORTED_PLAN_FORMAT}..${NuxBundleManifest.SUPPORTED_PLAN_FORMAT}",
             fixturePlanVersion != null &&
