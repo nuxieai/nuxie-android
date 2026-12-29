@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.17.0
+
+Updates the embedded runtime to [nux-android-v0.19.0](https://github.com/nuxieai/nux/releases/tag/nux-android-v0.19.0).
+
+- **Breaking standalone bundle & wire format change (`PRMP` v37 → v44, wire v7 → v8):** `NuxBundleManifest.MIN_SUPPORTED_PLAN_FORMAT` and `SUPPORTED_PLAN_FORMAT` enforce a strict `PRMP` v44 floor to match `nux-android-v0.19.0` (adding mutation `then(val)`/`else(err)` failure handling, `parse_digits`/`parse_int`/`parse_number`/`append` builtins, generalized `presentationend=` and reactive `e.presented`, anchored overlays + declarative `focus=`/`blur=`, single-flight `drop` default mutation mode + explicit `latest`, associated-value enums, declarative resource `retry=backoff(...)`, and strict `WIRE_VERSION = 8`). Standalone `.nux` bundles built for `0.16.x` (`planFormat: 37`) or earlier are rejected fail-closed; rebuild bundles with `nux@0.19.0+`.
+
+Nux Android 0.19.0
+
+Source: `ff814b3301eff225168321ec459d9e501bcb3a19`
+C ABI runtime: `0.19.0@ff814b3301eff225168321ec459d9e501bcb3a19`
+
+Pinned release cut:
+
+- Rust 1.94.1
+- Bazel 9.3.0 (`//crates/nux-capi:nux-capi__android__cdylib`)
+- Android NDK 29.0.14206865
+- Android API 23
+- ABIs: arm64-v8a, x86_64
+- Features: android-authored-wgsl, android-vulkan, machine, scripting
+- Luau bytecode versions: 3..=11
+
+Archive bytes: 7217265
+Expanded bytes: 12497841
+Archive SHA-256: `51545bd524c8801fb9aec6412ae73c2362ef7aab5388b76a9854fd20f414055d`
+
 ## 0.16.0
 
 - **Breaking standalone bundle format change (`PRMP` v36 → v37, wire v7):** `NuxBundleManifest.MIN_SUPPORTED_PLAN_FORMAT` and `SUPPORTED_PLAN_FORMAT` enforce a strict `PRMP` v37 floor to match `nux-android-v0.18.0` (adding unified `needs` capabilities, `app.open` / `AppOpen`, and finite owed timed tasks `within <dur> [else <action>]`). Standalone `.nux` bundles built for `0.15.x` (`planFormat: 36`) or earlier pre-v37 plans are rejected by manifest and binary-header validation. Rebuild standalone bundles with a PRMP v37-compatible `nux` compiler (`0.18.0+`), re-sign signed bundles, and increment the bundle `version` when anti-rollback protection is enabled (since `NuxAntiRollbackStore` rejects modified manifests at the same version).
