@@ -7,6 +7,8 @@ import ai.nuxie.sdk.billing.PurchaseResult
 import ai.nuxie.sdk.billing.RestoreResult
 import ai.nuxie.sdk.billing.StoreProduct
 import android.app.Activity
+import com.android.billingclient.api.BillingClient
+import com.android.billingclient.api.ProductDetails
 import com.adapty.Adapty
 import com.adapty.models.AdaptyPaywallProduct
 import com.adapty.models.AdaptyProfile
@@ -65,10 +67,9 @@ class NuxieAdaptyPurchaseDelegate(
     try {
       val activity = requireNotNull(currentActivity()) { "A resumed host Activity is required." }
       check(!activity.isFinishing && !activity.isDestroyed) { "Host Activity is closing." }
+      val raw = requireNotNull(product.rawProduct) { "Native Play product required." }
       val adaptyProduct = resolveProduct(product)
-      check(adaptyProduct.vendorProductId == product.storeProductId) {
-        "Adapty product mismatch: expected ${product.storeProductId}, got ${adaptyProduct.vendorProductId}."
-      }
+      verifyAdaptyProductMatchesDisplayedTerms(product, raw, adaptyProduct)
       val paramsBuilder = AdaptyPurchaseParameters.Builder()
         .withOfferPersonalized(product.isOfferPersonalized)
       configureParameters(product, paramsBuilder)
@@ -114,15 +115,91 @@ internal fun selectAdaptyPaywallProduct(
   basePlanId: String?,
   offerId: String?,
   products: List<AdaptyPaywallProduct>,
-): AdaptyPaywallProduct = products.singleOrNull { candidate ->
-  if (candidate.vendorProductId != storeProductId) return@singleOrNull false
-  val sub = candidate.subscriptionDetails
-  if (sub == null) {
-    basePlanId == null && offerId == null
-  } else {
-    sub.basePlanId == basePlanId && sub.offerId == offerId
+  purchaseOptionId: String? = null,
+): AdaptyPaywallProduct {
+  if (basePlanId == null) {
+    check(purchaseOptionId == null && offerId == null) {
+      "Adapty 3.17.3 cannot preserve an explicit one-time purchase option or offer token."
+    }
   }
-} ?: error("Adapty cannot resolve the exact displayed Google Play product or offer.")
+  return products.singleOrNull { candidate ->
+    if (candidate.vendorProductId != storeProductId) return@singleOrNull false
+    val sub = candidate.subscriptionDetails
+    if (sub == null) {
+      basePlanId == null && offerId == null
+    } else {
+      sub.basePlanId == basePlanId && sub.offerId == offerId
+    }
+  } ?: error("Adapty cannot resolve the exact displayed Google Play product or offer.")
+}
+
+internal fun verifyAdaptyProductMatchesDisplayedTerms(
+  displayed: StoreProduct,
+  raw: ProductDetails,
+  candidate: AdaptyPaywallProduct,
+) {
+  check(candidate.vendorProductId == displayed.storeProductId) {
+    "Adapty product mismatch: expected ${displayed.storeProductId}, got ${candidate.vendorProductId}."
+  }
+  when (raw.productType) {
+    BillingClient.ProductType.SUBS -> {
+      val sub = requireNotNull(candidate.subscriptionDetails) {
+        "Adapty product is missing subscription details for ${displayed.storeProductId}."
+      }
+      val expected = raw.subscriptionOfferDetails.orEmpty().singleOrNull {
+        it.basePlanId == displayed.basePlanId && it.offerId == displayed.offerId
+      } ?: error("The displayed subscription offer is unavailable.")
+      check(sub.basePlanId == expected.basePlanId && sub.offerId == expected.offerId) {
+        "Adapty selected a different subscription plan or offer."
+      }
+      val providerOffer = candidate.productDetails.subscriptionOfferDetails.orEmpty().singleOrNull {
+        it.basePlanId == expected.basePlanId && it.offerId == expected.offerId
+      } ?: error("Adapty offer details are unavailable.")
+      check(providerOffer.offerToken == expected.offerToken) {
+        "Adapty selected a different subscription offer token."
+      }
+      check(
+        adaptySubscriptionTerms(expected.pricingPhases.pricingPhaseList) ==
+          adaptySubscriptionTerms(providerOffer.pricingPhases.pricingPhaseList),
+      ) {
+        "The subscription price changed; refresh the Experience."
+      }
+    }
+    BillingClient.ProductType.INAPP -> {
+      check(displayed.purchaseOptionId == null && displayed.offerId == null) {
+        "Adapty 3.17.3 cannot preserve an explicit one-time purchase option or offer."
+      }
+      check(candidate.subscriptionDetails == null) {
+        "Adapty resolved a subscription product for one-time SKU ${displayed.storeProductId}."
+      }
+      check(adaptyOneTimeTerms(raw) == adaptyOneTimeTerms(candidate.productDetails)) {
+        "The one-time purchase terms changed; refresh the Experience."
+      }
+    }
+    else -> error("Unsupported Play product type: ${raw.productType}")
+  }
+}
+
+private fun adaptyOneTimeTerms(details: ProductDetails): List<Any?> {
+  val offer = requireNotNull(details.oneTimePurchaseOfferDetails) { "One-time price unavailable." }
+  check(offer.offerToken.isNullOrEmpty()) {
+    "Adapty 3.17.3 cannot forward a one-time offer token."
+  }
+  return listOf(offer.priceAmountMicros, offer.priceCurrencyCode, offer.formattedPrice, offer.offerToken)
+}
+
+private fun adaptySubscriptionTerms(
+  phases: List<ProductDetails.PricingPhase>,
+): List<List<Any>> = phases.map {
+  listOf(
+    it.priceAmountMicros,
+    it.priceCurrencyCode,
+    it.formattedPrice,
+    it.billingPeriod,
+    it.billingCycleCount,
+    it.recurrenceMode,
+  )
+}
 
 internal fun mapAdaptyPurchaseResult(result: AdaptyResult<AdaptyPurchaseResult>): PurchaseResult =
   when (result) {

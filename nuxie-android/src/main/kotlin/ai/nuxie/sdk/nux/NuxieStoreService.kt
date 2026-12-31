@@ -301,8 +301,26 @@ internal class NuxieStoreService(
             return NuxPurchaseStatus.FAILED
         }
         val ownershipEpoch = productCache?.currentOwnershipEpoch()
+        var handledByDelegate = false
         val result = try {
-            purchases.restorePurchases(expectedOwnerDistinctId = ownerDistinctId)
+            purchases.restorePurchases(
+                expectedOwnerDistinctId = ownerDistinctId,
+                onDelegated = { handledByDelegate = true },
+                onPassiveOwnedIdsObserved = { ownedIds, completeSnapshot ->
+                    if (!previewSessionActive() && testStore == null) {
+                        if (completeSnapshot) {
+                            productCache?.setOwnedIds(
+                                activeOwnedIds = ownedIds,
+                                expectedEpoch = ownershipEpoch,
+                            )
+                        } else {
+                            for (sku in ownedIds) {
+                                productCache?.recordOwned(sku, true, expectedEpoch = ownershipEpoch)
+                            }
+                        }
+                    }
+                },
+            )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
@@ -311,7 +329,9 @@ internal class NuxieStoreService(
         }
         return when (result) {
             is RestoreResult.Restored -> {
-                refreshOwnershipSnapshot(expectedEpoch = ownershipEpoch)
+                if (!handledByDelegate) {
+                    refreshOwnershipSnapshot(expectedEpoch = ownershipEpoch)
+                }
                 NuxPurchaseStatus.COMPLETED
             }
             is RestoreResult.NoPurchases -> {
