@@ -1,5 +1,6 @@
 package ai.nuxie.sdk
 
+import ai.nuxie.sdk.billing.NuxieMigrationState
 import ai.nuxie.sdk.billing.NuxiePurchaseDelegate
 import ai.nuxie.sdk.billing.PurchaseHandlingMode
 import ai.nuxie.sdk.billing.PurchaseResult
@@ -165,6 +166,7 @@ object Nuxie {
                     purchaseDelegate = configuration.purchaseDelegate,
                     purchaseHandlingMode = configuration.purchaseHandlingMode,
                     passiveStoreSync = configuration.passiveStoreSync,
+                    allowRemoteBillingAuthoritySwitch = configuration.allowRemoteBillingAuthoritySwitch,
                     testStoreEnabled = configuration.testStoreEnabled,
                     experiencesEnabled = configuration.experiencesEnabled,
                     hapticsEnabled = configuration.hapticsEnabled,
@@ -1354,6 +1356,17 @@ object Nuxie {
             operation.finish()
         }
     }
+
+    /** Current server-authoritative provider migration cutover state from `/v1/sync`, if any. */
+    val migrationState: NuxieMigrationState?
+        get() = lifecycle.graph?.purchaseSettings?.migrationState
+
+    /**
+     * Convenience accessor for Experience routing canary gating (`true` when no migration
+     * directive is active or this user is enrolled in the current canary cohort).
+     */
+    val isInMigrationCanaryCohort: Boolean
+        get() = migrationState?.isInExperienceCanaryCohort ?: true
 
     // MARK: - Testing Seams (Internal)
 

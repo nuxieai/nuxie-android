@@ -1313,6 +1313,7 @@ internal class SyncStore(
                 home = nextHome,
                 assetBaseUrl = nextAssetBaseUrl,
                 platformRuntimeIdentifier = nextPlatformRuntimeIdentifier,
+                migration = response.migration,
             )
 
             val promotedInTxn = nextPublished?.let { pub ->

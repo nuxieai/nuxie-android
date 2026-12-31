@@ -4,6 +4,7 @@ import ai.nuxie.sdk.customdata.SdkCustomDataException
 import ai.nuxie.sdk.customdata.SdkCustomDataFilter
 import ai.nuxie.sdk.customdata.SdkCustomerCustomData
 import ai.nuxie.sdk.identity.IdentityService
+import ai.nuxie.sdk.billing.NuxieMigrationState
 import ai.nuxie.sdk.logging.NuxieLog
 import ai.nuxie.sdk.nux.NuxStartupMetrics
 import ai.nuxie.sdk.preview.PreviewSessionEndedReason
@@ -104,6 +105,7 @@ internal class SyncCoordinator(
     private val onPreviewCommandMetadata: ((SyncPreviewCommandMetadata) -> Unit)? = null,
     private val onPreviewSessionEnded: ((PreviewSessionEndedReason, String?) -> Unit)? = null,
     private val onPlatformRuntimeIdentifier: ((String?) -> Unit)? = null,
+    private val onMigrationDirective: ((NuxieMigrationState?) -> Unit)? = null,
     private val identityProofProvider: (() -> Pair<String, String?>)? = null,
 ) {
     /** Default environment for `NuxPublication` manifests that omit `environment`. */
@@ -1198,6 +1200,7 @@ internal class SyncCoordinator(
             onPlatformRuntimeIdentifier?.invoke(
                 response.platformRuntimeIdentifier?.trim()?.takeIf { it.isNotEmpty() },
             )
+            onMigrationDirective?.invoke(response.migration)
             response.previewMetadata?.let { metadata ->
                 loop.previewMetadata = SyncPreviewCommandMetadata.merge(metadata, loop.previewMetadata)
                 synchronized(stateLock) {

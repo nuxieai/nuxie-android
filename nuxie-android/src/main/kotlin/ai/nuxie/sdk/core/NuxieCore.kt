@@ -140,6 +140,7 @@ internal class NuxieCore(
     purchaseDelegate: NuxiePurchaseDelegate? = null,
     purchaseHandlingMode: PurchaseHandlingMode = PurchaseHandlingMode.NUXIE_MANAGED,
     passiveStoreSync: Boolean = true,
+    allowRemoteBillingAuthoritySwitch: Boolean = false,
     val testStoreEnabled: Boolean = false,
     val experiencesEnabled: Boolean = true,
     val hapticsEnabled: Boolean = true,
@@ -381,6 +382,17 @@ internal class NuxieCore(
         },
     )
 
+    val purchaseSettings: PurchaseSettings = PurchaseSettings(
+        delegate = purchaseDelegate,
+        handlingMode = purchaseHandlingMode,
+        passiveStoreSync = passiveStoreSync,
+        allowRemoteBillingAuthoritySwitch = allowRemoteBillingAuthoritySwitch,
+        initialMigrationState = baseSyncStore.snapshotSync().migration,
+    )
+
+    private lateinit var purchaseService: PurchaseService
+    private lateinit var featureService: FeatureService
+
     private val baseSyncCoordinator: SyncCoordinator = SyncCoordinator(
         api = baseSyncApi,
         store = baseSyncStore,
@@ -388,6 +400,12 @@ internal class NuxieCore(
         nowMillis = nowMillis,
         startupMetrics = startupMetrics,
         onPlatformRuntimeIdentifier = platformMetadataStore::savePlatformRuntimeIdentifier,
+        onMigrationDirective = { migration ->
+            val authorityChanged = purchaseSettings.setMigrationState(migration)
+            if (authorityChanged && ::purchaseService.isInitialized) {
+                purchaseService.handlePurchaseSettingsChanged(runRecovery = !suppressBackgroundWork)
+            }
+        },
         identityProofProvider = identity::distinctIdAndIdentityProof,
     ).also { coordinator -> construction?.onFailure { coordinator.close() } }
 
@@ -407,19 +425,10 @@ internal class NuxieCore(
 
     val contextBuilder: NuxieContextBuilder = NuxieContextBuilder(appContext, environment, logLevel, identity)
 
-    val purchaseSettings: PurchaseSettings = PurchaseSettings(
-        delegate = purchaseDelegate,
-        handlingMode = purchaseHandlingMode,
-        passiveStoreSync = passiveStoreSync,
-    )
-
     private val purchaseEvidenceStore: PurchaseEvidenceStore = overrides.purchaseEvidenceStore
         ?: FilePurchaseEvidenceStore(
             purchaseEvidenceDirectory(storageBase, apiKey, environment, testStoreEnabled),
         )
-
-    private lateinit var purchaseService: PurchaseService
-    private lateinit var featureService: FeatureService
 
     private val billing: PlayBillingConnection = PlayBillingConnection(
         factory = overrides.billingClientFactory ?: GooglePlayBillingClientAdapter.factory(appContext),
