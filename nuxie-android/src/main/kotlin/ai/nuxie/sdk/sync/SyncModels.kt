@@ -1364,10 +1364,9 @@ internal object SyncMigrationDirectiveCodec {
             val phase = SyncJsonCodec.optionalString(obj, "phase")?.takeIf { it.isNotEmpty() } ?: return null
             val percent = SyncJsonCodec.optionalInt(obj, "experience_canary_percent") ?: return null
             val inCohort = SyncJsonCodec.optionalBoolean(obj, "experience_canary_in_cohort") ?: return null
-            val rawAuthority = runCatching {
-                SyncJsonCodec.optionalString(obj, "billing_authority")
-            }.getOrNull()
-            val authority = NuxieBillingAuthority.fromWireName(rawAuthority)
+            val authority = NuxieBillingAuthority.fromWireName(
+                SyncJsonCodec.optionalString(obj, "billing_authority"),
+            )
             NuxieMigrationState(
                 phase = phase,
                 experienceCanaryPercent = percent,

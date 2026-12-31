@@ -109,6 +109,26 @@ class MigrationDirectiveTest {
             ),
         )
         assertNull(malformedFieldType.migration)
+
+        val malformedAuthorityType = SyncResponse.fromJson(
+            Json.parseToJsonElement(
+                """
+                {
+                  "taken": 3,
+                  "now": "2026-12-31T12:00:00Z",
+                  "id": "user_42",
+                  "revision": 7,
+                  "migration": {
+                    "phase": "canary_cutover",
+                    "experience_canary_percent": 50,
+                    "experience_canary_in_cohort": false,
+                    "billing_authority": 123
+                  }
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertNull(malformedAuthorityType.migration)
     }
 
     @Test
