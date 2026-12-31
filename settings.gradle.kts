@@ -21,6 +21,7 @@ include(":nuxie-compose")
 include(":example-app")
 include(":example-revenuecat")
 include(":example-superwall")
+include(":example-adapty")
 include(":nuxie-lint")
 
 // Task-only lifecycle project for the operator-facing runtime:fetch and

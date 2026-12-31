@@ -2444,6 +2444,7 @@ public final class ai/nuxie/sdk/Nuxie {
 	public final fun restorePurchases (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun setIdentityProof (Ljava/lang/String;)V
 	public final fun setListener (Lai/nuxie/sdk/NuxieListener;)V
+	public final fun setPassiveStoreSync (Z)V
 	public final fun setPurchaseDelegate (Lai/nuxie/sdk/billing/NuxiePurchaseDelegate;)V
 	public final fun setPurchaseHandlingMode (Lai/nuxie/sdk/billing/PurchaseHandlingMode;)V
 	public final fun setup (Landroid/content/Context;Lai/nuxie/sdk/NuxieConfiguration;)V
@@ -2465,6 +2466,7 @@ public final class ai/nuxie/sdk/NuxieConfiguration {
 	public final fun getHapticAdapter ()Lai/nuxie/nux/NuxHapticAdapter;
 	public final fun getHapticsEnabled ()Z
 	public final fun getLogLevel ()Lai/nuxie/sdk/LogLevel;
+	public final fun getPassiveStoreSync ()Z
 	public final fun getPreviewMode ()Lai/nuxie/sdk/NuxiePreviewMode;
 	public final fun getPreviewOverlayEnabled ()Z
 	public final fun getPreviewUrlScheme ()Ljava/lang/String;
@@ -2478,6 +2480,7 @@ public final class ai/nuxie/sdk/NuxieConfiguration {
 	public final fun setHapticAdapter (Lai/nuxie/nux/NuxHapticAdapter;)V
 	public final fun setHapticsEnabled (Z)V
 	public final fun setLogLevel (Lai/nuxie/sdk/LogLevel;)V
+	public final fun setPassiveStoreSync (Z)V
 	public final fun setPreviewMode (Lai/nuxie/sdk/NuxiePreviewMode;)V
 	public final fun setPreviewOverlayEnabled (Z)V
 	public final fun setPreviewUrlScheme (Ljava/lang/String;)V

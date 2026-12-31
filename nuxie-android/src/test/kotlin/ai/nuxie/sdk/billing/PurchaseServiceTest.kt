@@ -64,6 +64,7 @@ class PurchaseServiceTest {
         val launched = CopyOnWriteArrayList<CheckoutRequest>()
         val acknowledgedTokens = CopyOnWriteArrayList<String>()
         val consumedTokens = CopyOnWriteArrayList<String>()
+        val queryCount = AtomicInteger(0)
 
         override suspend fun launch(activity: Activity, request: CheckoutRequest): BillingResult {
             launched += request
@@ -71,10 +72,13 @@ class PurchaseServiceTest {
             return launchResponse
         }
 
-        override suspend fun queryActive(productType: String): ActivePurchasesResult = when (productType) {
-            BillingClient.ProductType.SUBS -> activeSubs
-            BillingClient.ProductType.INAPP -> activeInApp
-            else -> ActivePurchasesResult.Success(emptyList())
+        override suspend fun queryActive(productType: String): ActivePurchasesResult {
+            queryCount.incrementAndGet()
+            return when (productType) {
+                BillingClient.ProductType.SUBS -> activeSubs
+                BillingClient.ProductType.INAPP -> activeInApp
+                else -> ActivePurchasesResult.Success(emptyList())
+            }
         }
 
         override suspend fun acknowledge(purchaseToken: String): BillingResult {
@@ -143,6 +147,7 @@ class PurchaseServiceTest {
         val coordinator: SyncCoordinator,
         val billing: FakeBillingGateway,
         val evidenceStore: InMemoryPurchaseEvidenceStore,
+        val settings: PurchaseSettings,
         val service: PurchaseService,
         val scope: CoroutineScope,
         val purchaseRequests: CopyOnWriteArrayList<JsonObject>,
@@ -159,6 +164,7 @@ class PurchaseServiceTest {
     private fun createHarness(
         handlingMode: PurchaseHandlingMode = PurchaseHandlingMode.NUXIE_MANAGED,
         delegate: NuxiePurchaseDelegate? = null,
+        passiveStoreSync: Boolean = true,
         testStoreChoices: TestStoreChoices? = null,
         respondPurchase: (JsonObject) -> HttpTransport.Response = {
             val nowIso = SyncTimestamp.format(System.currentTimeMillis())
@@ -193,6 +199,11 @@ class PurchaseServiceTest {
         val emitted = CopyOnWriteArrayList<Pair<String, Map<String, Any?>>>()
         val reconciling = CopyOnWriteArrayList<Boolean>()
         val testStore = testStoreChoices?.let { NuxieTestStore(it, coordinator) }
+        val settings = PurchaseSettings(
+            handlingMode = handlingMode,
+            delegate = delegate,
+            passiveStoreSync = passiveStoreSync,
+        )
         val service = PurchaseService(
             billing = billing,
             evidenceStore = evidenceStore,
@@ -204,13 +215,13 @@ class PurchaseServiceTest {
             },
             installIdProvider = { store.installStateSync().installId },
             emit = { name, props, _ -> emitted += name to props },
-            settings = PurchaseSettings(handlingMode = handlingMode, delegate = delegate),
+            settings = settings,
             scope = scope,
             purchaseStorageScope = "test-scope",
             testStore = testStore,
             onReconcilingChanged = { reconciling += it },
         )
-        return Harness(store, coordinator, billing, evidenceStore, service, scope, purchaseRequests, emitted, reconciling)
+        return Harness(store, coordinator, billing, evidenceStore, settings, service, scope, purchaseRequests, emitted, reconciling)
     }
 
     @Test
@@ -677,6 +688,92 @@ class PurchaseServiceTest {
             assertFalse("Unknown INAPP without catalog metadata must stay catalogResolved=false", stored.catalogResolved)
             assertTrue("Must not blindly acknowledge potentially consumable INAPP", h.billing.acknowledgedTokens.isEmpty())
             assertTrue(h.billing.consumedTokens.isEmpty())
+        } finally {
+            h.close()
+        }
+    }
+
+    @Test
+    fun passiveStoreSyncEnabledVsDisabledInAppManagedAndDelegateMode() = runBlocking {
+        val delegate = object : NuxiePurchaseDelegate {
+            override suspend fun purchase(product: StoreProduct): PurchaseResult = PurchaseResult.Purchased
+            override suspend fun restorePurchases(): RestoreResult = RestoreResult.Restored
+        }
+        val h = createHarness(
+            handlingMode = PurchaseHandlingMode.APP_MANAGED,
+            delegate = delegate,
+            passiveStoreSync = false,
+        )
+        val activity = Robolectric.buildActivity(Activity::class.java).get()
+        try {
+            h.billing.activeSubs = ActivePurchasesResult.Success(
+                listOf(playPurchase(token = "tok-coexist-1", productId = "play-pro", acknowledged = false)),
+            )
+
+            // 1. passiveStoreSync = false -> zero Play queries on recover, onPurchasesUpdated, delegate purchase, or delegate restore.
+            h.service.recover()
+            h.service.onPurchasesUpdated(
+                PurchaseUpdate(
+                    billingResult(BillingClient.BillingResponseCode.OK),
+                    listOf(playPurchase(token = "tok-coexist-stream", productId = "play-pro", acknowledged = false)),
+                ),
+            )
+            assertEquals(PurchaseResult.Purchased, h.service.purchase(activity, testProduct()))
+            assertEquals(RestoreResult.Restored, h.service.restorePurchases())
+
+            assertEquals("passiveStoreSync=false must not query Play Billing", 0, h.billing.queryCount.get())
+            assertTrue("No /v1/purchase calls when passiveStoreSync=false", h.purchaseRequests.isEmpty())
+            assertEquals(1, h.emittedEvents.count { it.first == SystemEventNames.PURCHASE_COMPLETED })
+            assertEquals(1, h.emittedEvents.count { it.first == SystemEventNames.RESTORE_COMPLETED })
+            assertTrue(h.billing.acknowledgedTokens.isEmpty())
+            assertTrue(h.billing.consumedTokens.isEmpty())
+
+            // 2. Enable passiveStoreSync -> recover() scans read-only, posts with reason="sync", NEVER acknowledges/consumes, NEVER duplicates $purchase_completed.
+            h.settings.passiveStoreSync = true
+            h.service.recover()
+            delay(50)
+
+            assertTrue(h.billing.queryCount.get() >= 2)
+            assertEquals(1, h.purchaseRequests.size)
+            assertEquals("sync", h.purchaseRequests[0]["reason"]?.jsonPrimitive?.content)
+            assertEquals("tok-coexist-1", h.purchaseRequests[0]["purchase_token"]?.jsonPrimitive?.content)
+            assertTrue("APP_MANAGED passive sync must NEVER acknowledge", h.billing.acknowledgedTokens.isEmpty())
+            assertTrue("APP_MANAGED passive sync must NEVER consume", h.billing.consumedTokens.isEmpty())
+            assertEquals(
+                "Passive sync must NEVER emit duplicate \$purchase_completed",
+                1,
+                h.emittedEvents.count { it.first == SystemEventNames.PURCHASE_COMPLETED },
+            )
+
+            // 3. Subsequent delegate purchase with passiveStoreSync=true emits one external_delegate completion and uploads new token with reason="sync".
+            h.billing.activeSubs = ActivePurchasesResult.Success(
+                listOf(
+                    playPurchase(token = "tok-coexist-1", productId = "play-pro", acknowledged = false),
+                    playPurchase(token = "tok-coexist-2", productId = "play-pro", acknowledged = false),
+                ),
+            )
+            assertEquals(PurchaseResult.Purchased, h.service.purchase(activity, testProduct()))
+            assertEquals(2, h.emittedEvents.count { it.first == SystemEventNames.PURCHASE_COMPLETED })
+            h.service.awaitPendingPassiveSyncsForTesting()
+
+            assertEquals(2, h.purchaseRequests.size)
+            assertEquals("sync", h.purchaseRequests[1]["reason"]?.jsonPrimitive?.content)
+            assertEquals("tok-coexist-2", h.purchaseRequests[1]["purchase_token"]?.jsonPrimitive?.content)
+            assertEquals(2, h.emittedEvents.count { it.first == SystemEventNames.PURCHASE_COMPLETED })
+            assertTrue("Post-delegate passive sync must NEVER acknowledge", h.billing.acknowledgedTokens.isEmpty())
+            assertTrue("Post-delegate passive sync must NEVER consume", h.billing.consumedTokens.isEmpty())
+
+            // 4. Even if handlingMode is switched to NUXIE_MANAGED while delegate is installed, Nuxie must NEVER acknowledge or consume.
+            h.settings.handlingMode = PurchaseHandlingMode.NUXIE_MANAGED
+            h.billing.activeSubs = ActivePurchasesResult.Success(
+                listOf(playPurchase(token = "tok-coexist-3", productId = "play-pro", acknowledged = false)),
+            )
+            h.service.recover()
+            delay(50)
+
+            assertEquals(3, h.purchaseRequests.size)
+            assertTrue("Installed delegate must prevent acknowledge even in NUXIE_MANAGED mode", h.billing.acknowledgedTokens.isEmpty())
+            assertTrue("Installed delegate must prevent consume even in NUXIE_MANAGED mode", h.billing.consumedTokens.isEmpty())
         } finally {
             h.close()
         }

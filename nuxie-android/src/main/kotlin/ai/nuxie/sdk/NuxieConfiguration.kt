@@ -29,6 +29,18 @@ class NuxieConfiguration(val apiKey: String) {
     var purchaseDelegate: NuxiePurchaseDelegate? = null
 
     /**
+     * Controls passive read-only Google Play Billing observation (`queryPurchasesAsync` on launch,
+     * foreground, identity change, and post-delegate checkout/restore) while [purchaseHandlingMode]
+     * is [PurchaseHandlingMode.APP_MANAGED] or a [purchaseDelegate] is installed (default: `true`).
+     *
+     * When `true` in `APP_MANAGED` or delegate mode, Nuxie uploads verified Google Play purchase
+     * tokens silently with `reason: "sync"` without ever calling `acknowledgePurchase()` or
+     * `consumeAsync()`, and without emitting duplicate `$purchase_completed` events. Set to `false`
+     * to disable passive Play Billing scans completely when another SDK owns billing.
+     */
+    var passiveStoreSync: Boolean = true
+
+    /**
      * Enables published Nux Experience execution when the native runtime is available (default: `true`).
      *
      * Set to `false` to disable Experience presentation and file downloads while continuing to use
