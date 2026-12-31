@@ -110,6 +110,7 @@ internal class PlayBillingConnection(
     private val scope: CoroutineScope,
     private val onPurchasesUpdated: (PurchaseUpdate) -> Unit = {},
     private val onConnected: suspend () -> Unit = {},
+    private val canMutatePlay: () -> Boolean = { true },
     private val initialRetryDelayMillis: Long = 1_000,
     private val maxRetryDelayMillis: Long = 60_000,
 ) : ProductDetailsQuery, PlayBillingGateway {
@@ -310,6 +311,12 @@ internal class PlayBillingConnection(
     override suspend fun acknowledge(purchaseToken: String): BillingResult {
         val params = AcknowledgePurchaseParams.newBuilder().setPurchaseToken(purchaseToken).build()
         val billingClient = awaitClient()
+        if (!canMutatePlay()) {
+            return billingResult(
+                BillingClient.BillingResponseCode.DEVELOPER_ERROR,
+                "Play acknowledgement suppressed by current purchase ownership.",
+            )
+        }
         return awaitResponse<BillingResult> { complete ->
             billingClient.acknowledgePurchase(params) { result ->
                 complete(result)
@@ -320,6 +327,12 @@ internal class PlayBillingConnection(
     override suspend fun consume(purchaseToken: String): BillingResult {
         val params = ConsumeParams.newBuilder().setPurchaseToken(purchaseToken).build()
         val billingClient = awaitClient()
+        if (!canMutatePlay()) {
+            return billingResult(
+                BillingClient.BillingResponseCode.DEVELOPER_ERROR,
+                "Play consumption suppressed by current purchase ownership.",
+            )
+        }
         return awaitResponse<BillingResult> { complete ->
             billingClient.consumeAsync(params) { result, _ ->
                 complete(result)
