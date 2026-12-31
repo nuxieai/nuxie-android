@@ -89,10 +89,30 @@ class MigrationDirectiveTest {
             ),
         )
         assertNull(malformed.migration)
+
+        val malformedFieldType = SyncResponse.fromJson(
+            Json.parseToJsonElement(
+                """
+                {
+                  "taken": 3,
+                  "now": "2026-12-31T12:00:00Z",
+                  "id": "user_42",
+                  "revision": 7,
+                  "migration": {
+                    "phase": "canary_cutover",
+                    "experience_canary_percent": 50,
+                    "experience_canary_in_cohort": "true",
+                    "billing_authority": "nuxie"
+                  }
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertNull(malformedFieldType.migration)
     }
 
     @Test
-    fun purchaseSettingsEnforcesStrictDecisionD6OptInForRemoteBillingAuthority() {
+    fun purchaseSettingsEnforcesStrictDecisionD6OptInIdentityScopingAndIncumbentGuard() {
         val delegate = StubPurchaseDelegate()
 
         val optedOut = PurchaseSettings(
@@ -108,10 +128,13 @@ class MigrationDirectiveTest {
                 isInExperienceCanaryCohort = true,
                 billingAuthority = NuxieBillingAuthority.NUXIE,
             ),
+            distinctId = "user_a",
         )
         assertFalse(changedOptedOut)
         assertSame(delegate, optedOut.delegate)
         assertEquals(PurchaseHandlingMode.APP_MANAGED, optedOut.handlingMode)
+        assertEquals("canary_cutover", optedOut.migrationStateFor("user_a")?.phase)
+        assertNull(optedOut.migrationStateFor("user_b"))
 
         val optedIn = PurchaseSettings(
             delegate = delegate,
@@ -126,10 +149,14 @@ class MigrationDirectiveTest {
                 isInExperienceCanaryCohort = true,
                 billingAuthority = NuxieBillingAuthority.NUXIE,
             ),
+            distinctId = "user_a",
         )
         assertTrue(switchedToNuxie)
-        assertNull(optedIn.delegate)
-        assertEquals(PurchaseHandlingMode.NUXIE_MANAGED, optedIn.handlingMode)
+        val nuxieSnapshot = optedIn.snapshotCheckoutAuthority()
+        assertNull(nuxieSnapshot.delegate)
+        assertEquals(PurchaseHandlingMode.NUXIE_MANAGED, nuxieSnapshot.handlingMode)
+        assertTrue(nuxieSnapshot.isNuxieManaged)
+        assertFalse(nuxieSnapshot.incumbentAuthorityBlocked)
 
         val rolledBack = optedIn.setMigrationState(
             NuxieMigrationState(
@@ -138,10 +165,46 @@ class MigrationDirectiveTest {
                 isInExperienceCanaryCohort = false,
                 billingAuthority = NuxieBillingAuthority.INCUMBENT,
             ),
+            distinctId = "user_a",
         )
         assertTrue(rolledBack)
-        assertSame(delegate, optedIn.delegate)
-        assertEquals(PurchaseHandlingMode.APP_MANAGED, optedIn.handlingMode)
+        val rolledBackSnapshot = optedIn.snapshotCheckoutAuthority()
+        assertSame(delegate, rolledBackSnapshot.delegate)
+        assertEquals(PurchaseHandlingMode.APP_MANAGED, rolledBackSnapshot.handlingMode)
+        assertFalse(rolledBackSnapshot.isNuxieManaged)
+        assertFalse(rolledBackSnapshot.incumbentAuthorityBlocked)
+
+        // When opted in without a delegate, remote `incumbent` authority must block native Play checkout.
+        val noDelegateOptedIn = PurchaseSettings(
+            delegate = null,
+            handlingMode = PurchaseHandlingMode.NUXIE_MANAGED,
+            passiveStoreSync = true,
+            allowRemoteBillingAuthoritySwitch = true,
+        )
+        val blockedChanged = noDelegateOptedIn.setMigrationState(
+            NuxieMigrationState(
+                phase = "shadow_parity_soak",
+                experienceCanaryPercent = 0,
+                isInExperienceCanaryCohort = false,
+                billingAuthority = NuxieBillingAuthority.INCUMBENT,
+            ),
+            distinctId = "user_a",
+        )
+        assertTrue(blockedChanged)
+        val blockedSnapshot = noDelegateOptedIn.snapshotCheckoutAuthority()
+        assertNull(blockedSnapshot.delegate)
+        assertEquals(PurchaseHandlingMode.APP_MANAGED, blockedSnapshot.handlingMode)
+        assertFalse(blockedSnapshot.isNuxieManaged)
+        assertTrue(blockedSnapshot.incumbentAuthorityBlocked)
+
+        // Clearing migration state (reset/tombstone) restores configured NUXIE_MANAGED authority.
+        val clearedChanged = noDelegateOptedIn.setMigrationState(null, distinctId = null)
+        assertTrue(clearedChanged)
+        val restoredSnapshot = noDelegateOptedIn.snapshotCheckoutAuthority()
+        assertEquals(PurchaseHandlingMode.NUXIE_MANAGED, restoredSnapshot.handlingMode)
+        assertTrue(restoredSnapshot.isNuxieManaged)
+        assertFalse(restoredSnapshot.incumbentAuthorityBlocked)
+        assertNull(noDelegateOptedIn.migrationStateFor("user_a"))
     }
 
     @Test
@@ -152,8 +215,13 @@ class MigrationDirectiveTest {
             isInExperienceCanaryCohort = true,
             billingAuthority = NuxieBillingAuthority.NUXIE,
         )
-        val snapshot = SyncStateSnapshot(migration = expected)
+        val snapshot = SyncStateSnapshot(
+            distinctId = "user_42",
+            migration = expected,
+            migrationDistinctId = "user_42",
+        )
         val roundTripped = SyncStateSnapshot.fromJson(snapshot.toJsonObject())
         assertEquals(expected, roundTripped.migration)
+        assertEquals("user_42", roundTripped.migrationDistinctId)
     }
 }

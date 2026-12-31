@@ -9,6 +9,7 @@ import ai.nuxie.sdk.billing.AndroidTestStoreChoices
 import ai.nuxie.sdk.billing.BillingClientAdapterFactory
 import ai.nuxie.sdk.billing.FilePurchaseEvidenceStore
 import ai.nuxie.sdk.billing.GooglePlayBillingClientAdapter
+import ai.nuxie.sdk.billing.NuxieMigrationState
 import ai.nuxie.sdk.billing.NuxiePurchaseDelegate
 import ai.nuxie.sdk.billing.NuxieTestStore
 import ai.nuxie.sdk.billing.PlayBillingConnection
@@ -382,12 +383,17 @@ internal class NuxieCore(
         },
     )
 
+    private val initialBaseSnapshot = baseSyncStore.snapshotSync()
+    private val hydratedMigrationState: NuxieMigrationState? =
+        if (initialBaseSnapshot.isTombstoned) null else initialBaseSnapshot.migration
+
     val purchaseSettings: PurchaseSettings = PurchaseSettings(
         delegate = purchaseDelegate,
         handlingMode = purchaseHandlingMode,
         passiveStoreSync = passiveStoreSync,
         allowRemoteBillingAuthoritySwitch = allowRemoteBillingAuthoritySwitch,
-        initialMigrationState = baseSyncStore.snapshotSync().migration,
+        initialMigrationState = hydratedMigrationState,
+        initialMigrationDistinctId = if (hydratedMigrationState != null) initialBaseSnapshot.migrationDistinctId else null,
     )
 
     private lateinit var purchaseService: PurchaseService
@@ -400,8 +406,8 @@ internal class NuxieCore(
         nowMillis = nowMillis,
         startupMetrics = startupMetrics,
         onPlatformRuntimeIdentifier = platformMetadataStore::savePlatformRuntimeIdentifier,
-        onMigrationDirective = { migration ->
-            val authorityChanged = purchaseSettings.setMigrationState(migration)
+        onMigrationDirective = { migration, distinctId ->
+            val authorityChanged = purchaseSettings.setMigrationState(migration, distinctId = distinctId)
             if (authorityChanged && ::purchaseService.isInitialized) {
                 purchaseService.handlePurchaseSettingsChanged(runRecovery = !suppressBackgroundWork)
             }
@@ -436,8 +442,7 @@ internal class NuxieCore(
         onPurchasesUpdated = { update -> producerScope.launch { purchaseService.onPurchasesUpdated(update) } },
         onConnected = { purchaseService.recover() },
         canMutatePlay = {
-            purchaseSettings.handlingMode == PurchaseHandlingMode.NUXIE_MANAGED &&
-                purchaseSettings.delegate == null
+            purchaseSettings.snapshotCheckoutAuthority().isNuxieManaged
         },
     ).also { conn -> construction?.onFailure { conn.close() } }
 

@@ -1359,7 +1359,10 @@ object Nuxie {
 
     /** Current server-authoritative provider migration cutover state from `/v1/sync`, if any. */
     val migrationState: NuxieMigrationState?
-        get() = lifecycle.graph?.purchaseSettings?.migrationState
+        get() {
+            val activeCore = lifecycle.graph ?: return null
+            return activeCore.purchaseSettings.migrationStateFor(activeCore.identity.distinctId())
+        }
 
     /**
      * Convenience accessor for Experience routing canary gating (`true` when no migration

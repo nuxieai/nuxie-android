@@ -1356,22 +1356,28 @@ internal data class SyncPlanAnswer(
 internal object SyncMigrationDirectiveCodec {
     fun fromJsonOrNull(element: JsonElement?): NuxieMigrationState? {
         if (element == null || element is JsonNull) return null
-        val obj = element as? JsonObject ?: run {
-            NuxieLog.w("NuxieSync", "Ignoring malformed non-object migration directive payload")
-            return null
+        return runCatching {
+            val obj = element as? JsonObject ?: run {
+                NuxieLog.w("NuxieSync", "Ignoring malformed non-object migration directive payload")
+                return null
+            }
+            val phase = SyncJsonCodec.optionalString(obj, "phase")?.takeIf { it.isNotEmpty() } ?: return null
+            val percent = SyncJsonCodec.optionalInt(obj, "experience_canary_percent") ?: return null
+            val inCohort = SyncJsonCodec.optionalBoolean(obj, "experience_canary_in_cohort") ?: return null
+            val rawAuthority = runCatching {
+                SyncJsonCodec.optionalString(obj, "billing_authority")
+            }.getOrNull()
+            val authority = NuxieBillingAuthority.fromWireName(rawAuthority)
+            NuxieMigrationState(
+                phase = phase,
+                experienceCanaryPercent = percent,
+                isInExperienceCanaryCohort = inCohort,
+                billingAuthority = authority,
+            )
+        }.getOrElse { error ->
+            NuxieLog.w("NuxieSync", "Ignoring malformed migration directive payload: ${error.message}")
+            null
         }
-        val phase = SyncJsonCodec.optionalString(obj, "phase")?.takeIf { it.isNotEmpty() } ?: return null
-        val percent = SyncJsonCodec.optionalInt(obj, "experience_canary_percent") ?: return null
-        val inCohort = SyncJsonCodec.optionalBoolean(obj, "experience_canary_in_cohort") ?: return null
-        val authority = NuxieBillingAuthority.fromWireName(
-            SyncJsonCodec.optionalString(obj, "billing_authority"),
-        )
-        return NuxieMigrationState(
-            phase = phase,
-            experienceCanaryPercent = percent,
-            isInExperienceCanaryCohort = inCohort,
-            billingAuthority = authority,
-        )
     }
 
     fun toJsonObject(state: NuxieMigrationState): JsonObject = JsonObject(
@@ -1807,6 +1813,7 @@ internal data class SyncStateSnapshot(
     val assetBaseUrl: URL? = null,
     val platformRuntimeIdentifier: String? = null,
     val migration: NuxieMigrationState? = null,
+    val migrationDistinctId: String? = null,
     val isTombstoned: Boolean = false,
     val pendingRegionFactsReset: Boolean = false,
     val publishedETag: String? = null,
@@ -1926,6 +1933,9 @@ internal data class SyncStateSnapshot(
             }
             if (migration != null) {
                 put("migration", SyncMigrationDirectiveCodec.toJsonObject(migration))
+                if (migrationDistinctId != null) {
+                    put("migrationDistinctId", JsonPrimitive(migrationDistinctId))
+                }
             }
             put("isTombstoned", JsonPrimitive(isTombstoned))
             put("pendingRegionFactsReset", JsonPrimitive(pendingRegionFactsReset))
@@ -1944,6 +1954,12 @@ internal data class SyncStateSnapshot(
     companion object {
         fun fromJson(element: JsonElement): SyncStateSnapshot {
             val obj = SyncJsonCodec.requireObject(element, "syncStateSnapshot")
+            val parsedMigration = SyncMigrationDirectiveCodec.fromJsonOrNull(obj["migration"])
+            val parsedMigrationDistinctId = if (parsedMigration != null) {
+                runCatching { SyncJsonCodec.optionalString(obj, "migrationDistinctId") }.getOrNull()
+            } else {
+                null
+            }
             return SyncStateSnapshot(
                 installId = SyncJsonCodec.optionalString(obj, "installId")?.let(SyncUuid::parseOrNull),
                 distinctId = SyncJsonCodec.optionalString(obj, "distinctId"),
@@ -1968,7 +1984,8 @@ internal data class SyncStateSnapshot(
                 home = SyncJsonCodec.optionalString(obj, "home")?.let(SyncEndpoints::validatedOrigin),
                 assetBaseUrl = SyncJsonCodec.optionalString(obj, "assetBaseUrl")?.let(SyncEndpoints::validatedOrigin),
                 platformRuntimeIdentifier = SyncJsonCodec.optionalString(obj, "platformRuntimeIdentifier"),
-                migration = SyncMigrationDirectiveCodec.fromJsonOrNull(obj["migration"]),
+                migration = parsedMigration,
+                migrationDistinctId = parsedMigrationDistinctId,
                 isTombstoned = SyncJsonCodec.optionalBoolean(obj, "isTombstoned") ?: false,
                 pendingRegionFactsReset = SyncJsonCodec.optionalBoolean(obj, "pendingRegionFactsReset") ?: false,
                 publishedETag = SyncJsonCodec.optionalString(obj, "publishedETag"),

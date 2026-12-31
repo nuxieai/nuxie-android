@@ -56,18 +56,32 @@ data class NuxieMigrationState(
     val billingAuthority: NuxieBillingAuthority? = null,
 )
 
+internal data class CheckoutAuthoritySnapshot(
+    val delegate: NuxiePurchaseDelegate?,
+    val handlingMode: PurchaseHandlingMode,
+    val incumbentAuthorityBlocked: Boolean,
+) {
+    val isNuxieManaged: Boolean
+        get() = handlingMode == PurchaseHandlingMode.NUXIE_MANAGED &&
+            delegate == null &&
+            !incumbentAuthorityBlocked
+}
+
 internal class PurchaseSettings(
     delegate: NuxiePurchaseDelegate?,
     handlingMode: PurchaseHandlingMode,
     passiveStoreSync: Boolean = true,
     private val allowRemoteBillingAuthoritySwitch: Boolean = false,
     initialMigrationState: NuxieMigrationState? = null,
+    initialMigrationDistinctId: String? = null,
 ) {
     private val lock = Any()
     @Volatile private var configuredDelegate: NuxiePurchaseDelegate? = delegate
     @Volatile private var configuredHandlingMode: PurchaseHandlingMode = handlingMode
     @Volatile var passiveStoreSync: Boolean = passiveStoreSync
     @Volatile private var currentMigrationState: NuxieMigrationState? = initialMigrationState
+    @Volatile private var currentMigrationDistinctId: String? =
+        if (initialMigrationState == null) null else initialMigrationDistinctId
 
     private fun effectiveDelegateLocked(): NuxiePurchaseDelegate? {
         if (allowRemoteBillingAuthoritySwitch &&
@@ -91,6 +105,11 @@ internal class PurchaseSettings(
         }
     }
 
+    private fun isIncumbentAuthorityBlockedLocked(): Boolean =
+        allowRemoteBillingAuthoritySwitch &&
+            currentMigrationState?.billingAuthority == NuxieBillingAuthority.INCUMBENT &&
+            configuredDelegate == null
+
     var delegate: NuxiePurchaseDelegate?
         get() = synchronized(lock) { effectiveDelegateLocked() }
         set(value) {
@@ -103,20 +122,39 @@ internal class PurchaseSettings(
             synchronized(lock) { configuredHandlingMode = value }
         }
 
-    val migrationState: NuxieMigrationState?
-        get() = synchronized(lock) { currentMigrationState }
+    /** Captures effective delegate, handling mode, and incumbent block state atomically under one lock. */
+    fun snapshotCheckoutAuthority(): CheckoutAuthoritySnapshot = synchronized(lock) {
+        CheckoutAuthoritySnapshot(
+            delegate = effectiveDelegateLocked(),
+            handlingMode = effectiveHandlingModeLocked(),
+            incumbentAuthorityBlocked = isIncumbentAuthorityBlockedLocked(),
+        )
+    }
+
+    fun migrationStateFor(activeDistinctId: String): NuxieMigrationState? = synchronized(lock) {
+        val state = currentMigrationState ?: return null
+        val owner = currentMigrationDistinctId ?: return null
+        if (owner != activeDistinctId) return null
+        state
+    }
 
     /**
-     * Updates cached migration state and returns `true` iff effective checkout
-     * authority (effective delegate presence or [handlingMode]) changed.
+     * Updates cached migration state bound to [distinctId] and returns `true` iff effective
+     * checkout authority (effective delegate presence, [handlingMode], or incumbent-block state)
+     * changed.
      */
-    fun setMigrationState(state: NuxieMigrationState?): Boolean = synchronized(lock) {
+    fun setMigrationState(state: NuxieMigrationState?, distinctId: String? = null): Boolean = synchronized(lock) {
         val beforeHasDelegate = effectiveDelegateLocked() != null
         val beforeMode = effectiveHandlingModeLocked()
+        val beforeBlocked = isIncumbentAuthorityBlockedLocked()
         currentMigrationState = state
+        currentMigrationDistinctId = if (state == null) null else distinctId
         val afterHasDelegate = effectiveDelegateLocked() != null
         val afterMode = effectiveHandlingModeLocked()
-        beforeHasDelegate != afterHasDelegate || beforeMode != afterMode
+        val afterBlocked = isIncumbentAuthorityBlockedLocked()
+        beforeHasDelegate != afterHasDelegate ||
+            beforeMode != afterMode ||
+            beforeBlocked != afterBlocked
     }
 }
 
@@ -307,7 +345,7 @@ internal class PurchaseService(
      * `settings.passiveStoreSync`.
      */
     private val shouldObserveStorePassively: Boolean
-        get() = if (settings.handlingMode == PurchaseHandlingMode.NUXIE_MANAGED && settings.delegate == null) {
+        get() = if (settings.snapshotCheckoutAuthority().isNuxieManaged) {
             true
         } else {
             settings.passiveStoreSync
@@ -318,14 +356,17 @@ internal class PurchaseService(
      * in `APP_MANAGED` mode or when a host [NuxiePurchaseDelegate] owns Google Play checkout.
      */
     private val shouldManagePlayCompletion: Boolean
-        get() = settings.handlingMode == PurchaseHandlingMode.NUXIE_MANAGED && settings.delegate == null
+        get() = settings.snapshotCheckoutAuthority().isNuxieManaged
 
     /**
      * Pending native checkout bindings apply whenever Nuxie ran native Play checkout
      * (both `NUXIE_MANAGED` and `APP_MANAGED` without a host delegate), never for delegate checkouts.
      */
     private val shouldMatchPendingNativeBinding: Boolean
-        get() = settings.delegate == null
+        get() {
+            val authority = settings.snapshotCheckoutAuthority()
+            return authority.delegate == null && !authority.incumbentAuthorityBlocked
+        }
 
     fun handlePurchaseSettingsChanged(runRecovery: Boolean = true) {
         if (checkoutIntakeClosed || testStore != null) return
@@ -487,8 +528,10 @@ internal class PurchaseService(
             return response.result
         }
 
-        // 2. Host-provided NuxiePurchaseDelegate (RevenueCat, Superwall, Adapty, custom).
-        val delegate = settings.delegate
+        // 2. Capture effective checkout authority atomically so a mid-checkout remote
+        //    rollback cannot split delegate admission from native completion mode.
+        val checkoutAuthority = settings.snapshotCheckoutAuthority()
+        val delegate = checkoutAuthority.delegate
         if (delegate != null) {
             val result = try {
                 withContext(ioDispatcher) { delegate.purchase(product) }
@@ -502,6 +545,13 @@ internal class PurchaseService(
                 schedulePassiveActivePurchasesSync(owner, customerKind(owner), installId)
             }
             return result
+        }
+        if (checkoutAuthority.incumbentAuthorityBlocked) {
+            val blocked = IllegalStateException(
+                "Remote billing authority is set to incumbent, but no NuxiePurchaseDelegate is configured.",
+            )
+            emitPurchaseFailed(product, owner, blocked, testStore = false)
+            return PurchaseResult.Failed(blocked)
         }
 
         // 3. Native Google Play Billing checkout (single-checkout admission guard).
@@ -538,7 +588,7 @@ internal class PurchaseService(
 
             val priorTokens = collectActiveTokens(product.productType)
             val obfuscatedAccountId = obfuscatedAccountId(owner)
-            val nuxieManaged = settings.handlingMode == PurchaseHandlingMode.NUXIE_MANAGED
+            val nuxieManaged = checkoutAuthority.isNuxieManaged
             val deferred = CompletableDeferred<PurchaseResult>()
             val flight = InFlightPurchase(
                 result = deferred,
@@ -708,8 +758,9 @@ internal class PurchaseService(
             return response.result
         }
 
-        // 2. Host-provided purchase delegate
-        val delegate = settings.delegate
+        // 2. Host-provided purchase delegate (captured atomically with remote billing authority)
+        val restoreAuthority = settings.snapshotCheckoutAuthority()
+        val delegate = restoreAuthority.delegate
         if (delegate != null) {
             onDelegated()
             val result = try {
@@ -747,6 +798,17 @@ internal class PurchaseService(
                 )
             }
             return result
+        }
+        if (restoreAuthority.incumbentAuthorityBlocked) {
+            val blocked = IllegalStateException(
+                "Remote billing authority is set to incumbent, but no NuxiePurchaseDelegate is configured.",
+            )
+            emit(
+                SystemEventNames.RESTORE_FAILED,
+                mapOf("error" to (blocked.message ?: "incumbent_billing_authority_unavailable")),
+                owner,
+            )
+            return RestoreResult.Failed(blocked)
         }
 
         // 3. Native Google Play restore

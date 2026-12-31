@@ -2386,6 +2386,7 @@ public final class ai/nuxie/sdk/Nuxie {
 	public final fun getFeatures ()Lai/nuxie/sdk/features/FeatureInfo;
 	public final fun getIdentityProof ()Ljava/lang/String;
 	public final fun getListener ()Lai/nuxie/sdk/NuxieListener;
+	public final fun getMigrationState ()Lai/nuxie/sdk/billing/NuxieMigrationState;
 	public final fun getPreviewSessionState ()Lkotlinx/coroutines/flow/StateFlow;
 	public final fun getPublicCustomRecords ()Ljava/util/List;
 	public final fun getPublicCustomRecords (Lai/nuxie/sdk/customdata/SdkCustomDataFilter;)Ljava/util/List;
@@ -2424,6 +2425,7 @@ public final class ai/nuxie/sdk/Nuxie {
 	public static synthetic fun identify$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;Ljava/util/Map;Ljava/util/Map;ILjava/lang/Object;)V
 	public static synthetic fun identify$default (Lai/nuxie/sdk/Nuxie;Ljava/lang/String;Ljava/util/Map;Ljava/util/Map;Ljava/lang/String;ILjava/lang/Object;)V
 	public final fun isIdentified ()Z
+	public final fun isInMigrationCanaryCohort ()Z
 	public final fun isSetup ()Z
 	public final fun navigate (Landroid/net/Uri;)Z
 	public final fun navigate (Ljava/lang/String;)Z
@@ -2460,6 +2462,7 @@ public final class ai/nuxie/sdk/Nuxie {
 
 public final class ai/nuxie/sdk/NuxieConfiguration {
 	public fun <init> (Ljava/lang/String;)V
+	public final fun getAllowRemoteBillingAuthoritySwitch ()Z
 	public final fun getApiKey ()Ljava/lang/String;
 	public final fun getEnvironment ()Lai/nuxie/sdk/NuxieEnvironment;
 	public final fun getExperiencesEnabled ()Z
@@ -2475,6 +2478,7 @@ public final class ai/nuxie/sdk/NuxieConfiguration {
 	public final fun getRedactSensitiveData ()Z
 	public final fun getTestStoreEnabled ()Z
 	public final fun getTestingOverrides ()Lai/nuxie/sdk/NuxieTestingOverrides;
+	public final fun setAllowRemoteBillingAuthoritySwitch (Z)V
 	public final fun setEnvironment (Lai/nuxie/sdk/NuxieEnvironment;)V
 	public final fun setExperiencesEnabled (Z)V
 	public final fun setHapticAdapter (Lai/nuxie/nux/NuxHapticAdapter;)V
@@ -2559,6 +2563,38 @@ public final class ai/nuxie/sdk/NuxieTestingOverrides {
 	public final fun setCustomStoragePath (Ljava/io/File;)V
 	public final fun setSuppressBackgroundWork (Z)V
 	public final fun setWebApiEndpoint (Ljava/net/URL;)V
+}
+
+public final class ai/nuxie/sdk/billing/NuxieBillingAuthority : java/lang/Enum {
+	public static final field Companion Lai/nuxie/sdk/billing/NuxieBillingAuthority$Companion;
+	public static final field INCUMBENT Lai/nuxie/sdk/billing/NuxieBillingAuthority;
+	public static final field NUXIE Lai/nuxie/sdk/billing/NuxieBillingAuthority;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getWireName ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lai/nuxie/sdk/billing/NuxieBillingAuthority;
+	public static fun values ()[Lai/nuxie/sdk/billing/NuxieBillingAuthority;
+}
+
+public final class ai/nuxie/sdk/billing/NuxieBillingAuthority$Companion {
+	public final fun fromWireName (Ljava/lang/String;)Lai/nuxie/sdk/billing/NuxieBillingAuthority;
+}
+
+public final class ai/nuxie/sdk/billing/NuxieMigrationState {
+	public fun <init> (Ljava/lang/String;IZLai/nuxie/sdk/billing/NuxieBillingAuthority;)V
+	public synthetic fun <init> (Ljava/lang/String;IZLai/nuxie/sdk/billing/NuxieBillingAuthority;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()I
+	public final fun component3 ()Z
+	public final fun component4 ()Lai/nuxie/sdk/billing/NuxieBillingAuthority;
+	public final fun copy (Ljava/lang/String;IZLai/nuxie/sdk/billing/NuxieBillingAuthority;)Lai/nuxie/sdk/billing/NuxieMigrationState;
+	public static synthetic fun copy$default (Lai/nuxie/sdk/billing/NuxieMigrationState;Ljava/lang/String;IZLai/nuxie/sdk/billing/NuxieBillingAuthority;ILjava/lang/Object;)Lai/nuxie/sdk/billing/NuxieMigrationState;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBillingAuthority ()Lai/nuxie/sdk/billing/NuxieBillingAuthority;
+	public final fun getExperienceCanaryPercent ()I
+	public final fun getPhase ()Ljava/lang/String;
+	public fun hashCode ()I
+	public final fun isInExperienceCanaryCohort ()Z
+	public fun toString ()Ljava/lang/String;
 }
 
 public abstract interface class ai/nuxie/sdk/billing/NuxiePurchaseDelegate {

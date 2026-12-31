@@ -105,7 +105,7 @@ internal class SyncCoordinator(
     private val onPreviewCommandMetadata: ((SyncPreviewCommandMetadata) -> Unit)? = null,
     private val onPreviewSessionEnded: ((PreviewSessionEndedReason, String?) -> Unit)? = null,
     private val onPlatformRuntimeIdentifier: ((String?) -> Unit)? = null,
-    private val onMigrationDirective: ((NuxieMigrationState?) -> Unit)? = null,
+    private val onMigrationDirective: ((NuxieMigrationState?, String?) -> Unit)? = null,
     private val identityProofProvider: (() -> Pair<String, String?>)? = null,
 ) {
     /** Default environment for `NuxPublication` manifests that omit `environment`. */
@@ -463,6 +463,10 @@ internal class SyncCoordinator(
                 promotedReconciliationMaxSeq = snapshot.promotedReconciliationMaxSeq
             }
             lastPublishedSnapshot = stamped
+            onMigrationDirective?.invoke(
+                if (stamped.isTombstoned) null else stamped.migration,
+                if (stamped.isTombstoned) null else stamped.migrationDistinctId,
+            )
             _state.value = stamped
             for (channel in subscribers.values) {
                 channel.trySend(stamped)
@@ -1200,7 +1204,6 @@ internal class SyncCoordinator(
             onPlatformRuntimeIdentifier?.invoke(
                 response.platformRuntimeIdentifier?.trim()?.takeIf { it.isNotEmpty() },
             )
-            onMigrationDirective?.invoke(response.migration)
             response.previewMetadata?.let { metadata ->
                 loop.previewMetadata = SyncPreviewCommandMetadata.merge(metadata, loop.previewMetadata)
                 synchronized(stateLock) {
