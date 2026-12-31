@@ -301,6 +301,7 @@ internal class NuxieStoreService(
             return NuxPurchaseStatus.FAILED
         }
         val ownershipEpoch = productCache?.currentOwnershipEpoch()
+        val ownershipWriteSeq = productCache?.currentOwnershipWriteSeq()
         var handledByDelegate = false
         val result = try {
             purchases.restorePurchases(
@@ -312,6 +313,7 @@ internal class NuxieStoreService(
                             productCache?.setOwnedIds(
                                 activeOwnedIds = ownedIds,
                                 expectedEpoch = ownershipEpoch,
+                                expectedWriteSeq = ownershipWriteSeq,
                             )
                         } else {
                             for (sku in ownedIds) {
