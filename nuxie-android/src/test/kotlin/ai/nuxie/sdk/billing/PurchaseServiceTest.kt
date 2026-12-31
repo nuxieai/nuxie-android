@@ -778,4 +778,96 @@ class PurchaseServiceTest {
             h.close()
         }
     }
+
+    @Test
+    fun passiveScanFailureIsContainedAndTemporaryDelegatePreservesNativeCompletionOwnership() = runBlocking {
+        // 1. Failing Play Billing query during post-delegate passive scan must never crash host app.
+        val throwingBilling = object : PlayBillingGateway {
+            override suspend fun launch(activity: Activity, request: CheckoutRequest): BillingResult =
+                newBillingResult(BillingClient.BillingResponseCode.OK)
+            override suspend fun queryActive(productType: String): ActivePurchasesResult =
+                throw BillingUnavailableException(BillingClient.BillingResponseCode.BILLING_UNAVAILABLE, "no play")
+            override suspend fun acknowledge(purchaseToken: String): BillingResult =
+                newBillingResult(BillingClient.BillingResponseCode.OK)
+            override suspend fun consume(purchaseToken: String): BillingResult =
+                newBillingResult(BillingClient.BillingResponseCode.OK)
+        }
+        val dir = tempDir("purchase-passive-fail-")
+        val store = SyncStore(File(dir, "sync.db"))
+        val api = NuxieSyncApi(
+            apiKey = "pk_test_purchase",
+            baseUrl = URL("https://device.nuxie.test"),
+            transport = HttpTransport { HttpTransport.Response(200, """{"accepted":1}""".encodeToByteArray()) },
+        )
+        val coordinator = SyncCoordinator(store = store, api = api)
+        val uncaught = CopyOnWriteArrayList<Throwable>()
+        val scope = CoroutineScope(
+            SupervisorJob() + Dispatchers.Default + kotlinx.coroutines.CoroutineExceptionHandler { _, t -> uncaught += t },
+        )
+        val delegate = object : NuxiePurchaseDelegate {
+            override suspend fun purchase(product: StoreProduct): PurchaseResult = PurchaseResult.Purchased
+            override suspend fun restorePurchases(): RestoreResult = RestoreResult.Restored
+        }
+        val service = PurchaseService(
+            billing = throwingBilling,
+            evidenceStore = InMemoryPurchaseEvidenceStore(),
+            synchronizer = SyncPurchaseSynchronizer(coordinator),
+            distinctId = { store.installStateSync().currentDistinctId },
+            customerKind = { CustomerKind.ANONYMOUS },
+            installIdProvider = { store.installStateSync().installId },
+            settings = PurchaseSettings(
+                delegate = delegate,
+                handlingMode = PurchaseHandlingMode.APP_MANAGED,
+                passiveStoreSync = true,
+            ),
+            scope = scope,
+            purchaseStorageScope = "test-scope",
+        )
+        val activity = Robolectric.buildActivity(Activity::class.java).get()
+        try {
+            assertEquals(PurchaseResult.Purchased, service.purchase(activity, testProduct()))
+            service.awaitPendingPassiveSyncsForTesting()
+            assertTrue("Passive scan failure must be contained, not uncaught: $uncaught", uncaught.isEmpty())
+        } finally {
+            service.stopCheckoutIntake()
+            scope.cancel()
+            store.close()
+        }
+
+        // 2. Temporarily installing a delegate suppresses acknowledgement without erasing nuxieManaged=true;
+        // removing the delegate allows subsequent recovery to finish acknowledging the native purchase.
+        val h = createHarness(handlingMode = PurchaseHandlingMode.NUXIE_MANAGED, delegate = null, passiveStoreSync = true)
+        try {
+            h.billing.acknowledgeResponse = newBillingResult(BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE)
+            val owner = h.store.installStateSync().currentDistinctId
+            val purchaseDeferred = async { h.service.purchase(activity, testProduct()) }
+            withTimeout(3_000) { while (h.billing.launched.isEmpty()) delay(10) }
+            h.service.onPurchasesUpdated(
+                PurchaseUpdate(
+                    billingResult(BillingClient.BillingResponseCode.OK),
+                    listOf(playPurchase(token = "tok-native-keep", productId = "play-pro", obfuscatedAccountId = playAccountId(owner))),
+                ),
+            )
+            assertEquals(PurchaseResult.Purchased, withTimeout(3_000) { purchaseDeferred.await() })
+            assertEquals(true, h.evidenceStore.load().getValue("tok-native-keep").nuxieManaged)
+
+            // Temporarily install delegate + recover -> must NOT acknowledge AND must preserve nuxieManaged=true.
+            h.billing.acknowledgeResponse = newBillingResult(BillingClient.BillingResponseCode.OK)
+            h.billing.acknowledgedTokens.clear()
+            h.billing.activeSubs = ActivePurchasesResult.Success(
+                listOf(playPurchase(token = "tok-native-keep", productId = "play-pro", obfuscatedAccountId = playAccountId(owner))),
+            )
+            h.settings.delegate = delegate
+            h.service.recover()
+            assertTrue("Delegate active must suppress acknowledge", h.billing.acknowledgedTokens.isEmpty())
+            assertEquals(true, h.evidenceStore.load().getValue("tok-native-keep").nuxieManaged)
+
+            // Removing delegate lets recovery finish acknowledging the original native purchase.
+            h.settings.delegate = null
+            h.service.recover()
+            assertTrue("Original native purchase must acknowledge after delegate removal", h.billing.acknowledgedTokens.contains("tok-native-keep"))
+        } finally {
+            h.close()
+        }
+    }
 }

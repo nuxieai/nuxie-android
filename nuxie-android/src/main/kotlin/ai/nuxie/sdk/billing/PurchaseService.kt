@@ -271,19 +271,24 @@ internal class PurchaseService(
         owner: String,
         ownerKind: CustomerKind,
         installId: UUID?,
+        onOwnedIdsObserved: ((Set<String>, Boolean) -> Unit)? = null,
     ) {
         if (checkoutIntakeClosed || testStore != null) return
         if (previewPurchaseHandler?.isInPreviewMode() == true) return
         if (!shouldObserveStorePassively) return
         val jobId = UUID.randomUUID()
-        val job = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
-                syncPassiveActivePurchases(owner, ownerKind, installId)
-            } finally {
-                passiveSyncJobs.remove(jobId)
+                syncPassiveActivePurchases(owner, ownerKind, installId, onOwnedIdsObserved)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                Log.w("NuxieBilling", "Passive Play purchase sync failed", error)
             }
         }
         passiveSyncJobs[jobId] = job
+        job.invokeOnCompletion { passiveSyncJobs.remove(jobId, job) }
+        job.start()
     }
 
     private fun cancelPassiveSyncJobs() {
@@ -541,7 +546,11 @@ internal class PurchaseService(
 
     // MARK: - Restore Purchases
 
-    suspend fun restorePurchases(expectedOwnerDistinctId: String? = null): RestoreResult {
+    suspend fun restorePurchases(
+        expectedOwnerDistinctId: String? = null,
+        onDelegated: () -> Unit = {},
+        onPassiveOwnedIdsObserved: ((Set<String>, Boolean) -> Unit)? = null,
+    ): RestoreResult {
         if (checkoutIntakeClosed) {
             return RestoreResult.Failed(IllegalStateException("Nuxie SDK is shutting down."))
         }
@@ -618,6 +627,7 @@ internal class PurchaseService(
         // 2. Host-provided purchase delegate
         val delegate = settings.delegate
         if (delegate != null) {
+            onDelegated()
             val result = try {
                 withContext(ioDispatcher) { delegate.restorePurchases() }
             } catch (cancelled: CancellationException) {
@@ -633,7 +643,12 @@ internal class PurchaseService(
                         owner,
                     )
                     if (settings.passiveStoreSync) {
-                        schedulePassiveActivePurchasesSync(owner, ownerKind, installId)
+                        schedulePassiveActivePurchasesSync(
+                            owner = owner,
+                            ownerKind = ownerKind,
+                            installId = installId,
+                            onOwnedIdsObserved = onPassiveOwnedIdsObserved,
+                        )
                     }
                 }
                 RestoreResult.NoPurchases -> emit(
@@ -725,7 +740,6 @@ internal class PurchaseService(
 
     suspend fun onPurchasesUpdated(update: PurchaseUpdate) {
         if (testStore != null || previewPurchaseHandler?.isInPreviewMode() == true) return
-        if (inFlight.isEmpty() && !shouldObserveStorePassively) return
         val result = update.billingResult
         when (result.responseCode) {
             BillingClient.BillingResponseCode.OK -> {
@@ -784,20 +798,24 @@ internal class PurchaseService(
      */
     suspend fun recover() {
         if (testStore != null || checkoutIntakeClosed || previewPurchaseHandler?.isInPreviewMode() == true) return
-        if (shouldObserveStorePassively) {
+        val observePassively = shouldObserveStorePassively
+        val hasAwaitingNativeBinding = !observePassively &&
+            shouldMatchPendingNativeBinding &&
+            readBindings().any { it.awaitingCheckout }
+        if (observePassively || hasAwaitingNativeBinding) {
             val startedWithDelegate = settings.delegate != null
             val query = queryAllActivePurchases()
             if (!query.bothFailed) {
                 for (active in query.purchases) {
-                    if (!shouldObserveStorePassively) break
-                    if (active.purchase.state == StoredPurchaseState.PURCHASED) {
-                        handleDeliveredPurchase(
-                            purchase = active.purchase,
-                            source = PurchaseOutcomeSource.STARTUP_RECOVERY,
-                            queriedProductType = active.productType,
-                            readOnlyPassive = startedWithDelegate,
-                        )
-                    }
+                    if (active.purchase.state != StoredPurchaseState.PURCHASED) continue
+                    val allowPassive = shouldObserveStorePassively
+                    if (!allowPassive && !shouldMatchPendingNativeBinding) break
+                    handleDeliveredPurchase(
+                        purchase = active.purchase,
+                        source = PurchaseOutcomeSource.STARTUP_RECOVERY,
+                        queriedProductType = active.productType,
+                        readOnlyPassive = startedWithDelegate,
+                    )
                 }
             }
         }
@@ -815,13 +833,27 @@ internal class PurchaseService(
         owner: String,
         ownerKind: CustomerKind,
         installId: UUID?,
+        onOwnedIdsObserved: ((Set<String>, Boolean) -> Unit)? = null,
     ) {
         if (testStore != null || checkoutIntakeClosed || previewPurchaseHandler?.isInPreviewMode() == true) return
         if (!shouldObserveStorePassively) return
+        if (distinctId() != owner || installIdProvider() != installId) return
         val query = queryAllActivePurchases()
         if (query.bothFailed) return
+        if (!shouldObserveStorePassively) return
+        if (distinctId() != owner || installIdProvider() != installId) return
+
+        val ownedIds = LinkedHashSet<String>()
+        for (active in query.purchases) {
+            if (active.purchase.state == StoredPurchaseState.PURCHASED) {
+                ownedIds.addAll(active.purchase.products)
+            }
+        }
+        onOwnedIdsObserved?.invoke(ownedIds, !query.hadFailure)
+
         for (active in query.purchases) {
             if (!shouldObserveStorePassively) break
+            if (distinctId() != owner || installIdProvider() != installId) break
             if (active.purchase.state != StoredPurchaseState.PURCHASED) continue
             val mapping = findProductMapping(active.purchase)
             if (!verifySignatureIfConfigured(active.purchase, product = null, binding = null, mapping = mapping)) {
@@ -867,6 +899,12 @@ internal class PurchaseService(
             findMatchingBinding(purchase)
         } else {
             null
+        }
+        // Apply passiveStoreSync opt-out per individual delivery: never drop an active
+        // native flight or awaiting deferred native checkout binding, while dropping unrelated
+        // passive purchases whenever passive observation is disabled.
+        if (matchedFlight == null && matchedBinding == null && !shouldObserveStorePassively) {
+            return
         }
 
         if (purchase.state == StoredPurchaseState.PENDING) {
@@ -1048,13 +1086,18 @@ internal class PurchaseService(
             null
         }
         val product = matchedFlight?.product ?: explicitProduct
-        val nuxieManaged = if (readOnlyPassive || !shouldManagePlayCompletion) {
+        // Preserve existing native completion ownership so temporarily installing a delegate
+        // never permanently strands an unfinished NUXIE_MANAGED purchase; completion execution
+        // itself remains strictly gated by `shouldManagePlayCompletion`.
+        val nuxieManaged = if (existing != null) {
+            existing.nuxieManaged
+        } else if (readOnlyPassive || !shouldManagePlayCompletion) {
             false
         } else {
             matchedFlight?.nuxieManaged
                 ?: matchedBinding?.nuxieManaged
                 ?: explicitNuxieManaged
-                ?: (existing?.nuxieManaged ?: true)
+                ?: true
         }
         val consumable = product?.consumable
             ?: matchedBinding?.consumable
@@ -1245,7 +1288,7 @@ internal class PurchaseService(
                                 }
                                 saveEntry(settled)
                                 updateReconcilingStateLocked()
-                                settled.needsManagedCompletion
+                                settled.needsManagedCompletion && shouldManagePlayCompletion
                             }
                         } else {
                             // Outbox is unavailable: leave Play transaction unfinished for recovery.
@@ -1352,7 +1395,7 @@ internal class PurchaseService(
         if (!claimed) return
         try {
             val entry = readEntries()[purchaseToken] ?: return
-            if (!entry.synced || !entry.needsManagedCompletion) return
+            if (!shouldManagePlayCompletion || !entry.synced || !entry.needsManagedCompletion) return
 
             val completed = if (entry.consumable) {
                 val result = billing.consume(purchaseToken)

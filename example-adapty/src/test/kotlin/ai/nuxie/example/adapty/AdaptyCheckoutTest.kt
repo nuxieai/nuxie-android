@@ -14,6 +14,7 @@ import com.adapty.models.AdaptyPurchaseResult
 import com.adapty.utils.AdaptyResult
 import com.adapty.utils.ImmutableMap
 import com.android.billingclient.api.BillingClient
+import com.android.billingclient.api.ProductDetails
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -67,18 +68,28 @@ class AdaptyCheckoutTest {
     assertThrows(IllegalStateException::class.java) {
       selectAdaptyPaywallProduct("play-pro", "annual", "launch", listOf(expected, expected))
     }
+    assertThrows(IllegalStateException::class.java) {
+      selectAdaptyPaywallProduct("play-rental", null, null, emptyList(), purchaseOptionId = "rent-7d")
+    }
   }
 
   @Test
   fun purchaseAndRestoreOutcomesMapCleanly() = runTest {
     val activity = Robolectric.buildActivity(Activity::class.java).create().resume().get()
-    val adaptyProduct = mockAdaptyProduct(vendorId = "play-pro", basePlanId = "annual", offerId = null)
+    val rawDetails = rawSubDetails(priceAmountMicros = 9_990_000L, offerId = null, offerToken = "tok-annual")
+    val adaptyProduct = mockAdaptyProduct(
+      vendorId = "play-pro",
+      basePlanId = "annual",
+      offerId = null,
+      rawSubDetails = rawDetails,
+    )
     val storeProduct = mock(StoreProduct::class.java)
     `when`(storeProduct.productId).thenReturn("nuxie-pro")
     `when`(storeProduct.storeProductId).thenReturn("play-pro")
     `when`(storeProduct.basePlanId).thenReturn("annual")
     `when`(storeProduct.offerId).thenReturn(null)
     `when`(storeProduct.isOfferPersonalized).thenReturn(false)
+    `when`(storeProduct.rawProduct).thenReturn(rawDetails)
 
     val profileActive = mock(AdaptyProfile::class.java)
     val activeLevel = mock(AdaptyProfile.AccessLevel::class.java)
@@ -144,9 +155,13 @@ class AdaptyCheckoutTest {
     vendorId: String,
     basePlanId: String?,
     offerId: String?,
+    rawSubDetails: ProductDetails? = null,
   ): AdaptyPaywallProduct {
     val product = mock(AdaptyPaywallProduct::class.java)
     `when`(product.vendorProductId).thenReturn(vendorId)
+    if (rawSubDetails != null) {
+      `when`(product.productDetails).thenReturn(rawSubDetails)
+    }
     if (basePlanId != null) {
       val sub = mock(AdaptyProductSubscriptionDetails::class.java)
       `when`(sub.basePlanId).thenReturn(basePlanId)
@@ -156,5 +171,18 @@ class AdaptyCheckoutTest {
       `when`(product.subscriptionDetails).thenReturn(null)
     }
     return product
+  }
+
+  private fun rawSubDetails(
+    priceAmountMicros: Long = 9_990_000L,
+    offerId: String? = "launch",
+    offerToken: String = "token",
+  ): ProductDetails {
+    val constructor = ProductDetails::class.java.getDeclaredConstructor(String::class.java)
+    constructor.isAccessible = true
+    val offerIdJson = if (offerId != null) "\"offerId\":\"$offerId\"," else ""
+    return constructor.newInstance(
+      """{"productId":"play-pro","type":"subs","title":"Pro","name":"Pro","description":"Pro","subscriptionOfferDetails":[{"basePlanId":"annual",${offerIdJson}"offerIdToken":"$offerToken","pricingPhases":[{"billingPeriod":"P1Y","priceCurrencyCode":"EUR","formattedPrice":"€9.99","priceAmountMicros":$priceAmountMicros,"recurrenceMode":1,"billingCycleCount":0}]}]}""",
+    )
   }
 }
