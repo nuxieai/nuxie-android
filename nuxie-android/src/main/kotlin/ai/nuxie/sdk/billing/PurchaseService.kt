@@ -1540,6 +1540,10 @@ internal class PurchaseService(
         )
         val job = scope.launch {
             delay(delayMs)
+            // Detach from retry tracking once the delay elapses so a subsequent ownership
+            // transition does not cancel an already-submitted consumeAsync/acknowledgePurchase
+            // before its result can be persisted.
+            currentCoroutineContext()[Job]?.let { completionRetryJobs.remove(purchaseToken, it) }
             if (!checkoutIntakeClosed && !outboxOff) {
                 completeManagedPurchase(purchaseToken)
             }

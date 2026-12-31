@@ -311,13 +311,16 @@ internal class PlayBillingConnection(
     override suspend fun acknowledge(purchaseToken: String): BillingResult {
         val params = AcknowledgePurchaseParams.newBuilder().setPurchaseToken(purchaseToken).build()
         val billingClient = awaitClient()
-        if (!canMutatePlay()) {
-            return billingResult(
-                BillingClient.BillingResponseCode.DEVELOPER_ERROR,
-                "Play acknowledgement suppressed by current purchase ownership.",
-            )
-        }
         return awaitResponse<BillingResult> { complete ->
+            if (!canMutatePlay()) {
+                complete(
+                    billingResult(
+                        BillingClient.BillingResponseCode.DEVELOPER_ERROR,
+                        "Play acknowledgement suppressed by current purchase ownership.",
+                    ),
+                )
+                return@awaitResponse
+            }
             billingClient.acknowledgePurchase(params) { result ->
                 complete(result)
             }
@@ -327,13 +330,16 @@ internal class PlayBillingConnection(
     override suspend fun consume(purchaseToken: String): BillingResult {
         val params = ConsumeParams.newBuilder().setPurchaseToken(purchaseToken).build()
         val billingClient = awaitClient()
-        if (!canMutatePlay()) {
-            return billingResult(
-                BillingClient.BillingResponseCode.DEVELOPER_ERROR,
-                "Play consumption suppressed by current purchase ownership.",
-            )
-        }
         return awaitResponse<BillingResult> { complete ->
+            if (!canMutatePlay()) {
+                complete(
+                    billingResult(
+                        BillingClient.BillingResponseCode.DEVELOPER_ERROR,
+                        "Play consumption suppressed by current purchase ownership.",
+                    ),
+                )
+                return@awaitResponse
+            }
             billingClient.consumeAsync(params) { result, _ ->
                 complete(result)
             }
