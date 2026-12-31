@@ -164,6 +164,7 @@ object Nuxie {
                     featureInfo = featureInfoInstance,
                     purchaseDelegate = configuration.purchaseDelegate,
                     purchaseHandlingMode = configuration.purchaseHandlingMode,
+                    passiveStoreSync = configuration.passiveStoreSync,
                     testStoreEnabled = configuration.testStoreEnabled,
                     experiencesEnabled = configuration.experiencesEnabled,
                     hapticsEnabled = configuration.hapticsEnabled,
@@ -1320,6 +1321,9 @@ object Nuxie {
         val operation = lifecycle.admit() ?: throw IllegalStateException("Call Nuxie.setup first.")
         try {
             operation.graph.purchaseSettings.delegate = delegate
+            operation.graph.purchases.handlePurchaseSettingsChanged(
+                runRecovery = !operation.graph.suppressBackgroundWork,
+            )
         } finally {
             operation.finish()
         }
@@ -1330,6 +1334,22 @@ object Nuxie {
         val operation = lifecycle.admit() ?: throw IllegalStateException("Call Nuxie.setup first.")
         try {
             operation.graph.purchaseSettings.handlingMode = mode
+            operation.graph.purchases.handlePurchaseSettingsChanged(
+                runRecovery = !operation.graph.suppressBackgroundWork,
+            )
+        } finally {
+            operation.finish()
+        }
+    }
+
+    /** Update whether passive read-only Play Billing observation runs in `APP_MANAGED` / delegate mode. */
+    fun setPassiveStoreSync(enabled: Boolean) {
+        val operation = lifecycle.admit() ?: throw IllegalStateException("Call Nuxie.setup first.")
+        try {
+            operation.graph.purchaseSettings.passiveStoreSync = enabled
+            operation.graph.purchases.handlePurchaseSettingsChanged(
+                runRecovery = !operation.graph.suppressBackgroundWork,
+            )
         } finally {
             operation.finish()
         }

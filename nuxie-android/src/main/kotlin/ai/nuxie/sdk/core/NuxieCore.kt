@@ -139,6 +139,7 @@ internal class NuxieCore(
     val featureInfo: FeatureInfo = FeatureInfo(),
     purchaseDelegate: NuxiePurchaseDelegate? = null,
     purchaseHandlingMode: PurchaseHandlingMode = PurchaseHandlingMode.NUXIE_MANAGED,
+    passiveStoreSync: Boolean = true,
     val testStoreEnabled: Boolean = false,
     val experiencesEnabled: Boolean = true,
     val hapticsEnabled: Boolean = true,
@@ -406,7 +407,11 @@ internal class NuxieCore(
 
     val contextBuilder: NuxieContextBuilder = NuxieContextBuilder(appContext, environment, logLevel, identity)
 
-    val purchaseSettings: PurchaseSettings = PurchaseSettings(purchaseDelegate, purchaseHandlingMode)
+    val purchaseSettings: PurchaseSettings = PurchaseSettings(
+        delegate = purchaseDelegate,
+        handlingMode = purchaseHandlingMode,
+        passiveStoreSync = passiveStoreSync,
+    )
 
     private val purchaseEvidenceStore: PurchaseEvidenceStore = overrides.purchaseEvidenceStore
         ?: FilePurchaseEvidenceStore(

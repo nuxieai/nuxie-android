@@ -45,6 +45,7 @@ apiValidation {
   ignoredProjects.add("example-app")
   ignoredProjects.add("example-revenuecat")
   ignoredProjects.add("example-superwall")
+  ignoredProjects.add("example-adapty")
   ignoredProjects.add("nuxie-lint")
 }
 
@@ -72,7 +73,7 @@ val verifyProviderBoundary = tasks.register("verifyProviderBoundary") {
         .resolvedConfiguration.resolvedArtifacts
       val leaked = resolved.filter {
         val group = it.moduleVersion.id.group
-        group.startsWith("com.revenuecat") || group.startsWith("com.superwall")
+        group.startsWith("com.revenuecat") || group.startsWith("com.superwall") || group.startsWith("io.adapty")
       }
       check(leaked.isEmpty()) { "Purchase providers belong only in examples: ${leaked.map { it.moduleVersion.id }}" }
       val leakedCompose = resolved.filter {
@@ -86,6 +87,7 @@ val verifyProviderBoundary = tasks.register("verifyProviderBoundary") {
 project(":nuxie-android").tasks.matching { it.name == "lint" }.configureEach {
   dependsOn(verifyProviderBoundary, ":example-revenuecat:test", ":example-revenuecat:lint")
   dependsOn(":example-superwall:test", ":example-superwall:lint")
+  dependsOn(":example-adapty:test", ":example-adapty:lint")
   dependsOn(":example-app:testDebugUnitTest")
 }
 

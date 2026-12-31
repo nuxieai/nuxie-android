@@ -94,6 +94,11 @@ in that guide. Provider dependencies are checked to remain outside the SDK.
 The [Superwall adapter example](example-superwall/README.md) similarly compiles
 against a pinned provider and validates exact selection, with an explicit
 personalized-price limitation.
+The [Adapty adapter example](example-adapty/README.md) bridges checkout and
+restore to Adapty (`io.adapty:android-sdk`). All three adapters provide a
+`configure(configuration, passiveStoreSync = true)` helper that installs
+`PurchaseHandlingMode.APP_MANAGED` with strictly read-only passive Google Play
+token sync enabled by default (and an opt-out toggle).
 
 ## Host JVM render harness
 

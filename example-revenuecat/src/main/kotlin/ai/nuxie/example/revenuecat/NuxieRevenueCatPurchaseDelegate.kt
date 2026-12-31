@@ -1,6 +1,8 @@
 package ai.nuxie.example.revenuecat
 
+import ai.nuxie.sdk.NuxieConfiguration
 import ai.nuxie.sdk.billing.NuxiePurchaseDelegate
+import ai.nuxie.sdk.billing.PurchaseHandlingMode
 import ai.nuxie.sdk.billing.PurchaseResult
 import ai.nuxie.sdk.billing.RestoreResult
 import ai.nuxie.sdk.billing.StoreProduct
@@ -30,6 +32,19 @@ class NuxieRevenueCatPurchaseDelegate(
   private val configureReplacement: (StoreProduct, PurchaseParams.Builder) -> Unit = { _, _ -> },
   private val expectedCustomerId: String? = null,
 ) : NuxiePurchaseDelegate {
+  /**
+   * Configures [configuration] for RevenueCat coexistence:
+   * [PurchaseHandlingMode.APP_MANAGED] completion ownership, [passiveStoreSync] (default `true`,
+   * opt-out available), and `this` as [NuxieConfiguration.purchaseDelegate].
+   */
+  fun configure(
+    configuration: NuxieConfiguration,
+    passiveStoreSync: Boolean = true,
+  ) {
+    configuration.purchaseHandlingMode = PurchaseHandlingMode.APP_MANAGED
+    configuration.passiveStoreSync = passiveStoreSync
+    configuration.purchaseDelegate = this
+  }
   override suspend fun purchase(product: StoreProduct): PurchaseResult = withContext(Dispatchers.Main.immediate) {
     try {
       val owner = currentCustomer()
