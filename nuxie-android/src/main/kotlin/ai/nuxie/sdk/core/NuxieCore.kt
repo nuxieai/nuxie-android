@@ -426,6 +426,10 @@ internal class NuxieCore(
         scope = producerScope,
         onPurchasesUpdated = { update -> producerScope.launch { purchaseService.onPurchasesUpdated(update) } },
         onConnected = { purchaseService.recover() },
+        canMutatePlay = {
+            purchaseSettings.handlingMode == PurchaseHandlingMode.NUXIE_MANAGED &&
+                purchaseSettings.delegate == null
+        },
     ).also { conn -> construction?.onFailure { conn.close() } }
 
     internal val addressRouter: NuxMachineAddressRouter = NuxMachineAddressRouter()
