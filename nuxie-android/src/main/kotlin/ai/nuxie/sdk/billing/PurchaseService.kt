@@ -36,14 +36,88 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+/** Server-authoritative checkout owner during opt-in remote migration cutover (Decision D6). */
+enum class NuxieBillingAuthority(val wireName: String) {
+    INCUMBENT("incumbent"),
+    NUXIE("nuxie"),
+    ;
+
+    companion object {
+        fun fromWireName(raw: String?): NuxieBillingAuthority? =
+            entries.firstOrNull { it.wireName == raw }
+    }
+}
+
+/** Server-authoritative provider migration cutover state returned by `POST /v1/sync`. */
+data class NuxieMigrationState(
+    val phase: String,
+    val experienceCanaryPercent: Int,
+    val isInExperienceCanaryCohort: Boolean,
+    val billingAuthority: NuxieBillingAuthority? = null,
+)
+
 internal class PurchaseSettings(
     delegate: NuxiePurchaseDelegate?,
     handlingMode: PurchaseHandlingMode,
     passiveStoreSync: Boolean = true,
+    private val allowRemoteBillingAuthoritySwitch: Boolean = false,
+    initialMigrationState: NuxieMigrationState? = null,
 ) {
-    @Volatile var delegate: NuxiePurchaseDelegate? = delegate
-    @Volatile var handlingMode: PurchaseHandlingMode = handlingMode
+    private val lock = Any()
+    @Volatile private var configuredDelegate: NuxiePurchaseDelegate? = delegate
+    @Volatile private var configuredHandlingMode: PurchaseHandlingMode = handlingMode
     @Volatile var passiveStoreSync: Boolean = passiveStoreSync
+    @Volatile private var currentMigrationState: NuxieMigrationState? = initialMigrationState
+
+    private fun effectiveDelegateLocked(): NuxiePurchaseDelegate? {
+        if (allowRemoteBillingAuthoritySwitch &&
+            currentMigrationState?.billingAuthority == NuxieBillingAuthority.NUXIE
+        ) {
+            return null
+        }
+        return configuredDelegate
+    }
+
+    private fun effectiveHandlingModeLocked(): PurchaseHandlingMode {
+        val authority = if (allowRemoteBillingAuthoritySwitch) {
+            currentMigrationState?.billingAuthority
+        } else {
+            null
+        }
+        return when (authority) {
+            NuxieBillingAuthority.NUXIE -> PurchaseHandlingMode.NUXIE_MANAGED
+            NuxieBillingAuthority.INCUMBENT -> PurchaseHandlingMode.APP_MANAGED
+            null -> configuredHandlingMode
+        }
+    }
+
+    var delegate: NuxiePurchaseDelegate?
+        get() = synchronized(lock) { effectiveDelegateLocked() }
+        set(value) {
+            synchronized(lock) { configuredDelegate = value }
+        }
+
+    var handlingMode: PurchaseHandlingMode
+        get() = synchronized(lock) { effectiveHandlingModeLocked() }
+        set(value) {
+            synchronized(lock) { configuredHandlingMode = value }
+        }
+
+    val migrationState: NuxieMigrationState?
+        get() = synchronized(lock) { currentMigrationState }
+
+    /**
+     * Updates cached migration state and returns `true` iff effective checkout
+     * authority (effective delegate presence or [handlingMode]) changed.
+     */
+    fun setMigrationState(state: NuxieMigrationState?): Boolean = synchronized(lock) {
+        val beforeHasDelegate = effectiveDelegateLocked() != null
+        val beforeMode = effectiveHandlingModeLocked()
+        currentMigrationState = state
+        val afterHasDelegate = effectiveDelegateLocked() != null
+        val afterMode = effectiveHandlingModeLocked()
+        beforeHasDelegate != afterHasDelegate || beforeMode != afterMode
+    }
 }
 
 internal sealed interface PurchaseSyncOutcome {

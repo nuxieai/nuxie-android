@@ -41,6 +41,19 @@ class NuxieConfiguration(val apiKey: String) {
     var passiveStoreSync: Boolean = true
 
     /**
+     * Opt-in flag permitting server-driven checkout authority switching
+     * (`SyncResponse.migration.billing_authority`, Decision D6) for apps
+     * deploying observer-mode dual builds (default: `false`).
+     *
+     * When `false` (default), remote `billing_authority` directives are ignored
+     * and checkout authority follows [purchaseDelegate] / [purchaseHandlingMode].
+     * When `true`, receiving `billing_authority == "nuxie"` switches runtime
+     * checkout to native Google Play (`NUXIE_MANAGED`, bypassing [purchaseDelegate]),
+     * and receiving `"incumbent"` or `null` reverts immediately to `APP_MANAGED` + delegate.
+     */
+    var allowRemoteBillingAuthoritySwitch: Boolean = false
+
+    /**
      * Enables published Nux Experience execution when the native runtime is available (default: `true`).
      *
      * Set to `false` to disable Experience presentation and file downloads while continuing to use
