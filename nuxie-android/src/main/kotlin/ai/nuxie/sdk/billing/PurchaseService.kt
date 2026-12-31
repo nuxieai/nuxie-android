@@ -363,10 +363,7 @@ internal class PurchaseService(
      * (both `NUXIE_MANAGED` and `APP_MANAGED` without a host delegate), never for delegate checkouts.
      */
     private val shouldMatchPendingNativeBinding: Boolean
-        get() {
-            val authority = settings.snapshotCheckoutAuthority()
-            return authority.delegate == null && !authority.incumbentAuthorityBlocked
-        }
+        get() = settings.snapshotCheckoutAuthority().delegate == null
 
     fun handlePurchaseSettingsChanged(runRecovery: Boolean = true) {
         if (checkoutIntakeClosed || testStore != null) return
