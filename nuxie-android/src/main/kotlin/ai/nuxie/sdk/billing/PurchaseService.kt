@@ -217,6 +217,7 @@ internal class PurchaseService(
     private val sendingByAdmission = mutableMapOf<Pair<String, String>, CompletableDeferred<SendAnswer>>()
     private val sendRetryJobs = ConcurrentHashMap<String, Job>()
     private val completionRetryJobs = ConcurrentHashMap<String, Job>()
+    private val managedCompletionJobs = ConcurrentHashMap<String, Job>()
     private val passiveSyncJobs = ConcurrentHashMap<UUID, Job>()
     private val managedCompletionClaims = mutableSetOf<String>()
 
@@ -256,6 +257,9 @@ internal class PurchaseService(
     fun handlePurchaseSettingsChanged(runRecovery: Boolean = true) {
         if (checkoutIntakeClosed || testStore != null) return
         if (previewPurchaseHandler?.isInPreviewMode() == true) return
+        if (!shouldManagePlayCompletion) {
+            cancelManagedCompletionWork()
+        }
         if (!shouldObserveStorePassively) {
             cancelPassiveSyncJobs()
             return
@@ -265,6 +269,16 @@ internal class PurchaseService(
                 runCatching { recover() }
             }
         }
+    }
+
+    private fun cancelManagedCompletionWork() {
+        val retryJobs = completionRetryJobs.values.toList()
+        completionRetryJobs.clear()
+        retryJobs.forEach { it.cancel() }
+
+        val activeJobs = managedCompletionJobs.values.toList()
+        managedCompletionJobs.clear()
+        activeJobs.forEach { it.cancel() }
     }
 
     private fun schedulePassiveActivePurchasesSync(
@@ -331,6 +345,7 @@ internal class PurchaseService(
             it.result.complete(PurchaseResult.Failed(IllegalStateException("Nuxie SDK is shutting down.")))
         }
         cancelAllRetryJobs()
+        cancelManagedCompletionWork()
         cancelPassiveSyncJobs()
     }
 
@@ -868,7 +883,7 @@ internal class PurchaseService(
                 explicitInstallId = installId,
                 matchedFlight = null,
                 matchedBinding = null,
-                explicitNuxieManaged = false,
+                explicitNuxieManaged = null,
                 readOnlyPassive = true,
                 queriedProductType = active.productType,
             ) ?: continue
@@ -1086,19 +1101,14 @@ internal class PurchaseService(
             null
         }
         val product = matchedFlight?.product ?: explicitProduct
-        // Preserve existing native completion ownership so temporarily installing a delegate
-        // never permanently strands an unfinished NUXIE_MANAGED purchase; completion execution
-        // itself remains strictly gated by `shouldManagePlayCompletion`.
-        val nuxieManaged = if (existing != null) {
-            existing.nuxieManaged
-        } else if (readOnlyPassive || !shouldManagePlayCompletion) {
-            false
-        } else {
-            matchedFlight?.nuxieManaged
-                ?: matchedBinding?.nuxieManaged
-                ?: explicitNuxieManaged
-                ?: true
-        }
+        // Preserve native checkout/binding ownership over any earlier passive false flag,
+        // and preserve existing native ownership across temporary delegate coexistence;
+        // completion execution itself stays strictly gated by `shouldManagePlayCompletion`.
+        val nuxieManaged = matchedFlight?.nuxieManaged
+            ?: matchedBinding?.nuxieManaged
+            ?: explicitNuxieManaged
+            ?: existing?.nuxieManaged
+            ?: (!readOnlyPassive && shouldManagePlayCompletion)
         val consumable = product?.consumable
             ?: matchedBinding?.consumable
             ?: mapping?.consumable
@@ -1194,6 +1204,18 @@ internal class PurchaseService(
             backendSyncedAtMillis = existing?.backendSyncedAtMillis,
             checkoutId = matchedFlight?.checkoutId ?: matchedBinding?.checkoutId ?: existing?.checkoutId,
         )
+
+        // Revalidate passive scan authorization and customer/install scope AFTER all suspending
+        // evidence-store reads so a concurrent reset, identify, or opt-out cannot persist stale
+        // passive evidence for a departed customer/install.
+        if (readOnlyPassive) {
+            if (!shouldObserveStorePassively ||
+                distinctId() != explicitOwner ||
+                installIdProvider() != explicitInstallId
+            ) {
+                return@withLock null
+            }
+        }
 
         if (!outboxOff) {
             saveEntry(updated)
@@ -1393,48 +1415,59 @@ internal class PurchaseService(
         if (!shouldManagePlayCompletion) return
         val claimed = synchronized(sendingLock) { managedCompletionClaims.add(purchaseToken) }
         if (!claimed) return
-        try {
-            val entry = readEntries()[purchaseToken] ?: return
-            if (!shouldManagePlayCompletion || !entry.synced || !entry.needsManagedCompletion) return
+        val completionJob = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val entry = readEntries()[purchaseToken] ?: return@launch
+                if (!shouldManagePlayCompletion || !entry.synced || !entry.needsManagedCompletion) return@launch
 
-            val completed = if (entry.consumable) {
-                val result = billing.consume(purchaseToken)
-                if (result.responseCode == BillingClient.BillingResponseCode.OK) {
-                    processing.withLock {
-                        val current = readEntries()[purchaseToken] ?: entry
-                        if (!outboxOff) saveEntry(current.copy(consumed = true, acknowledged = true))
+                val completed = if (entry.consumable) {
+                    val result = billing.consume(purchaseToken)
+                    if (result.responseCode == BillingClient.BillingResponseCode.OK) {
+                        processing.withLock {
+                            val current = readEntries()[purchaseToken] ?: entry
+                            if (!outboxOff) saveEntry(current.copy(consumed = true, acknowledged = true))
+                        }
+                        true
+                    } else {
+                        false
                     }
-                    true
                 } else {
-                    false
-                }
-            } else {
-                val result = billing.acknowledge(purchaseToken)
-                if (result.responseCode == BillingClient.BillingResponseCode.OK) {
-                    processing.withLock {
-                        val current = readEntries()[purchaseToken] ?: entry
-                        if (!outboxOff) saveEntry(current.copy(acknowledged = true))
+                    val result = billing.acknowledge(purchaseToken)
+                    if (result.responseCode == BillingClient.BillingResponseCode.OK) {
+                        processing.withLock {
+                            val current = readEntries()[purchaseToken] ?: entry
+                            if (!outboxOff) saveEntry(current.copy(acknowledged = true))
+                        }
+                        true
+                    } else {
+                        false
                     }
-                    true
-                } else {
-                    false
                 }
-            }
 
-            if (completed) {
-                cancelOtherRetryJob(completionRetryJobs, purchaseToken)
-            } else {
-                val attempts = processing.withLock {
-                    val current = readEntries()[purchaseToken] ?: entry
-                    val nextAttempts = current.completionAttempts + 1
-                    if (!outboxOff) saveEntry(current.copy(completionAttempts = nextAttempts))
-                    nextAttempts
+                if (completed) {
+                    cancelOtherRetryJob(completionRetryJobs, purchaseToken)
+                } else if (shouldManagePlayCompletion) {
+                    val attempts = processing.withLock {
+                        val current = readEntries()[purchaseToken] ?: entry
+                        val nextAttempts = current.completionAttempts + 1
+                        if (!outboxOff) saveEntry(current.copy(completionAttempts = nextAttempts))
+                        nextAttempts
+                    }
+                    scheduleCompletionRetry(purchaseToken, attempts)
                 }
-                scheduleCompletionRetry(purchaseToken, attempts)
+            } finally {
+                synchronized(sendingLock) { managedCompletionClaims.remove(purchaseToken) }
             }
-        } finally {
-            synchronized(sendingLock) { managedCompletionClaims.remove(purchaseToken) }
         }
+        managedCompletionJobs[purchaseToken] = completionJob
+        completionJob.invokeOnCompletion { managedCompletionJobs.remove(purchaseToken, completionJob) }
+        if (!shouldManagePlayCompletion) {
+            completionJob.cancel()
+            synchronized(sendingLock) { managedCompletionClaims.remove(purchaseToken) }
+            return
+        }
+        completionJob.start()
+        completionJob.join()
     }
 
     private suspend fun completePendingManagedPurchases() {
