@@ -1,5 +1,6 @@
 package ai.nuxie.sdk.nux
 
+import ai.nuxie.sdk.runtime.NativeSemanticAction
 import ai.nuxie.sdk.runtime.NuxieIslandFrame
 import ai.nuxie.sdk.runtime.NuxiePlayerTextEdit
 import ai.nuxie.sdk.runtime.NuxieSceneObject
@@ -34,6 +35,8 @@ import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowInsetsAnimation
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityManager
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -50,6 +53,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import java.util.UUID
 import java.util.WeakHashMap
 import kotlin.math.abs
 import kotlin.math.cos
@@ -393,6 +397,17 @@ internal interface AndroidNuxSegmentCallbacks {
         onResult(onDrawnFieldOffsetAt(pageShown, field, worldX, worldY))
     }
     fun onIslandUnplaced(event: NuxMachineUnplacedIsland) {}
+    fun onSemanticAction(
+        shown: NuxMachineShown,
+        captureId: UUID,
+        nodeId: Long,
+        action: Int,
+    ) {}
+    fun onSemanticScrollRequests(
+        shown: NuxMachineShown,
+        requests: List<NuxMachineScrollRequest>,
+    ) {}
+    fun onSemanticsRequested(shown: NuxMachineShown) {}
 }
 
 /**
@@ -418,6 +433,10 @@ internal class AndroidNuxPageView(
     private val isInlineEmbedded: Boolean = false,
     onShimmerDrawn: (() -> Unit)? = null,
     private val onSafeInsetsChanged: () -> Unit = {},
+    private val onSemanticAction: (NuxMachineShown, UUID, Long, Int) -> Unit = { _, _, _, _ -> },
+    private val onSemanticScrollRequests: (NuxMachineShown, List<NuxMachineScrollRequest>) -> Unit = { _, _ -> },
+    private val onSemanticsRequested: (NuxMachineShown) -> Unit = {},
+    private val onRequestFrame: () -> Unit = {},
 ) : FrameLayout(context) {
 
     var presented: NuxMachinePresented = presented
@@ -441,6 +460,7 @@ internal class AndroidNuxPageView(
         set(value) {
             if (field == value) return
             field = value
+            syncContentAccessibilityVisibility()
             if (!value) {
                 val focused = islandsView.focusedIsland
                 if (focused != null) {
@@ -486,6 +506,34 @@ internal class AndroidNuxPageView(
     internal var onAccessibilityFocusChanged: ((Long, Boolean) -> Unit)? = null
     internal var onAccessibilityScroll: ((Long, Int) -> Boolean)? = null
 
+    private val accessibilityManager: AccessibilityManager? =
+        context.getSystemService(AccessibilityManager::class.java)
+    private var accessibilityListenerRegistered: Boolean = false
+    private var latestSemantics: NuxMachinePageSemantics? = null
+    private var semanticsRequestPending: Boolean = false
+    private var scrollRequestsInFlight: Boolean = false
+    private var lastPublishedNativeControls: Map<Long, View> = emptyMap()
+
+    internal val screenReaderScrollBridge: AndroidNuxScreenReaderScrollBridge =
+        AndroidNuxScreenReaderScrollBridge(
+            requestFrame = { onRequestFrame() },
+            onImmediateTap = { tap ->
+                onSemanticAction(shown, tap.captureId, tap.nodeId, NativeSemanticAction.TAP)
+            },
+        )
+
+    internal val accessibilityProvider: NuxMachineAccessibilityProvider?
+
+    private val accessibilityStateChangeListener =
+        AccessibilityManager.AccessibilityStateChangeListener { enabled ->
+            if (enabled && isPageAccessible) {
+                requestSemanticsIfNeeded(force = latestSemantics == null)
+            }
+        }
+
+    private val isPageAccessible: Boolean
+        get() = reachable && !isLoadingVisible && !isRecoveryVisible
+
     private var recoveryView: View? = null
     private val handler = Handler(Looper.getMainLooper())
     private var recoveryRunnable: Runnable? = null
@@ -528,6 +576,10 @@ internal class AndroidNuxPageView(
         isFocusable = true
         isFocusableInTouchMode = true
         descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
+        // Skip wrapper FrameLayouts in TalkBack while exposing surface virtual nodes & native islands.
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        contentContainer.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        islandsView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         if (contentView != null) {
             contentContainer.addView(
                 contentView,
@@ -540,7 +592,35 @@ internal class AndroidNuxPageView(
                     islandsView.tapped(pointerId, x, y, snapshot = snapshot)
                 }
                 contentView.onTap = { pointerId, x, y -> islandsView.tapped(pointerId, x, y) }
+                accessibilityProvider = NuxMachineAccessibilityProvider(
+                    host = contentView,
+                    isInteractive = { isPageAccessible && contentView.isShown && contentView.isEnabled },
+                    onClientQueried = { requestSemanticsIfNeeded(force = false) },
+                    onSemanticAction = { captureId, nodeId, action ->
+                        handleVirtualSemanticAction(captureId, nodeId, action)
+                    },
+                    onFocusChanged = { node, focused, capture ->
+                        screenReaderScrollBridge.onAccessibilityFocusChanged(node, focused, capture)
+                        flushPendingScrollInputs(capture)
+                    },
+                    onScrollAction = { action, node, capture ->
+                        val handled = screenReaderScrollBridge.performScrollAction(action, node, capture)
+                        if (handled) {
+                            flushPendingScrollInputs(capture)
+                        }
+                        handled
+                    },
+                    applyNativeDecorator = { view, decorator ->
+                        applyNativeAccessibilityDecorator(view, decorator)
+                    },
+                ).also { provider ->
+                    contentView.accessibilityProvider = provider
+                }
+            } else {
+                accessibilityProvider = null
             }
+        } else {
+            accessibilityProvider = null
         }
         contentContainer.addView(
             islandsView,
@@ -550,6 +630,7 @@ internal class AndroidNuxPageView(
         addView(loadingView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         installKeyboardInsetsHandling()
         applyAssets(initialAssets)
+        syncContentAccessibilityVisibility()
     }
 
     /** Returns the active [NuxMachineIslandField] for [islandId], if any. */
@@ -579,6 +660,180 @@ internal class AndroidNuxPageView(
             forwarded = frame.touchesForwarded,
         )
         (pageContentView as? AndroidNuxPageSurfaceView)?.released(frame.pointers)
+    }
+
+    /**
+     * Publishes one engine semantic snapshot into the virtual TalkBack hierarchy
+     * and advances [screenReaderScrollBridge] with any completed scroll outcomes.
+     */
+    fun applySemantics(semantics: NuxMachinePageSemantics) {
+        latestSemantics = semantics
+        semanticsRequestPending = false
+        scrollRequestsInFlight = false
+        if (!isPageAccessible) return
+        val provider = accessibilityProvider
+        val nativeControls = resolveNativeControls(semantics.islandNodeIds)
+        lastPublishedNativeControls = nativeControls
+        provider?.publish(
+            captureId = semantics.captureId,
+            tree = semantics.tree,
+            nativeControls = nativeControls,
+        )
+        val capture = provider?.currentCaptureForBridge
+            ?: NuxMachineSemanticCapture.fromTree(semantics.captureId, semantics.tree)
+        screenReaderScrollBridge.onFrameEnded(
+            hostView = this,
+            scrolled = semantics.scrolled,
+            settled = semantics.settled,
+            drawn = capture,
+        )
+        flushPendingScrollInputs(capture)
+        if (screenReaderScrollBridge.state().wantsFrames) {
+            onRequestFrame()
+        }
+    }
+
+    private fun handleVirtualSemanticAction(
+        captureId: UUID,
+        nodeId: Long,
+        action: Int,
+    ): Boolean {
+        val capture = accessibilityProvider?.currentCaptureForBridge
+        if (action == NativeSemanticAction.TAP && capture != null && capture.id == captureId) {
+            val captureNode = capture.nodes.firstOrNull { it.id == nodeId }
+            if (captureNode != null && captureNode.scrollRegion != null) {
+                val accepted = screenReaderScrollBridge.performActivate(captureNode, capture)
+                if (accepted) {
+                    flushPendingScrollInputs(capture)
+                }
+                return accepted
+            }
+        }
+        onSemanticAction(shown, captureId, nodeId, action)
+        return true
+    }
+
+    private fun handleNativeAccessibilityFocusChanged(nodeId: Long, focused: Boolean) {
+        val capture = accessibilityProvider?.currentCaptureForBridge ?: return
+        val node = capture.nodes.firstOrNull { it.id == nodeId }
+        screenReaderScrollBridge.onAccessibilityFocusChanged(node, focused, capture)
+        flushPendingScrollInputs(capture)
+    }
+
+    private fun handleNativeAccessibilityScroll(nodeId: Long, action: Int): Boolean {
+        val capture = accessibilityProvider?.currentCaptureForBridge ?: return false
+        val node = capture.nodes.firstOrNull { it.id == nodeId } ?: return false
+        val handled = screenReaderScrollBridge.performScrollAction(action, node, capture)
+        if (handled) {
+            flushPendingScrollInputs(capture)
+        }
+        return handled
+    }
+
+    private fun flushPendingScrollInputs(capture: NuxMachineSemanticCapture?) {
+        if (scrollRequestsInFlight || capture == null) return
+        val input = screenReaderScrollBridge.state().take(capture)
+        if (input.scrolls.isNotEmpty()) {
+            scrollRequestsInFlight = true
+            onSemanticScrollRequests(shown, input.scrolls)
+        }
+        val tap = input.tap
+        if (tap != null) {
+            onSemanticAction(shown, tap.captureId, tap.nodeId, NativeSemanticAction.TAP)
+        }
+    }
+
+    private fun resolveNativeControls(
+        islandNodeIds: Map<NuxMachineIslandId, Long>,
+    ): Map<Long, View> {
+        val resolved = LinkedHashMap<Long, View>()
+        for ((islandId, nodeId) in islandNodeIds) {
+            val view: View = fields[islandId]
+                ?: drawnFields[islandId]
+                ?: controls[islandId]?.second?.view
+                ?: continue
+            if (view.parent === islandsView || view.isAttachedToWindow) {
+                resolved[nodeId] = view
+            }
+        }
+        for (field in fields.values) {
+            val nodeId = field.semanticNodeId ?: continue
+            if (nodeId !in resolved && (field.parent === islandsView || field.isAttachedToWindow)) {
+                resolved[nodeId] = field
+            }
+        }
+        for (drawn in drawnFields.values) {
+            val nodeId = drawn.semanticNodeId ?: continue
+            if (nodeId !in resolved && (drawn.parent === islandsView || drawn.isAttachedToWindow)) {
+                resolved[nodeId] = drawn
+            }
+        }
+        for ((_, control) in controls.values) {
+            val nodeId = control.semanticNodeId ?: continue
+            val view = control.view
+            if (nodeId !in resolved && (view.parent === islandsView || view.isAttachedToWindow)) {
+                resolved[nodeId] = view
+            }
+        }
+        return resolved
+    }
+
+    private fun applyNativeAccessibilityDecorator(
+        view: View,
+        decorator: ((AccessibilityNodeInfo) -> Unit)?,
+    ) {
+        when (view) {
+            is NuxMachineIslandField -> view.accessibilityNodeDecorator = decorator
+            is NuxMachineDrawnField -> view.accessibilityNodeDecorator = decorator
+            is NuxMachinePlatformControlView -> view.accessibilityNodeDecorator = decorator
+        }
+    }
+
+    private fun requestSemanticsIfNeeded(force: Boolean) {
+        if (!isPageAccessible) return
+        if (!force && (semanticsRequestPending || latestSemantics != null)) return
+        semanticsRequestPending = true
+        onSemanticsRequested(shown)
+    }
+
+    private fun syncContentAccessibilityVisibility() {
+        val accessible = isPageAccessible
+        val target = if (accessible) {
+            View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        } else {
+            View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+        if (contentContainer.importantForAccessibility != target) {
+            contentContainer.importantForAccessibility = target
+        }
+        if (!accessible) {
+            scrollRequestsInFlight = false
+            screenReaderScrollBridge.detach()
+            lastPublishedNativeControls = emptyMap()
+            accessibilityProvider?.retire()
+            return
+        }
+        val cached = latestSemantics
+        if (cached != null) {
+            val provider = accessibilityProvider
+            if (provider != null && provider.currentCaptureId == null) {
+                val nativeControls = resolveNativeControls(cached.islandNodeIds)
+                lastPublishedNativeControls = nativeControls
+                provider.publish(
+                    captureId = cached.captureId,
+                    tree = cached.tree,
+                    nativeControls = nativeControls,
+                )
+                screenReaderScrollBridge.onFrameEnded(
+                    hostView = this,
+                    scrolled = cached.scrolled,
+                    settled = cached.settled,
+                    drawn = provider.currentCaptureForBridge,
+                )
+            }
+        } else if (accessibilityManager?.isEnabled == true) {
+            requestSemanticsIfNeeded(force = false)
+        }
     }
 
     /** Places, updates, or removes native platform controls and drawn-field overlays for one frame. */
@@ -877,6 +1132,19 @@ internal class AndroidNuxPageView(
         }
         updateKeyboardRise()
         payOwedFocus()
+        val cachedSemantics = latestSemantics
+        val provider = accessibilityProvider
+        if (isPageAccessible && cachedSemantics != null && provider != null && provider.currentCaptureId != null) {
+            val nativeControls = resolveNativeControls(cachedSemantics.islandNodeIds)
+            if (nativeControls != lastPublishedNativeControls) {
+                lastPublishedNativeControls = nativeControls
+                provider.publish(
+                    captureId = cachedSemantics.captureId,
+                    tree = cachedSemantics.tree,
+                    nativeControls = nativeControls,
+                )
+            }
+        }
     }
 
     private fun makePlatformControl(
@@ -900,9 +1168,14 @@ internal class AndroidNuxPageView(
         control.controlSceneObject = initialObject
         control.onAccessibilityFocusChanged = { nodeId, focused ->
             onAccessibilityFocusChanged?.invoke(nodeId, focused)
+            handleNativeAccessibilityFocusChanged(nodeId, focused)
         }
         control.onAccessibilityScroll = { nodeId, action ->
-            onAccessibilityScroll?.invoke(nodeId, action) == true
+            if (onAccessibilityScroll?.invoke(nodeId, action) == true) {
+                true
+            } else {
+                handleNativeAccessibilityScroll(nodeId, action)
+            }
         }
         return control
     }
@@ -944,9 +1217,14 @@ internal class AndroidNuxPageView(
         drawn.onEditingChanged = { began -> handleFieldEditingChanged(islandId, began) }
         drawn.onAccessibilityFocusChanged = { nodeId, focused ->
             onAccessibilityFocusChanged?.invoke(nodeId, focused)
+            handleNativeAccessibilityFocusChanged(nodeId, focused)
         }
         drawn.onAccessibilityScroll = { nodeId, action ->
-            onAccessibilityScroll?.invoke(nodeId, action) == true
+            if (onAccessibilityScroll?.invoke(nodeId, action) == true) {
+                true
+            } else {
+                handleNativeAccessibilityScroll(nodeId, action)
+            }
         }
         return drawn
     }
@@ -969,9 +1247,14 @@ internal class AndroidNuxPageView(
         field.onEditingChanged = { began -> handleFieldEditingChanged(islandId, began) }
         field.onAccessibilityFocusChanged = { nodeId, focused ->
             onAccessibilityFocusChanged?.invoke(nodeId, focused)
+            handleNativeAccessibilityFocusChanged(nodeId, focused)
         }
         field.onAccessibilityScroll = { nodeId, action ->
-            onAccessibilityScroll?.invoke(nodeId, action) == true
+            if (onAccessibilityScroll?.invoke(nodeId, action) == true) {
+                true
+            } else {
+                handleNativeAccessibilityScroll(nodeId, action)
+            }
         }
         return field
     }
@@ -1184,6 +1467,7 @@ internal class AndroidNuxPageView(
                 showRecovery(failed = true)
             }
         }
+        syncContentAccessibilityVisibility()
     }
 
     private fun scheduleRecoveryIfNeeded() {
@@ -1223,11 +1507,19 @@ internal class AndroidNuxPageView(
     }
 
     fun dispose() {
+        unregisterAccessibilityStateListener()
         waitingStartedUptimeMillis = null
         cancelRecoveryDelay()
         owedFocus = null
         focusedIslandId = null
         imeBottomInsetPx = 0
+        latestSemantics = null
+        semanticsRequestPending = false
+        scrollRequestsInFlight = false
+        lastPublishedNativeControls = emptyMap()
+        screenReaderScrollBridge.detach()
+        accessibilityProvider?.retire()
+        (pageContentView as? AndroidNuxPageSurfaceView)?.accessibilityProvider = null
         contentContainer.translationY = 0f
         islandsView.focusedIsland?.blurWithoutDispatch()
         for ((_, control) in controls.values) {
@@ -1299,11 +1591,13 @@ internal class AndroidNuxPageView(
         val overlay = buildRecoveryOverlay(context, pageBackgroundColor, failed, onRefresh, onExit)
         recoveryView = overlay
         addView(overlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        syncContentAccessibilityVisibility()
     }
 
     private fun removeRecovery() {
         recoveryView?.let { removeView(it) }
         recoveryView = null
+        syncContentAccessibilityVisibility()
     }
 
     private fun cancelRecoveryDelay() {
@@ -1311,12 +1605,32 @@ internal class AndroidNuxPageView(
         recoveryRunnable = null
     }
 
+    private fun registerAccessibilityStateListener() {
+        if (accessibilityListenerRegistered) return
+        val mgr = accessibilityManager ?: return
+        mgr.addAccessibilityStateChangeListener(accessibilityStateChangeListener)
+        accessibilityListenerRegistered = true
+    }
+
+    private fun unregisterAccessibilityStateListener() {
+        if (!accessibilityListenerRegistered) return
+        accessibilityListenerRegistered = false
+        accessibilityManager?.removeAccessibilityStateChangeListener(accessibilityStateChangeListener)
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        registerAccessibilityStateListener()
         scheduleRecoveryIfNeeded()
+        if (isPageAccessible && accessibilityManager?.isEnabled == true && latestSemantics == null) {
+            requestSemanticsIfNeeded(force = false)
+        }
     }
 
     override fun onDetachedFromWindow() {
+        unregisterAccessibilityStateListener()
+        scrollRequestsInFlight = false
+        screenReaderScrollBridge.detach()
         cancelRecoveryDelay()
         super.onDetachedFromWindow()
     }
@@ -3003,6 +3317,18 @@ internal class AndroidNuxSegmentHost(
             ) = presenter.resolveDrawnFieldOffsetAt(pageShown, field, worldX, worldY, onResult)
             override fun onIslandUnplaced(event: NuxMachineUnplacedIsland) =
                 presenter.onIslandUnplaced(event)
+            override fun onSemanticAction(
+                shown: NuxMachineShown,
+                captureId: UUID,
+                nodeId: Long,
+                action: Int,
+            ) = presenter.onSemanticAction(shown, captureId, nodeId, action)
+            override fun onSemanticScrollRequests(
+                shown: NuxMachineShown,
+                requests: List<NuxMachineScrollRequest>,
+            ) = presenter.onSemanticScrollRequests(shown, requests)
+            override fun onSemanticsRequested(shown: NuxMachineShown) =
+                presenter.onSemanticsRequested(shown)
         }
     }
 
@@ -3382,6 +3708,10 @@ internal class AndroidNuxSegmentHost(
         pages[shown]?.applyFrame(frame)
     }
 
+    override fun updatePageSemantics(shown: NuxMachineShown, semantics: NuxMachinePageSemantics) {
+        pages[shown]?.applySemantics(semantics)
+    }
+
     override fun requestFrame() {
         onRequestFrame()
     }
@@ -3459,6 +3789,16 @@ internal class AndroidNuxSegmentHost(
             isInlineEmbedded = isInline,
             onShimmerDrawn = onShimmerDrawn,
             onSafeInsetsChanged = { onRequestFrame() },
+            onSemanticAction = { shown, captureId, nodeId, action ->
+                callbacks.onSemanticAction(shown, captureId, nodeId, action)
+            },
+            onSemanticScrollRequests = { shown, requests ->
+                callbacks.onSemanticScrollRequests(shown, requests)
+            },
+            onSemanticsRequested = { shown ->
+                callbacks.onSemanticsRequested(shown)
+            },
+            onRequestFrame = { onRequestFrame() },
         )
         pages[presented.shown] = created
         return created

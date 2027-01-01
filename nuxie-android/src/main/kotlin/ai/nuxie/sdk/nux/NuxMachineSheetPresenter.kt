@@ -6,6 +6,7 @@ import ai.nuxie.sdk.runtime.NuxiePlayerTextEdit
 import ai.nuxie.sdk.runtime.NuxieSceneObject
 import ai.nuxie.sdk.webfunnel.WebReturnMode
 import java.math.BigDecimal
+import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -176,6 +177,20 @@ internal interface NuxMachinePresenterEdge : NuxRecordEdge {
     ): Boolean = false
 
     suspend fun webSurfaceCancel(nowMillis: Long): Boolean = false
+
+    suspend fun queueSemanticAction(
+        shown: NuxMachineShown,
+        captureId: UUID,
+        nodeId: Long,
+        action: Int,
+    ) {}
+
+    suspend fun queueSemanticScrollRequests(
+        shown: NuxMachineShown,
+        requests: List<NuxMachineScrollRequest>,
+    ) {}
+
+    suspend fun requestSemantics(shown: NuxMachineShown) {}
 }
 
 /**
@@ -227,6 +242,7 @@ internal interface NuxMachineSegmentHost {
     fun updateAssets(assets: NuxMachineAssets) {}
     fun updateContentHeight(shown: NuxMachineShown, contentHeightDp: Float?) {}
     fun updatePageFrame(shown: NuxMachineShown, frame: NuxMachinePageFrame) {}
+    fun updatePageSemantics(shown: NuxMachineShown, semantics: NuxMachinePageSemantics) {}
     fun currentPlaces(shown: List<NuxMachineShown>): List<Pair<NuxMachineShown, NuxMachineScreenPlace?>> =
         emptyList()
 
@@ -1082,6 +1098,44 @@ internal class NuxMachineSheetPresenter(
         postToLane {
             runDelivery { currentEdge, now ->
                 currentEdge.setIslandNaturalSize(pageShown, box, widthDp, heightDp, now)
+            }
+        }
+    }
+
+    /** Queues an accessibility semantic action (`TAP`, `INCREASE`, `DECREASE`) for [shown]. */
+    fun onSemanticAction(
+        shown: NuxMachineShown,
+        captureId: UUID,
+        nodeId: Long,
+        action: Int,
+    ) {
+        if (isEnded() || isLaneStopped() || !scope.isActive) return
+        postToLane {
+            runDelivery { currentEdge, _ ->
+                currentEdge.queueSemanticAction(shown, captureId, nodeId, action)
+            }
+        }
+    }
+
+    /** Queues screen-reader scroll requests (`Reveal` or `Page`) for [shown]. */
+    fun onSemanticScrollRequests(
+        shown: NuxMachineShown,
+        requests: List<NuxMachineScrollRequest>,
+    ) {
+        if (requests.isEmpty() || isEnded() || isLaneStopped() || !scope.isActive) return
+        postToLane {
+            runDelivery { currentEdge, _ ->
+                currentEdge.queueSemanticScrollRequests(shown, requests)
+            }
+        }
+    }
+
+    /** Requests an immediate semantic tree capture for [shown] (e.g., TalkBack enabled mid-screen). */
+    fun onSemanticsRequested(shown: NuxMachineShown) {
+        if (isEnded() || isLaneStopped() || !scope.isActive) return
+        postToLane {
+            runDelivery { currentEdge, _ ->
+                currentEdge.requestSemantics(shown)
             }
         }
     }

@@ -1,5 +1,7 @@
 package ai.nuxie.sdk.nux
 
+import ai.nuxie.sdk.runtime.NativeSemanticScrollRegion
+import ai.nuxie.sdk.runtime.NuxieSemanticTree
 import android.graphics.RectF
 import android.os.Build
 import android.view.View
@@ -28,10 +30,21 @@ internal data class NuxMachineScrollRegion(
     val rangeHeight: Float? = null,
 ) {
     companion object {
-        const val TOWARD_BOTTOM: Int = 1 shl 0
-        const val TOWARD_TOP: Int = 1 shl 1
-        const val TOWARD_RIGHT: Int = 1 shl 2
-        const val TOWARD_LEFT: Int = 1 shl 3
+        // Matches `NuxScrollRegionView::can_scroll` in `nux_capi.generated.h` and iOS `NuxieNativeScrollRegion`.
+        const val TOWARD_TOP: Int = 1 shl 0
+        const val TOWARD_BOTTOM: Int = 1 shl 1
+        const val TOWARD_LEFT: Int = 1 shl 2
+        const val TOWARD_RIGHT: Int = 1 shl 3
+
+        fun fromNative(native: NativeSemanticScrollRegion): NuxMachineScrollRegion = NuxMachineScrollRegion(
+            parent = native.parent.takeIf { it >= 0 },
+            bounds = RectF(native.minX, native.minY, native.maxX, native.maxY),
+            canScroll = native.canScroll,
+            scrollX = if (native.hasPosition) native.scrollX else null,
+            scrollY = if (native.hasPosition) native.scrollY else null,
+            rangeWidth = if (native.hasPosition) native.rangeX else null,
+            rangeHeight = if (native.hasPosition) native.rangeY else null,
+        )
     }
 }
 
@@ -53,13 +66,31 @@ internal data class NuxMachineSemanticCapture(
     val id: UUID,
     val nodes: List<NuxMachineSemanticNode>,
     val scrollRegions: List<NuxMachineScrollRegion>,
-)
+) {
+    companion object {
+        fun fromTree(id: UUID, tree: NuxieSemanticTree): NuxMachineSemanticCapture = NuxMachineSemanticCapture(
+            id = id,
+            nodes = tree.nodes.map { node ->
+                NuxMachineSemanticNode(
+                    id = node.id,
+                    bounds = RectF(node.minX, node.minY, node.maxX, node.maxY),
+                    actions = node.actions,
+                    scrollRegion = node.scrollRegion.takeIf { it >= 0 },
+                    label = node.label.takeIf { it.isNotEmpty() },
+                )
+            },
+            scrollRegions = tree.scrollRegions.map(NuxMachineScrollRegion::fromNative),
+        )
+    }
+}
 
 /** One scroll move requested against a specific semantic snapshot. */
 internal sealed class NuxMachineScrollRequest {
-    data class Reveal(val captureId: UUID, val nodeId: Long) : NuxMachineScrollRequest()
+    abstract val captureId: UUID
+
+    data class Reveal(override val captureId: UUID, val nodeId: Long) : NuxMachineScrollRequest()
     data class Page(
-        val captureId: UUID,
+        override val captureId: UUID,
         val region: Int,
         val dx: Float,
         val dy: Float,

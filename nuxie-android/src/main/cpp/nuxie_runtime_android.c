@@ -1379,22 +1379,31 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeSemanticSnapshotNode(
   (void)self;
   struct NuxSemanticNodeView node = {0};
   node.struct_size = sizeof(node);
+  node.scroll_region = -1;
   NuxStatus status = index < 0 ? NUX_STATUS_INVALID_ARGUMENT : nux_semantic_snapshot_node(
       (const struct NuxSemanticSnapshot *)from_handle(snapshot), (size_t)index, &node);
   jobject result = NULL;
   if (status == NUX_STATUS_OK && (*env)->PushLocalFrame(env, 5) == 0) {
     jclass cls = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativeSemanticNode");
     jmethodID ctor = cls == NULL ? NULL : (*env)->GetMethodID(env, cls, "<init>",
-        "(JIIIIIIIFFFFLjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
+        "(JIIIIIIIFFFFLjava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V");
     if (ctor != NULL) {
+      struct NuxStringView empty_view = {NULL, 0};
+      struct NuxStringView value_view =
+          (node.state_flags & NUX_SEMANTIC_STATE_OBSCURED) != 0 ? empty_view : node.value;
+      jint scroll_region =
+          node.struct_size >= (uint32_t)(offsetof(struct NuxSemanticNodeView, scroll_region) +
+                                         sizeof(node.scroll_region))
+              ? (jint)node.scroll_region
+              : -1;
       jstring label = new_string_view(env, node.label);
-      jstring value = label == NULL ? NULL : new_string_view(env, node.value);
+      jstring value = label == NULL ? NULL : new_string_view(env, value_view);
       jstring hint = value == NULL ? NULL : new_string_view(env, node.hint);
       if (hint != NULL) result = (*env)->NewObject(env, cls, ctor,
           (jlong)node.id, (jint)node.parent_id, (jint)node.sibling_index, (jint)node.role,
           (jint)node.state_flags, (jint)node.trait_flags, (jint)node.heading_level, (jint)node.actions,
           (jfloat)node.min_x, (jfloat)node.min_y, (jfloat)node.max_x, (jfloat)node.max_y,
-          label, value, hint);
+          label, value, hint, scroll_region);
     }
     result = (*env)->PopLocalFrame(env, result);
   }
@@ -1404,6 +1413,121 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeSemanticSnapshotNode(
     return NULL;
   }
   return result;
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeSemanticSnapshotScrollRegionCount(
+    JNIEnv *env, jobject self, jlong snapshot, jintArray status_out) {
+  (void)self;
+  struct NuxSemanticSnapshotInfo info = {0};
+  info.struct_size = sizeof(info);
+  NuxStatus status = nux_semantic_snapshot_info(
+      (const struct NuxSemanticSnapshot *)from_handle(snapshot), &info);
+  jint count = 0;
+  if (status == NUX_STATUS_OK &&
+      info.struct_size >= (uint32_t)(offsetof(struct NuxSemanticSnapshotInfo, scroll_region_count) +
+                                     sizeof(info.scroll_region_count))) {
+    if (info.scroll_region_count > INT32_MAX) {
+      status = NUX_STATUS_LIMIT_EXCEEDED;
+    } else {
+      count = (jint)info.scroll_region_count;
+    }
+  }
+  if (!set_status_out(env, status_out, status)) return 0;
+  return status == NUX_STATUS_OK ? count : 0;
+}
+
+JNIEXPORT jobject JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeSemanticSnapshotScrollRegion(
+    JNIEnv *env, jobject self, jlong snapshot, jint index, jintArray status_out) {
+  (void)self;
+  typedef NuxStatus (*ScrollRegionFn)(const struct NuxSemanticSnapshot *, size_t,
+                                      struct NuxScrollRegionView *);
+  ScrollRegionFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_semantic_snapshot_scroll_region");
+  if (sym != NULL) memcpy(&fn, &sym, sizeof(sym));
+  NuxStatus status = NUX_STATUS_NOT_FOUND;
+  struct NuxScrollRegionView region = {0};
+  region.struct_size = sizeof(region);
+  region.parent = -1;
+  if (index < 0) {
+    status = NUX_STATUS_INVALID_ARGUMENT;
+  } else if (fn != NULL) {
+    status = fn((const struct NuxSemanticSnapshot *)from_handle(snapshot), (size_t)index, &region);
+  }
+  jobject result = NULL;
+  if (status == NUX_STATUS_OK && (*env)->PushLocalFrame(env, 4) == 0) {
+    jclass cls = (*env)->FindClass(env, "ai/nuxie/sdk/runtime/NativeSemanticScrollRegion");
+    jmethodID ctor = cls == NULL ? NULL : (*env)->GetMethodID(env, cls, "<init>", "(IIFFFFIZFFFF)V");
+    if (ctor != NULL) {
+      jboolean has_position =
+          region.struct_size >= (uint32_t)(offsetof(struct NuxScrollRegionView, range_y) +
+                                           sizeof(region.range_y))
+              ? JNI_TRUE
+              : JNI_FALSE;
+      result = (*env)->NewObject(
+          env, cls, ctor,
+          (jint)region.id, (jint)region.parent,
+          (jfloat)region.min_x, (jfloat)region.min_y, (jfloat)region.max_x, (jfloat)region.max_y,
+          (jint)region.can_scroll, has_position,
+          has_position ? (jfloat)region.scroll_x : 0.0f,
+          has_position ? (jfloat)region.scroll_y : 0.0f,
+          has_position ? (jfloat)region.range_x : 0.0f,
+          has_position ? (jfloat)region.range_y : 0.0f);
+    }
+    result = (*env)->PopLocalFrame(env, result);
+  }
+  if (status == NUX_STATUS_OK && result == NULL) status = NUX_STATUS_RUNTIME_ERROR;
+  if (!set_status_out(env, status_out, status)) {
+    if (result != NULL) (*env)->DeleteLocalRef(env, result);
+    return NULL;
+  }
+  return result;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerRevealSemanticNode(
+    JNIEnv *env, jobject self, jlong player, jlong snapshot, jlong node_id, jintArray status_out) {
+  (void)self;
+  typedef NuxStatus (*RevealSemanticNodeFn)(struct NuxPlayer *, const struct NuxSemanticSnapshot *,
+                                            uint32_t, bool *);
+  RevealSemanticNodeFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_player_reveal_semantic_node");
+  if (sym != NULL) memcpy(&fn, &sym, sizeof(sym));
+  bool moved = false;
+  NuxStatus status = NUX_STATUS_NOT_FOUND;
+  if (node_id < 0 || node_id > UINT32_MAX) {
+    status = NUX_STATUS_INVALID_ARGUMENT;
+  } else if (fn != NULL) {
+    status = fn((struct NuxPlayer *)from_handle(player),
+                (const struct NuxSemanticSnapshot *)from_handle(snapshot),
+                (uint32_t)node_id, &moved);
+  }
+  if (!set_status_out(env, status_out, status)) return JNI_FALSE;
+  return (status == NUX_STATUS_OK && moved) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerScrollRegionBy(
+    JNIEnv *env, jobject self, jlong player, jlong snapshot, jint region, jfloat dx, jfloat dy,
+    jintArray status_out) {
+  (void)self;
+  typedef NuxStatus (*ScrollRegionByFn)(struct NuxPlayer *, const struct NuxSemanticSnapshot *,
+                                        uint32_t, float, float, bool *);
+  ScrollRegionByFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_player_scroll_region_by");
+  if (sym != NULL) memcpy(&fn, &sym, sizeof(sym));
+  bool moved = false;
+  NuxStatus status = NUX_STATUS_NOT_FOUND;
+  if (region < 0 || !isfinite((double)dx) || !isfinite((double)dy)) {
+    status = NUX_STATUS_INVALID_ARGUMENT;
+  } else if (fn != NULL) {
+    status = fn((struct NuxPlayer *)from_handle(player),
+                (const struct NuxSemanticSnapshot *)from_handle(snapshot),
+                (uint32_t)region, (float)dx, (float)dy, &moved);
+  }
+  if (!set_status_out(env, status_out, status)) return JNI_FALSE;
+  return (status == NUX_STATUS_OK && moved) ? JNI_TRUE : JNI_FALSE;
 }
 
 typedef struct PlayerStepEntry {

@@ -11,7 +11,9 @@ import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
+import android.view.View
 import android.view.ViewConfiguration
+import android.view.accessibility.AccessibilityNodeProvider
 import kotlin.math.hypot
 
 /**
@@ -101,6 +103,9 @@ internal class AndroidNuxPageSurfaceView(
     /** Optional snapshot-aware tap callback (preferred over [onTap] when set). */
     var onTapWithSnapshot: ((pointerId: Int, xPx: Float, yPx: Float, snapshot: NuxMachineIslandsView.TapDownSnapshot) -> Unit)? = null
 
+    /** Optional TalkBack / accessibility virtual tree provider wired by [AndroidNuxPageView]. */
+    var accessibilityProvider: NuxMachineAccessibilityProvider? = null
+
     private var activeSurface: Surface? = null
     private var activeSurfaceTexture: SurfaceTexture? = null
     private var activeLease: RetainedSurfaceLease? = null
@@ -115,7 +120,16 @@ internal class AndroidNuxPageSurfaceView(
 
     init {
         isOpaque = false
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
         surfaceTextureListener = this
+    }
+
+    override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider? =
+        accessibilityProvider ?: super.getAccessibilityNodeProvider()
+
+    override fun dispatchHoverEvent(event: MotionEvent): Boolean {
+        if (accessibilityProvider?.hover(event) == true) return true
+        return super.dispatchHoverEvent(event)
     }
 
     /** Releases lifted engine pointer IDs once the frame carrying them has been heard. */

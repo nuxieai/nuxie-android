@@ -27,6 +27,7 @@ internal interface NuxMachinePlatformControlView : NuxMachineIslandView {
     var semanticNodeId: Long?
     var onAccessibilityFocusChanged: ((Long, Boolean) -> Unit)?
     var onAccessibilityScroll: ((Long, Int) -> Boolean)?
+    var accessibilityNodeDecorator: ((AccessibilityNodeInfo) -> Unit)?
 
     fun applyState(
         state: NuxMachineIslandState,
@@ -42,12 +43,14 @@ private fun installPlatformControlAccessibility(
     semanticNodeIdProvider: () -> Long?,
     onFocusChanged: () -> ((Long, Boolean) -> Unit)?,
     onScroll: () -> ((Long, Int) -> Boolean)?,
+    decorator: () -> ((AccessibilityNodeInfo) -> Unit)? = { null },
     extraNodeInfo: ((AccessibilityNodeInfo) -> Unit)? = null,
 ) {
     view.accessibilityDelegate = object : View.AccessibilityDelegate() {
         override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
             super.onInitializeAccessibilityNodeInfo(host, info)
             extraNodeInfo?.invoke(info)
+            decorator()?.invoke(info)
         }
 
         override fun sendAccessibilityEventUnchecked(host: View, event: AccessibilityEvent) {
@@ -118,6 +121,7 @@ internal class NuxMachineIslandButton(
     override var semanticNodeId: Long? = null
     override var onAccessibilityFocusChanged: ((Long, Boolean) -> Unit)? = null
     override var onAccessibilityScroll: ((Long, Int) -> Boolean)? = null
+    override var accessibilityNodeDecorator: ((AccessibilityNodeInfo) -> Unit)? = null
 
     private val intrinsicPaddingLeft: Int = paddingLeft
     private val intrinsicPaddingTop: Int = paddingTop
@@ -138,6 +142,7 @@ internal class NuxMachineIslandButton(
             semanticNodeIdProvider = { semanticNodeId },
             onFocusChanged = { onAccessibilityFocusChanged },
             onScroll = { onAccessibilityScroll },
+            decorator = { accessibilityNodeDecorator },
         )
     }
 
@@ -220,6 +225,7 @@ internal class NuxMachineIslandToggle(
     override var semanticNodeId: Long? = null
     override var onAccessibilityFocusChanged: ((Long, Boolean) -> Unit)? = null
     override var onAccessibilityScroll: ((Long, Int) -> Boolean)? = null
+    override var accessibilityNodeDecorator: ((AccessibilityNodeInfo) -> Unit)? = null
 
     /** Number of local toggle acts still waiting for lane delivery. */
     var editsWaiting: Int = 0
@@ -250,6 +256,7 @@ internal class NuxMachineIslandToggle(
             semanticNodeIdProvider = { semanticNodeId },
             onFocusChanged = { onAccessibilityFocusChanged },
             onScroll = { onAccessibilityScroll },
+            decorator = { accessibilityNodeDecorator },
         )
     }
 
@@ -314,6 +321,7 @@ internal class NuxMachineIslandSlider(
     override var semanticNodeId: Long? = null
     override var onAccessibilityFocusChanged: ((Long, Boolean) -> Unit)? = null
     override var onAccessibilityScroll: ((Long, Int) -> Boolean)? = null
+    override var accessibilityNodeDecorator: ((AccessibilityNodeInfo) -> Unit)? = null
 
     /** Number of local slider acts still waiting for lane delivery. */
     var editsWaiting: Int = 0
@@ -365,6 +373,7 @@ internal class NuxMachineIslandSlider(
             semanticNodeIdProvider = { semanticNodeId },
             onFocusChanged = { onAccessibilityFocusChanged },
             onScroll = { onAccessibilityScroll },
+            decorator = { accessibilityNodeDecorator },
         )
     }
 
@@ -515,6 +524,7 @@ internal class NuxMachineIslandSelect(
     override var semanticNodeId: Long? = null
     override var onAccessibilityFocusChanged: ((Long, Boolean) -> Unit)? = null
     override var onAccessibilityScroll: ((Long, Int) -> Boolean)? = null
+    override var accessibilityNodeDecorator: ((AccessibilityNodeInfo) -> Unit)? = null
 
     /** Live options exposed for testing and popup construction. */
     var options: List<NuxMachineIslandOption> = emptyList()
@@ -550,6 +560,7 @@ internal class NuxMachineIslandSelect(
             semanticNodeIdProvider = { semanticNodeId },
             onFocusChanged = { onAccessibilityFocusChanged },
             onScroll = { onAccessibilityScroll },
+            decorator = { accessibilityNodeDecorator },
         )
     }
 

@@ -163,6 +163,9 @@ internal class NuxMachineDrawnField(
     /** TalkBack accessibility scroll callback (`nodeId`, `action`) -> handled. */
     var onAccessibilityScroll: ((Long, Int) -> Boolean)? = null
 
+    /** Optional traversal/state decorator supplied by [NuxMachineAccessibilityProvider]. */
+    var accessibilityNodeDecorator: ((AccessibilityNodeInfo) -> Unit)? = null
+
     /** Active floating selection [ActionMode], exposed for testing. */
     internal var activeActionMode: ActionMode? = null
         private set
@@ -232,6 +235,7 @@ internal class NuxMachineDrawnField(
                         info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CUT)
                     }
                 }
+                accessibilityNodeDecorator?.invoke(info)
             }
 
             override fun sendAccessibilityEventUnchecked(host: View, event: AccessibilityEvent) {

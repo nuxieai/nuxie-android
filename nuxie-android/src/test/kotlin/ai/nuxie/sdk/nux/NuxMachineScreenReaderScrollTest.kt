@@ -209,4 +209,12 @@ class NuxMachineScreenReaderScrollTest {
         assertEquals(listOf("Page 2 of 4"), announced)
         assertTrue(frameRequests >= 2)
     }
+
+    @Test
+    fun scrollDirectionBitPositionsMatchNativeCAbi() {
+        assertEquals(1 shl 0, NuxMachineScrollRegion.TOWARD_TOP)
+        assertEquals(1 shl 1, NuxMachineScrollRegion.TOWARD_BOTTOM)
+        assertEquals(1 shl 2, NuxMachineScrollRegion.TOWARD_LEFT)
+        assertEquals(1 shl 3, NuxMachineScrollRegion.TOWARD_RIGHT)
+    }
 }
