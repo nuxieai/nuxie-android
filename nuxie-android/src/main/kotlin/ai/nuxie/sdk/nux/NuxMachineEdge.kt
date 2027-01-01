@@ -2945,19 +2945,22 @@ internal class NuxMachineEdge(
         val snapshot = runCatching { page.player.captureSemantics() }.getOrNull()
         if (snapshot == null) {
             val previous = page.latestSemantics
-            if (previous?.consumed == true) {
+            val refusedScrolls = if (previous?.consumed == true) {
                 synchronized(pointerLock) {
                     pendingSemanticActions.remove(shown)
-                    pendingSemanticScrolls.remove(shown)
-                }
+                    pendingSemanticScrolls.remove(shown).orEmpty()
+                }.map { req -> NuxMachineScrolled(request = req, outcome = NuxMachineScrollOutcome.REFUSED) }
+            } else {
+                emptyList()
             }
-            if (previous != null && (drainedScrolled.isNotEmpty() || forceEmit)) {
+            val combinedScrolled = if (refusedScrolls.isEmpty()) drainedScrolled else drainedScrolled + refusedScrolls
+            if (previous != null && (combinedScrolled.isNotEmpty() || forceEmit)) {
                 page.forceSemanticsPublish = false
                 val payload = NuxMachinePageSemantics(
                     captureId = previous.id,
                     tree = previous.snapshot.tree,
                     islandNodeIds = previous.islandNodeIds,
-                    scrolled = drainedScrolled,
+                    scrolled = combinedScrolled,
                     settled = settled,
                 )
                 emitUiCallback(doing = "onPageSemantics(${shown.instance})") {
