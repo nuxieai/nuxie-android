@@ -16,6 +16,7 @@ cc_binary(
     name = "libnuxie_runtime_android.so",
     srcs = [
         "nuxie-android/src/main/cpp/nuxie_runtime_android.c",
+        "nuxie-android/src/main/cpp/nuxie_audio_stream_android.c",
         "nuxie-android/src/main/cpp/nux_machine_jni.c",
         "nuxie-android/src/main/cpp/nuxie_executor_jni.c",
         "nuxie-android/src/main/cpp/nuxie_jni_attachment.c",
@@ -114,6 +115,7 @@ cc_binary(
     name = "libnuxie_runtime_android_host.so",
     srcs = [
         "nuxie-android/src/main/cpp/nuxie_runtime_android.c",
+        "nuxie-android/src/main/cpp/nuxie_audio_stream_android.c",
         "nuxie-android/src/main/cpp/nux_machine_jni.c",
         "nuxie-android/src/main/cpp/nuxie_executor_jni.c",
         "nuxie-android/src/main/cpp/nuxie_jni_attachment.c",

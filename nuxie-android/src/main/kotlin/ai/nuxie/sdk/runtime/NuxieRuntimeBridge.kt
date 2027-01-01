@@ -280,6 +280,61 @@ internal object NuxieRuntimeBridge {
     /** Read the top expanded Screen's intrinsic content height in dp (`nux_player_content_height`). */
     external fun nativePlayerContentHeight(player: Long): Float
 
+    // MARK: Luau audio processors & mixers (nux_player_audio_processor_*, nux_audio_mixer_*)
+
+    external fun nativePlayerAudioProcessorConfigure(
+        player: Long,
+        sampleRate: Int,
+        channels: Int,
+        maxFrames: Int,
+    ): Int
+
+    external fun nativePlayerAudioProcessorMixerRetain(player: Long, statusOut: IntArray): Long
+
+    external fun nativePlayerAudioProcessorActiveCount(player: Long): Int
+
+    external fun nativePlayerAudioProcessorSetOffline(
+        player: Long,
+        enabled: Boolean,
+        sampleRate: Int,
+        channels: Int,
+        maxFrames: Int,
+    ): Int
+
+    external fun nativePlayerAudioProcessorSetOfflineFrame(player: Long, frame: Long): Int
+
+    external fun nativeAudioMixerRetain(mixer: Long): Int
+
+    external fun nativeAudioMixerRelease(mixer: Long): Int
+
+    external fun nativeAudioMixerActiveCount(mixer: Long): Int
+
+    external fun nativeAudioMixerRenderInterleaved(
+        mixer: Long,
+        out: FloatArray,
+        frames: Int,
+        channels: Int,
+        sampleRate: Int,
+    ): Int
+
+    // MARK: Android AAudio output stream for Luau audio processors
+
+    external fun nativeAudioStreamOpen(sampleRate: Int, channels: Int, startPaused: Boolean): Long
+
+    external fun nativeAudioStreamAttachMixer(stream: Long, id: Long, mixer: Long): Boolean
+
+    external fun nativeAudioStreamDetachMixer(stream: Long, id: Long): Boolean
+
+    external fun nativeAudioStreamSetMuted(stream: Long, muted: Boolean)
+
+    external fun nativeAudioStreamSetPaused(stream: Long, paused: Boolean): Boolean
+
+    external fun nativeAudioStreamNeedsRestart(stream: Long): Boolean
+
+    external fun nativeAudioStreamActualSampleRate(stream: Long): Int
+
+    external fun nativeAudioStreamClose(stream: Long)
+
     external fun nativePlayerFree(player: Long)
 
     /** nux_player_step: advance by elapsed seconds; returns a status code. */

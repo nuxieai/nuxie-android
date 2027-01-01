@@ -208,6 +208,7 @@ val compileHostRenderBridge by tasks.registering(Exec::class) {
   group = "host render"
   description = "Compiles the host JVM JNI adapter against scripting-enabled NUXIE_HOST_CAPI_LIB."
   inputs.file("src/main/cpp/nuxie_runtime_android.c")
+  inputs.file("src/main/cpp/nuxie_audio_stream_android.c")
   inputs.file("src/main/cpp/nuxie_executor_jni.c")
   inputs.file("src/main/cpp/nux_machine_jni.c")
   inputs.file("src/main/cpp/nux_machine_abi.h")
@@ -270,6 +271,7 @@ val compileHostRenderBridge by tasks.registering(Exec::class) {
       "-I${javaHome.resolve("include/$platformInclude")}",
       "-I${rootProject.file("runtime/prebuilt/include")}",
       file("src/main/cpp/nuxie_runtime_android.c"),
+      file("src/main/cpp/nuxie_audio_stream_android.c"),
       file("src/main/cpp/nuxie_executor_jni.c"),
       file("src/main/cpp/nux_machine_jni.c"),
       file("src/main/cpp/nuxie_jni_attachment.c"),

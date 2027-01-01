@@ -117,6 +117,43 @@ internal interface NuxieTypedRuntimeNative : NuxieSemanticNative {
 
     fun playerContentHeight(playerHandle: Long): Float? = null
 
+    fun configurePlayerAudioProcessor(
+        playerHandle: Long,
+        sampleRate: Int,
+        channels: Int,
+        maxFrames: Int,
+    ): Int = 3 // NUX_STATUS_NOT_FOUND
+
+    fun retainPlayerAudioProcessorMixer(playerHandle: Long): NativeCallResult<Long> =
+        NativeCallResult(3, null)
+
+    fun playerAudioProcessorActiveCount(playerHandle: Long): Int = 0
+
+    fun setPlayerAudioProcessorOffline(
+        playerHandle: Long,
+        enabled: Boolean,
+        sampleRate: Int,
+        channels: Int,
+        maxFrames: Int,
+    ): Int = 3 // NUX_STATUS_NOT_FOUND
+
+    fun setPlayerAudioProcessorOfflineFrame(playerHandle: Long, frame: Long): Int =
+        3 // NUX_STATUS_NOT_FOUND
+
+    fun audioMixerRetain(mixerHandle: Long): Int = 3 // NUX_STATUS_NOT_FOUND
+
+    fun audioMixerRelease(mixerHandle: Long): Int = NUX_STATUS_OK
+
+    fun audioMixerActiveCount(mixerHandle: Long): Int = 0
+
+    fun audioMixerRenderInterleaved(
+        mixerHandle: Long,
+        out: FloatArray,
+        frames: Int,
+        channels: Int,
+        sampleRate: Int,
+    ): Int = 0
+
     fun playerIslandFrames(
         playerHandle: Long,
         boxes: List<NuxieSceneObject>,
@@ -690,6 +727,67 @@ internal object JniNuxieTypedRuntimeNative : NuxieTypedRuntimeNative {
 
     override fun playerContentHeight(playerHandle: Long): Float? =
         NuxieRuntimeBridge.nativePlayerContentHeight(playerHandle).takeIf { it.isFinite() && it > 0f }
+
+    override fun configurePlayerAudioProcessor(
+        playerHandle: Long,
+        sampleRate: Int,
+        channels: Int,
+        maxFrames: Int,
+    ): Int = NuxieRuntimeBridge.nativePlayerAudioProcessorConfigure(
+        playerHandle,
+        sampleRate,
+        channels,
+        maxFrames,
+    )
+
+    override fun retainPlayerAudioProcessorMixer(playerHandle: Long): NativeCallResult<Long> {
+        val status = intArrayOf(NUX_STATUS_RUNTIME_ERROR)
+        val handle = NuxieRuntimeBridge.nativePlayerAudioProcessorMixerRetain(playerHandle, status)
+        return NativeCallResult(status.single(), handle.takeIf { status.single() == NUX_STATUS_OK && it != 0L })
+    }
+
+    override fun playerAudioProcessorActiveCount(playerHandle: Long): Int =
+        NuxieRuntimeBridge.nativePlayerAudioProcessorActiveCount(playerHandle)
+
+    override fun setPlayerAudioProcessorOffline(
+        playerHandle: Long,
+        enabled: Boolean,
+        sampleRate: Int,
+        channels: Int,
+        maxFrames: Int,
+    ): Int = NuxieRuntimeBridge.nativePlayerAudioProcessorSetOffline(
+        playerHandle,
+        enabled,
+        sampleRate,
+        channels,
+        maxFrames,
+    )
+
+    override fun setPlayerAudioProcessorOfflineFrame(playerHandle: Long, frame: Long): Int =
+        NuxieRuntimeBridge.nativePlayerAudioProcessorSetOfflineFrame(playerHandle, frame)
+
+    override fun audioMixerRetain(mixerHandle: Long): Int =
+        NuxieRuntimeBridge.nativeAudioMixerRetain(mixerHandle)
+
+    override fun audioMixerRelease(mixerHandle: Long): Int =
+        NuxieRuntimeBridge.nativeAudioMixerRelease(mixerHandle)
+
+    override fun audioMixerActiveCount(mixerHandle: Long): Int =
+        NuxieRuntimeBridge.nativeAudioMixerActiveCount(mixerHandle)
+
+    override fun audioMixerRenderInterleaved(
+        mixerHandle: Long,
+        out: FloatArray,
+        frames: Int,
+        channels: Int,
+        sampleRate: Int,
+    ): Int = NuxieRuntimeBridge.nativeAudioMixerRenderInterleaved(
+        mixerHandle,
+        out,
+        frames,
+        channels,
+        sampleRate,
+    )
 
     override fun freePlayer(handle: Long) {
         NuxieRuntimeBridge.nativePlayerFree(handle)

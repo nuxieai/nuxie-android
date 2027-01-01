@@ -5,6 +5,7 @@ import ai.nuxie.sdk.logging.NuxieLog
 import ai.nuxie.sdk.runtime.NativeCallResult
 import ai.nuxie.sdk.runtime.NativeSemanticAction
 import ai.nuxie.sdk.runtime.NativeSemanticState
+import ai.nuxie.sdk.runtime.NuxAudioProcessorMixer
 import ai.nuxie.sdk.runtime.NuxMachineNativeAvailability
 import ai.nuxie.sdk.runtime.NuxMachineNativeSession
 import ai.nuxie.sdk.runtime.NuxMachineNativeSessionFactory
@@ -207,6 +208,7 @@ internal class NuxMachineEdge(
         val player: NuxieRuntimePlayer,
         val canvasArgb: Int,
         val videoPlayback: NuxieMachineVideoPlayback?,
+        val audioProcessorMixer: NuxAudioProcessorMixer? = null,
         val assetsByOrdinal: Map<Int, NuxieMachineSceneAsset> = emptyMap(),
         private val tempFiles: MutableList<File>,
     ) : AutoCloseable {
@@ -223,6 +225,8 @@ internal class NuxMachineEdge(
         var latestSemantics: PageSemanticCapture? = null
         val pendingScrolledResults: MutableList<NuxMachineScrolled> = mutableListOf()
         val activeAudioKeys: MutableSet<Scene3dAudioVoiceKey> = LinkedHashSet()
+        val audioProcessorId: Long = NEXT_AUDIO_PROCESSOR_ID.incrementAndGet()
+        var audioProcessorAttached: Boolean = false
         val hapticPlayerId: Long = NEXT_HAPTIC_PLAYER_ID.incrementAndGet()
         private val resolvedTypefaces = HashMap<Int, Typeface?>()
 
@@ -247,6 +251,7 @@ internal class NuxMachineEdge(
          * handles (`player`, `artboard`, `file`). Safe when the runtime lane has died.
          */
         internal fun releaseNonNativeResources() {
+            runCatching { audioProcessorMixer?.close() }
             runCatching { videoPlayback?.close() }
             for (temp in tempFiles) {
                 runCatching { temp.delete() }
@@ -3298,6 +3303,7 @@ internal class NuxMachineEdge(
                 handleScene3dAudioCommands(page, outcome.hostCommands)
                 handleHapticCommands(page, outcome.hostCommands)
             }
+            syncAudioProcessorMixer(page)
             outcome
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -4745,6 +4751,8 @@ internal class NuxMachineEdge(
         var artboard: NuxieRuntimeArtboard? = null
         var player: NuxieRuntimePlayer? = null
         var videoPlayback: NuxieMachineVideoPlayback? = null
+        var audioProcessorMixer: NuxAudioProcessorMixer? = null
+        val hasScripts = scope.assets.any { it is NuxieMachineSceneAsset.Script }
         try {
             artboard = if (artboardIndex == 0) {
                 file.newArtboard()
@@ -4792,6 +4800,17 @@ internal class NuxMachineEdge(
                 }
             }
 
+            if (hasScripts) {
+                runCatching {
+                    player.configureAudioProcessor(
+                        sampleRate = scene3dAudio.sampleRate,
+                        channels = Scene3dAudioPlayer.PROCESSOR_CHANNELS,
+                        maxFrames = Scene3dAudioPlayer.PROCESSOR_MAX_FRAMES,
+                    )
+                }
+                audioProcessorMixer = runCatching { player.retainAudioProcessorMixer() }.getOrNull()
+            }
+
             val pageRuntime = PageRuntime(
                 shown = presented.shown,
                 presented = presented,
@@ -4800,6 +4819,7 @@ internal class NuxMachineEdge(
                 player = player,
                 canvasArgb = canvasArgb,
                 videoPlayback = videoPlayback,
+                audioProcessorMixer = audioProcessorMixer,
                 assetsByOrdinal = scope.assets.associateBy { it.ordinal },
                 tempFiles = tempFiles,
             ).apply {
@@ -4814,6 +4834,7 @@ internal class NuxMachineEdge(
             }
             startupMetrics?.markScreen1Opened()
         } catch (error: Throwable) {
+            runCatching { audioProcessorMixer?.close() }
             runCatching { videoPlayback?.close() }
             runCatching { player?.close() }
             runCatching { artboard?.close() }
@@ -5591,10 +5612,24 @@ internal class NuxMachineEdge(
         }
     }
 
+    private fun syncAudioProcessorMixer(page: PageRuntime) {
+        val mixer = page.audioProcessorMixer ?: return
+        // O(1) lock-free atomic load: script screens that never call
+        // `Audio.start(...)` never open AAudio or AudioTrack.
+        val activeCount = mixer.activeCount()
+        if (activeCount > 0 || page.audioProcessorAttached) {
+            page.audioProcessorAttached = scene3dAudio.syncProcessorMixer(page.audioProcessorId, mixer)
+        }
+    }
+
     private fun stopPageAudio(page: PageRuntime) {
         if (page.activeAudioKeys.isNotEmpty()) {
             scene3dAudio.stopKeys(page.activeAudioKeys)
             page.activeAudioKeys.clear()
+        }
+        if (page.audioProcessorAttached || page.audioProcessorMixer != null) {
+            scene3dAudio.removeProcessorMixer(page.audioProcessorId)
+            page.audioProcessorAttached = false
         }
     }
 
@@ -5748,6 +5783,7 @@ internal class NuxMachineEdge(
 
     companion object {
         private val NEXT_EDGE_ID = AtomicLong(0L)
+        private val NEXT_AUDIO_PROCESSOR_ID = AtomicLong(0L)
         private val NEXT_HAPTIC_PLAYER_ID = AtomicLong(0L)
         private const val NUX_STATUS_OK = 0
         private const val DEFAULT_SURFACE_WIDTH = 390f
@@ -6059,6 +6095,10 @@ internal object NuxDefaultRunnerFactory {
                             )
                         },
                         videoCacheDirectory = File(appContext.cacheDir, "nuxie/nux-videos"),
+                        scene3dAudio = Scene3dAudioPlayer(
+                            cacheDirectory = File(appContext.cacheDir, "nuxie/nux-videos"),
+                            sampleRate = Scene3dAudioPlayer.preferredHostSampleRate(appContext),
+                        ),
                         onNeedsFrame = requestNextFrame,
                         onContentHeightMeasured = { shown, heightDp ->
                             segmentHost.updateContentHeight(shown, heightDp)
