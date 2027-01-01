@@ -2945,6 +2945,12 @@ internal class NuxMachineEdge(
         val snapshot = runCatching { page.player.captureSemantics() }.getOrNull()
         if (snapshot == null) {
             val previous = page.latestSemantics
+            if (previous?.consumed == true) {
+                synchronized(pointerLock) {
+                    pendingSemanticActions.remove(shown)
+                    pendingSemanticScrolls.remove(shown)
+                }
+            }
             if (previous != null && (drainedScrolled.isNotEmpty() || forceEmit)) {
                 page.forceSemanticsPublish = false
                 val payload = NuxMachinePageSemantics(
@@ -3251,8 +3257,7 @@ internal class NuxMachineEdge(
             return true
         }
         val attachment = surfaces[shown] ?: return false
-        return attachment.pendingPresentation || page.needsRender || page.forceSemanticsPublish ||
-            hasQueuedSemanticActions(shown) || hasQueuedSemanticScrolls(shown)
+        return attachment.pendingPresentation || page.needsRender || page.forceSemanticsPublish
     }
 
     private fun isShownLive(shown: NuxMachineShown): Boolean =
