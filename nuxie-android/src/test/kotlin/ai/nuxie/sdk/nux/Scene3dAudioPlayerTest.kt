@@ -639,6 +639,82 @@ class Scene3dAudioPlayerTest {
     }
 
     @Test
+    fun setPausedNonBlockingDispatchesRecoveryOffCallerAndNeedsRestartNeverBlocksDuringRecovery() {
+        val queuedTasks = ArrayDeque<Runnable>()
+        val manualExecutor = Executor { runnable -> queuedTasks.addLast(runnable) }
+        val backend = FakeAudioBackend()
+        val native = FakeMixerNative(activeCount = 1)
+        val mixer = NuxAudioProcessorMixer(handle = 701L, native = native)
+        val player = Scene3dAudioPlayer(
+            enableIdleMonitor = false,
+            processorExecutor = manualExecutor,
+            backend = backend,
+        )
+
+        assertTrue(player.syncProcessorMixer(1L, mixer))
+        player.setPausedNonBlocking(true)
+        assertTrue(player.isPaused)
+        assertTrue(backend.pausedHistory.isEmpty())
+        assertEquals(1, queuedTasks.size)
+        queuedTasks.removeFirst().run()
+        assertEquals(listOf(true), backend.pausedHistory)
+
+        // Foreground resume after disconnect dispatches pause-clear + restart asynchronously.
+        backend.needsRestartFlag = true
+        player.setPausedNonBlocking(false)
+        assertFalse(player.isPaused)
+        assertEquals(0, backend.restartCalls)
+        assertEquals(1, queuedTasks.size)
+        queuedTasks.removeFirst().run()
+        assertEquals(listOf(true, false), backend.pausedHistory)
+        assertEquals(1, backend.restartCalls)
+
+        player.release()
+
+        // Verify AndroidAudioProcessorSink.needsRestart() returns immediately while restart holds the lock.
+        val openStarted = CountDownLatch(1)
+        val allowOpenFinish = CountDownLatch(1)
+        var openCount = 0
+        lateinit var firstStream: ProcessorOutputStream
+        var disconnected = false
+        val sink = AndroidAudioProcessorSink(
+            sampleRate = 48_000,
+            streamFactory = { _, _, _, _ ->
+                openCount += 1
+                if (openCount == 2) {
+                    openStarted.countDown()
+                    allowOpenFinish.await(2, TimeUnit.SECONDS)
+                }
+                object : ProcessorOutputStream {
+                    override fun attachMixer(id: Long, mixer: NuxAudioProcessorMixer): Boolean = true
+                    override fun detachMixer(id: Long) {}
+                    override fun setMuted(muted: Boolean) {}
+                    override fun setPaused(paused: Boolean): Boolean = true
+                    override fun needsRestart(): Boolean = disconnected
+                    override fun close() {}
+                }.also { if (openCount == 1) firstStream = it }
+            },
+        )
+        assertTrue(sink.attach(1L, mixer, muted = false, paused = false))
+        assertTrue(firstStream === firstStream)
+        disconnected = true
+        val restartThread = Thread { sink.restartIfNeeded() }.apply { start() }
+        assertTrue(openStarted.await(2, TimeUnit.SECONDS))
+
+        // While restartThread blocks inside streamFactory, needsRestart() must return immediately.
+        val startNanos = System.nanoTime()
+        assertFalse(sink.needsRestart())
+        val elapsedMillis = (System.nanoTime() - startNanos) / 1_000_000L
+        assertTrue("Expected non-blocking needsRestart(), took ${elapsedMillis}ms", elapsedMillis < 250L)
+
+        disconnected = false
+        allowOpenFinish.countDown()
+        restartThread.join(2_000L)
+        sink.release()
+        mixer.close()
+    }
+
+    @Test
     fun audioAssetAbiConstantMatchesNuxMachineHeader() {
         assertEquals(10, NUX_MACHINE_ASSET_AUDIO)
         val asset = NuxieMachineSceneAsset.Audio(ordinal = 3, path = "sfx/chime.wav")

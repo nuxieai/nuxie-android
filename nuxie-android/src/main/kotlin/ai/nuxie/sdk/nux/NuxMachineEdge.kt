@@ -773,7 +773,7 @@ internal class NuxMachineEdge(
     override suspend fun presence(here: Boolean, nowMillis: Long) = inTurn {
         try {
             isAppHere = here
-            scene3dAudio.setPaused(!here)
+            scene3dAudio.setPausedNonBlocking(!here)
             val rows = session.setPresenceWithEffects(here, nowMillis)
             for (page in pages.values) {
                 page.videoPlayback?.setSuspended(NuxieMachineVideoSuspensionReason.BACKGROUND, !here)
