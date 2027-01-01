@@ -9,8 +9,9 @@
     public <init>(int, int, byte[]);
 }
 
-# Native semantic snapshots construct immutable copied nodes through JNI.
+# Native semantic snapshots construct immutable copied nodes and scroll regions through JNI.
 -keep class ai.nuxie.sdk.runtime.NativeSemanticNode { *; }
+-keep class ai.nuxie.sdk.runtime.NativeSemanticScrollRegion { *; }
 
 # Settled text geometry is copied into these value objects by JNI.
 -keep class ai.nuxie.sdk.runtime.NativeTextRunGeometry { *; }

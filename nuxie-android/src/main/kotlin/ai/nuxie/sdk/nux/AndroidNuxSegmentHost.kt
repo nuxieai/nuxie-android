@@ -670,6 +670,7 @@ internal class AndroidNuxPageView(
         latestSemantics = semantics
         semanticsRequestPending = false
         scrollRequestsInFlight = false
+        syncPresentedNativeSemantics(semantics)
         if (!isPageAccessible) return
         val provider = accessibilityProvider
         val nativeControls = resolveNativeControls(semantics.islandNodeIds)
@@ -690,6 +691,25 @@ internal class AndroidNuxPageView(
         flushPendingScrollInputs(capture)
         if (screenReaderScrollBridge.state().wantsFrames) {
             onRequestFrame()
+        }
+    }
+
+    private fun syncPresentedNativeSemantics(semantics: NuxMachinePageSemantics) {
+        val nodesById = semantics.tree.nodes.associateBy { it.id }
+        for ((islandId, field) in fields) {
+            val nodeId = semantics.islandNodeIds[islandId]
+            val label = nodeId?.let { nodesById[it]?.label?.takeIf(String::isNotBlank) }
+            field.applySemantics(nodeId, label)
+        }
+        for ((islandId, drawn) in drawnFields) {
+            val nodeId = semantics.islandNodeIds[islandId]
+            val label = nodeId?.let { nodesById[it]?.label?.takeIf(String::isNotBlank) }
+            drawn.applyPresentedSemantics(nodeId, label)
+        }
+        for ((islandId, entry) in controls) {
+            val nodeId = semantics.islandNodeIds[islandId]
+            val label = nodeId?.let { nodesById[it]?.label?.takeIf(String::isNotBlank) }
+            entry.second.applyPresentedSemantics(nodeId, label)
         }
     }
 
@@ -815,6 +835,7 @@ internal class AndroidNuxPageView(
         }
         val cached = latestSemantics
         if (cached != null) {
+            syncPresentedNativeSemantics(cached)
             val provider = accessibilityProvider
             if (provider != null && provider.currentCaptureId == null) {
                 val nativeControls = resolveNativeControls(cached.islandNodeIds)
@@ -1134,6 +1155,9 @@ internal class AndroidNuxPageView(
         payOwedFocus()
         val cachedSemantics = latestSemantics
         val provider = accessibilityProvider
+        if (cachedSemantics != null) {
+            syncPresentedNativeSemantics(cachedSemantics)
+        }
         if (isPageAccessible && cachedSemantics != null && provider != null && provider.currentCaptureId != null) {
             val nativeControls = resolveNativeControls(cachedSemantics.islandNodeIds)
             if (nativeControls != lastPublishedNativeControls) {
