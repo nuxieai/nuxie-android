@@ -217,6 +217,8 @@ internal class Scene3dAudioPlayer(
     private var reconcilerActive: Boolean = false
     private var reconciledMuted: Boolean = false
     private var reconciledPaused: Boolean = false
+    private var muteSyncPending: Boolean = false
+    private var pauseSyncPending: Boolean = false
     private var reconciledReleased: Boolean = false
 
     private var retryAttempts: Int = 0
@@ -555,6 +557,7 @@ internal class Scene3dAudioPlayer(
         synchronized(lock) {
             if (desiredReleased || desiredMuted == muted) return
             desiredMuted = muted
+            muteSyncPending = true
             if (!reconcilerActive) {
                 reconcilerActive = true
                 runInlineReconcile = true
@@ -584,6 +587,7 @@ internal class Scene3dAudioPlayer(
         synchronized(lock) {
             if (desiredReleased || desiredPaused == paused) return
             desiredPaused = paused
+            pauseSyncPending = true
             if (!paused) {
                 // Resume resets retry backoff and schedules a disconnect check
                 // inside the serial reconciler (off the runtime lane when async).
@@ -731,12 +735,18 @@ internal class Scene3dAudioPlayer(
                         runCatching { backend.setMuted(action.muted) }
                         synchronized(lock) {
                             reconciledMuted = action.muted
+                            if (desiredMuted == action.muted) {
+                                muteSyncPending = false
+                            }
                         }
                     }
                     is ReconcileAction.SetPaused -> {
                         runCatching { backend.setPaused(action.paused) }
                         synchronized(lock) {
                             reconciledPaused = action.paused
+                            if (desiredPaused == action.paused) {
+                                pauseSyncPending = false
+                            }
                         }
                     }
                     ReconcileAction.Restart -> {
@@ -791,11 +801,12 @@ internal class Scene3dAudioPlayer(
             return ReconcileAction.Done
         }
 
-        // 3. Synchronize mute & pause controls.
-        if (reconciledMuted != desiredMuted) {
+        // 3. Synchronize mute & pause controls (including coalesced transitions
+        //    across which clip voices may have started under the intermediate state).
+        if (muteSyncPending || reconciledMuted != desiredMuted) {
             return ReconcileAction.SetMuted(desiredMuted)
         }
-        if (reconciledPaused != desiredPaused) {
+        if (pauseSyncPending || reconciledPaused != desiredPaused) {
             return ReconcileAction.SetPaused(desiredPaused)
         }
 

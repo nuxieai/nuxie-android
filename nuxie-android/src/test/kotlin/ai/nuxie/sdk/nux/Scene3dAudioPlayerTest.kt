@@ -715,6 +715,42 @@ class Scene3dAudioPlayerTest {
     }
 
     @Test
+    fun coalescedNonBlockingPresenceTransitionsStillSyncClipPauseState() {
+        val queuedTasks = ArrayDeque<Runnable>()
+        val manualExecutor = Executor { runnable -> queuedTasks.addLast(runnable) }
+        val backend = FakeAudioBackend()
+        val player = Scene3dAudioPlayer(
+            enableIdleMonitor = false,
+            processorExecutor = manualExecutor,
+            backend = backend,
+        )
+        val wav = byteArrayOf(0x52, 0x49, 0x46, 0x46, 1, 2)
+        player.registerClip("sfx/loop.wav", wav)
+
+        // Sequence 1: background -> clip starts paused -> foreground before worker runs.
+        player.setPausedNonBlocking(true)
+        player.handle(Scene3dAudioCommand(Scene3dAudioCommand.Action.PLAY, 1L, "sfx/loop.wav", 1f, 1f, true))
+        assertTrue(backend.started.last().paused)
+        player.setPausedNonBlocking(false)
+        assertEquals(1, queuedTasks.size)
+        queuedTasks.removeFirst().run()
+        assertEquals(listOf(false), backend.pausedHistory)
+
+        // Sequence 2: start paused -> foreground -> clip starts playing -> background before worker runs.
+        player.setPaused(true)
+        backend.pausedHistory.clear()
+        player.setPausedNonBlocking(false)
+        player.handle(Scene3dAudioCommand(Scene3dAudioCommand.Action.PLAY, 2L, "sfx/loop.wav", 1f, 1f, true))
+        assertFalse(backend.started.last().paused)
+        player.setPausedNonBlocking(true)
+        assertEquals(1, queuedTasks.size)
+        queuedTasks.removeFirst().run()
+        assertEquals(listOf(true), backend.pausedHistory)
+
+        player.release()
+    }
+
+    @Test
     fun audioAssetAbiConstantMatchesNuxMachineHeader() {
         assertEquals(10, NUX_MACHINE_ASSET_AUDIO)
         val asset = NuxieMachineSceneAsset.Audio(ordinal = 3, path = "sfx/chime.wav")
