@@ -486,7 +486,12 @@ class HelperAfter { }
             "Both Android and host Bazel JNI shim targets must compile nux_machine_jni.c",
         )
         rules = (ROOT / "nuxie-android/consumer-rules.pro").read_text()
-        for shim_name in ("nuxie_runtime_android.c", "nux_machine_jni.c", "nuxie_executor_jni.c"):
+        for shim_name in (
+            "nuxie_runtime_android.c",
+            "nuxie_audio_stream_android.c",
+            "nux_machine_jni.c",
+            "nuxie_executor_jni.c",
+        ):
             shim_source = (ROOT / "nuxie-android/src/main/cpp" / shim_name).read_text()
             for internal_name in sorted(set(re.findall(r'FindClass\s*\(\s*[^,]+,\s*"(ai/nuxie/sdk/[^"]+)"', shim_source))):
                 dotted = internal_name.replace("/", ".")

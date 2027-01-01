@@ -1,15 +1,57 @@
 package ai.nuxie.sdk.nux
 
 import ai.nuxie.sdk.runtime.NUX_MACHINE_ASSET_AUDIO
+import ai.nuxie.sdk.runtime.NuxAudioProcessorMixer
 import ai.nuxie.sdk.runtime.NuxieHostCommand
 import ai.nuxie.sdk.runtime.NuxieHostValue
 import ai.nuxie.sdk.runtime.NuxieMachineSceneAsset
+import ai.nuxie.sdk.runtime.NuxieTypedRuntimeNative
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class Scene3dAudioPlayerTest {
+    private class FakeMixerNative(
+        var activeCount: Int = 0,
+        private val sampleValue: Float = 0.25f,
+    ) : NuxieTypedRuntimeNative {
+        var retainCalls = 0
+        var releaseCalls = 0
+        var renderCalls = 0
+        var refCount = 1
+
+        override fun audioMixerRetain(mixerHandle: Long): Int {
+            retainCalls += 1
+            refCount += 1
+            return 0
+        }
+
+        override fun audioMixerRelease(mixerHandle: Long): Int {
+            releaseCalls += 1
+            refCount -= 1
+            return 0
+        }
+
+        override fun audioMixerActiveCount(mixerHandle: Long): Int = activeCount
+
+        override fun audioMixerRenderInterleaved(
+            mixerHandle: Long,
+            out: FloatArray,
+            frames: Int,
+            channels: Int,
+            sampleRate: Int,
+        ): Int {
+            renderCalls += 1
+            val count = frames * channels
+            for (i in 0 until count) {
+                out[i] = sampleValue
+            }
+            return frames
+        }
+    }
+
     private class FakeAudioBackend : Scene3dAudioBackend {
         data class StartedVoice(
             val id: Long,
@@ -22,11 +64,23 @@ class Scene3dAudioPlayerTest {
             val paused: Boolean,
         )
 
+        data class AttachedProcessorEvent(
+            val id: Long,
+            val mixer: NuxAudioProcessorMixer,
+            val muted: Boolean,
+            val paused: Boolean,
+        )
+
         val started = ArrayList<StartedVoice>()
         val stoppedIds = ArrayList<Long>()
         val mutedHistory = ArrayList<Boolean>()
         val pausedHistory = ArrayList<Boolean>()
         val invalidatedPaths = ArrayList<String>()
+        val attachedProcessors = ArrayList<AttachedProcessorEvent>()
+        val detachedProcessorIds = ArrayList<Long>()
+        var attachProcessorSucceeds = true
+        var needsRestartFlag = false
+        var restartCalls = 0
         var released = false
         private val endCallbacks = LinkedHashMap<Long, (Long) -> Unit>()
 
@@ -61,6 +115,28 @@ class Scene3dAudioPlayerTest {
 
         override fun invalidateClip(path: String) {
             invalidatedPaths.add(path)
+        }
+
+        override fun attachProcessorMixer(
+            id: Long,
+            mixer: NuxAudioProcessorMixer,
+            muted: Boolean,
+            paused: Boolean,
+        ): Boolean {
+            attachedProcessors.add(AttachedProcessorEvent(id, mixer, muted, paused))
+            return attachProcessorSucceeds
+        }
+
+        override fun detachProcessorMixer(id: Long) {
+            detachedProcessorIds.add(id)
+        }
+
+        override fun needsProcessorRestart(): Boolean = needsRestartFlag
+
+        override fun restartProcessorsIfNeeded(): Boolean {
+            restartCalls += 1
+            needsRestartFlag = false
+            return true
         }
 
         override fun release() {
@@ -132,7 +208,7 @@ class Scene3dAudioPlayerTest {
     @Test
     fun enforcesOwnerIsolationLoopDedupVoiceCapAndLifecycle() {
         val backend = FakeAudioBackend()
-        val player = Scene3dAudioPlayer(maxVoices = 3, backend = backend)
+        val player = Scene3dAudioPlayer(maxVoices = 3, enableIdleMonitor = false, backend = backend)
         val wav = byteArrayOf(0x52, 0x49, 0x46, 0x46, 1, 2)
         player.registerClip("sfx/loop.wav", wav)
         player.registerClip("sfx/hit.wav", wav)
@@ -171,6 +247,163 @@ class Scene3dAudioPlayerTest {
         player.release()
         assertEquals(0, player.activeVoiceCount)
         assertTrue(backend.released)
+    }
+
+    @Test
+    fun processorMixerStartsLazilyEnforcesIdleHysteresisAndReActivatesCleanly() {
+        var nowMillis = 1_000L
+        val backend = FakeAudioBackend()
+        val native = FakeMixerNative(activeCount = 0)
+        val mixer = NuxAudioProcessorMixer(handle = 101L, native = native)
+        val player = Scene3dAudioPlayer(
+            processorIdleHysteresisMillis = 500L,
+            clockNanos = { nowMillis * 1_000_000L },
+            enableIdleMonitor = false,
+            backend = backend,
+        )
+
+        // Idle script screen never touches the audio backend.
+        assertFalse(player.syncProcessorMixer(1L, mixer))
+        assertEquals(0, player.activeProcessorMixerCount)
+        assertTrue(backend.attachedProcessors.isEmpty())
+
+        // Once Audio.start(...) runs, activeCount rises > 0 and attaches lazily.
+        native.activeCount = 1
+        assertTrue(player.syncProcessorMixer(1L, mixer))
+        assertEquals(1, player.activeProcessorMixerCount)
+        assertTrue(player.hasProcessorMixer(1L))
+        assertEquals(1, backend.attachedProcessors.size)
+
+        // Steady-state re-sync does not churn attachments.
+        nowMillis = 1_100L
+        assertTrue(player.syncProcessorMixer(1L, mixer))
+        assertEquals(1, backend.attachedProcessors.size)
+
+        // Dropping to activeCount == 0 starts the 500 ms idle grace window.
+        native.activeCount = 0
+        nowMillis = 1_200L
+        assertTrue(player.syncProcessorMixer(1L, mixer))
+        nowMillis = 1_699L
+        assertTrue(player.syncProcessorMixer(1L, mixer))
+        assertEquals(1, player.activeProcessorMixerCount)
+        assertTrue(backend.detachedProcessorIds.isEmpty())
+
+        // Re-activating inside the 500 ms grace window cancels teardown without re-attaching.
+        native.activeCount = 1
+        nowMillis = 1_700L
+        assertTrue(player.syncProcessorMixer(1L, mixer))
+        assertEquals(1, backend.attachedProcessors.size)
+        assertTrue(backend.detachedProcessorIds.isEmpty())
+
+        // Dropping idle again and passing >= 500 ms detaches cleanly.
+        native.activeCount = 0
+        nowMillis = 2_000L
+        assertTrue(player.syncProcessorMixer(1L, mixer))
+        nowMillis = 2_500L
+        assertFalse(player.syncProcessorMixer(1L, mixer))
+        assertEquals(0, player.activeProcessorMixerCount)
+        assertFalse(player.hasProcessorMixer(1L))
+        assertEquals(listOf(1L), backend.detachedProcessorIds)
+
+        mixer.close()
+        player.release()
+    }
+
+    @Test
+    fun processorMixerPropagatesMutePauseRestartIsolationAndTeardown() {
+        var nowMillis = 100L
+        val backend = FakeAudioBackend()
+        val nativeA = FakeMixerNative(activeCount = 1)
+        val nativeB = FakeMixerNative(activeCount = 1)
+        val mixerA = NuxAudioProcessorMixer(handle = 201L, native = nativeA)
+        val mixerB = NuxAudioProcessorMixer(handle = 202L, native = nativeB)
+        val player = Scene3dAudioPlayer(
+            processorIdleHysteresisMillis = 500L,
+            clockNanos = { nowMillis * 1_000_000L },
+            enableIdleMonitor = false,
+            backend = backend,
+        )
+
+        player.setMuted(true)
+        assertTrue(player.syncProcessorMixer(10L, mixerA))
+        assertTrue(backend.attachedProcessors.single().muted)
+        assertFalse(backend.attachedProcessors.single().paused)
+
+        assertTrue(player.syncProcessorMixer(20L, mixerB))
+        assertEquals(2, player.activeProcessorMixerCount)
+
+        // Stream disconnect recovers on next unpaused sync.
+        backend.needsRestartFlag = true
+        assertTrue(player.syncProcessorMixer(10L, mixerA))
+        assertEquals(1, backend.restartCalls)
+
+        // While paused, stream disconnect defers restart until resume.
+        player.setPaused(true)
+        backend.needsRestartFlag = true
+        assertTrue(player.syncProcessorMixer(10L, mixerA))
+        assertEquals(1, backend.restartCalls)
+        player.setPaused(false)
+        assertEquals(2, backend.restartCalls)
+
+        // Removing one page leaves sibling pages intact.
+        player.removeProcessorMixer(10L)
+        assertFalse(player.hasProcessorMixer(10L))
+        assertTrue(player.hasProcessorMixer(20L))
+        assertEquals(listOf(10L), backend.detachedProcessorIds)
+
+        // stopAll() detaches remaining processors.
+        player.stopAll()
+        assertEquals(0, player.activeProcessorMixerCount)
+        assertEquals(listOf(10L, 20L), backend.detachedProcessorIds)
+
+        // pruneIdleProcessors() handles background idle expiry even without sync calls.
+        assertTrue(player.syncProcessorMixer(20L, mixerB))
+        nativeB.activeCount = 0
+        nowMillis = 1_000L
+        player.pruneIdleProcessors()
+        assertEquals(1, player.activeProcessorMixerCount)
+        nowMillis = 1_500L
+        player.pruneIdleProcessors()
+        assertEquals(0, player.activeProcessorMixerCount)
+
+        // release() detaches active mixers and rejects subsequent syncs.
+        nativeA.activeCount = 1
+        assertTrue(player.syncProcessorMixer(10L, mixerA))
+        player.release()
+        assertEquals(0, player.activeProcessorMixerCount)
+        assertFalse(player.syncProcessorMixer(10L, mixerA))
+
+        mixerA.close()
+        mixerB.close()
+    }
+
+    @Test
+    fun nuxAudioProcessorMixerBalancesRefsAndGuardsAfterClose() {
+        val native = FakeMixerNative(activeCount = 2, sampleValue = 0.5f)
+        val mixer = NuxAudioProcessorMixer(handle = 303L, native = native)
+
+        assertEquals(2, mixer.activeCount())
+        val pcm = FloatArray(16)
+        assertEquals(8, mixer.renderInterleaved(pcm, frames = 8, channels = 2, sampleRate = 48_000))
+        assertEquals(1, native.retainCalls)
+        assertEquals(1, native.releaseCalls)
+        assertEquals(1, native.refCount)
+        assertTrue(pcm.all { it == 0.5f })
+
+        val retained = mixer.retainRawHandle()
+        assertEquals(303L, retained)
+        assertEquals(2, native.refCount)
+        mixer.releaseRawHandle(retained)
+        assertEquals(1, native.refCount)
+
+        // close() is idempotent and releases the wrapper's owned ref exactly once.
+        mixer.close()
+        mixer.close()
+        assertTrue(mixer.isClosed)
+        assertEquals(0, native.refCount)
+        assertEquals(0, mixer.activeCount())
+        assertEquals(0L, mixer.retainRawHandle())
+        assertEquals(0, mixer.renderInterleaved(pcm, frames = 8, channels = 2, sampleRate = 48_000))
     }
 
     @Test

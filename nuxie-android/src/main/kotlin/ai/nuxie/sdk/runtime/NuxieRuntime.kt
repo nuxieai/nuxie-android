@@ -269,6 +269,76 @@ internal class NuxieRuntimePlayer internal constructor(
     fun contentHeight(): Float? =
         native.playerContentHeight(requireHandle())?.takeIf { it.isFinite() && it > 0f }
 
+    /**
+     * Configure the host output audio format used for subsequently started Luau
+     * audio processors on this player (`nux_player_audio_processor_configure`).
+     */
+    fun configureAudioProcessor(
+        sampleRate: Int,
+        channels: Int = 2,
+        maxFrames: Int = 1024,
+    ): Boolean {
+        require(sampleRate > 0) { "Audio processor sampleRate must be positive" }
+        require(channels in 1..8) { "Audio processor channels must be in 1..8" }
+        require(maxFrames > 0) { "Audio processor maxFrames must be positive" }
+        val status = native.configurePlayerAudioProcessor(requireHandle(), sampleRate, channels, maxFrames)
+        if (status == NUX_STATUS_OK) return true
+        if (status == 3) return false // NUX_STATUS_NOT_FOUND on older prebuilt runtimes
+        throw NuxieRuntimeCallException("configure audio processor", status)
+    }
+
+    /**
+     * Retain a thread-safe [NuxAudioProcessorMixer] handle for this player's Luau
+     * audio processors (`nux_player_audio_processor_mixer_retain`), or `null` on
+     * runtimes that do not export the audio processor ABI.
+     */
+    fun retainAudioProcessorMixer(): NuxAudioProcessorMixer? {
+        val result = native.retainPlayerAudioProcessorMixer(requireHandle())
+        if (result.status == NUX_STATUS_OK) {
+            val handle = result.value ?: return null
+            return NuxAudioProcessorMixer(handle, native)
+        }
+        if (result.status == 3) return null // NUX_STATUS_NOT_FOUND
+        throw NuxieRuntimeCallException("retain audio processor mixer", result.status)
+    }
+
+    /** Lock-free count of active or starting Luau audio processor lanes on this player. */
+    fun audioProcessorActiveCount(): Int =
+        native.playerAudioProcessorActiveCount(requireHandle()).coerceAtLeast(0)
+
+    /** Enable or disable deterministic offline audio processor rendering on this player. */
+    fun setAudioProcessorOffline(
+        enabled: Boolean,
+        sampleRate: Int = 48_000,
+        channels: Int = 2,
+        maxFrames: Int = 128,
+    ): Boolean {
+        if (enabled) {
+            require(sampleRate > 0 && channels in 1..8 && maxFrames > 0) {
+                "Offline audio processor format must have positive sampleRate, channels in 1..8, and positive maxFrames"
+            }
+        }
+        val status = native.setPlayerAudioProcessorOffline(
+            requireHandle(),
+            enabled,
+            sampleRate,
+            channels,
+            maxFrames,
+        )
+        if (status == NUX_STATUS_OK) return true
+        if (status == 3) return false
+        throw NuxieRuntimeCallException("set audio processor offline", status)
+    }
+
+    /** Advance the deterministic offline audio frame clock reported to Luau `Audio.time()`. */
+    fun setAudioProcessorOfflineFrame(frame: Long): Boolean {
+        require(frame >= 0L) { "Offline audio processor frame must be non-negative" }
+        val status = native.setPlayerAudioProcessorOfflineFrame(requireHandle(), frame)
+        if (status == NUX_STATUS_OK) return true
+        if (status == 3) return false
+        throw NuxieRuntimeCallException("set audio processor offline frame", status)
+    }
+
     /** Read island frames and ancestor clip chains from the player's last committed step. */
     fun islandFrames(boxes: List<NuxieSceneObject>): List<NuxieIslandFrame> {
         if (boxes.isEmpty()) return emptyList()
@@ -862,6 +932,83 @@ internal class NuxieRuntimeWindow internal constructor(
     fun close() = owned.close()
 
     internal fun requireHandle(): Long = owned.require()
+}
+
+/**
+ * Thread-safe retained `NuxAudioMixer` handle for pulling live Luau audio
+ * processor PCM frames (`nux_audio_mixer_*`).
+ *
+ * Unlike [NuxieRuntimePlayer], this wrapper is safe to query, retain, render,
+ * and close from any thread (even if the owning player or runtime lane has
+ * already closed; stopped lanes emit silence).
+ */
+internal class NuxAudioProcessorMixer internal constructor(
+    handle: Long,
+    internal val native: NuxieTypedRuntimeNative,
+) : AutoCloseable {
+    private val lock = Any()
+    private var rawHandle: Long = handle
+
+    val isClosed: Boolean
+        get() = synchronized(lock) { rawHandle == 0L }
+
+    /** Lock-free count of active or starting Luau audio processor lanes. */
+    fun activeCount(): Int = synchronized(lock) {
+        val h = rawHandle
+        if (h == 0L) 0 else native.audioMixerActiveCount(h).coerceAtLeast(0)
+    }
+
+    /**
+     * Retains an additional native reference to the underlying `NuxAudioMixer`,
+     * returning `0L` if already closed or if retain fails. Callers MUST balance
+     * every non-zero return value with [releaseRawHandle].
+     */
+    internal fun retainRawHandle(): Long = synchronized(lock) {
+        val h = rawHandle
+        if (h == 0L) return 0L
+        if (native.audioMixerRetain(h) != NUX_STATUS_OK) return 0L
+        h
+    }
+
+    /** Releases a reference previously obtained from [retainRawHandle]. */
+    internal fun releaseRawHandle(handle: Long) {
+        if (handle != 0L) {
+            native.audioMixerRelease(handle)
+        }
+    }
+
+    /**
+     * Pulls interleaved Float32 PCM frames (`frames * channels` samples) from
+     * all active Luau audio processor lanes.
+     */
+    fun renderInterleaved(
+        out: FloatArray,
+        frames: Int,
+        channels: Int,
+        sampleRate: Int,
+    ): Int {
+        if (frames <= 0 || channels !in 1..8 || sampleRate <= 0) return 0
+        if (frames.toLong() * channels.toLong() > out.size.toLong()) return 0
+        val retained = retainRawHandle()
+        if (retained == 0L) return 0
+        return try {
+            native.audioMixerRenderInterleaved(retained, out, frames, channels, sampleRate)
+                .coerceIn(0, frames)
+        } finally {
+            releaseRawHandle(retained)
+        }
+    }
+
+    override fun close() {
+        val toRelease = synchronized(lock) {
+            val h = rawHandle
+            rawHandle = 0L
+            h
+        }
+        if (toRelease != 0L) {
+            native.audioMixerRelease(toRelease)
+        }
+    }
 }
 
 /** Small free-once guard shared by all lane-confined owned wrappers. */

@@ -5406,3 +5406,192 @@ Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerInstallOneShotSceneComm
   return (jint)NUX_STATUS_NOT_FOUND;
 #endif
 }
+
+// MARK: Luau audio processor & mixer C ABI bindings (UNIV-9145)
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerAudioProcessorConfigure(
+    JNIEnv *env, jobject self, jlong player, jint sample_rate, jint channels, jint max_frames) {
+  (void)env;
+  (void)self;
+  if (player == 0) return (jint)NUX_STATUS_NULL_ARGUMENT;
+  if (sample_rate <= 0 || channels <= 0 || channels > 8 || max_frames <= 0) {
+    return (jint)NUX_STATUS_INVALID_ARGUMENT;
+  }
+  typedef NuxStatus (*AudioProcessorConfigureFn)(struct NuxPlayer *, uint32_t, uint32_t, uint32_t);
+  AudioProcessorConfigureFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_player_audio_processor_configure");
+  if (sym != NULL) memcpy(&fn, &sym, sizeof(sym));
+  if (fn == NULL) return (jint)NUX_STATUS_NOT_FOUND;
+  return (jint)fn((struct NuxPlayer *)from_handle(player),
+                  (uint32_t)sample_rate,
+                  (uint32_t)channels,
+                  (uint32_t)max_frames);
+}
+
+JNIEXPORT jlong JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerAudioProcessorMixerRetain(
+    JNIEnv *env, jobject self, jlong player, jintArray status_out) {
+  (void)self;
+  if (status_out == NULL) return 0;
+  if (player == 0) {
+    set_status_out(env, status_out, NUX_STATUS_NULL_ARGUMENT);
+    return 0;
+  }
+  typedef NuxStatus (*AudioProcessorMixerRetainFn)(const struct NuxPlayer *,
+                                                   const struct NuxAudioMixer **);
+  AudioProcessorMixerRetainFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_player_audio_processor_mixer_retain");
+  if (sym != NULL) memcpy(&fn, &sym, sizeof(sym));
+  if (fn == NULL) {
+    set_status_out(env, status_out, NUX_STATUS_NOT_FOUND);
+    return 0;
+  }
+  const struct NuxAudioMixer *mixer = NULL;
+  NuxStatus status = fn((const struct NuxPlayer *)from_handle(player), &mixer);
+  set_status_out(env, status_out, status);
+  if (status != NUX_STATUS_OK || mixer == NULL) return 0;
+  return as_handle((void *)mixer);
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerAudioProcessorActiveCount(
+    JNIEnv *env, jobject self, jlong player) {
+  (void)env;
+  (void)self;
+  if (player == 0) return 0;
+  typedef uint32_t (*AudioProcessorActiveCountFn)(const struct NuxPlayer *);
+  AudioProcessorActiveCountFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_player_audio_processor_active_count");
+  if (sym != NULL) memcpy(&fn, &sym, sizeof(sym));
+  if (fn == NULL) return 0;
+  uint32_t count = fn((const struct NuxPlayer *)from_handle(player));
+  return count > (uint32_t)INT32_MAX ? (jint)INT32_MAX : (jint)count;
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerAudioProcessorSetOffline(
+    JNIEnv *env, jobject self, jlong player, jboolean enabled, jint sample_rate,
+    jint channels, jint max_frames) {
+  (void)env;
+  (void)self;
+  if (player == 0) return (jint)NUX_STATUS_NULL_ARGUMENT;
+  if (enabled == JNI_TRUE) {
+    if (sample_rate <= 0 || channels <= 0 || channels > 8 || max_frames <= 0) {
+      return (jint)NUX_STATUS_INVALID_ARGUMENT;
+    }
+  } else if (sample_rate < 0 || channels < 0 || channels > 8 || max_frames < 0) {
+    return (jint)NUX_STATUS_INVALID_ARGUMENT;
+  }
+  typedef NuxStatus (*AudioProcessorSetOfflineFn)(struct NuxPlayer *, bool, uint32_t,
+                                                  uint32_t, uint32_t);
+  AudioProcessorSetOfflineFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_player_audio_processor_set_offline");
+  if (sym != NULL) memcpy(&fn, &sym, sizeof(sym));
+  if (fn == NULL) return (jint)NUX_STATUS_NOT_FOUND;
+  return (jint)fn((struct NuxPlayer *)from_handle(player),
+                  enabled == JNI_TRUE,
+                  (uint32_t)sample_rate,
+                  (uint32_t)channels,
+                  (uint32_t)max_frames);
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativePlayerAudioProcessorSetOfflineFrame(
+    JNIEnv *env, jobject self, jlong player, jlong frame) {
+  (void)env;
+  (void)self;
+  if (player == 0) return (jint)NUX_STATUS_NULL_ARGUMENT;
+  if (frame < 0) return (jint)NUX_STATUS_INVALID_ARGUMENT;
+  typedef NuxStatus (*AudioProcessorSetOfflineFrameFn)(struct NuxPlayer *, uint64_t);
+  AudioProcessorSetOfflineFrameFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_player_audio_processor_set_offline_frame");
+  if (sym != NULL) memcpy(&fn, &sym, sizeof(sym));
+  if (fn == NULL) return (jint)NUX_STATUS_NOT_FOUND;
+  return (jint)fn((struct NuxPlayer *)from_handle(player), (uint64_t)frame);
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeAudioMixerRetain(
+    JNIEnv *env, jobject self, jlong mixer) {
+  (void)env;
+  (void)self;
+  if (mixer == 0) return (jint)NUX_STATUS_NULL_ARGUMENT;
+  typedef NuxStatus (*AudioMixerRetainFn)(const struct NuxAudioMixer *);
+  AudioMixerRetainFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_audio_mixer_retain");
+  if (sym != NULL) memcpy(&fn, &sym, sizeof(sym));
+  if (fn == NULL) return (jint)NUX_STATUS_NOT_FOUND;
+  return (jint)fn((const struct NuxAudioMixer *)from_handle(mixer));
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeAudioMixerRelease(
+    JNIEnv *env, jobject self, jlong mixer) {
+  (void)env;
+  (void)self;
+  if (mixer == 0) return (jint)NUX_STATUS_OK;
+  typedef NuxStatus (*AudioMixerReleaseFn)(const struct NuxAudioMixer *);
+  AudioMixerReleaseFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_audio_mixer_release");
+  if (sym != NULL) memcpy(&fn, &sym, sizeof(sym));
+  if (fn == NULL) return (jint)NUX_STATUS_NOT_FOUND;
+  return (jint)fn((const struct NuxAudioMixer *)from_handle(mixer));
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeAudioMixerActiveCount(
+    JNIEnv *env, jobject self, jlong mixer) {
+  (void)env;
+  (void)self;
+  if (mixer == 0) return 0;
+  typedef uint32_t (*AudioMixerActiveCountFn)(const struct NuxAudioMixer *);
+  AudioMixerActiveCountFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_audio_mixer_active_count");
+  if (sym != NULL) memcpy(&fn, &sym, sizeof(sym));
+  if (fn == NULL) return 0;
+  uint32_t count = fn((const struct NuxAudioMixer *)from_handle(mixer));
+  return count > (uint32_t)INT32_MAX ? (jint)INT32_MAX : (jint)count;
+}
+
+JNIEXPORT jint JNICALL
+Java_ai_nuxie_sdk_runtime_NuxieRuntimeBridge_nativeAudioMixerRenderInterleaved(
+    JNIEnv *env, jobject self, jlong mixer, jfloatArray out, jint frames,
+    jint channels, jint sample_rate) {
+  (void)self;
+  if (mixer == 0 || out == NULL || frames <= 0 || channels <= 0 || channels > 8 ||
+      sample_rate <= 0) {
+    return 0;
+  }
+  uint64_t needed = (uint64_t)(uint32_t)frames * (uint64_t)(uint32_t)channels;
+  jsize out_len = (*env)->GetArrayLength(env, out);
+  if (clear_jni_exception(env) || out_len <= 0 || needed > (uint64_t)out_len ||
+      needed > (uint64_t)INT32_MAX) {
+    return 0;
+  }
+  typedef uint32_t (*AudioMixerRenderInterleavedFn)(const struct NuxAudioMixer *, float *,
+                                                    uint32_t, uint32_t, uint32_t);
+  AudioMixerRenderInterleavedFn fn = NULL;
+  void *sym = resolve_nux_capi_ext_symbol("nux_audio_mixer_render_interleaved");
+  if (sym != NULL) memcpy(&fn, &sym, sizeof(sym));
+  if (fn == NULL) return 0;
+
+  float stack_buf[2048];
+  float *buf = stack_buf;
+  bool heap = false;
+  if (needed > 2048) {
+    buf = (float *)malloc((size_t)needed * sizeof(float));
+    if (buf == NULL) return 0;
+    heap = true;
+  }
+  uint32_t rendered = fn((const struct NuxAudioMixer *)from_handle(mixer), buf,
+                         (uint32_t)frames, (uint32_t)channels, (uint32_t)sample_rate);
+  if (rendered > (uint32_t)frames) rendered = (uint32_t)frames;
+  if (rendered > 0) {
+    (*env)->SetFloatArrayRegion(
+        env, out, 0, (jsize)((uint64_t)rendered * (uint64_t)(uint32_t)channels), buf);
+    if (clear_jni_exception(env)) rendered = 0;
+  }
+  if (heap) free(buf);
+  return (jint)rendered;
+}

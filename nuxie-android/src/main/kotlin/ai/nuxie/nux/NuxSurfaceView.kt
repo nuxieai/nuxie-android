@@ -22,6 +22,7 @@ import ai.nuxie.sdk.nux.NuxMachineSheetPresenter
 import ai.nuxie.sdk.nux.NuxMachineSheetStatus
 import ai.nuxie.sdk.nux.NuxMachineWorldWord
 import ai.nuxie.sdk.nux.NuxRecordStart
+import ai.nuxie.sdk.nux.Scene3dAudioPlayer
 import ai.nuxie.sdk.runtime.NuxMachineNativeSession
 import ai.nuxie.sdk.runtime.NuxieAndroidVulkanRenderer
 import ai.nuxie.sdk.runtime.NuxieMachineVideoPlayback
@@ -775,6 +776,10 @@ internal class NuxStandalonePresentationController(
                             )
                         },
                         videoCacheDirectory = File(appContext.cacheDir, "nuxie/nux-videos"),
+                        scene3dAudio = Scene3dAudioPlayer(
+                            cacheDirectory = File(appContext.cacheDir, "nuxie/nux-videos"),
+                            sampleRate = Scene3dAudioPlayer.preferredHostSampleRate(appContext),
+                        ),
                         onNeedsFrame = { frameLoop.requestFrame() },
                         onContentHeightMeasured = { shown, heightDp ->
                             host.updateContentHeight(shown, heightDp)
