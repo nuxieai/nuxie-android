@@ -656,6 +656,7 @@ val runtimeBoundary by tasks.registering {
     val cSymbolPattern = Regex("\\bnux_[A-Za-z0-9_]+\\b")
     val runtimeShims = setOf(
       file("nuxie-android/src/main/cpp/nuxie_runtime_android.c").canonicalFile,
+      file("nuxie-android/src/main/cpp/nuxie_audio_stream_android.c").canonicalFile,
       file("nuxie-android/src/main/cpp/nuxie_executor_jni.c").canonicalFile,
       file("nuxie-android/src/main/cpp/nux_machine_jni.c").canonicalFile,
       file("nuxie-android/src/main/cpp/nux_machine_abi.h").canonicalFile,
