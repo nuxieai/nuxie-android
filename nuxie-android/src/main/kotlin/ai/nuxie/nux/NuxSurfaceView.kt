@@ -34,6 +34,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.AttributeSet
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityManager
 import android.widget.FrameLayout
 import java.io.File
 import java.lang.ref.WeakReference
@@ -780,6 +781,12 @@ internal class NuxStandalonePresentationController(
                         },
                         onPageFrame = { shown, frame ->
                             host.updatePageFrame(shown, frame)
+                        },
+                        onPageSemantics = { shown, semantics ->
+                            host.updatePageSemantics(shown, semantics)
+                        },
+                        isAccessibilityEnabled = {
+                            appContext.getSystemService(AccessibilityManager::class.java)?.isEnabled == true
                         },
                         clockMillis = clockMillis,
                         dispatcher = mainDispatcher,

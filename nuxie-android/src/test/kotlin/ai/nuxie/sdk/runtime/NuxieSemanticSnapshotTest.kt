@@ -143,4 +143,78 @@ class NuxieSemanticSnapshotTest {
         assertEquals(0, native.fieldCalls)
         snapshot.close()
     }
+
+    @Test fun `root parentId zero normalizes to minus one and propagates disabled state`() {
+        val tree = NuxieSemanticTree(
+            renderRevision = 1L,
+            treeVersion = 1L,
+            nodes = listOf(
+                NativeSemanticNode(
+                    id = 1L, parentId = 0, siblingIndex = 0,
+                    role = NativeSemanticRole.GROUP, stateFlags = NativeSemanticState.DISABLED, traitFlags = 0,
+                    headingLevel = 0, actions = 0,
+                    minX = 0f, minY = 0f, maxX = 100f, maxY = 100f,
+                    label = "", value = "", hint = "",
+                ),
+                NativeSemanticNode(
+                    id = 2L, parentId = 1, siblingIndex = 0,
+                    role = NativeSemanticRole.BUTTON, stateFlags = 0, traitFlags = 0,
+                    headingLevel = 0, actions = NativeSemanticAction.TAP_BIT,
+                    minX = 10f, minY = 10f, maxX = 90f, maxY = 50f,
+                    label = "Submit", value = "", hint = "",
+                ),
+            ),
+        )
+        assertEquals(-1, tree.nodes[0].parentId)
+        assertEquals(1, tree.nodes[1].parentId)
+        assertTrue((tree.nodes[1].stateFlags and NativeSemanticState.DISABLED) != 0)
+    }
+
+    @Test fun `capture copies scroll regions and delegates reveal and scroll actions`() {
+        val region = NativeSemanticScrollRegion(
+            id = 0,
+            parent = -1,
+            minX = 0f,
+            minY = 0f,
+            maxX = 300f,
+            maxY = 500f,
+            canScroll = 1 shl 1,
+            hasPosition = true,
+            scrollX = 0f,
+            scrollY = 20f,
+            rangeX = 0f,
+            rangeY = 600f,
+        )
+        val native = object : NuxieSemanticNative {
+            override fun captureSemantics(player: Long) = NativeCallResult(0, 77L)
+            override fun semanticInfo(snapshot: Long) = NativeCallResult(0, longArrayOf(3, 4, 1))
+            override fun semanticNode(snapshot: Long, index: Int) = NativeCallResult(
+                0,
+                NativeSemanticNode(
+                    id = 1L, parentId = 0, siblingIndex = 0,
+                    role = NativeSemanticRole.BUTTON, stateFlags = 0, traitFlags = 0,
+                    headingLevel = 0, actions = NativeSemanticAction.TAP_BIT,
+                    minX = 10f, minY = 600f, maxX = 100f, maxY = 640f,
+                    label = "Below", value = "", hint = "",
+                    scrollRegion = 0,
+                ),
+            )
+            override fun semanticScrollRegionCount(snapshot: Long) = NativeCallResult(0, 1)
+            override fun semanticScrollRegion(snapshot: Long, index: Int) = NativeCallResult(0, region)
+            override fun freeSemantics(snapshot: Long) = 0
+            override fun revealSemanticNode(player: Long, snapshot: Long, nodeId: Long) = NativeCallResult(0, true)
+            override fun scrollRegionBy(player: Long, snapshot: Long, region: Int, dx: Float, dy: Float) =
+                NativeCallResult(0, true)
+        }
+        val snapshot = NuxieSemanticSnapshot.capture(10L, native)
+        try {
+            assertEquals(-1, snapshot.tree.nodes.single().parentId)
+            assertEquals(0, snapshot.tree.nodes.single().scrollRegion)
+            assertEquals(listOf(region), snapshot.tree.scrollRegions)
+            assertEquals(NativeCallResult(0, true), snapshot.revealNode(10L, 1L))
+            assertEquals(NativeCallResult(0, true), snapshot.scrollRegionBy(10L, 0, 0f, -100f))
+        } finally {
+            snapshot.close()
+        }
+    }
 }

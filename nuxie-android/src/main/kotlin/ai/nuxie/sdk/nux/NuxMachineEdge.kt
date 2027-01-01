@@ -2,6 +2,7 @@ package ai.nuxie.sdk.nux
 
 import ai.nuxie.nux.NuxHapticAdapter
 import ai.nuxie.sdk.logging.NuxieLog
+import ai.nuxie.sdk.runtime.NativeCallResult
 import ai.nuxie.sdk.runtime.NuxMachineNativeAvailability
 import ai.nuxie.sdk.runtime.NuxMachineNativeSession
 import ai.nuxie.sdk.runtime.NuxMachineNativeSessionFactory
@@ -30,6 +31,7 @@ import ai.nuxie.sdk.runtime.NuxieRuntimeLane
 import ai.nuxie.sdk.runtime.NuxieRuntimeLaneClosedException
 import ai.nuxie.sdk.runtime.NuxieRuntimePlayer
 import ai.nuxie.sdk.runtime.NuxieRuntimeWindow
+import ai.nuxie.sdk.runtime.NuxieSemanticSnapshot
 import ai.nuxie.sdk.runtime.NuxieSharedVulkanRenderer
 import ai.nuxie.sdk.runtime.NuxieSceneObject
 import ai.nuxie.sdk.runtime.NuxieTextFieldLook
@@ -46,10 +48,12 @@ import android.app.Activity
 import android.content.Context
 import android.graphics.Typeface
 import android.view.Surface
+import android.view.accessibility.AccessibilityManager
 import java.io.File
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -155,6 +159,8 @@ internal class NuxMachineEdge(
     private val onNeedsFrame: () -> Unit = {},
     private val onContentHeightMeasured: (NuxMachineShown, Float?) -> Unit = { _, _ -> },
     private val onPageFrame: (NuxMachineShown, NuxMachinePageFrame) -> Unit = { _, _ -> },
+    private val onPageSemantics: (NuxMachineShown, NuxMachinePageSemantics) -> Unit = { _, _ -> },
+    private val isAccessibilityEnabled: () -> Boolean = { false },
     private val clockMillis: () -> Long = { System.currentTimeMillis() },
     private val dispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val presenterDispatcher: CoroutineDispatcher = dispatcher,
@@ -209,6 +215,11 @@ internal class NuxMachineEdge(
         var deferredElapsedSeconds: Double = 0.0
         var lastRenderedOrder: Long = 0L
         var hasSteppedOnce: Boolean = false
+        var hasPresentedOnce: Boolean = false
+        var semanticsRequested: Boolean = false
+        var forceSemanticsPublish: Boolean = false
+        var latestSemantics: PageSemanticCapture? = null
+        val pendingScrolledResults: MutableList<NuxMachineScrolled> = mutableListOf()
         val activeAudioKeys: MutableSet<Scene3dAudioVoiceKey> = LinkedHashSet()
         val hapticPlayerId: Long = NEXT_HAPTIC_PLAYER_ID.incrementAndGet()
         private val resolvedTypefaces = HashMap<Int, Typeface?>()
@@ -243,11 +254,28 @@ internal class NuxMachineEdge(
 
         override fun close() {
             releaseNonNativeResources()
+            runCatching { latestSemantics?.close() }
+            latestSemantics = null
             runCatching { player.close() }
             runCatching { artboard.close() }
             runCatching { file.close() }
         }
     }
+
+    internal class PageSemanticCapture(
+        val id: UUID,
+        val snapshot: NuxieSemanticSnapshot,
+    ) : AutoCloseable {
+        override fun close() {
+            runCatching { snapshot.close() }
+        }
+    }
+
+    private data class PendingSemanticAction(
+        val captureId: UUID,
+        val nodeId: Long,
+        val action: Int,
+    )
 
     private data class SurfaceAttachment(
         val window: NuxieRuntimeWindow,
@@ -401,6 +429,8 @@ internal class NuxMachineEdge(
     private val detachedSurfaces = HashSet<NuxMachineShown>()
     private val pendingPointers = LinkedHashMap<NuxMachineShown, MutableList<NuxiePlayerPointerEvent>>()
     private val pendingDrawnActions = LinkedHashMap<NuxMachineShown, MutableList<DrawnFieldAction>>()
+    private val pendingSemanticActions = LinkedHashMap<NuxMachineShown, MutableList<PendingSemanticAction>>()
+    private val pendingSemanticScrolls = LinkedHashMap<NuxMachineShown, MutableList<NuxMachineScrollRequest>>()
     private val reportedNaturalSizes = LinkedHashMap<Pair<NuxMachineShown, String>, Pair<Float?, Float?>>()
     private val knownPlaces = LinkedHashMap<NuxMachineShown, NuxMachineScreenPlace>()
     private var lastReduceMotion: Boolean? = null
@@ -1524,6 +1554,54 @@ internal class NuxMachineEdge(
         }
     }
 
+    override suspend fun queueSemanticAction(
+        shown: NuxMachineShown,
+        captureId: UUID,
+        nodeId: Long,
+        action: Int,
+    ) = inTurn {
+        val page = pages[shown] ?: return@inTurn
+        page.semanticsRequested = true
+        synchronized(pointerLock) {
+            if (!closed && faulted == null && shown in openPageIds) {
+                pendingSemanticActions.getOrPut(shown) { mutableListOf() }
+                    .add(PendingSemanticAction(captureId = captureId, nodeId = nodeId, action = action))
+            }
+        }
+        emitUiCallback { onNeedsFrame() }
+    }
+
+    override suspend fun queueSemanticScrollRequests(
+        shown: NuxMachineShown,
+        requests: List<NuxMachineScrollRequest>,
+    ) = inTurn {
+        if (requests.isEmpty()) return@inTurn
+        val page = pages[shown] ?: return@inTurn
+        page.semanticsRequested = true
+        synchronized(pointerLock) {
+            if (!closed && faulted == null && shown in openPageIds) {
+                pendingSemanticScrolls.getOrPut(shown) { mutableListOf() }.addAll(requests)
+            }
+        }
+        emitUiCallback { onNeedsFrame() }
+    }
+
+    override suspend fun requestSemantics(shown: NuxMachineShown) = inTurn {
+        val page = pages[shown] ?: return@inTurn
+        page.semanticsRequested = true
+        if (page.hasPresentedOnce) {
+            val published = captureAndEmitSemantics(
+                shown = shown,
+                page = page,
+                latestShown = session.readPresented(),
+                forceEmit = true,
+            )
+            if (published) return@inTurn
+        }
+        page.needsRender = true
+        emitUiCallback { onNeedsFrame() }
+    }
+
     /**
      * Steps every open page with its queued pointers, forwards committed swipes
      * and tap presses, settles held writes, ticks active video playback, renders
@@ -1604,8 +1682,16 @@ internal class NuxMachineEdge(
                         // 1 (PRESENTED) or 2 (SUBOPTIMAL): prior frame delivered and native
                         // pending slot cleared.
                         attachment.pendingPresentation = false
+                        page.hasPresentedOnce = true
                         startupMetrics?.markFirstVblankPainted()
                         onFramePresented?.invoke()
+                        if (shouldCaptureSemantics(page)) {
+                            captureAndEmitSemantics(
+                                shown = shown,
+                                page = page,
+                                latestShown = session.readPresented(),
+                            )
+                        }
                         if (arbiter != null && arbiter.hasOtherWaiter(edgeId)) {
                             if (pages.entries.any { (id, p) -> hasPendingFrameWork(id, p) }) {
                                 arbiter.onYieldedAfterPoll(edgeId)
@@ -1658,6 +1744,7 @@ internal class NuxMachineEdge(
                     continue
                 }
                 if (!page.needsStep && !hasQueuedPointers(shown) && !hasQueuedDrawnActions(shown) &&
+                    !hasQueuedSemanticActions(shown) && !hasQueuedSemanticScrolls(shown) &&
                     !session.sceneHoldsWrites(shown)
                 ) {
                     page.deferredElapsedSeconds = 0.0
@@ -1680,27 +1767,41 @@ internal class NuxMachineEdge(
                 page.deferredElapsedSeconds = 0.0
                 val pagePointers = drainQueuedPointers(shown)
                 val drawnActions = drainQueuedDrawnActions(shown)
+                val semanticScrolls = drainQueuedSemanticScrolls(shown)
+                val semanticActions = drainQueuedSemanticActions(shown)
                 completedDrawnActions.addAll(drawnActions)
+                val queuedSemanticInput = applyQueuedSemanticInputs(
+                    page = page,
+                    scrollRequests = semanticScrolls,
+                    semanticActions = semanticActions,
+                )
                 if (pagePointers.isNotEmpty()) {
                     steppedPointersByPage[shown] = pagePointers
                     forwardedPages.add(shown)
                 }
-                val pageMutated = runPageStepWithDrawnActions(
-                    shown = shown,
-                    page = page,
-                    pagePointers = pagePointers,
-                    drawnActions = drawnActions,
-                    elapsedSeconds = stepElapsed,
-                    nowMillis = nowMillis,
-                    hostRows = hostRows,
-                    steppedPages = steppedPages,
-                    takenPointersByPage = takenPointersByPage,
-                    doing = "renderFrame(${shown.instance})",
-                )
-                if (faulted != null) break
-                if (pageMutated) mutated = true
-                val settled = settleHeldWrites(nowMillis, hostRows, steppedPages, takenPointersByPage)
-                if (settled.settledAny) mutated = true
+                if (semanticScrolls.isNotEmpty() || semanticActions.isNotEmpty()) {
+                    page.forceSemanticsPublish = true
+                }
+                if (page.needsStep || pagePointers.isNotEmpty() || drawnActions.isNotEmpty() ||
+                    queuedSemanticInput || session.sceneHoldsWrites(shown)
+                ) {
+                    val pageMutated = runPageStepWithDrawnActions(
+                        shown = shown,
+                        page = page,
+                        pagePointers = pagePointers,
+                        drawnActions = drawnActions,
+                        elapsedSeconds = stepElapsed,
+                        nowMillis = nowMillis,
+                        hostRows = hostRows,
+                        steppedPages = steppedPages,
+                        takenPointersByPage = takenPointersByPage,
+                        doing = "renderFrame(${shown.instance})",
+                    )
+                    if (faulted != null) break
+                    if (pageMutated || queuedSemanticInput) mutated = true
+                    val settled = settleHeldWrites(nowMillis, hostRows, steppedPages, takenPointersByPage)
+                    if (settled.settledAny) mutated = true
+                }
             }
 
             if (faulted == null) {
@@ -1838,11 +1939,35 @@ internal class NuxMachineEdge(
                             else -> {
                                 attachment.pendingPresentation = false
                                 page.needsRender = false
+                                page.hasPresentedOnce = true
                                 page.lastRenderedOrder = ++nextRenderOrder
                                 submittedOrPresented = true
                                 arbiter?.onSubmitted(edgeId)
                                 startupMetrics?.markFirstVblankPainted()
                                 onFramePresented?.invoke()
+                                if (shouldCaptureSemantics(page)) {
+                                    captureAndEmitSemantics(
+                                        shown = shown,
+                                        page = page,
+                                        latestShown = latestShown,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    // Flush any semantic scroll outcomes (e.g. STAYED/STALE/REFUSED) or forced
+                    // refreshes for pages that did not render a new frame on this tick.
+                    if (faulted == null) {
+                        for ((shown, page) in pages.entries.toList()) {
+                            if (page.forceSemanticsPublish || page.pendingScrolledResults.isNotEmpty()) {
+                                val attachment = surfaces[shown]
+                                if (attachment?.pendingPresentation == true || page.needsRender) continue
+                                captureAndEmitSemantics(
+                                    shown = shown,
+                                    page = page,
+                                    latestShown = latestShown,
+                                    forceEmit = true,
+                                )
                             }
                         }
                     }
@@ -2241,6 +2366,8 @@ internal class NuxMachineEdge(
                 openPageIds.clear()
                 pendingVideoWakePages.clear()
                 pendingPointers.clear()
+                pendingSemanticActions.clear()
+                pendingSemanticScrolls.clear()
                 val all = pendingDrawnActions.values.flatten()
                 pendingDrawnActions.clear()
                 all
@@ -2386,6 +2513,8 @@ internal class NuxMachineEdge(
             openPageIds.clear()
             pendingVideoWakePages.clear()
             pendingPointers.clear()
+            pendingSemanticActions.clear()
+            pendingSemanticScrolls.clear()
             val all = pendingDrawnActions.values.flatten()
             pendingDrawnActions.clear()
             all
@@ -2642,11 +2771,185 @@ internal class NuxMachineEdge(
     private fun dropQueuedPointers(shown: NuxMachineShown) {
         val dropped = synchronized(pointerLock) {
             pendingPointers.remove(shown)
+            pendingSemanticActions.remove(shown)
+            pendingSemanticScrolls.remove(shown)
             pendingDrawnActions.remove(shown)?.toList().orEmpty()
         }
         if (dropped.isNotEmpty()) {
             emitUiCallback(doing = "finishDrawnActions", critical = true) { finishDrawnActions(dropped) }
         }
+    }
+
+    private fun hasQueuedSemanticActions(shown: NuxMachineShown): Boolean =
+        synchronized(pointerLock) {
+            pendingSemanticActions[shown]?.isNotEmpty() == true
+        }
+
+    private fun drainQueuedSemanticActions(shown: NuxMachineShown): List<PendingSemanticAction> =
+        synchronized(pointerLock) {
+            pendingSemanticActions.remove(shown)?.toList().orEmpty()
+        }
+
+    private fun hasQueuedSemanticScrolls(shown: NuxMachineShown): Boolean =
+        synchronized(pointerLock) {
+            pendingSemanticScrolls[shown]?.isNotEmpty() == true
+        }
+
+    private fun drainQueuedSemanticScrolls(shown: NuxMachineShown): List<NuxMachineScrollRequest> =
+        synchronized(pointerLock) {
+            pendingSemanticScrolls.remove(shown)?.toList().orEmpty()
+        }
+
+    private fun shouldCaptureSemantics(page: PageRuntime): Boolean =
+        isAccessibilityEnabled() ||
+            page.semanticsRequested ||
+            page.forceSemanticsPublish ||
+            page.pendingScrolledResults.isNotEmpty()
+
+    private fun applyQueuedSemanticInputs(
+        page: PageRuntime,
+        scrollRequests: List<NuxMachineScrollRequest>,
+        semanticActions: List<PendingSemanticAction>,
+    ): Boolean {
+        var queuedAny = false
+        val latest = page.latestSemantics
+        for (request in scrollRequests) {
+            val outcome = if (latest == null || latest.id != request.captureId) {
+                NuxMachineScrollOutcome.STALE
+            } else {
+                val result = when (request) {
+                    is NuxMachineScrollRequest.Reveal -> runCatching {
+                        page.player.revealSemanticNode(latest.snapshot, request.nodeId)
+                    }.getOrElse { NativeCallResult(9, false) }
+                    is NuxMachineScrollRequest.Page -> runCatching {
+                        page.player.scrollSemanticRegionBy(
+                            latest.snapshot,
+                            request.region,
+                            request.dx,
+                            request.dy,
+                        )
+                    }.getOrElse { NativeCallResult(9, false) }
+                }
+                when {
+                    result.status == 0 && result.value == true -> {
+                        queuedAny = true
+                        NuxMachineScrollOutcome.MOVED
+                    }
+                    result.status == 0 -> NuxMachineScrollOutcome.STAYED
+                    result.status == 9 -> NuxMachineScrollOutcome.STALE
+                    else -> NuxMachineScrollOutcome.REFUSED
+                }
+            }
+            page.pendingScrolledResults.add(NuxMachineScrolled(request = request, outcome = outcome))
+        }
+        for (act in semanticActions) {
+            if (latest == null || latest.id != act.captureId) continue
+            val status = runCatching {
+                page.player.queueSemanticAction(latest.snapshot, act.nodeId, act.action)
+            }.getOrDefault(-1)
+            if (status == 0) {
+                queuedAny = true
+            }
+        }
+        return queuedAny
+    }
+
+    private fun captureAndEmitSemantics(
+        shown: NuxMachineShown,
+        page: PageRuntime,
+        latestShown: List<NuxMachinePresented>,
+        forceEmit: Boolean = false,
+    ): Boolean {
+        val drainedScrolled = if (page.pendingScrolledResults.isNotEmpty()) {
+            page.pendingScrolledResults.toList().also { page.pendingScrolledResults.clear() }
+        } else {
+            emptyList()
+        }
+        val settled = !page.needsStep && !page.needsRender && surfaces[shown]?.pendingPresentation != true
+        val snapshot = runCatching { page.player.captureSemantics() }.getOrNull()
+        if (snapshot == null) {
+            val previous = page.latestSemantics
+            if (previous != null && (drainedScrolled.isNotEmpty() || forceEmit)) {
+                page.forceSemanticsPublish = false
+                val payload = NuxMachinePageSemantics(
+                    captureId = previous.id,
+                    tree = previous.snapshot.tree,
+                    islandNodeIds = readSemanticIslandNodeIds(shown, page, previous.snapshot, latestShown),
+                    scrolled = drainedScrolled,
+                    settled = settled,
+                )
+                emitUiCallback(doing = "onPageSemantics(${shown.instance})") {
+                    onPageSemantics(shown, payload)
+                }
+                return true
+            }
+            if (drainedScrolled.isNotEmpty()) {
+                page.pendingScrolledResults.addAll(0, drainedScrolled)
+            }
+            return false
+        }
+
+        page.forceSemanticsPublish = false
+        val previous = page.latestSemantics
+        val activeCapture: PageSemanticCapture =
+            if (previous != null &&
+                previous.snapshot.tree.renderRevision == snapshot.tree.renderRevision &&
+                previous.snapshot.tree.treeVersion == snapshot.tree.treeVersion &&
+                previous.snapshot.tree.nodes == snapshot.tree.nodes &&
+                previous.snapshot.tree.scrollRegions == snapshot.tree.scrollRegions
+            ) {
+                runCatching { snapshot.close() }
+                if (!forceEmit && drainedScrolled.isEmpty()) {
+                    return true
+                }
+                previous
+            } else {
+                val created = PageSemanticCapture(id = UUID.randomUUID(), snapshot = snapshot)
+                page.latestSemantics = created
+                runCatching { previous?.close() }
+                created
+            }
+
+        val islandNodeIds = readSemanticIslandNodeIds(shown, page, activeCapture.snapshot, latestShown)
+        val payload = NuxMachinePageSemantics(
+            captureId = activeCapture.id,
+            tree = activeCapture.snapshot.tree,
+            islandNodeIds = islandNodeIds,
+            scrolled = drainedScrolled,
+            settled = settled,
+        )
+        emitUiCallback(doing = "onPageSemantics(${shown.instance})") {
+            onPageSemantics(shown, payload)
+        }
+        return true
+    }
+
+    private fun readSemanticIslandNodeIds(
+        pageShown: NuxMachineShown,
+        page: PageRuntime,
+        snapshot: NuxieSemanticSnapshot,
+        latestShown: List<NuxMachinePresented>,
+    ): Map<NuxMachineIslandId, Long> {
+        val result = LinkedHashMap<NuxMachineIslandId, Long>()
+        val playerHandle = runCatching { page.player.requireHandle() }.getOrNull() ?: return result
+        val members = drawnInPage(pageShown, latestShown)
+        for (member in members) {
+            val islands = runCatching { session.sceneIslands(member) }.getOrDefault(emptyList())
+            for (island in islands) {
+                val node = runCatching { snapshot.nodeForObject(playerHandle, island.box) }.getOrNull()
+                if (node != null) {
+                    result[NuxMachineIslandId(shown = member, objectKey = island.box.islandObjectKey())] = node.id
+                }
+            }
+            val drawnFields = runCatching { session.sceneDrawnFields(member) }.getOrDefault(emptyList())
+            for (drawn in drawnFields) {
+                val node = runCatching { snapshot.nodeForObject(playerHandle, drawn.box) }.getOrNull()
+                if (node != null) {
+                    result[NuxMachineIslandId(shown = member, objectKey = drawn.box.islandObjectKey())] = node.id
+                }
+            }
+        }
+        return result
     }
 
     private fun finishDrawnActions(actions: List<DrawnFieldAction>) {
@@ -2844,7 +3147,9 @@ internal class NuxMachineEdge(
 
     private fun hasPendingFrameWork(shown: NuxMachineShown, page: PageRuntime): Boolean {
         if (page.needsStep || page.videoActive || hasPendingVideoWake(shown) || hasQueuedPointers(shown) ||
-            hasQueuedDrawnActions(shown) || session.sceneHoldsWrites(shown)
+            hasQueuedDrawnActions(shown) || hasQueuedSemanticActions(shown) ||
+            hasQueuedSemanticScrolls(shown) || page.forceSemanticsPublish ||
+            session.sceneHoldsWrites(shown)
         ) {
             return true
         }
@@ -5144,6 +5449,8 @@ internal class NuxMachineEdge(
         val droppedDrawn = synchronized(pointerLock) {
             pendingVideoWakePages.clear()
             pendingPointers.clear()
+            pendingSemanticActions.clear()
+            pendingSemanticScrolls.clear()
             val all = pendingDrawnActions.values.flatten()
             pendingDrawnActions.clear()
             all
@@ -5652,6 +5959,12 @@ internal object NuxDefaultRunnerFactory {
                         },
                         onPageFrame = { shown, frame ->
                             segmentHost.updatePageFrame(shown, frame)
+                        },
+                        onPageSemantics = { shown, semantics ->
+                            segmentHost.updatePageSemantics(shown, semantics)
+                        },
+                        isAccessibilityEnabled = {
+                            appContext.getSystemService(AccessibilityManager::class.java)?.isEnabled == true
                         },
                         dispatcher = mainDispatcher,
                         presenterDispatcher = mainDispatcher,

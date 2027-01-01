@@ -174,6 +174,21 @@ internal object NuxieRuntimeBridge {
 
     external fun nativeSemanticSnapshotNode(snapshot: Long, index: Int, statusOut: IntArray): NativeSemanticNode?
 
+    external fun nativeSemanticSnapshotScrollRegionCount(snapshot: Long, statusOut: IntArray): Int
+
+    external fun nativeSemanticSnapshotScrollRegion(snapshot: Long, index: Int, statusOut: IntArray): NativeSemanticScrollRegion?
+
+    external fun nativePlayerRevealSemanticNode(player: Long, snapshot: Long, nodeId: Long, statusOut: IntArray): Boolean
+
+    external fun nativePlayerScrollRegionBy(
+        player: Long,
+        snapshot: Long,
+        region: Int,
+        dx: Float,
+        dy: Float,
+        statusOut: IntArray,
+    ): Boolean
+
     external fun nativePlayerSemanticNodeForTextRun(player: Long, snapshot: Long, name: ByteArray, statusOut: IntArray): Long
 
     external fun nativePlayerSemanticNodeForObject(

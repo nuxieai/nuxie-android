@@ -2,6 +2,7 @@ package ai.nuxie.sdk.runtime
 
 /** Values from the pinned nux_capi.generated.h semantic ABI. */
 internal object NativeSemanticRole {
+    const val NONE = 0
     const val BUTTON = 1
     const val LINK = 2
     const val CHECKBOX = 3
@@ -10,28 +11,52 @@ internal object NativeSemanticRole {
     const val TEXT_FIELD = 6
     const val TEXT = 7
     const val IMAGE = 8
+    const val GROUP = 9
     const val LIST = 10
+    const val LIST_ITEM = 11
+    const val TAB = 12
+    const val TAB_LIST = 13
+    const val DIALOG = 14
+    const val ALERT_DIALOG = 15
     const val RADIO_GROUP = 16
     const val RADIO_BUTTON = 17
 }
 
 internal object NativeSemanticState {
     const val EXPANDED = 1 shl 0
-    const val MIXED = 1 shl 3
     const val SELECTED = 1 shl 1
     const val CHECKED = 1 shl 2
+    const val MIXED = 1 shl 3
     const val TOGGLED = 1 shl 4
     const val REQUIRED = 1 shl 5
-    const val READ_ONLY = 1 shl 10
     const val DISABLED = 1 shl 6
+    const val FOCUSED = 1 shl 7
     const val HIDDEN = 1 shl 8
+    const val LIVE_REGION = 1 shl 9
+    const val READ_ONLY = 1 shl 10
+    const val MODAL = 1 shl 11
     const val OBSCURED = 1 shl 12
+    const val MULTILINE = 1 shl 13
 }
 
 internal object NativeSemanticTrait {
     const val EXPANDABLE = 1 shl 0
+    const val SELECTABLE = 1 shl 1
     const val CHECKABLE = 1 shl 2
     const val TOGGLEABLE = 1 shl 3
+    const val REQUIRABLE = 1 shl 4
+    const val ENABLABLE = 1 shl 5
+    const val FOCUSABLE = 1 shl 6
+}
+
+internal object NativeSemanticAction {
+    const val TAP = 0
+    const val INCREASE = 1
+    const val DECREASE = 2
+
+    const val TAP_BIT = 1 shl TAP
+    const val INCREASE_BIT = 1 shl INCREASE
+    const val DECREASE_BIT = 1 shl DECREASE
 }
 
 /** Copied C ABI node. IDs retain all unsigned 32 bits; these are not Android virtual IDs. */
@@ -51,6 +76,23 @@ internal data class NativeSemanticNode(
     val label: String,
     val value: String,
     val hint: String,
+    val scrollRegion: Int = -1,
+)
+
+/** Copied C ABI scroll viewport from `nux_semantic_snapshot_scroll_region`. */
+internal data class NativeSemanticScrollRegion(
+    val id: Int,
+    val parent: Int,
+    val minX: Float,
+    val minY: Float,
+    val maxX: Float,
+    val maxY: Float,
+    val canScroll: Int,
+    val hasPosition: Boolean = false,
+    val scrollX: Float = 0f,
+    val scrollY: Float = 0f,
+    val rangeX: Float = 0f,
+    val rangeY: Float = 0f,
 )
 
 internal interface NuxieSemanticNative {
@@ -58,6 +100,9 @@ internal interface NuxieSemanticNative {
     fun captureSemantics(player: Long): NativeCallResult<Long> = error("captureSemantics is not implemented")
     fun semanticInfo(snapshot: Long): NativeCallResult<LongArray> = error("semanticInfo is not implemented")
     fun semanticNode(snapshot: Long, index: Int): NativeCallResult<NativeSemanticNode> = error("semanticNode is not implemented")
+    fun semanticScrollRegionCount(snapshot: Long): NativeCallResult<Int> = NativeCallResult(0, 0)
+    fun semanticScrollRegion(snapshot: Long, index: Int): NativeCallResult<NativeSemanticScrollRegion> =
+        NativeCallResult(3, null)
     fun semanticNodeForTextRun(player: Long, snapshot: Long, name: String): NativeCallResult<Long> =
         error("semanticNodeForTextRun is not implemented")
     fun semanticNodeForObject(player: Long, snapshot: Long, sceneObject: NuxieSceneObject): NativeCallResult<Long> =
@@ -69,6 +114,10 @@ internal interface NuxieSemanticNative {
     fun freeSemantics(snapshot: Long): Int = error("freeSemantics is not implemented")
     fun validateSemantics(player: Long, snapshot: Long): Int = error("validateSemantics is not implemented")
     fun queueSemanticAction(player: Long, snapshot: Long, nodeId: Long, action: Int): Int = error("queueSemanticAction is not implemented")
+    fun revealSemanticNode(player: Long, snapshot: Long, nodeId: Long): NativeCallResult<Boolean> =
+        NativeCallResult(3, false)
+    fun scrollRegionBy(player: Long, snapshot: Long, region: Int, dx: Float, dy: Float): NativeCallResult<Boolean> =
+        NativeCallResult(3, false)
 }
 
 /** UI-safe data only. The native capture that authorizes actions stays on the runtime lane. */
@@ -76,10 +125,23 @@ internal class NuxieSemanticTree(
     val renderRevision: Long,
     val treeVersion: Long,
     nodes: List<NativeSemanticNode>,
+    val scrollRegions: List<NativeSemanticScrollRegion> = emptyList(),
 ) {
     // Native captures retain each node's own flags. Native editors bypass semantic
     // action admission, so every consumer needs the same ancestor-disabled state.
-    val nodes: List<NativeSemanticNode> = inheritDisabledState(nodes)
+    // The Nux engine emits `parent_id = 0` for root nodes (semantic IDs start at 1),
+    // while legacy fixtures use `-1`; normalize `0` to `-1` whenever no node has `id == 0`
+    // (mirroring iOS `NuxieNativeRuntime.captureSemantics`).
+    val nodes: List<NativeSemanticNode> = inheritDisabledState(normalizeRootParentIds(nodes))
+
+    private fun normalizeRootParentIds(nodes: List<NativeSemanticNode>): List<NativeSemanticNode> {
+        if (nodes.none { it.id == 0L } && nodes.any { it.parentId == 0 }) {
+            return nodes.map { node ->
+                if (node.parentId == 0) node.copy(parentId = -1) else node
+            }
+        }
+        return nodes
+    }
 
     private fun inheritDisabledState(nodes: List<NativeSemanticNode>): List<NativeSemanticNode> {
         require(nodes.size <= 16_384) { "Semantic tree exceeds native node limit" }
@@ -119,6 +181,12 @@ internal class NuxieSemanticSnapshot private constructor(
 
     fun queueAction(player: Long, nodeId: Long, action: Int): Int =
         native.queueSemanticAction(player, requireHandle(), nodeId, action)
+
+    fun revealNode(player: Long, nodeId: Long): NativeCallResult<Boolean> =
+        native.revealSemanticNode(player, requireHandle(), nodeId)
+
+    fun scrollRegionBy(player: Long, region: Int, dx: Float, dy: Float): NativeCallResult<Boolean> =
+        native.scrollRegionBy(player, requireHandle(), region, dx, dy)
 
     /** Execution-only value access; never add the returned bytes to the UI-safe semantic tree. */
     fun readFieldString(player: Long, nodeId: Long, name: String): ByteArray {
@@ -173,15 +241,49 @@ internal class NuxieSemanticSnapshot private constructor(
     private fun requireHandle() = checkNotNull(handle) { "Semantic snapshot is closed" }
 
     companion object {
+        private const val MAX_SCROLL_REGIONS = 256
+
         fun capture(player: Long, native: NuxieSemanticNative): NuxieSemanticSnapshot {
             val handle = native.captureSemantics(player).required("capture semantics")
             try {
                 val info = native.semanticInfo(handle).required("read semantic info")
                 check(info.size == 3 && info[2] in 0..16_384) { "Invalid semantic snapshot dimensions" }
-                val nodes = List(info[2].toInt()) { index ->
-                    native.semanticNode(handle, index).required("read semantic node")
+                val regionCountResult = native.semanticScrollRegionCount(handle)
+                val regionCount = if (regionCountResult.status == 0) {
+                    (regionCountResult.value ?: 0).also {
+                        check(it in 0..MAX_SCROLL_REGIONS) { "Invalid semantic scroll region count: $it" }
+                    }
+                } else {
+                    0
                 }
-                return NuxieSemanticSnapshot(handle, native, NuxieSemanticTree(info[0], info[1], nodes))
+                val scrollRegions = if (regionCount == 0) {
+                    emptyList()
+                } else {
+                    val list = ArrayList<NativeSemanticScrollRegion>(regionCount)
+                    for (index in 0 until regionCount) {
+                        val regionRes = native.semanticScrollRegion(handle, index)
+                        if (regionRes.status == 3 && index == 0) {
+                            // Runtime predates scroll-region C API; degrade gracefully.
+                            break
+                        }
+                        val region = regionRes.required("read semantic scroll region")
+                        check(region.parent == -1 || region.parent in 0 until index) {
+                            "Invalid scroll region parent ${region.parent} at index $index"
+                        }
+                        list.add(region)
+                    }
+                    list
+                }
+                val nodes = List(info[2].toInt()) { index ->
+                    val raw = native.semanticNode(handle, index).required("read semantic node")
+                    val validRegion = if (raw.scrollRegion in scrollRegions.indices) raw.scrollRegion else -1
+                    if (validRegion == raw.scrollRegion) raw else raw.copy(scrollRegion = validRegion)
+                }
+                return NuxieSemanticSnapshot(
+                    handle = handle,
+                    native = native,
+                    tree = NuxieSemanticTree(info[0], info[1], nodes, scrollRegions),
+                )
             } catch (error: Throwable) {
                 try {
                     val status = native.freeSemantics(handle)

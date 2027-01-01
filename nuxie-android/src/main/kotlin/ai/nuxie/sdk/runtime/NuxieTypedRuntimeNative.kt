@@ -457,6 +457,16 @@ internal object JniNuxieTypedRuntimeNative : NuxieTypedRuntimeNative {
         val node = NuxieRuntimeBridge.nativeSemanticSnapshotNode(snapshot, index, status)
         return NativeCallResult(status.single(), node)
     }
+    override fun semanticScrollRegionCount(snapshot: Long): NativeCallResult<Int> {
+        val status = intArrayOf(4)
+        val count = NuxieRuntimeBridge.nativeSemanticSnapshotScrollRegionCount(snapshot, status)
+        return NativeCallResult(status.single(), count.takeIf { status.single() == 0 })
+    }
+    override fun semanticScrollRegion(snapshot: Long, index: Int): NativeCallResult<NativeSemanticScrollRegion> {
+        val status = intArrayOf(4)
+        val region = NuxieRuntimeBridge.nativeSemanticSnapshotScrollRegion(snapshot, index, status)
+        return NativeCallResult(status.single(), region)
+    }
     override fun semanticNodeForTextRun(player: Long, snapshot: Long, name: String): NativeCallResult<Long> {
         val status = intArrayOf(4)
         val id = NuxieRuntimeBridge.nativePlayerSemanticNodeForTextRun(player, snapshot, name.encodeToByteArray(), status)
@@ -608,6 +618,22 @@ internal object JniNuxieTypedRuntimeNative : NuxieTypedRuntimeNative {
         NuxieRuntimeBridge.nativePlayerValidateSemanticSnapshot(player, snapshot)
     override fun queueSemanticAction(player: Long, snapshot: Long, nodeId: Long, action: Int) =
         NuxieRuntimeBridge.nativePlayerQueueSemanticAction(player, snapshot, nodeId, action)
+    override fun revealSemanticNode(player: Long, snapshot: Long, nodeId: Long): NativeCallResult<Boolean> {
+        val status = intArrayOf(4)
+        val moved = NuxieRuntimeBridge.nativePlayerRevealSemanticNode(player, snapshot, nodeId, status)
+        return NativeCallResult(status.single(), moved)
+    }
+    override fun scrollRegionBy(
+        player: Long,
+        snapshot: Long,
+        region: Int,
+        dx: Float,
+        dy: Float,
+    ): NativeCallResult<Boolean> {
+        val status = intArrayOf(4)
+        val moved = NuxieRuntimeBridge.nativePlayerScrollRegionBy(player, snapshot, region, dx, dy, status)
+        return NativeCallResult(status.single(), moved)
+    }
 
     override fun playerKind(playerHandle: Long): NativeCallResult<Int> {
         val status = intArrayOf(NUX_STATUS_RUNTIME_ERROR)

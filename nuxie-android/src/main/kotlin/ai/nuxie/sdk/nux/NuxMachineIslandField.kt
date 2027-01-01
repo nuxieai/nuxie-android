@@ -126,6 +126,9 @@ internal class NuxMachineIslandField(
     /** TalkBack accessibility scroll callback (`nodeId`, `action`) -> handled. */
     var onAccessibilityScroll: ((Long, Int) -> Boolean)? = null
 
+    /** Optional traversal/state decorator supplied by [NuxMachineAccessibilityProvider]. */
+    var accessibilityNodeDecorator: ((AccessibilityNodeInfo) -> Unit)? = null
+
     private data class AppliedStyle(
         val look: NuxMachineTextFieldLook,
         val placeholder: String?,
@@ -224,6 +227,7 @@ internal class NuxMachineIslandField(
                 if (appliedStyle?.look?.obscured == true) {
                     info.isPassword = true
                 }
+                accessibilityNodeDecorator?.invoke(info)
             }
 
             override fun sendAccessibilityEventUnchecked(host: View, event: AccessibilityEvent) {

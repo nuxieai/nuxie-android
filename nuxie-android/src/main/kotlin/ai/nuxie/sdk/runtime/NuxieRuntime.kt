@@ -440,6 +440,25 @@ internal class NuxieRuntimePlayer internal constructor(
         return status
     }
 
+    /** Reveal an off-screen semantic node inside its clipping scroll regions. */
+    fun revealSemanticNode(snapshot: NuxieSemanticSnapshot, nodeId: Long): NativeCallResult<Boolean> {
+        val result = snapshot.revealNode(requireHandle(), nodeId)
+        if (result.status == NUX_STATUS_OK && result.value == true) requestInteractionStep()
+        return result
+    }
+
+    /** Scroll one captured semantic scroll region by `(dx, dy)` in scroller dp. */
+    fun scrollSemanticRegionBy(
+        snapshot: NuxieSemanticSnapshot,
+        region: Int,
+        dx: Float,
+        dy: Float,
+    ): NativeCallResult<Boolean> {
+        val result = snapshot.scrollRegionBy(requireHandle(), region, dx, dy)
+        if (result.status == NUX_STATUS_OK && result.value == true) requestInteractionStep()
+        return result
+    }
+
     internal fun installInteractionPlayer(player: NuxieRuntimePlayer) {
         check(interactionPlayer == null)
         interactionPlayer = player
