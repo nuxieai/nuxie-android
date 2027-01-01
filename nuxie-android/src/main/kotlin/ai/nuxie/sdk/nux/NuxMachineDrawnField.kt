@@ -383,6 +383,14 @@ internal class NuxMachineDrawnField(
         }
     }
 
+    fun applyPresentedSemantics(nodeId: Long?, label: String?) {
+        semanticNodeId = nodeId
+        semanticLabel = label?.takeIf { it.isNotBlank() }
+        if (contentDescription?.toString() != semanticLabel) {
+            contentDescription = semanticLabel
+        }
+    }
+
     fun takeFocusPolicy(focus: NuxMachineFieldFocus) {
         presentationFocus = focus
         val canFocusNow = isEnabled && (focus == NuxMachineFieldFocus.OPEN || isFocused)

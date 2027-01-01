@@ -35,6 +35,11 @@ internal interface NuxMachinePlatformControlView : NuxMachineIslandView {
         semanticLabel: String?,
     )
 
+    fun applyPresentedSemantics(
+        nodeId: Long?,
+        label: String?,
+    )
+
     fun measureNaturalSizeDp(density: Float): Pair<Float, Float>
 }
 
@@ -44,6 +49,7 @@ private fun installPlatformControlAccessibility(
     onFocusChanged: () -> ((Long, Boolean) -> Unit)?,
     onScroll: () -> ((Long, Int) -> Boolean)?,
     decorator: () -> ((AccessibilityNodeInfo) -> Unit)? = { null },
+    interceptOnwardScroll: Boolean = true,
     extraNodeInfo: ((AccessibilityNodeInfo) -> Unit)? = null,
 ) {
     view.accessibilityDelegate = object : View.AccessibilityDelegate() {
@@ -75,7 +81,7 @@ private fun installPlatformControlAccessibility(
                     AccessibilityNodeInfo.ACTION_SCROLL_FORWARD,
                     AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD,
                     -> {
-                        if (onScroll()?.invoke(nodeId, action) == true) return true
+                        if (interceptOnwardScroll && onScroll()?.invoke(nodeId, action) == true) return true
                     }
                     else -> {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
@@ -163,6 +169,15 @@ internal class NuxMachineIslandButton(
         }
     }
 
+    override fun applyPresentedSemantics(nodeId: Long?, label: String?) {
+        this.semanticNodeId = nodeId
+        val description = label?.takeIf { it.isNotBlank() }
+            ?: text?.toString()?.takeIf { it.isNotBlank() }
+        if (contentDescription?.toString() != description) {
+            contentDescription = description
+        }
+    }
+
     override fun setContentInsets(leftPx: Int, topPx: Int, rightPx: Int, bottomPx: Int) {
         val l = leftPx.coerceAtLeast(0)
         val t = topPx.coerceAtLeast(0)
@@ -233,6 +248,7 @@ internal class NuxMachineIslandToggle(
 
     private var suppressListener: Boolean = false
     private var deferredChecked: Boolean? = null
+    private var fallbackLabel: String = ""
 
     init {
         isFocusable = false
@@ -266,6 +282,7 @@ internal class NuxMachineIslandToggle(
         semanticLabel: String?,
     ) {
         this.semanticNodeId = semanticNodeId
+        fallbackLabel = state.label
         isEnabled = !state.disabled
         val description = semanticLabel?.takeIf { it.isNotBlank() }
             ?: state.label.takeIf { it.isNotBlank() }
@@ -278,6 +295,15 @@ internal class NuxMachineIslandToggle(
         }
         deferredChecked = null
         applyCheckedSilently(state.checked)
+    }
+
+    override fun applyPresentedSemantics(nodeId: Long?, label: String?) {
+        this.semanticNodeId = nodeId
+        val description = label?.takeIf { it.isNotBlank() }
+            ?: fallbackLabel.takeIf { it.isNotBlank() }
+        if (contentDescription?.toString() != description) {
+            contentDescription = description
+        }
     }
 
     private fun applyCheckedSilently(checked: Boolean) {
@@ -338,6 +364,7 @@ internal class NuxMachineIslandSlider(
     private var suppressListener: Boolean = false
     private var deferredState: NuxMachineIslandState? = null
     private var lastSentValue: Double? = null
+    private var fallbackLabel: String = ""
 
     init {
         isFocusable = false
@@ -374,6 +401,7 @@ internal class NuxMachineIslandSlider(
             onFocusChanged = { onAccessibilityFocusChanged },
             onScroll = { onAccessibilityScroll },
             decorator = { accessibilityNodeDecorator },
+            interceptOnwardScroll = false,
         )
     }
 
@@ -383,6 +411,7 @@ internal class NuxMachineIslandSlider(
         semanticLabel: String?,
     ) {
         this.semanticNodeId = semanticNodeId
+        fallbackLabel = state.label
         isEnabled = !state.disabled
         if (state.disabled && isTrackingTouch) {
             isTrackingTouch = false
@@ -399,6 +428,15 @@ internal class NuxMachineIslandSlider(
         }
         deferredState = null
         applySliderValuesSilently(state)
+    }
+
+    override fun applyPresentedSemantics(nodeId: Long?, label: String?) {
+        this.semanticNodeId = nodeId
+        val description = label?.takeIf { it.isNotBlank() }
+            ?: fallbackLabel.takeIf { it.isNotBlank() }
+        if (contentDescription?.toString() != description) {
+            contentDescription = description
+        }
     }
 
     private fun reconcileDeferredIfIdle() {
@@ -585,6 +623,11 @@ internal class NuxMachineIslandSelect(
             selectedValue = state.selectValue
         }
         refreshDisplayText(semanticLabel)
+    }
+
+    override fun applyPresentedSemantics(nodeId: Long?, label: String?) {
+        this.semanticNodeId = nodeId
+        refreshDisplayText(label)
     }
 
     /** Opens the anchored `PopupMenu` displaying live options (enabled/disabled, current checked). */

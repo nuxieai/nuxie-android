@@ -374,4 +374,110 @@ class NuxMachineAccessibilityProviderTest {
         assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO, pageView.contentContainer.importantForAccessibility)
         assertEquals(1, provider.virtualEntryCount)
     }
+
+    @Test
+    fun scrollViewportClipsVisibilityAndNativeControlsAdvertiseDiscoverableScrollActions() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val surface = makeSurface(activity)
+        val shown = NuxMachineShown(journey = 1L, instance = 1L)
+        val nativeBtn = NuxMachineIslandButton(activity, NuxMachineIslandId(shown, "1:1")) { _, done -> done() }
+        val nativeSlider = NuxMachineIslandSlider(activity, NuxMachineIslandId(shown, "1:2")) { _, done -> done() }
+        val scrollEvents = mutableListOf<Pair<Long, Int>>()
+        nativeBtn.onAccessibilityScroll = { id, action ->
+            scrollEvents.add(id to action)
+            true
+        }
+        nativeSlider.onAccessibilityScroll = { id, action ->
+            scrollEvents.add(id to action)
+            true
+        }
+        nativeBtn.applyPresentedSemantics(20L, "Native item")
+        nativeSlider.applyPresentedSemantics(21L, "Volume slider")
+        assertEquals(20L, nativeBtn.semanticNodeId)
+        assertEquals("Native item", nativeBtn.contentDescription.toString())
+
+        val provider = NuxMachineAccessibilityProvider(
+            host = surface,
+            isInteractive = { true },
+            applyNativeDecorator = { view, decorator ->
+                (view as? NuxMachinePlatformControlView)?.accessibilityNodeDecorator = decorator
+            },
+        )
+        val scrollRegion = NativeSemanticScrollRegion(
+            id = 0,
+            parent = -1,
+            minX = 0f,
+            minY = 0f,
+            maxX = 400f,
+            maxY = 200f,
+            canScroll = NuxMachineScrollRegion.TOWARD_BOTTOM,
+            hasPosition = true,
+            scrollX = 0f,
+            scrollY = 0f,
+            rangeX = 0f,
+            rangeY = 600f,
+        )
+        val tree = NuxieSemanticTree(
+            renderRevision = 1L,
+            treeVersion = 1L,
+            nodes = listOf(
+                // Inside surface bounds (y=260..320) but scrolled outside scrollRegion viewport (maxY=200)!
+                NativeSemanticNode(
+                    id = 19L, parentId = -1, siblingIndex = 0,
+                    role = NativeSemanticRole.BUTTON, stateFlags = 0, traitFlags = 0,
+                    headingLevel = 0, actions = NativeSemanticAction.TAP_BIT,
+                    minX = 20f, minY = 260f, maxX = 200f, maxY = 320f,
+                    label = "Clipped by viewport", value = "", hint = "",
+                    scrollRegion = 0,
+                ),
+                NativeSemanticNode(
+                    id = 20L, parentId = -1, siblingIndex = 1,
+                    role = NativeSemanticRole.BUTTON, stateFlags = 0, traitFlags = 0,
+                    headingLevel = 0, actions = NativeSemanticAction.TAP_BIT,
+                    minX = 20f, minY = 20f, maxX = 200f, maxY = 70f,
+                    label = "Native item", value = "", hint = "",
+                    scrollRegion = 0,
+                ),
+                NativeSemanticNode(
+                    id = 21L, parentId = -1, siblingIndex = 2,
+                    role = NativeSemanticRole.SLIDER, stateFlags = 0, traitFlags = 0,
+                    headingLevel = 0, actions = NativeSemanticAction.INCREASE_BIT or NativeSemanticAction.DECREASE_BIT,
+                    minX = 20f, minY = 80f, maxX = 200f, maxY = 130f,
+                    label = "Volume slider", value = "50%", hint = "",
+                    scrollRegion = 0,
+                ),
+            ),
+            scrollRegions = listOf(scrollRegion),
+        )
+        provider.publish(
+            UUID.randomUUID(),
+            tree,
+            nativeControls = mapOf(20L to nativeBtn, 21L to nativeSlider),
+        )
+
+        // Clipped node stays exposed for reveal, but is NOT visibleInScreen because scroll viewport ends at y=200.
+        val clippedInfo = provider.createAccessibilityNodeInfo(provider.virtualIdForNode(19L)!!)!!
+        assertFalse(clippedInfo.isVisibleToUser)
+        assertTrue(clippedInfo.isScrollable)
+
+        // Native button inside scroll region gets isScrollable + ACTION_SCROLL_FORWARD + directional scroll.
+        val btnInfo = AccessibilityNodeInfo.obtain()
+        nativeBtn.onInitializeAccessibilityNodeInfo(btnInfo)
+        assertTrue(btnInfo.isScrollable)
+        assertTrue(btnInfo.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD })
+        assertTrue(nativeBtn.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null))
+        assertEquals(listOf(20L to AccessibilityNodeInfo.ACTION_SCROLL_FORWARD), scrollEvents)
+
+        // Native SeekBar slider does NOT intercept ACTION_SCROLL_FORWARD for region paging (preserves SeekBar adjustment!),
+        // while directional ACTION_SCROLL_DOWN still pages the enclosing scroll region.
+        scrollEvents.clear()
+        val sliderInfo = AccessibilityNodeInfo.obtain()
+        nativeSlider.onInitializeAccessibilityNodeInfo(sliderInfo)
+        assertTrue(sliderInfo.isScrollable)
+        assertTrue(sliderInfo.actionList.any { it.id == android.R.id.accessibilityActionScrollDown })
+        nativeSlider.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null)
+        assertTrue("SeekBar must not forward ACTION_SCROLL_FORWARD to region paging", scrollEvents.isEmpty())
+        assertTrue(nativeSlider.performAccessibilityAction(android.R.id.accessibilityActionScrollDown, null))
+        assertEquals(listOf(21L to android.R.id.accessibilityActionScrollDown), scrollEvents)
+    }
 }

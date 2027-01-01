@@ -19,6 +19,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeProvider
+import android.widget.SeekBar
 import java.util.UUID
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -318,6 +319,7 @@ internal class NuxMachineAccessibilityProvider(
         }
         nativeViews = nativeControls.toMap()
         for ((id, view) in nativeViews) {
+            val captureNode = capture.nodes.firstOrNull { it.id == id }
             val decorator: (AccessibilityNodeInfo) -> Unit = { info ->
                 applyTraversal(info, id)
                 nativeNodes[id]?.let { node ->
@@ -327,6 +329,16 @@ internal class NuxMachineAccessibilityProvider(
                         resources = host.resources,
                         nativeEditor = node.role == NativeSemanticRole.TEXT_FIELD,
                     )
+                    val enabled = isInteractive() && (node.stateFlags and NativeSemanticState.DISABLED) == 0
+                    if (enabled && captureNode != null && captureNode.scrollRegion != null) {
+                        val isAdjustableSlider = node.role == NativeSemanticRole.SLIDER || view is SeekBar
+                        applyScrollRegionAccessibility(
+                            info = info,
+                            captureNode = captureNode,
+                            regions = capture.scrollRegions,
+                            allowOnwardScroll = !isAdjustableSlider,
+                        )
+                    }
                 }
             }
             applyNativeDecorator(view, decorator)
@@ -477,33 +489,16 @@ internal class NuxMachineAccessibilityProvider(
                 }
                 val hasIncrease = (node.actions and NativeSemanticAction.INCREASE_BIT) != 0
                 val hasDecrease = (node.actions and NativeSemanticAction.DECREASE_BIT) != 0
-                var canScrollForward = hasIncrease
-                var canScrollBackward = hasDecrease
+                if (hasIncrease) addAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                if (hasDecrease) addAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
                 if (capture != null && captureNode != null && captureNode.scrollRegion != null) {
-                    val regions = capture.scrollRegions
-                    if (NuxMachineScreenReaderScroll.onward(true, captureNode, regions) != null) {
-                        canScrollForward = true
-                    }
-                    if (NuxMachineScreenReaderScroll.onward(false, captureNode, regions) != null) {
-                        canScrollBackward = true
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        if (NuxMachineScreenReaderScroll.page(NuxMachineScrollDirection.SHOW_BELOW, captureNode, regions) != null) {
-                            addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN)
-                        }
-                        if (NuxMachineScreenReaderScroll.page(NuxMachineScrollDirection.SHOW_ABOVE, captureNode, regions) != null) {
-                            addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP)
-                        }
-                        if (NuxMachineScreenReaderScroll.page(NuxMachineScrollDirection.SHOW_RIGHT, captureNode, regions) != null) {
-                            addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT)
-                        }
-                        if (NuxMachineScreenReaderScroll.page(NuxMachineScrollDirection.SHOW_LEFT, captureNode, regions) != null) {
-                            addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT)
-                        }
-                    }
+                    applyScrollRegionAccessibility(
+                        info = this,
+                        captureNode = captureNode,
+                        regions = capture.scrollRegions,
+                        allowOnwardScroll = !hasIncrease && !hasDecrease && node.role != NativeSemanticRole.SLIDER,
+                    )
                 }
-                if (canScrollForward) addAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
-                if (canScrollBackward) addAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
             }
         }
     }
@@ -662,9 +657,28 @@ internal class NuxMachineAccessibilityProvider(
         }
 
         val clippedLocal = RectF(rawLocal)
-        val intersectsHost = clippedLocal.intersect(0f, 0f, widthPx.toFloat(), heightPx.toFloat())
+        var intersectsViewport = clippedLocal.intersect(0f, 0f, widthPx.toFloat(), heightPx.toFloat())
+        val scrollRegions = index.tree?.scrollRegions.orEmpty()
+        if (intersectsViewport && node.scrollRegion in scrollRegions.indices) {
+            val visited = HashSet<Int>()
+            var regionIdx = node.scrollRegion
+            while (regionIdx in scrollRegions.indices && visited.add(regionIdx)) {
+                val region = scrollRegions[regionIdx]
+                if (!clippedLocal.intersect(
+                        region.minX * density,
+                        region.minY * density,
+                        region.maxX * density,
+                        region.maxY * density,
+                    )
+                ) {
+                    intersectsViewport = false
+                    break
+                }
+                regionIdx = region.parent
+            }
+        }
         val effectiveLocal = when {
-            intersectsHost -> clippedLocal
+            intersectsViewport -> clippedLocal
             node.scrollRegion >= 0 -> rawLocal
             else -> return null
         }
@@ -676,7 +690,7 @@ internal class NuxMachineAccessibilityProvider(
         val visibleRect = Rect()
         val hostVisible = host.getGlobalVisibleRect(visibleRect)
         var visibleInScreen = false
-        if (hostVisible && intersectsHost) {
+        if (hostVisible && intersectsViewport) {
             val rootScreen = IntArray(2)
             host.rootView.getLocationOnScreen(rootScreen)
             visibleRect.offset(rootScreen[0], rootScreen[1])
@@ -701,6 +715,46 @@ internal class NuxMachineAccessibilityProvider(
             inScreen = screen.outward(),
             visibleInScreen = visibleInScreen,
         )
+    }
+
+    private fun applyScrollRegionAccessibility(
+        info: AccessibilityNodeInfo,
+        captureNode: NuxMachineSemanticNode,
+        regions: List<NuxMachineScrollRegion>,
+        allowOnwardScroll: Boolean,
+    ) {
+        var addedAny = false
+        if (allowOnwardScroll) {
+            if (NuxMachineScreenReaderScroll.onward(true, captureNode, regions) != null) {
+                info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                addedAny = true
+            }
+            if (NuxMachineScreenReaderScroll.onward(false, captureNode, regions) != null) {
+                info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
+                addedAny = true
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            if (NuxMachineScreenReaderScroll.page(NuxMachineScrollDirection.SHOW_BELOW, captureNode, regions) != null) {
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN)
+                addedAny = true
+            }
+            if (NuxMachineScreenReaderScroll.page(NuxMachineScrollDirection.SHOW_ABOVE, captureNode, regions) != null) {
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP)
+                addedAny = true
+            }
+            if (NuxMachineScreenReaderScroll.page(NuxMachineScrollDirection.SHOW_RIGHT, captureNode, regions) != null) {
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT)
+                addedAny = true
+            }
+            if (NuxMachineScreenReaderScroll.page(NuxMachineScrollDirection.SHOW_LEFT, captureNode, regions) != null) {
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT)
+                addedAny = true
+            }
+        }
+        if (addedAny) {
+            info.isScrollable = true
+        }
     }
 
     private fun applyTraversal(info: AccessibilityNodeInfo, id: Long) {
