@@ -21,6 +21,7 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
 
 /** Identity of an audio stream emitted by one `<scene3d>` controller instance. */
 internal data class Scene3dAudioVoiceKey(
@@ -565,35 +566,46 @@ internal class Scene3dAudioPlayer(
     }
 
     fun setPaused(paused: Boolean) {
+        updatePausedState(paused = paused, runSynchronously = true)
+    }
+
+    /**
+     * Non-blocking pause/resume transition for [NuxMachineEdge.presence]:
+     * updates desired pause state in O(1) and dispatches stream pause/resume
+     * and any disconnect recovery onto [processorExecutor] off the frame lane.
+     */
+    fun setPausedNonBlocking(paused: Boolean) {
+        updatePausedState(paused = paused, runSynchronously = false)
+    }
+
+    private fun updatePausedState(paused: Boolean, runSynchronously: Boolean) {
         var runInlineReconcile = false
-        var checkRestart = false
+        var scheduleAsyncReconcile = false
         synchronized(lock) {
             if (desiredReleased || desiredPaused == paused) return
             desiredPaused = paused
             if (!paused) {
-                // Resume resets retry backoff so recovery runs immediately.
+                // Resume resets retry backoff and schedules a disconnect check
+                // inside the serial reconciler (off the runtime lane when async).
                 retryAttempts = 0
                 nextRetryAllowedNanos = 0L
-                checkRestart = attachedProcessors.isNotEmpty()
+                if (attachedProcessors.isNotEmpty()) {
+                    restartRequested = true
+                }
             }
             if (!reconcilerActive) {
                 reconcilerActive = true
-                runInlineReconcile = true
-            }
-        }
-        if (checkRestart && backend.needsProcessorRestart()) {
-            synchronized(lock) {
-                if (!desiredReleased && !desiredPaused) {
-                    restartRequested = true
-                    if (!reconcilerActive) {
-                        reconcilerActive = true
-                        runInlineReconcile = true
-                    }
+                if (runSynchronously) {
+                    runInlineReconcile = true
+                } else {
+                    scheduleAsyncReconcile = true
                 }
             }
         }
         if (runInlineReconcile) {
             reconcileLoop()
+        } else if (scheduleAsyncReconcile) {
+            dispatchAsyncReconcile()
         }
     }
 
@@ -669,10 +681,20 @@ internal class Scene3dAudioPlayer(
     }
 
     private fun reconcileLoop() {
+        var exitedCleanly = false
         try {
             while (true) {
                 val action = synchronized(lock) {
-                    pickNextReconcileActionLocked()
+                    val next = pickNextReconcileActionLocked()
+                    if (next === ReconcileAction.Done) {
+                        // Atomically relinquish ownership under the same lock
+                        // acquisition that observed no remaining work so no
+                        // concurrent mutator can lose its wakeup.
+                        reconcilerActive = false
+                        lock.notifyAll()
+                        exitedCleanly = true
+                    }
+                    next
                 }
                 when (action) {
                     ReconcileAction.Done -> return
@@ -718,7 +740,12 @@ internal class Scene3dAudioPlayer(
                         }
                     }
                     ReconcileAction.Restart -> {
-                        val ok = runCatching { backend.restartProcessorsIfNeeded() }.getOrDefault(false)
+                        val needs = runCatching { backend.needsProcessorRestart() }.getOrDefault(false)
+                        val ok = if (needs) {
+                            runCatching { backend.restartProcessorsIfNeeded() }.getOrDefault(false)
+                        } else {
+                            true
+                        }
                         synchronized(lock) {
                             restartRequested = false
                             if (ok) {
@@ -738,9 +765,11 @@ internal class Scene3dAudioPlayer(
                 }
             }
         } finally {
-            synchronized(lock) {
-                reconcilerActive = false
-                lock.notifyAll()
+            if (!exitedCleanly) {
+                synchronized(lock) {
+                    reconcilerActive = false
+                    lock.notifyAll()
+                }
             }
         }
     }
@@ -988,12 +1017,15 @@ internal class AndroidAudioProcessorSink(
     private val streamFactory: (sampleRate: Int, channels: Int, muted: Boolean, startPaused: Boolean) -> ProcessorOutputStream? =
         ::openDefaultStream,
 ) {
-    private val lock = Any()
+    private val lock = ReentrantLock()
     private val sampleRate: Int = sampleRate.coerceIn(
         Scene3dAudioPlayer.MIN_SAMPLE_RATE,
         Scene3dAudioPlayer.MAX_SAMPLE_RATE,
     )
     private val mixers = LinkedHashMap<Long, NuxAudioProcessorMixer>()
+    private val hasMixersFlag = AtomicBoolean(false)
+    private val recoveryPendingFlag = AtomicBoolean(false)
+    private val releasedFlag = AtomicBoolean(false)
     private var activeStream: ProcessorOutputStream? = null
     private var muted: Boolean = false
     private var paused: Boolean = false
@@ -1004,62 +1036,79 @@ internal class AndroidAudioProcessorSink(
         mixer: NuxAudioProcessorMixer,
         muted: Boolean,
         paused: Boolean,
-    ): Boolean = synchronized(lock) {
-        if (released || id == 0L || mixer.isClosed) return false
-        this.muted = muted
-        this.paused = paused
+    ): Boolean {
+        lock.lock()
+        try {
+            if (released || id == 0L || mixer.isClosed) return false
+            this.muted = muted
+            this.paused = paused
 
-        val current = activeStream
-        val streamDead = (current != null && current.needsRestart()) ||
-            (current == null && mixers.isNotEmpty())
-        if (streamDead) {
-            mixers.entries.removeAll { it.value.isClosed }
-            if (mixers.isNotEmpty()) {
-                // Recover the shared stream and restore every existing mixer first.
-                if (!restartLocked() && mixers.isNotEmpty()) {
+            val current = activeStream
+            val streamDead = (current != null && current.needsRestart()) ||
+                (current == null && mixers.isNotEmpty())
+            if (streamDead) {
+                mixers.entries.removeAll { it.value.isClosed }
+                updateFlagsLocked()
+                if (mixers.isNotEmpty()) {
+                    // Recover the shared stream and restore every existing mixer first.
+                    if (!restartLocked() && mixers.isNotEmpty()) {
+                        return false
+                    }
+                } else {
+                    closeStreamLocked()
+                }
+            }
+
+            if (activeStream == null) {
+                if (!openStreamLocked()) {
+                    updateFlagsLocked()
                     return false
                 }
-            } else {
-                closeStreamLocked()
             }
-        }
 
-        if (activeStream == null) {
-            if (!openStreamLocked()) {
+            val attached = activeStream?.attachMixer(id, mixer) == true
+            if (!attached) {
+                if (mixers.isEmpty()) {
+                    closeStreamLocked()
+                }
+                updateFlagsLocked()
                 return false
             }
+            mixers[id] = mixer
+            updateFlagsLocked()
+            return true
+        } finally {
+            lock.unlock()
         }
-
-        val attached = activeStream?.attachMixer(id, mixer) == true
-        if (!attached) {
-            if (mixers.isEmpty()) {
-                closeStreamLocked()
-            }
-            return false
-        }
-        mixers[id] = mixer
-        true
     }
 
     fun detach(id: Long) {
-        synchronized(lock) {
+        lock.lock()
+        try {
             if (mixers.remove(id) == null) return
             activeStream?.detachMixer(id)
             if (mixers.isEmpty()) {
                 closeStreamLocked()
             }
+            updateFlagsLocked()
+        } finally {
+            lock.unlock()
         }
     }
 
     fun setMuted(muted: Boolean) {
-        synchronized(lock) {
+        lock.lock()
+        try {
             this.muted = muted
             activeStream?.setMuted(muted)
+        } finally {
+            lock.unlock()
         }
     }
 
     fun setPaused(paused: Boolean) {
-        synchronized(lock) {
+        lock.lock()
+        try {
             if (released) return
             this.paused = paused
             val stream = activeStream
@@ -1071,29 +1120,66 @@ internal class AndroidAudioProcessorSink(
             } else if (!paused && mixers.isNotEmpty()) {
                 restartLocked()
             }
+            updateFlagsLocked()
+        } finally {
+            lock.unlock()
         }
     }
 
-    fun needsRestart(): Boolean = synchronized(lock) {
-        if (released || mixers.isEmpty()) return false
-        val stream = activeStream ?: return true
-        return stream.needsRestart()
+    /**
+     * Non-blocking restart probe safe to call from the frame runtime lane:
+     * never blocks on stream open/close/recovery work held on the control worker.
+     */
+    fun needsRestart(): Boolean {
+        if (releasedFlag.get() || !hasMixersFlag.get()) return false
+        if (recoveryPendingFlag.get()) return true
+        if (!lock.tryLock()) return false
+        return try {
+            if (released || mixers.isEmpty()) {
+                false
+            } else {
+                activeStream?.needsRestart() ?: true
+            }
+        } finally {
+            lock.unlock()
+        }
     }
 
-    fun restartIfNeeded(): Boolean = synchronized(lock) {
-        if (released || mixers.isEmpty()) return false
-        val stream = activeStream
-        if (stream != null && !stream.needsRestart()) return false
-        restartLocked()
+    fun restartIfNeeded(): Boolean {
+        lock.lock()
+        try {
+            if (released || mixers.isEmpty()) return false
+            val stream = activeStream
+            if (stream != null && !stream.needsRestart()) {
+                updateFlagsLocked()
+                return false
+            }
+            val recovered = restartLocked()
+            updateFlagsLocked()
+            return recovered
+        } finally {
+            lock.unlock()
+        }
     }
 
     fun release() {
-        synchronized(lock) {
+        lock.lock()
+        try {
             if (released) return
             released = true
+            releasedFlag.set(true)
             mixers.clear()
             closeStreamLocked()
+            updateFlagsLocked()
+        } finally {
+            lock.unlock()
         }
+    }
+
+    private fun updateFlagsLocked() {
+        val nonEmpty = !released && mixers.isNotEmpty()
+        hasMixersFlag.set(nonEmpty)
+        recoveryPendingFlag.set(nonEmpty && activeStream == null)
     }
 
     private fun openStreamLocked(): Boolean {
@@ -1104,8 +1190,14 @@ internal class AndroidAudioProcessorSink(
 
     private fun restartLocked(): Boolean {
         closeStreamLocked()
-        if (mixers.isEmpty()) return false
-        if (!openStreamLocked()) return false
+        if (mixers.isEmpty()) {
+            updateFlagsLocked()
+            return false
+        }
+        if (!openStreamLocked()) {
+            updateFlagsLocked()
+            return false
+        }
         val stream = activeStream ?: return false
         val iterator = mixers.entries.iterator()
         var attachedAny = false
@@ -1120,6 +1212,7 @@ internal class AndroidAudioProcessorSink(
         if (!attachedAny) {
             closeStreamLocked()
         }
+        updateFlagsLocked()
         return attachedAny
     }
 
@@ -1428,6 +1521,7 @@ internal class AndroidMediaPlayerScene3dBackend(
     )
     private val cachedFiles = LinkedHashMap<String, CachedClipFile>(16, 0.75f, true)
     private val activePlayers = LinkedHashMap<Long, ActivePlayer>()
+    @Volatile
     private var processorSink: AndroidAudioProcessorSink? = null
     private var cachedFileBytes: Long = 0L
     private var muted: Boolean = false
@@ -1448,8 +1542,6 @@ internal class AndroidMediaPlayerScene3dBackend(
         val file = materializeClipFile(path, bytes) ?: return false
         return synchronized(lock) {
             if (released) return false
-            this.muted = muted
-            this.paused = paused
 
             val effectiveVol = if (muted) 0f else volume.coerceIn(0f, 1f)
             val player = MediaPlayer()
@@ -1510,8 +1602,6 @@ internal class AndroidMediaPlayerScene3dBackend(
     ): Boolean {
         val sink = synchronized(lock) {
             if (released) return false
-            this.muted = muted
-            this.paused = paused
             processorSink ?: AndroidAudioProcessorSink(sampleRate = sampleRate).also {
                 processorSink = it
             }
@@ -1524,10 +1614,8 @@ internal class AndroidMediaPlayerScene3dBackend(
         sink.detach(id)
     }
 
-    override fun needsProcessorRestart(): Boolean {
-        val sink = synchronized(lock) { processorSink } ?: return false
-        return sink.needsRestart()
-    }
+    override fun needsProcessorRestart(): Boolean =
+        processorSink?.needsRestart() == true
 
     override fun restartProcessorsIfNeeded(): Boolean {
         val sink = synchronized(lock) { processorSink } ?: return false
@@ -1548,13 +1636,13 @@ internal class AndroidMediaPlayerScene3dBackend(
 
     override fun setPaused(paused: Boolean) {
         val sink = synchronized(lock) {
-            if (released || this.paused == paused) return
+            if (released) return
             this.paused = paused
             for (active in activePlayers.values) {
                 runCatching {
                     if (paused) {
                         if (active.player.isPlaying) active.player.pause()
-                    } else {
+                    } else if (!active.player.isPlaying) {
                         active.player.start()
                     }
                 }
