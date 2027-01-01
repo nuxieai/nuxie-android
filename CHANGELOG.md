@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.18.0
+
+- **TalkBack semantic accessibility for engine-drawn Experiences:** exposes headings, text, buttons, scroll regions, and interactive semantic nodes rendered by Nux to Android TalkBack via virtual `AccessibilityNodeInfo` bounds, focus traversal, screen-reader scroll forwarding, and double-tap activation.
+- **Live-synthesized Luau audio (`Audio.start(...)`):** wires `nux_player_audio_processor_*` and `nux_audio_mixer_*` to a real-time native AAudio output stream (dynamically loaded for `minSdk = 23` compatibility) with `AudioTrack` `ENCODING_PCM_FLOAT` fallback, non-blocking mute/background reconciliation, and disconnect recovery.
+- **Coexistence & migration support (Wave A & Wave E):** adds `passiveStoreSync` coexistence mode (default `true` with opt-out via `NuxieConfiguration.passiveStoreSync` / `Nuxie.setPassiveStoreSync`), `:example-adapty` reference adapter, and sync migration directives (`Nuxie.getMigrationState`, `Nuxie.isInMigrationCanaryCohort`, `NuxieBillingAuthority`, `NuxieConfiguration.allowRemoteBillingAuthoritySwitch`).
+- **Embedded runtime performance & Primer updates (`nux-android-v0.20.0`):** direct-to-screen leading shaders, static leaf box filter and shader caches, Primer-native instance overrides, preview route jump, and native `appId` verification on identity-bound v1 manifests.
+
+Updates the embedded runtime to [nux-android-v0.20.0](https://github.com/nuxieai/nux/releases/tag/nux-android-v0.20.0).
+
+Nux Android 0.20.0
+
+Source: `26d4eb69370589345adfd748b0766772d41bbe01`
+C ABI runtime: `0.20.0@26d4eb69370589345adfd748b0766772d41bbe01`
+
+Pinned release cut:
+
+- Rust 1.94.1
+- Bazel 9.3.0 (`//crates/nux-capi:nux-capi__android__cdylib`)
+- Android NDK 29.0.14206865
+- Android API 23
+- ABIs: arm64-v8a, x86_64
+- Features: android-authored-wgsl, android-vulkan, machine, scripting
+- Luau bytecode versions: 3..=11
+
+Archive bytes: 7257469
+Expanded bytes: 12579793
+Archive SHA-256: `bd031824527ca51ec033df7ff26a82ea27a00f604fd5189e50cd9d1f1ad74bfc`
+
 ## 0.17.0
 
 Updates the embedded runtime to [nux-android-v0.19.0](https://github.com/nuxieai/nux/releases/tag/nux-android-v0.19.0).
