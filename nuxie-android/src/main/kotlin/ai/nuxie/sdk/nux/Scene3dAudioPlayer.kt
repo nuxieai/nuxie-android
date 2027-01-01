@@ -735,18 +735,12 @@ internal class Scene3dAudioPlayer(
                         runCatching { backend.setMuted(action.muted) }
                         synchronized(lock) {
                             reconciledMuted = action.muted
-                            if (desiredMuted == action.muted) {
-                                muteSyncPending = false
-                            }
                         }
                     }
                     is ReconcileAction.SetPaused -> {
                         runCatching { backend.setPaused(action.paused) }
                         synchronized(lock) {
                             reconciledPaused = action.paused
-                            if (desiredPaused == action.paused) {
-                                pauseSyncPending = false
-                            }
                         }
                     }
                     ReconcileAction.Restart -> {
@@ -801,12 +795,14 @@ internal class Scene3dAudioPlayer(
             return ReconcileAction.Done
         }
 
-        // 3. Synchronize mute & pause controls (including coalesced transitions
-        //    across which clip voices may have started under the intermediate state).
+        // 3. Synchronize mute & pause controls (consuming the pending flag under
+        //    `lock` before executing so transitions arriving mid-call are preserved).
         if (muteSyncPending || reconciledMuted != desiredMuted) {
+            muteSyncPending = false
             return ReconcileAction.SetMuted(desiredMuted)
         }
         if (pauseSyncPending || reconciledPaused != desiredPaused) {
+            pauseSyncPending = false
             return ReconcileAction.SetPaused(desiredPaused)
         }
 
