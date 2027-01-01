@@ -1374,7 +1374,7 @@ internal object SyncMigrationDirectiveCodec {
                 billingAuthority = authority,
             )
         }.getOrElse { error ->
-            NuxieLog.w("NuxieSync", "Ignoring malformed migration directive payload: ${error.message}")
+            NuxieLog.w("NuxieSync", "Ignoring malformed migration directive payload", error)
             null
         }
     }
