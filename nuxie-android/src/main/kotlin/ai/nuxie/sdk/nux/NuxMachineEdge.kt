@@ -5615,10 +5615,12 @@ internal class NuxMachineEdge(
     private fun syncAudioProcessorMixer(page: PageRuntime) {
         val mixer = page.audioProcessorMixer ?: return
         // O(1) lock-free atomic load: script screens that never call
-        // `Audio.start(...)` never open AAudio or AudioTrack.
+        // `Audio.start(...)` never open AAudio or AudioTrack. Cold stream
+        // startup and disconnect recovery run off the frame runtime lane.
         val activeCount = mixer.activeCount()
         if (activeCount > 0 || page.audioProcessorAttached) {
-            page.audioProcessorAttached = scene3dAudio.syncProcessorMixer(page.audioProcessorId, mixer)
+            page.audioProcessorAttached =
+                scene3dAudio.syncProcessorMixerNonBlocking(page.audioProcessorId, mixer)
         }
     }
 

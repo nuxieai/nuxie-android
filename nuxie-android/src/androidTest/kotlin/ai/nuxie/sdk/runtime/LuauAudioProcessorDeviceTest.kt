@@ -310,6 +310,10 @@ class LuauAudioProcessorDeviceTest {
                 )
                 SystemClock.sleep(10L)
             }
+            assertTrue(
+                "Expected async processor reconciliation to settle",
+                audioPlayer.awaitProcessorReconciliationForTesting(2_000L),
+            )
 
             val mixer = capturedMixer.get()
             assertNotNull(

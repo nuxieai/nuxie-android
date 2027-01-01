@@ -1,9 +1,9 @@
 package ai.nuxie.sdk.nux
 
+import ai.nuxie.sdk.runtime.NuxAudioOutputStream
 import ai.nuxie.sdk.runtime.NuxAudioProcessorMixer
 import ai.nuxie.sdk.runtime.NuxieHostCommand
 import ai.nuxie.sdk.runtime.NuxieHostValue
-import ai.nuxie.sdk.runtime.NuxieRuntimeBridge
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Process
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
@@ -136,10 +137,15 @@ internal interface Scene3dAudioBackend {
  * Bounded native Android audio player for `<scene3d>` `scene:audio(...)`
  * commands and real-time Luau audio processors ([NuxAudioProcessorMixer]).
  *
- * Enforces hard concurrent clip voice limits (default 16, stealing oldest
- * non-looping voice first), `(ownerId, path)` isolation, loop deduplication,
- * lazy real-time processor output with 500 ms idle hysteresis, mute/background
- * pause handling, and deterministic resource teardown.
+ * Processor lifecycle architecture:
+ * - All desired processor state (`desiredProcessors`, `desiredMuted`,
+ *   `desiredPaused`, `desiredReleased`, retry backoff) is mutated in O(1)
+ *   under [lock] with zero blocking audio-stream calls.
+ * - All backend processor transitions (`attachProcessorMixer`,
+ *   `detachProcessorMixer`, `restartProcessorsIfNeeded`, mute/pause, release)
+ *   are strictly serialized through ONE coalesced reconciler loop so idle
+ *   detachment can never outrun a newer generation's reactivation and cold
+ *   AAudio/AudioTrack startup never stalls the frame runtime lane.
  */
 internal class Scene3dAudioPlayer(
     maxVoices: Int = DEFAULT_MAX_VOICES,
@@ -148,6 +154,7 @@ internal class Scene3dAudioPlayer(
     processorIdleHysteresisMillis: Long = DEFAULT_PROCESSOR_IDLE_HYSTERESIS_MILLIS,
     private val clockNanos: () -> Long = System::nanoTime,
     private val enableIdleMonitor: Boolean = true,
+    private val processorExecutor: Executor = PROCESSOR_CONTROL_EXECUTOR,
     private val backend: Scene3dAudioBackend = AndroidMediaPlayerScene3dBackend(
         cacheDirectory = cacheDirectory,
         sampleRate = sampleRate.coerceIn(MIN_SAMPLE_RATE, MAX_SAMPLE_RATE),
@@ -159,25 +166,60 @@ internal class Scene3dAudioPlayer(
         val looping: Boolean,
     )
 
-    private data class AttachedProcessor(
+    private data class DesiredProcessor(
         val mixer: NuxAudioProcessorMixer,
+        val generation: Long,
         var idleSinceNanos: Long? = null,
     )
 
+    private data class AttachedProcessor(
+        val mixer: NuxAudioProcessorMixer,
+        val generation: Long,
+    )
+
+    private sealed class ReconcileAction {
+        data object Done : ReconcileAction()
+        data class Detach(val id: Long) : ReconcileAction()
+        data class Attach(
+            val id: Long,
+            val mixer: NuxAudioProcessorMixer,
+            val generation: Long,
+            val muted: Boolean,
+            val paused: Boolean,
+        ) : ReconcileAction()
+        data class SetMuted(val muted: Boolean) : ReconcileAction()
+        data class SetPaused(val paused: Boolean) : ReconcileAction()
+        data object Restart : ReconcileAction()
+        data object ReleaseBackend : ReconcileAction()
+    }
+
     val sampleRate: Int = sampleRate.coerceIn(MIN_SAMPLE_RATE, MAX_SAMPLE_RATE)
 
-    private val lock = Any()
+    private val lock = Object()
     private val maxVoices: Int = maxVoices.coerceIn(1, 64)
     private val processorIdleHysteresisNanos: Long =
         processorIdleHysteresisMillis.coerceIn(10L, 30_000L) * 1_000_000L
     private val clips = LinkedHashMap<String, ByteArray>()
     private val activeVoices = ArrayList<ActiveVoice>()
+    private val desiredProcessors = LinkedHashMap<Long, DesiredProcessor>()
     private val attachedProcessors = LinkedHashMap<Long, AttachedProcessor>()
     private var idleMonitorFuture: ScheduledFuture<*>? = null
     private var nextVoiceId: Long = 1L
-    private var muted: Boolean = false
-    private var paused: Boolean = false
-    private var released: Boolean = false
+    private var nextProcessorGeneration: Long = 1L
+
+    private var desiredMuted: Boolean = false
+    private var desiredPaused: Boolean = false
+    private var desiredReleased: Boolean = false
+    private var readyToReleaseBackend: Boolean = false
+    private var restartRequested: Boolean = false
+
+    private var reconcilerActive: Boolean = false
+    private var reconciledMuted: Boolean = false
+    private var reconciledPaused: Boolean = false
+    private var reconciledReleased: Boolean = false
+
+    private var retryAttempts: Int = 0
+    private var nextRetryAllowedNanos: Long = 0L
 
     val activeVoiceCount: Int
         get() = synchronized(lock) { activeVoices.size }
@@ -185,19 +227,24 @@ internal class Scene3dAudioPlayer(
     val activeProcessorMixerCount: Int
         get() = synchronized(lock) { attachedProcessors.size }
 
-    fun hasProcessorMixer(id: Long): Boolean =
-        synchronized(lock) { attachedProcessors.containsKey(id) }
+    /**
+     * Returns whether [id] is currently attached on the backend or has an active
+     * desired registration awaiting reconciliation.
+     */
+    fun hasProcessorMixer(id: Long): Boolean = synchronized(lock) {
+        attachedProcessors.containsKey(id) || desiredProcessors.containsKey(id)
+    }
 
     val isMuted: Boolean
-        get() = synchronized(lock) { muted }
+        get() = synchronized(lock) { desiredMuted }
 
     val isPaused: Boolean
-        get() = synchronized(lock) { paused }
+        get() = synchronized(lock) { desiredPaused }
 
     fun registerClip(path: String, bytes: ByteArray) {
         if (path.isEmpty() || bytes.isEmpty()) return
         val shouldInvalidate = synchronized(lock) {
-            if (released) return
+            if (desiredReleased) return
             val existing = clips[path]
             if (existing != null && existing.contentEquals(bytes)) return
             clips[path] = bytes
@@ -254,223 +301,518 @@ internal class Scene3dAudioPlayer(
     }
 
     /**
-     * Synchronizes one page's [NuxAudioProcessorMixer] with the real-time audio
-     * output sink.
-     *
-     * - When `mixer.activeCount() == 0` and not yet attached, returns `false`
-     *   in O(1) without touching audio hardware.
-     * - When `mixer.activeCount() > 0`, lazily attaches the mixer (and recovers
-     *   from stream disconnects when unpaused).
-     * - When an attached mixer's active count drops to `0`, keeps output warm
-     *   for [DEFAULT_PROCESSOR_IDLE_HYSTERESIS_MILLIS] (500 ms) before detaching
-     *   so rapid re-triggers avoid audio hardware teardown/startup clicks.
+     * Non-blocking processor mixer synchronization for frame stepping on
+     * [NuxMachineEdge]: updates desired state in O(1) under [lock] and
+     * coalesces cold AAudio/AudioTrack startup, disconnect recovery, and idle
+     * teardown onto [processorExecutor].
      */
-    fun syncProcessorMixer(id: Long, mixer: NuxAudioProcessorMixer): Boolean {
+    fun syncProcessorMixerNonBlocking(id: Long, mixer: NuxAudioProcessorMixer): Boolean =
+        updateProcessorDesiredState(id = id, mixer = mixer, runSynchronously = false)
+
+    /**
+     * Synchronous processor mixer synchronization (used by direct callers and
+     * deterministic JVM unit tests). When the background reconciler is idle,
+     * converges backend state synchronously before returning.
+     */
+    fun syncProcessorMixer(id: Long, mixer: NuxAudioProcessorMixer): Boolean =
+        updateProcessorDesiredState(id = id, mixer = mixer, runSynchronously = true)
+
+    private fun updateProcessorDesiredState(
+        id: Long,
+        mixer: NuxAudioProcessorMixer,
+        runSynchronously: Boolean,
+    ): Boolean {
         if (id == 0L) return false
         val activeCount = mixer.activeCount()
         val nowNanos = clockNanos()
 
-        if (activeCount == 0) {
-            var shouldDetach = false
-            val stillAttached = synchronized(lock) {
-                if (released) return false
-                val existing = attachedProcessors[id] ?: return false
-                val idleSince = existing.idleSinceNanos
-                if (idleSince == null) {
-                    existing.idleSinceNanos = nowNanos
-                    ensureIdleMonitorLocked()
-                    true
-                } else if (nowNanos - idleSince >= processorIdleHysteresisNanos) {
-                    attachedProcessors.remove(id)
-                    if (attachedProcessors.isEmpty()) {
+        var checkBackendRestart = false
+        var runInlineReconcile = false
+        var scheduleAsyncReconcile = false
+
+        synchronized(lock) {
+            if (desiredReleased) return false
+            if (activeCount == 0) {
+                val existingDesired = desiredProcessors[id]
+                val isAttached = attachedProcessors.containsKey(id)
+                if (existingDesired == null && !isAttached) {
+                    return false
+                }
+                if (!isAttached) {
+                    // Cancel pending startup before it opens an audio stream.
+                    desiredProcessors.remove(id)
+                    if (desiredProcessors.isEmpty() && attachedProcessors.isEmpty()) {
                         cancelIdleMonitorLocked()
                     }
-                    shouldDetach = true
-                    false
-                } else {
+                    return false
+                }
+                val entry = existingDesired ?: return true
+                val idleSince = entry.idleSinceNanos
+                if (idleSince == null) {
+                    entry.idleSinceNanos = nowNanos
                     ensureIdleMonitorLocked()
-                    true
+                    return true
+                }
+                if (nowNanos - idleSince < processorIdleHysteresisNanos) {
+                    ensureIdleMonitorLocked()
+                    return true
+                }
+                desiredProcessors.remove(id)
+                if (!reconcilerActive) {
+                    reconcilerActive = true
+                    if (runSynchronously) {
+                        runInlineReconcile = true
+                    } else {
+                        scheduleAsyncReconcile = true
+                    }
+                }
+            } else {
+                val existingDesired = desiredProcessors[id]
+                val existingAttached = attachedProcessors[id]
+                if (existingDesired != null && existingDesired.mixer === mixer) {
+                    existingDesired.idleSinceNanos = null
+                    ensureIdleMonitorLocked()
+                    if (existingAttached != null && existingAttached.generation == existingDesired.generation) {
+                        if (!desiredPaused && nowNanos >= nextRetryAllowedNanos) {
+                            checkBackendRestart = true
+                        }
+                    } else if (nowNanos >= nextRetryAllowedNanos && !reconcilerActive) {
+                        reconcilerActive = true
+                        if (runSynchronously) {
+                            runInlineReconcile = true
+                        } else {
+                            scheduleAsyncReconcile = true
+                        }
+                    }
+                } else {
+                    val generation = nextProcessorGeneration++
+                    desiredProcessors[id] = DesiredProcessor(
+                        mixer = mixer,
+                        generation = generation,
+                        idleSinceNanos = null,
+                    )
+                    // A fresh registration clears backoff from prior transient failures.
+                    retryAttempts = 0
+                    nextRetryAllowedNanos = 0L
+                    ensureIdleMonitorLocked()
+                    if (!reconcilerActive) {
+                        reconcilerActive = true
+                        if (runSynchronously) {
+                            runInlineReconcile = true
+                        } else {
+                            scheduleAsyncReconcile = true
+                        }
+                    }
                 }
             }
-            if (shouldDetach) {
-                backend.detachProcessorMixer(id)
-            }
-            return stillAttached
         }
 
-        var alreadySameMixer = false
-        var replaceExisting = false
-        var currentMuted = false
-        var currentPaused = false
-        synchronized(lock) {
-            if (released) return false
-            currentMuted = muted
-            currentPaused = paused
-            val existing = attachedProcessors[id]
-            if (existing != null && existing.mixer === mixer) {
-                existing.idleSinceNanos = null
-                ensureIdleMonitorLocked()
-                alreadySameMixer = true
-            } else if (existing != null) {
-                attachedProcessors.remove(id)
-                replaceExisting = true
+        if (checkBackendRestart && backend.needsProcessorRestart()) {
+            synchronized(lock) {
+                if (!desiredReleased && !desiredPaused && attachedProcessors.containsKey(id)) {
+                    restartRequested = true
+                    if (!reconcilerActive && clockNanos() >= nextRetryAllowedNanos) {
+                        reconcilerActive = true
+                        if (runSynchronously) {
+                            runInlineReconcile = true
+                        } else {
+                            scheduleAsyncReconcile = true
+                        }
+                    }
+                }
             }
         }
 
-        if (alreadySameMixer) {
-            if (!currentPaused && backend.needsProcessorRestart()) {
-                backend.restartProcessorsIfNeeded()
-            }
-            return true
+        if (runInlineReconcile) {
+            reconcileLoop()
+        } else if (scheduleAsyncReconcile) {
+            dispatchAsyncReconcile()
         }
 
-        if (replaceExisting) {
-            backend.detachProcessorMixer(id)
-        }
-
-        val attached = backend.attachProcessorMixer(
-            id = id,
-            mixer = mixer,
-            muted = currentMuted,
-            paused = currentPaused,
-        )
-        if (!attached) {
-            return false
-        }
-
-        val detachAfterRace = synchronized(lock) {
-            if (released) {
-                true
+        return synchronized(lock) {
+            if (runSynchronously) {
+                attachedProcessors.containsKey(id)
             } else {
-                attachedProcessors[id] = AttachedProcessor(mixer = mixer, idleSinceNanos = null)
-                ensureIdleMonitorLocked()
-                false
+                attachedProcessors.containsKey(id) || desiredProcessors.containsKey(id)
             }
         }
-        if (detachAfterRace) {
-            backend.detachProcessorMixer(id)
-            return false
-        }
-        return true
     }
 
-    /** Immediately detaches the processor mixer for [id], bypassing idle hysteresis. */
+    /** Immediately removes [id] from desired processors, cancelling any pending startup. */
     fun removeProcessorMixer(id: Long) {
         if (id == 0L) return
-        val removed = synchronized(lock) {
-            val had = attachedProcessors.remove(id) != null
-            if (had && attachedProcessors.isEmpty()) {
+        var runInlineReconcile = false
+        synchronized(lock) {
+            val hadDesired = desiredProcessors.remove(id) != null
+            val hadAttached = attachedProcessors.containsKey(id)
+            if (!hadDesired && !hadAttached) return
+            if (desiredProcessors.isEmpty() && attachedProcessors.isEmpty()) {
                 cancelIdleMonitorLocked()
             }
-            had
+            if (hadAttached && !reconcilerActive) {
+                reconcilerActive = true
+                runInlineReconcile = true
+            }
         }
-        if (removed) {
-            backend.detachProcessorMixer(id)
+        if (runInlineReconcile) {
+            reconcileLoop()
         }
     }
 
     /**
-     * Checks all attached processor mixers against the idle hysteresis window
-     * and detaches any that have remained silent past the threshold.
+     * Checks all desired/attached processor mixers against the idle hysteresis
+     * window and schedules serialized detachment (or backoff-gated recovery)
+     * without directly calling backend methods outside the reconciler.
      */
     fun pruneIdleProcessors() {
         val nowNanos = clockNanos()
-        val toDetach = ArrayList<Long>()
+        var needsReconcile = false
+        var checkRestart = false
+        var runInlineReconcile = false
+        var scheduleAsyncReconcile = false
+
         synchronized(lock) {
-            if (released || attachedProcessors.isEmpty()) {
+            if (desiredReleased) {
                 cancelIdleMonitorLocked()
                 return
             }
-            val it = attachedProcessors.entries.iterator()
+            val it = desiredProcessors.entries.iterator()
             while (it.hasNext()) {
                 val (id, entry) = it.next()
                 if (entry.mixer.activeCount() > 0) {
                     entry.idleSinceNanos = null
+                    val attached = attachedProcessors[id]
+                    if ((attached == null || attached.generation != entry.generation) &&
+                        nowNanos >= nextRetryAllowedNanos
+                    ) {
+                        needsReconcile = true
+                    } else if (!desiredPaused && attached != null && nowNanos >= nextRetryAllowedNanos) {
+                        checkRestart = true
+                    }
                 } else {
                     val idleSince = entry.idleSinceNanos
                     if (idleSince == null) {
                         entry.idleSinceNanos = nowNanos
                     } else if (nowNanos - idleSince >= processorIdleHysteresisNanos) {
-                        toDetach.add(id)
                         it.remove()
+                        if (attachedProcessors.containsKey(id)) {
+                            needsReconcile = true
+                        }
                     }
                 }
             }
-            if (attachedProcessors.isEmpty()) {
+            if (desiredProcessors.isEmpty() && attachedProcessors.isEmpty()) {
                 cancelIdleMonitorLocked()
+                return
             }
         }
-        for (id in toDetach) {
-            backend.detachProcessorMixer(id)
+
+        if (checkRestart && backend.needsProcessorRestart()) {
+            synchronized(lock) {
+                if (!desiredReleased && !desiredPaused && attachedProcessors.isNotEmpty()) {
+                    restartRequested = true
+                    needsReconcile = true
+                }
+            }
+        }
+
+        if (needsReconcile) {
+            synchronized(lock) {
+                if (!desiredReleased && !reconcilerActive) {
+                    reconcilerActive = true
+                    if (enableIdleMonitor) {
+                        scheduleAsyncReconcile = true
+                    } else {
+                        runInlineReconcile = true
+                    }
+                }
+            }
+        }
+
+        if (runInlineReconcile) {
+            reconcileLoop()
+        } else if (scheduleAsyncReconcile) {
+            dispatchAsyncReconcile()
+        }
+    }
+
+    /** Test helper: blocks until any in-flight asynchronous processor reconciliation completes. */
+    internal fun awaitProcessorReconciliationForTesting(timeoutMillis: Long = 2_000L): Boolean {
+        val deadline = System.nanoTime() + timeoutMillis * 1_000_000L
+        synchronized(lock) {
+            while (reconcilerActive) {
+                val remainingMs = (deadline - System.nanoTime()) / 1_000_000L
+                if (remainingMs <= 0L) return false
+                runCatching { lock.wait(remainingMs.coerceAtMost(50L)) }
+            }
+            return true
         }
     }
 
     fun setMuted(muted: Boolean) {
-        val changed = synchronized(lock) {
-            if (released || this.muted == muted) return
-            this.muted = muted
-            true
+        var runInlineReconcile = false
+        synchronized(lock) {
+            if (desiredReleased || desiredMuted == muted) return
+            desiredMuted = muted
+            if (!reconcilerActive) {
+                reconcilerActive = true
+                runInlineReconcile = true
+            }
         }
-        if (changed) {
-            backend.setMuted(muted)
+        if (runInlineReconcile) {
+            reconcileLoop()
         }
     }
 
     fun setPaused(paused: Boolean) {
-        val (changed, hasProcessors) = synchronized(lock) {
-            if (released || this.paused == paused) return
-            this.paused = paused
-            true to attachedProcessors.isNotEmpty()
-        }
-        if (changed) {
-            backend.setPaused(paused)
-            if (!paused && hasProcessors && backend.needsProcessorRestart()) {
-                backend.restartProcessorsIfNeeded()
+        var runInlineReconcile = false
+        var checkRestart = false
+        synchronized(lock) {
+            if (desiredReleased || desiredPaused == paused) return
+            desiredPaused = paused
+            if (!paused) {
+                // Resume resets retry backoff so recovery runs immediately.
+                retryAttempts = 0
+                nextRetryAllowedNanos = 0L
+                checkRestart = attachedProcessors.isNotEmpty()
             }
+            if (!reconcilerActive) {
+                reconcilerActive = true
+                runInlineReconcile = true
+            }
+        }
+        if (checkRestart && backend.needsProcessorRestart()) {
+            synchronized(lock) {
+                if (!desiredReleased && !desiredPaused) {
+                    restartRequested = true
+                    if (!reconcilerActive) {
+                        reconcilerActive = true
+                        runInlineReconcile = true
+                    }
+                }
+            }
+        }
+        if (runInlineReconcile) {
+            reconcileLoop()
         }
     }
 
     fun stopAll() {
-        val (voiceVictims, processorVictims) = synchronized(lock) {
-            val voices = activeVoices.map { it.id }
+        val voiceVictims: List<Long>
+        var runInlineReconcile = false
+        synchronized(lock) {
+            voiceVictims = activeVoices.map { it.id }
             activeVoices.clear()
-            val processors = attachedProcessors.keys.toList()
-            attachedProcessors.clear()
+            desiredProcessors.clear()
             cancelIdleMonitorLocked()
-            voices to processors
+            if (attachedProcessors.isNotEmpty() && !reconcilerActive) {
+                reconcilerActive = true
+                runInlineReconcile = true
+            }
         }
         for (id in voiceVictims) {
             backend.stopVoice(id)
         }
-        for (id in processorVictims) {
-            backend.detachProcessorMixer(id)
+        if (runInlineReconcile) {
+            reconcileLoop()
         }
     }
 
     fun release() {
-        val (shouldRelease, voiceVictims, processorVictims) = synchronized(lock) {
-            if (released) return
-            released = true
-            val voices = activeVoices.map { it.id }
+        val voiceVictims: List<Long>
+        synchronized(lock) {
+            if (desiredReleased) return
+            desiredReleased = true
+            voiceVictims = activeVoices.map { it.id }
             activeVoices.clear()
-            val processors = attachedProcessors.keys.toList()
-            attachedProcessors.clear()
+            desiredProcessors.clear()
             cancelIdleMonitorLocked()
             clips.clear()
-            Triple(true, voices, processors)
         }
-        if (!shouldRelease) return
         for (id in voiceVictims) {
             backend.stopVoice(id)
         }
-        for (id in processorVictims) {
-            backend.detachProcessorMixer(id)
+        var runInlineReconcile = false
+        synchronized(lock) {
+            readyToReleaseBackend = true
+            if (!reconcilerActive) {
+                reconcilerActive = true
+                runInlineReconcile = true
+            } else {
+                // Wait for the active reconciler worker to finish detaching and
+                // release the backend before returning.
+                val deadline = System.nanoTime() + RELEASE_WAIT_TIMEOUT_NANOS
+                while (reconcilerActive) {
+                    val remainingMs = (deadline - System.nanoTime()) / 1_000_000L
+                    if (remainingMs <= 0L) break
+                    runCatching { lock.wait(remainingMs.coerceAtMost(50L)) }
+                }
+                if (!reconcilerActive && !reconciledReleased) {
+                    reconcilerActive = true
+                    runInlineReconcile = true
+                }
+            }
         }
-        backend.release()
+        if (runInlineReconcile) {
+            reconcileLoop()
+        }
+    }
+
+    private fun dispatchAsyncReconcile() {
+        try {
+            processorExecutor.execute { reconcileLoop() }
+        } catch (_: Throwable) {
+            // Fallback inline if an injected executor rejects submission so
+            // `reconcilerActive` is never stranded.
+            reconcileLoop()
+        }
+    }
+
+    private fun reconcileLoop() {
+        try {
+            while (true) {
+                val action = synchronized(lock) {
+                    pickNextReconcileActionLocked()
+                }
+                when (action) {
+                    ReconcileAction.Done -> return
+                    is ReconcileAction.Detach -> {
+                        runCatching { backend.detachProcessorMixer(action.id) }
+                        synchronized(lock) {
+                            attachedProcessors.remove(action.id)
+                            if (attachedProcessors.isEmpty() && desiredProcessors.isEmpty()) {
+                                cancelIdleMonitorLocked()
+                            }
+                        }
+                    }
+                    is ReconcileAction.Attach -> {
+                        val ok = runCatching {
+                            backend.attachProcessorMixer(
+                                id = action.id,
+                                mixer = action.mixer,
+                                muted = action.muted,
+                                paused = action.paused,
+                            )
+                        }.getOrDefault(false)
+                        synchronized(lock) {
+                            if (ok) {
+                                attachedProcessors[action.id] = AttachedProcessor(action.mixer, action.generation)
+                                retryAttempts = 0
+                                nextRetryAllowedNanos = 0L
+                                ensureIdleMonitorLocked()
+                            } else {
+                                recordRetryBackoffLocked(clockNanos())
+                            }
+                        }
+                    }
+                    is ReconcileAction.SetMuted -> {
+                        runCatching { backend.setMuted(action.muted) }
+                        synchronized(lock) {
+                            reconciledMuted = action.muted
+                        }
+                    }
+                    is ReconcileAction.SetPaused -> {
+                        runCatching { backend.setPaused(action.paused) }
+                        synchronized(lock) {
+                            reconciledPaused = action.paused
+                        }
+                    }
+                    ReconcileAction.Restart -> {
+                        val ok = runCatching { backend.restartProcessorsIfNeeded() }.getOrDefault(false)
+                        synchronized(lock) {
+                            restartRequested = false
+                            if (ok) {
+                                retryAttempts = 0
+                                nextRetryAllowedNanos = 0L
+                            } else {
+                                recordRetryBackoffLocked(clockNanos())
+                            }
+                        }
+                    }
+                    ReconcileAction.ReleaseBackend -> {
+                        runCatching { backend.release() }
+                        synchronized(lock) {
+                            reconciledReleased = true
+                        }
+                    }
+                }
+            }
+        } finally {
+            synchronized(lock) {
+                reconcilerActive = false
+                lock.notifyAll()
+            }
+        }
+    }
+
+    private fun pickNextReconcileActionLocked(): ReconcileAction {
+        // 1. Detach any removed, released, or superseded generation first.
+        for ((id, attached) in attachedProcessors) {
+            val desired = desiredProcessors[id]
+            if (desiredReleased || desired == null || desired.generation != attached.generation) {
+                return ReconcileAction.Detach(id)
+            }
+        }
+
+        // 2. Final backend release once voices and processors are detached.
+        if (desiredReleased) {
+            if (readyToReleaseBackend && !reconciledReleased) {
+                return ReconcileAction.ReleaseBackend
+            }
+            return ReconcileAction.Done
+        }
+
+        // 3. Synchronize mute & pause controls.
+        if (reconciledMuted != desiredMuted) {
+            return ReconcileAction.SetMuted(desiredMuted)
+        }
+        if (reconciledPaused != desiredPaused) {
+            return ReconcileAction.SetPaused(desiredPaused)
+        }
+
+        val nowNanos = clockNanos()
+
+        // 4. Recover disconnected streams when unpaused and out of backoff.
+        if (!desiredPaused && restartRequested && attachedProcessors.isNotEmpty()) {
+            if (nowNanos >= nextRetryAllowedNanos) {
+                return ReconcileAction.Restart
+            }
+            restartRequested = false
+        }
+
+        // 5. Attach any desired processor whose generation is not yet attached.
+        if (nowNanos >= nextRetryAllowedNanos) {
+            for ((id, desired) in desiredProcessors) {
+                val attached = attachedProcessors[id]
+                if (attached == null || attached.generation != desired.generation) {
+                    return ReconcileAction.Attach(
+                        id = id,
+                        mixer = desired.mixer,
+                        generation = desired.generation,
+                        muted = desiredMuted,
+                        paused = desiredPaused,
+                    )
+                }
+            }
+        }
+
+        return ReconcileAction.Done
+    }
+
+    private fun recordRetryBackoffLocked(nowNanos: Long) {
+        retryAttempts += 1
+        val delayNanos = when {
+            retryAttempts <= 1 -> INITIAL_RETRY_DELAY_NANOS
+            retryAttempts == 2 -> INITIAL_RETRY_DELAY_NANOS * 2L
+            retryAttempts == 3 -> INITIAL_RETRY_DELAY_NANOS * 4L
+            else -> EXHAUSTED_RETRY_COOLDOWN_NANOS
+        }
+        nextRetryAllowedNanos = nowNanos + delayNanos
+        ensureIdleMonitorLocked()
     }
 
     private fun ensureIdleMonitorLocked() {
-        if (!enableIdleMonitor || released || idleMonitorFuture != null) return
+        if (!enableIdleMonitor || desiredReleased || idleMonitorFuture != null) return
         val intervalMs = (processorIdleHysteresisNanos / 2_000_000L).coerceIn(25L, 250L)
         idleMonitorFuture = IDLE_MONITOR_EXECUTOR.scheduleWithFixedDelay(
             { runCatching { pruneIdleProcessors() } },
@@ -495,7 +837,7 @@ internal class Scene3dAudioPlayer(
         )
 
         val plan = synchronized(lock) {
-            if (released) return
+            if (desiredReleased) return
             val bytes = clips[command.path] ?: return
             if (bytes.isEmpty()) return
             val evicted = ArrayList<Long>()
@@ -525,7 +867,7 @@ internal class Scene3dAudioPlayer(
 
             val voiceId = nextVoiceId++
             activeVoices.add(ActiveVoice(voiceId, command.voiceKey, command.looping))
-            StartPlan(voiceId, bytes, muted, paused, evicted)
+            StartPlan(voiceId, bytes, desiredMuted, desiredPaused, evicted)
         }
 
         for (evictedId in plan.evictedIds) {
@@ -563,6 +905,16 @@ internal class Scene3dAudioPlayer(
         const val PROCESSOR_MAX_FRAMES = 1024
         const val DEFAULT_PROCESSOR_IDLE_HYSTERESIS_MILLIS = 500L
 
+        internal const val INITIAL_RETRY_DELAY_NANOS = 150_000_000L
+        internal const val EXHAUSTED_RETRY_COOLDOWN_NANOS = 2_000_000_000L
+        private const val RELEASE_WAIT_TIMEOUT_NANOS = 2_000_000_000L
+
+        private val PROCESSOR_CONTROL_EXECUTOR: Executor by lazy {
+            Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "nuxie-audio-control").apply { isDaemon = true }
+            }
+        }
+
         private val IDLE_MONITOR_EXECUTOR: ScheduledExecutorService by lazy {
             Executors.newSingleThreadScheduledExecutor { runnable ->
                 Thread(runnable, "nuxie-audio-idle").apply { isDaemon = true }
@@ -588,17 +940,53 @@ internal class Scene3dAudioPlayer(
     }
 }
 
+/** Injectable output stream seam for deterministic [AndroidAudioProcessorSink] recovery tests. */
+internal interface ProcessorOutputStream : AutoCloseable {
+    fun attachMixer(id: Long, mixer: NuxAudioProcessorMixer): Boolean
+    fun detachMixer(id: Long)
+    fun setMuted(muted: Boolean)
+    fun setPaused(paused: Boolean): Boolean
+    fun needsRestart(): Boolean
+}
+
+private class NativeAAudioProcessorOutputStream(
+    private val stream: NuxAudioOutputStream,
+) : ProcessorOutputStream {
+    override fun attachMixer(id: Long, mixer: NuxAudioProcessorMixer): Boolean =
+        stream.attachMixer(id, mixer)
+
+    override fun detachMixer(id: Long) {
+        stream.detachMixer(id)
+    }
+
+    override fun setMuted(muted: Boolean) {
+        stream.setMuted(muted)
+    }
+
+    override fun setPaused(paused: Boolean): Boolean =
+        stream.setPaused(paused)
+
+    override fun needsRestart(): Boolean =
+        stream.needsRestart()
+
+    override fun close() {
+        stream.close()
+    }
+}
+
 /**
  * Real-time Android output sink for live Luau audio processors
  * ([NuxAudioProcessorMixer]).
  *
- * Uses native AAudio via `libaaudio.so` (`dlopen`/`dlsym`) on API 26+ for
- * zero-JNI low-latency rendering, and falls back transparently to a dedicated
+ * Uses native AAudio via [NuxAudioOutputStream] on API 26+ for zero-JNI
+ * low-latency rendering, and falls back transparently to a dedicated
  * audio-priority [AudioTrack] (`ENCODING_PCM_FLOAT`, `MODE_STREAM`) pump on
  * API 23–25 or if AAudio stream creation fails.
  */
 internal class AndroidAudioProcessorSink(
     sampleRate: Int = Scene3dAudioPlayer.DEFAULT_SAMPLE_RATE,
+    private val streamFactory: (sampleRate: Int, channels: Int, muted: Boolean, startPaused: Boolean) -> ProcessorOutputStream? =
+        ::openDefaultStream,
 ) {
     private val lock = Any()
     private val sampleRate: Int = sampleRate.coerceIn(
@@ -606,8 +994,7 @@ internal class AndroidAudioProcessorSink(
         Scene3dAudioPlayer.MAX_SAMPLE_RATE,
     )
     private val mixers = LinkedHashMap<Long, NuxAudioProcessorMixer>()
-    private var aaudioHandle: Long = 0L
-    private var audioTrackFallback: AudioTrackProcessorStream? = null
+    private var activeStream: ProcessorOutputStream? = null
     private var muted: Boolean = false
     private var paused: Boolean = false
     private var released: Boolean = false
@@ -622,21 +1009,28 @@ internal class AndroidAudioProcessorSink(
         this.muted = muted
         this.paused = paused
 
-        if (aaudioHandle != 0L && NuxieRuntimeBridge.nativeAudioStreamNeedsRestart(aaudioHandle)) {
-            closeStreamLocked()
-        }
-        val existingFallback = audioTrackFallback
-        if (existingFallback != null && existingFallback.needsRestart) {
-            closeStreamLocked()
+        val current = activeStream
+        val streamDead = (current != null && current.needsRestart()) ||
+            (current == null && mixers.isNotEmpty())
+        if (streamDead) {
+            mixers.entries.removeAll { it.value.isClosed }
+            if (mixers.isNotEmpty()) {
+                // Recover the shared stream and restore every existing mixer first.
+                if (!restartLocked() && mixers.isNotEmpty()) {
+                    return false
+                }
+            } else {
+                closeStreamLocked()
+            }
         }
 
-        if (aaudioHandle == 0L && audioTrackFallback == null) {
+        if (activeStream == null) {
             if (!openStreamLocked()) {
                 return false
             }
         }
 
-        val attached = attachToActiveStreamLocked(id, mixer)
+        val attached = activeStream?.attachMixer(id, mixer) == true
         if (!attached) {
             if (mixers.isEmpty()) {
                 closeStreamLocked()
@@ -650,10 +1044,7 @@ internal class AndroidAudioProcessorSink(
     fun detach(id: Long) {
         synchronized(lock) {
             if (mixers.remove(id) == null) return
-            if (aaudioHandle != 0L) {
-                NuxieRuntimeBridge.nativeAudioStreamDetachMixer(aaudioHandle, id)
-            }
-            audioTrackFallback?.detach(id)
+            activeStream?.detachMixer(id)
             if (mixers.isEmpty()) {
                 closeStreamLocked()
             }
@@ -663,10 +1054,7 @@ internal class AndroidAudioProcessorSink(
     fun setMuted(muted: Boolean) {
         synchronized(lock) {
             this.muted = muted
-            if (aaudioHandle != 0L) {
-                NuxieRuntimeBridge.nativeAudioStreamSetMuted(aaudioHandle, muted)
-            }
-            audioTrackFallback?.setMuted(muted)
+            activeStream?.setMuted(muted)
         }
     }
 
@@ -674,36 +1062,28 @@ internal class AndroidAudioProcessorSink(
         synchronized(lock) {
             if (released) return
             this.paused = paused
-            if (aaudioHandle != 0L) {
-                val ok = NuxieRuntimeBridge.nativeAudioStreamSetPaused(aaudioHandle, paused)
+            val stream = activeStream
+            if (stream != null) {
+                val ok = stream.setPaused(paused)
                 if (!ok && !paused && mixers.isNotEmpty()) {
                     restartLocked()
                 }
-            }
-            val fallback = audioTrackFallback
-            if (fallback != null) {
-                fallback.setPaused(paused)
-                if (!paused && fallback.needsRestart && mixers.isNotEmpty()) {
-                    restartLocked()
-                }
+            } else if (!paused && mixers.isNotEmpty()) {
+                restartLocked()
             }
         }
     }
 
     fun needsRestart(): Boolean = synchronized(lock) {
         if (released || mixers.isEmpty()) return false
-        if (aaudioHandle != 0L) {
-            return NuxieRuntimeBridge.nativeAudioStreamNeedsRestart(aaudioHandle)
-        }
-        return audioTrackFallback?.needsRestart == true
+        val stream = activeStream ?: return true
+        return stream.needsRestart()
     }
 
     fun restartIfNeeded(): Boolean = synchronized(lock) {
         if (released || mixers.isEmpty()) return false
-        val needs = (aaudioHandle != 0L && NuxieRuntimeBridge.nativeAudioStreamNeedsRestart(aaudioHandle)) ||
-            (audioTrackFallback?.needsRestart == true) ||
-            (aaudioHandle == 0L && audioTrackFallback == null)
-        if (!needs) return false
+        val stream = activeStream
+        if (stream != null && !stream.needsRestart()) return false
         restartLocked()
     }
 
@@ -717,50 +1097,21 @@ internal class AndroidAudioProcessorSink(
     }
 
     private fun openStreamLocked(): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && NuxieRuntimeBridge.isAvailable) {
-            val handle = runCatching {
-                NuxieRuntimeBridge.nativeAudioStreamOpen(sampleRate, CHANNELS, paused)
-            }.getOrDefault(0L)
-            if (handle != 0L) {
-                NuxieRuntimeBridge.nativeAudioStreamSetMuted(handle, muted)
-                aaudioHandle = handle
-                return true
-            }
-        }
-
-        val fallback = AudioTrackProcessorStream.open(
-            sampleRate = sampleRate,
-            channels = CHANNELS,
-            muted = muted,
-            startPaused = paused,
-        ) ?: return false
-        audioTrackFallback = fallback
+        val opened = streamFactory(sampleRate, CHANNELS, muted, paused) ?: return false
+        activeStream = opened
         return true
-    }
-
-    private fun attachToActiveStreamLocked(id: Long, mixer: NuxAudioProcessorMixer): Boolean {
-        if (aaudioHandle != 0L) {
-            val retained = mixer.retainRawHandle()
-            if (retained == 0L) return false
-            return try {
-                NuxieRuntimeBridge.nativeAudioStreamAttachMixer(aaudioHandle, id, retained)
-            } finally {
-                mixer.releaseRawHandle(retained)
-            }
-        }
-        val fallback = audioTrackFallback ?: return false
-        return fallback.attach(id, mixer)
     }
 
     private fun restartLocked(): Boolean {
         closeStreamLocked()
         if (mixers.isEmpty()) return false
         if (!openStreamLocked()) return false
+        val stream = activeStream ?: return false
         val iterator = mixers.entries.iterator()
         var attachedAny = false
         while (iterator.hasNext()) {
             val (id, mixer) = iterator.next()
-            if (mixer.isClosed || !attachToActiveStreamLocked(id, mixer)) {
+            if (mixer.isClosed || !stream.attachMixer(id, mixer)) {
                 iterator.remove()
             } else {
                 attachedAny = true
@@ -773,20 +1124,36 @@ internal class AndroidAudioProcessorSink(
     }
 
     private fun closeStreamLocked() {
-        val handle = aaudioHandle
-        aaudioHandle = 0L
-        if (handle != 0L) {
-            runCatching { NuxieRuntimeBridge.nativeAudioStreamClose(handle) }
-        }
-        val fallback = audioTrackFallback
-        audioTrackFallback = null
-        if (fallback != null) {
-            runCatching { fallback.close() }
+        val stream = activeStream
+        activeStream = null
+        if (stream != null) {
+            runCatching { stream.close() }
         }
     }
 
     private companion object {
         const val CHANNELS = Scene3dAudioPlayer.PROCESSOR_CHANNELS
+
+        fun openDefaultStream(
+            sampleRate: Int,
+            channels: Int,
+            muted: Boolean,
+            startPaused: Boolean,
+        ): ProcessorOutputStream? {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nativeStream = NuxAudioOutputStream.open(sampleRate, channels, startPaused)
+                if (nativeStream != null) {
+                    nativeStream.setMuted(muted)
+                    return NativeAAudioProcessorOutputStream(nativeStream)
+                }
+            }
+            return AudioTrackProcessorStream.open(
+                sampleRate = sampleRate,
+                channels = channels,
+                muted = muted,
+                startPaused = startPaused,
+            )
+        }
     }
 }
 
@@ -800,7 +1167,7 @@ private class AudioTrackProcessorStream private constructor(
     private val channels: Int,
     initialMuted: Boolean,
     initialPaused: Boolean,
-) {
+) : ProcessorOutputStream {
     private class RetainedSlot(
         val retainedHandle: Long,
         val mixer: NuxAudioProcessorMixer,
@@ -820,9 +1187,6 @@ private class AudioTrackProcessorStream private constructor(
     private val restartFlag = AtomicBoolean(false)
     private val thread: Thread
 
-    val needsRestart: Boolean
-        get() = restartFlag.get()
-
     init {
         thread = Thread(::pumpLoop, "nuxie-audiotrack-dsp").apply {
             isDaemon = true
@@ -830,7 +1194,7 @@ private class AudioTrackProcessorStream private constructor(
         }
     }
 
-    fun attach(id: Long, mixer: NuxAudioProcessorMixer): Boolean {
+    override fun attachMixer(id: Long, mixer: NuxAudioProcessorMixer): Boolean {
         val retained = mixer.retainRawHandle()
         if (retained == 0L) return false
         var toRelease: RetainedSlot? = null
@@ -859,36 +1223,41 @@ private class AudioTrackProcessorStream private constructor(
         return accepted
     }
 
-    fun detach(id: Long) {
+    override fun detachMixer(id: Long) {
         val removed = synchronized(slotsLock) { slots.remove(id) }
         removed?.release()
     }
 
-    fun setMuted(muted: Boolean) {
+    override fun setMuted(muted: Boolean) {
         this.muted.set(muted)
     }
 
-    fun setPaused(paused: Boolean) {
+    override fun setPaused(paused: Boolean): Boolean {
         synchronized(stateLock) {
-            if (!running.get()) return
+            if (!running.get()) return false
             val previous = this.paused.getAndSet(paused)
-            if (previous == paused) return
+            if (previous == paused) return !restartFlag.get()
             if (paused) {
                 runCatching { track.pause() }
                 runCatching { track.flush() }
-            } else {
-                val playResult = runCatching { track.play() }
-                if (playResult.isFailure) {
-                    restartFlag.set(true)
-                }
-                synchronized(pauseMonitor) {
-                    pauseMonitor.notifyAll()
-                }
+                return true
             }
+            if (restartFlag.get()) return false
+            val playResult = runCatching { track.play() }
+            if (playResult.isFailure) {
+                restartFlag.set(true)
+                return false
+            }
+            synchronized(pauseMonitor) {
+                pauseMonitor.notifyAll()
+            }
+            return true
         }
     }
 
-    fun close() {
+    override fun needsRestart(): Boolean = restartFlag.get()
+
+    override fun close() {
         synchronized(stateLock) {
             if (!running.getAndSet(false)) return
             synchronized(pauseMonitor) {

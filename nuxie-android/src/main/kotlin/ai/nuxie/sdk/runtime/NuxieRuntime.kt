@@ -1011,6 +1011,82 @@ internal class NuxAudioProcessorMixer internal constructor(
     }
 }
 
+/**
+ * Typed runtime boundary wrapper around Android's native AAudio output stream
+ * (`nuxie_audio_stream_android.c`). Keeps raw [NuxieRuntimeBridge] calls inside
+ * `ai.nuxie.sdk.runtime`.
+ */
+internal class NuxAudioOutputStream private constructor(
+    handle: Long,
+) : AutoCloseable {
+    private val lock = Any()
+    private var rawHandle: Long = handle
+
+    val actualSampleRate: Int
+        get() = synchronized(lock) {
+            val h = rawHandle
+            if (h == 0L) 0 else NuxieRuntimeBridge.nativeAudioStreamActualSampleRate(h)
+        }
+
+    fun attachMixer(id: Long, mixer: NuxAudioProcessorMixer): Boolean {
+        val retained = mixer.retainRawHandle()
+        if (retained == 0L) return false
+        return try {
+            synchronized(lock) {
+                val h = rawHandle
+                if (h == 0L) false else NuxieRuntimeBridge.nativeAudioStreamAttachMixer(h, id, retained)
+            }
+        } finally {
+            mixer.releaseRawHandle(retained)
+        }
+    }
+
+    fun detachMixer(id: Long): Boolean = synchronized(lock) {
+        val h = rawHandle
+        if (h == 0L) false else NuxieRuntimeBridge.nativeAudioStreamDetachMixer(h, id)
+    }
+
+    fun setMuted(muted: Boolean) {
+        synchronized(lock) {
+            val h = rawHandle
+            if (h != 0L) {
+                NuxieRuntimeBridge.nativeAudioStreamSetMuted(h, muted)
+            }
+        }
+    }
+
+    fun setPaused(paused: Boolean): Boolean = synchronized(lock) {
+        val h = rawHandle
+        if (h == 0L) false else NuxieRuntimeBridge.nativeAudioStreamSetPaused(h, paused)
+    }
+
+    fun needsRestart(): Boolean = synchronized(lock) {
+        val h = rawHandle
+        if (h == 0L) false else NuxieRuntimeBridge.nativeAudioStreamNeedsRestart(h)
+    }
+
+    override fun close() {
+        val toClose = synchronized(lock) {
+            val h = rawHandle
+            rawHandle = 0L
+            h
+        }
+        if (toClose != 0L) {
+            NuxieRuntimeBridge.nativeAudioStreamClose(toClose)
+        }
+    }
+
+    companion object {
+        fun open(sampleRate: Int, channels: Int, startPaused: Boolean): NuxAudioOutputStream? {
+            if (!NuxieRuntimeBridge.isAvailable) return null
+            val handle = runCatching {
+                NuxieRuntimeBridge.nativeAudioStreamOpen(sampleRate, channels, startPaused)
+            }.getOrDefault(0L)
+            return if (handle != 0L) NuxAudioOutputStream(handle) else null
+        }
+    }
+}
+
 /** Small free-once guard shared by all lane-confined owned wrappers. */
 private class NuxieOwnedHandle(
     handle: Long,

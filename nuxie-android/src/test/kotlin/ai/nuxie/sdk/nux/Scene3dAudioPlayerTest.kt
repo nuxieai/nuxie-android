@@ -6,6 +6,10 @@ import ai.nuxie.sdk.runtime.NuxieHostCommand
 import ai.nuxie.sdk.runtime.NuxieHostValue
 import ai.nuxie.sdk.runtime.NuxieMachineSceneAsset
 import ai.nuxie.sdk.runtime.NuxieTypedRuntimeNative
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -404,6 +408,234 @@ class Scene3dAudioPlayerTest {
         assertEquals(0, mixer.activeCount())
         assertEquals(0L, mixer.retainRawHandle())
         assertEquals(0, mixer.renderInterleaved(pcm, frames = 8, channels = 2, sampleRate = 48_000))
+    }
+
+    @Test
+    fun nonBlockingProcessorSyncCoalescesCancelsOnRemovalAndBacksOffOnFailure() {
+        var nowMillis = 1_000L
+        val queuedTasks = ArrayDeque<Runnable>()
+        val manualExecutor = Executor { runnable -> queuedTasks.addLast(runnable) }
+        val backend = FakeAudioBackend()
+        val native = FakeMixerNative(activeCount = 1)
+        val mixer = NuxAudioProcessorMixer(handle = 401L, native = native)
+        val player = Scene3dAudioPlayer(
+            processorIdleHysteresisMillis = 500L,
+            clockNanos = { nowMillis * 1_000_000L },
+            enableIdleMonitor = false,
+            processorExecutor = manualExecutor,
+            backend = backend,
+        )
+
+        // Calling syncProcessorMixerNonBlocking queues work without blocking the caller.
+        assertTrue(player.syncProcessorMixerNonBlocking(1L, mixer))
+        assertEquals(0, backend.attachedProcessors.size)
+        assertEquals(1, queuedTasks.size)
+
+        // Repeated frame ticks while startup is queued coalesce into the single pending worker task.
+        assertTrue(player.syncProcessorMixerNonBlocking(1L, mixer))
+        assertEquals(1, queuedTasks.size)
+
+        // Removing the page before the worker executes cancels startup cleanly.
+        player.removeProcessorMixer(1L)
+        queuedTasks.removeFirst().run()
+        assertEquals(0, backend.attachedProcessors.size)
+        assertEquals(0, player.activeProcessorMixerCount)
+
+        // Failed attach applies exponential backoff so active frame steps do not hammer startup.
+        backend.attachProcessorSucceeds = false
+        assertTrue(player.syncProcessorMixerNonBlocking(2L, mixer))
+        assertEquals(1, queuedTasks.size)
+        queuedTasks.removeFirst().run()
+        assertEquals(1, backend.attachedProcessors.size)
+        assertEquals(0, player.activeProcessorMixerCount)
+
+        // Within the 150 ms backoff window, repeated ticks do not re-attempt backend attach.
+        nowMillis = 1_100L
+        assertTrue(player.syncProcessorMixerNonBlocking(2L, mixer))
+        assertEquals(0, queuedTasks.size)
+        assertEquals(1, backend.attachedProcessors.size)
+
+        // After backoff elapses and output recovers, the retry succeeds cleanly.
+        backend.attachProcessorSucceeds = true
+        nowMillis = 1_200L
+        assertTrue(player.syncProcessorMixerNonBlocking(2L, mixer))
+        assertEquals(1, queuedTasks.size)
+        queuedTasks.removeFirst().run()
+        assertEquals(2, backend.attachedProcessors.size)
+        assertEquals(1, player.activeProcessorMixerCount)
+
+        player.release()
+        mixer.close()
+    }
+
+    @Test
+    fun concurrentReactivationDuringIdleDetachNeverStrandsSilentMixer() {
+        var nowMillis = 1_000L
+        val detachStarted = CountDownLatch(1)
+        val allowDetachFinish = CountDownLatch(1)
+        val attachCount = AtomicInteger(0)
+        val detachCount = AtomicInteger(0)
+        val backend = object : Scene3dAudioBackend {
+            override fun startVoice(
+                id: Long,
+                path: String,
+                bytes: ByteArray,
+                volume: Float,
+                pitch: Float,
+                looping: Boolean,
+                muted: Boolean,
+                paused: Boolean,
+                onEnded: (Long) -> Unit,
+            ): Boolean = true
+
+            override fun stopVoice(id: Long) {}
+            override fun setMuted(muted: Boolean) {}
+            override fun setPaused(paused: Boolean) {}
+            override fun invalidateClip(path: String) {}
+            override fun release() {}
+
+            override fun attachProcessorMixer(
+                id: Long,
+                mixer: NuxAudioProcessorMixer,
+                muted: Boolean,
+                paused: Boolean,
+            ): Boolean {
+                attachCount.incrementAndGet()
+                return true
+            }
+
+            override fun detachProcessorMixer(id: Long) {
+                if (detachCount.incrementAndGet() == 1) {
+                    detachStarted.countDown()
+                    allowDetachFinish.await(2, TimeUnit.SECONDS)
+                }
+            }
+        }
+        val native = FakeMixerNative(activeCount = 1)
+        val mixer = NuxAudioProcessorMixer(handle = 501L, native = native)
+        val player = Scene3dAudioPlayer(
+            processorIdleHysteresisMillis = 500L,
+            clockNanos = { nowMillis * 1_000_000L },
+            enableIdleMonitor = false,
+            backend = backend,
+        )
+
+        assertTrue(player.syncProcessorMixer(1L, mixer))
+        assertEquals(1, attachCount.get())
+
+        // Enter idle and expire hysteresis on a background thread simulating the idle monitor.
+        native.activeCount = 0
+        nowMillis = 2_000L
+        player.pruneIdleProcessors()
+        nowMillis = 2_600L
+        val idleThread = Thread { player.pruneIdleProcessors() }.apply { start() }
+        assertTrue(detachStarted.await(2, TimeUnit.SECONDS))
+
+        // While the stale detach is mid-flight, reactivate the same page on the runtime lane.
+        native.activeCount = 1
+        assertTrue(player.syncProcessorMixerNonBlocking(1L, mixer))
+        allowDetachFinish.countDown()
+        idleThread.join(2_000L)
+        assertTrue(player.awaitProcessorReconciliationForTesting(2_000L))
+
+        // The serial reconciler must converge by re-attaching the newer generation after detach.
+        assertEquals(1, detachCount.get())
+        assertEquals(2, attachCount.get())
+        assertEquals(1, player.activeProcessorMixerCount)
+
+        player.release()
+        mixer.close()
+    }
+
+    @Test
+    fun androidAudioProcessorSinkRestoresExistingMixersAfterDisconnectAndRetriesFailedReopen() {
+        class FakeOutputStream : ProcessorOutputStream {
+            val attachedIds = LinkedHashSet<Long>()
+            var disconnected = false
+            var closed = false
+            var isMutedState = false
+            var isPausedState = false
+
+            override fun attachMixer(id: Long, mixer: NuxAudioProcessorMixer): Boolean {
+                if (closed) return false
+                attachedIds.add(id)
+                return true
+            }
+
+            override fun detachMixer(id: Long) {
+                attachedIds.remove(id)
+            }
+
+            override fun setMuted(muted: Boolean) {
+                isMutedState = muted
+            }
+
+            override fun setPaused(paused: Boolean): Boolean {
+                isPausedState = paused
+                return !disconnected
+            }
+
+            override fun needsRestart(): Boolean = disconnected
+
+            override fun close() {
+                closed = true
+                attachedIds.clear()
+            }
+        }
+
+        val createdStreams = ArrayList<FakeOutputStream>()
+        var failNextOpens = 0
+        val sink = AndroidAudioProcessorSink(
+            sampleRate = 48_000,
+            streamFactory = { _, _, muted, paused ->
+                if (failNextOpens > 0) {
+                    failNextOpens -= 1
+                    null
+                } else {
+                    FakeOutputStream().apply {
+                        isMutedState = muted
+                        isPausedState = paused
+                        createdStreams.add(this)
+                    }
+                }
+            },
+        )
+
+        val nativeA = FakeMixerNative(activeCount = 1)
+        val nativeB = FakeMixerNative(activeCount = 1)
+        val mixerA = NuxAudioProcessorMixer(handle = 601L, native = nativeA)
+        val mixerB = NuxAudioProcessorMixer(handle = 602L, native = nativeB)
+
+        // Attach page A on stream #1.
+        assertTrue(sink.attach(1L, mixerA, muted = false, paused = false))
+        assertEquals(1, createdStreams.size)
+        assertEquals(setOf(1L), createdStreams[0].attachedIds)
+
+        // Stream #1 disconnects, then page B attaches: replacement stream #2 must carry BOTH A and B.
+        createdStreams[0].disconnected = true
+        assertTrue(sink.attach(2L, mixerB, muted = false, paused = false))
+        assertTrue(createdStreams[0].closed)
+        assertEquals(2, createdStreams.size)
+        assertEquals(setOf(1L, 2L), createdStreams[1].attachedIds)
+
+        // Stream #2 disconnects and reopening fails transiently: needsRestart() must stay true.
+        createdStreams[1].disconnected = true
+        failNextOpens = 1
+        assertFalse(sink.restartIfNeeded())
+        assertTrue(createdStreams[1].closed)
+        assertTrue("Expected needsRestart() == true when mixers remain with no live stream", sink.needsRestart())
+
+        // Once the audio device recovers, restartIfNeeded() reopens stream #3 and restores BOTH A and B.
+        assertTrue(sink.restartIfNeeded())
+        assertFalse(sink.needsRestart())
+        assertEquals(3, createdStreams.size)
+        assertEquals(setOf(1L, 2L), createdStreams[2].attachedIds)
+
+        sink.release()
+        assertTrue(createdStreams[2].closed)
+        assertFalse(sink.needsRestart())
+        mixerA.close()
+        mixerB.close()
     }
 
     @Test
